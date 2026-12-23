@@ -179,11 +179,11 @@
 //! at every block after the read's through the first at or past that, kept at the least, and
 //! dropped where the door refuses it at any of them. The lane's `HOLD_MS` (a public immutable of
 //! its code: two of the front's clock steps, 400 ms on a lane whose front counts Base's 200 ms
-//! blocks) is asked the first time the listing is read; until the lane answers, 2,000 ms, the
-//! longest a lane holds, is sampled. The lane holds on the clock the front reads, as Base's does. A
-//! node that refuses or ignores the overrides cannot show the hold, so there a guarded listing is
-//! not quoted. A listing reading a print whose live source's copy the node does not answer is left
-//! out.
+//! blocks) is asked the first time the listing is read. That read samples 2,000 ms, the longest a
+//! lane holds, and so does every read where the lane refused. The lane holds on the clock the front
+//! reads, as Base's does. A node that refuses or ignores the overrides cannot show the hold, so
+//! there a guarded listing is not quoted. A listing reading a print whose live source's copy the
+//! node does not answer is left out.
 //!
 //! # A book's life
 //!

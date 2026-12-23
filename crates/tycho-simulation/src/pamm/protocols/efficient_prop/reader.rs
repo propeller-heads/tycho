@@ -111,9 +111,10 @@ pub(super) const PRICE_WORD: u8 = 2;
 /// source, which a fill reads for its side's worst price over the prints its lane still holds.
 const GUARD_BIT: usize = 247;
 
-/// The longest a price lane of a storage build holds a replaced print, ms: sampled where a guarded
-/// source's lane has not answered its `HOLD_MS()`, and the most sampled of what it answers, since
-/// anyone can register a lane (Stork Fast builder sources are unguarded).
+/// The longest a price lane of a storage build holds a replaced print, ms: sampled on the read that
+/// asks a guarded source's lane its `HOLD_MS()` and on every read where the lane refused, and the
+/// most sampled of what it answers, since anyone can register a lane (Stork Fast builder sources
+/// are unguarded).
 const MAX_HOLD_MS: u64 = 2_000;
 
 /// A tied listing's scopes, its settings word's bits 228-231 read as one number
@@ -1386,8 +1387,8 @@ pub(super) struct DoorsReader {
     pub(super) desks: ApprovedDesks,
     /// Where the approved desks' listings are, as the polls so far found them.
     pub(super) finder: ListingFinder,
-    /// Each guarded source's lane's `HOLD_MS` once it answered: an immutable of the lane's code,
-    /// so it is asked once per lane.
+    /// Each guarded source's lane's `HOLD_MS` once it was asked, [`MAX_HOLD_MS`] where it refused:
+    /// an immutable of the lane's code, so it is asked once per lane.
     holds_ms: Arc<Mutex<BTreeMap<Address, u64>>>,
     /// On a chain whose builders land makers' updates in the block that fills them (Ethereum), the
     /// reader of the next block's state map, which every call runs under (see
@@ -3003,8 +3004,8 @@ impl DoorsReader {
     /// hold ends at the latest `HOLD_MS` after the read: each size of both sides is also asked at
     /// every block after the read's through the first at or past that, kept at the least and
     /// dropped where it is refused at any; from there the price moves one way again. The lane's
-    /// `HOLD_MS` is asked in this request the first time its listing is read, and until it
-    /// answers the longest a lane holds, 2 s, is sampled.
+    /// `HOLD_MS` is asked in this request the first time its listing is read. That read samples
+    /// the longest a lane holds, 2 s, and so does every read where the lane refused.
     ///
     /// A listing that reads a price print (its fence kind PRINT or SESSION) fills only while the
     /// front takes that print, and no later print is assumed: past the print's window or the
@@ -3065,8 +3066,8 @@ impl DoorsReader {
         let reaches = self
             .reaches(doors, None, clock, block, None)
             .await?;
-        // The holds of the guarded sources' lanes already answered, and the lanes to ask this
-        // read, whose hold is taken as the longest a lane keeps until they answer.
+        // The holds of the guarded sources' lanes already asked, and the lanes to ask this read,
+        // which takes their hold as the longest a lane keeps.
         let holds_ms = self
             .holds_ms
             .lock()
@@ -3110,7 +3111,7 @@ impl DoorsReader {
             .iter()
             .flat_map(|(_, calls, _)| calls.iter().cloned())
             .collect();
-        // The lanes not yet answered are asked their hold at the block, after every quote, and
+        // The lanes not yet asked are asked their hold at the block, after every quote, and
         // after them each door's pool its views.
         let quotes = all.len();
         let at_block_calls = all
@@ -3184,25 +3185,14 @@ impl DoorsReader {
                 .get(quotes..quotes + lanes.len())
                 .unwrap_or_default(),
         ) {
-            match decode::<HOLD_MSCall>(answer, "price lane's HOLD_MS") {
-                Ok(hold_ms) => {
-                    self.holds_ms
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(
-                            *lane,
-                            hold_ms
-                                .saturating_to::<u64>()
-                                .min(MAX_HOLD_MS),
-                        );
-                }
-                Err(error) => debug!(
-                    %lane,
-                    %error,
-                    "guarded source's lane did not answer its hold: the longest a lane keeps is \
-                     sampled"
-                ),
-            }
+            // A lane that refuses is taken to hold for the longest, and is not asked again.
+            let hold_ms = decode::<HOLD_MSCall>(answer, "price lane's HOLD_MS")
+                .map_or(MAX_HOLD_MS, |ms| ms.saturating_to::<u64>())
+                .min(MAX_HOLD_MS);
+            self.holds_ms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(*lane, hold_ms);
         }
         let at_end = answers.next().flatten();
         let at_edges: Vec<_> = answers

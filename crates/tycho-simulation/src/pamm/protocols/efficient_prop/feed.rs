@@ -414,8 +414,8 @@ impl EfficientPropFeedBuilder {
     ///   override at each block of its lane's hold after the read's block, through the first at or
     ///   past its end, asking every size of both sides: two blocks where the lane holds 400 ms on a
     ///   front stepping 200 ms, or 2 s on one stepping a second, and ten on the first poll of a
-    ///   front stepping 200 ms, which samples 2 s until the lane answers its `HOLD_MS`, asked once
-    ///   a lane in the at-block call;
+    ///   front stepping 200 ms, which samples 2 s while it asks the lane its `HOLD_MS`, once a lane
+    ///   in the at-block call, and on every poll where the lane refused;
     /// - where `q` of those listings' prints lapse within the life, a fourth request: `ceil(32q /
     ///   45)` under each block override at the last second's ask the print lived through and at
     ///   each block between it and the next ask, five blocks where the front's clock steps 200 ms
@@ -2426,12 +2426,20 @@ mod tests {
     }
 
     /// A lane's `HOLD_MS` is an immutable of its code: the first poll serving a listing on it asks
-    /// for it, and later polls sample the hold it answered.
+    /// for it, and later polls sample the hold it answered, or the longest where it refused. A lane
+    /// is a contract its pool's operator names, so one that refuses is not asked at every poll.
+    #[rstest]
+    #[case::answered(400, Some(400), 250)]
+    #[case::refused(2_000, None, 70)]
     #[tokio::test]
-    async fn a_lanes_hold_is_read_once() {
+    async fn a_lane_is_asked_its_hold_once(
+        #[case] hold_ms: u64,
+        #[case] answer: Option<u64>,
+        #[case] bid_drift: u64,
+    ) {
         let mut node = FakeNode::new(Vec::new());
         node.clock = FakeClock::counted(0);
-        let listing = guarded_listing_on(&mut node, 400, Some(400), 0, (300, 0), 250);
+        let listing = guarded_listing_on(&mut node, hold_ms, answer, 0, (300, 0), bid_drift);
         let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
         let (reads, calls) = (Arc::clone(&node.hold_ms_reads), Arc::clone(&node.eth_calls));
         let now = node.timestamp * 1000;
@@ -2443,7 +2451,7 @@ mod tests {
         let books = source.fetch().await.unwrap().books;
 
         assert_eq!(reads.load(Ordering::SeqCst), 1);
-        assert!(calls.load(Ordering::SeqCst) < first);
+        assert_eq!(calls.load(Ordering::SeqCst) < first, answer.is_some());
         let books = Arc::try_unwrap(books).unwrap();
         assert_holds(&listing, state_of(&books, 1), &life);
     }
