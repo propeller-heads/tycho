@@ -118,12 +118,14 @@ contract EfficientPropDoorFallbackEthereumForkTest is TestUtils, Constants {
             abi.encodePacked(tokenIn, tokenOut, door, fallbackSwap);
         deal(tokenIn, address(this), amountIn);
         deal(tokenOut, RECEIVER, 10 ** IERC20Metadata(tokenOut).decimals());
-        uint256 poolHeld = IERC20(tokenIn).balanceOf(pool);
 
         uint256 beforeSwap = vm.snapshotState();
         (uint256 amountOut, uint256 swapGas) = this.hop(data, amountIn);
-        uint256 poolTook = IERC20(tokenIn).balanceOf(pool) - poolHeld;
+        uint256 poolHeld = IERC20(tokenIn).balanceOf(pool);
         vm.revertToState(beforeSwap);
+        // The balance before the swap is read after it: read first, it would
+        // warm a slot the metered swap pays for.
+        uint256 poolTook = poolHeld - IERC20(tokenIn).balanceOf(pool);
 
         emit log_named_uint("executor swap gas", swapGas);
         assertGt(amountOut, 0);
