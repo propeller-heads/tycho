@@ -1142,8 +1142,8 @@ impl EfficientPropBookAssembler {
         )
     }
 
-    /// What one whole `token` is worth in USD: one when it is a USD quote token, else
-    /// the rate at which a listing among `states` trades it for one ([`quote_per_base`]).
+    /// What one whole `token` is worth in USD: one when it is a USD quote token, else the best
+    /// rate at which a listing among `states` trades it for one ([`quote_per_base`]).
     fn usd_per_token(&self, token: &Bytes, states: &[EfficientPropState]) -> Option<f64> {
         if self.usd_quote_tokens.contains(token) {
             return Some(1.0);
@@ -1155,7 +1155,8 @@ impl EfficientPropBookAssembler {
                     self.usd_quote_tokens
                         .contains(&state.quote_token.address)
             })
-            .find_map(quote_per_base)
+            .filter_map(quote_per_base)
+            .reduce(f64::max)
     }
 
     /// What one whole quote token of `state` is worth in USD where no listing prices it: its
@@ -4054,9 +4055,12 @@ mod tests {
         assert!(books.is_empty());
     }
 
-    /// The books one poll publishes at a floor of `min_tvl_usd` of a WETH/cbBTC listing and, where
-    /// `beside` is one, of that listing.
-    async fn books_at_a_floor(min_tvl_usd: f64, beside: Option<FakeListing>) -> BTreeSet<String> {
+    /// The books one poll publishes at a floor of `min_tvl_usd` of a WETH/cbBTC listing and of
+    /// those `beside` it.
+    async fn books_at_a_floor(
+        min_tvl_usd: f64,
+        beside: impl IntoIterator<Item = FakeListing>,
+    ) -> BTreeSet<String> {
         let mut listings =
             vec![FakeListing { quote: cbbtc_address(), ..FakeListing::weth_usdc(1) }];
         listings.extend(beside);
@@ -4114,6 +4118,19 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// A token is worth the best rate a listing trades it at: one that bids a hundredth of the
+    /// other's price for cbBTC does not put a WETH/cbBTC book under the floor.
+    #[tokio::test]
+    async fn a_token_is_valued_at_the_best_rate_a_listing_trades_it_at() {
+        let cbbtc_usdc = |id| FakeListing { base: cbbtc_address(), ..FakeListing::weth_usdc(id) };
+        let mut low = cbbtc_usdc(2);
+        low.bid.price /= U256::from(100u8);
+
+        let books = books_at_a_floor(1e-6, [low, cbbtc_usdc(3)]).await;
+
+        assert_eq!(books.len(), 3);
     }
 
     /// Anyone can reserve listing ids on the front. An approved desk's listing behind two hundred
