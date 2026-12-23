@@ -41,7 +41,8 @@ sol! {
 /// at 9).
 const SHARE_BALANCE_MAPPING_SLOTS: Range<u64> = 0..10;
 
-/// Marker written into the candidate balance slots; far above any real share balance.
+/// Marker written into the candidate balance slots, `0x5e171e10 << 160`: far above any real share
+/// balance.
 const BALANCE_SLOT_SENTINEL: U256 = U256::from_limbs([0, 0, 0x5e17_1e10_0000_0000, 0]);
 
 #[expect(
@@ -65,7 +66,7 @@ where
 ///
 /// The rates and limits of vaults like sUSDS and stUSDS accrue per second, and their getters
 /// accrue them to `block.timestamp` on read.
-pub(crate) fn decode_at<D: EngineDatabaseInterface + Clone + Debug>(
+pub(super) fn decode_at<D: EngineDatabaseInterface + Clone + Debug>(
     pool: &Address,
     asset_token: &Token,
     share_token: &Token,
@@ -82,20 +83,18 @@ where
         block: timestamp
             .map(|timestamp| BlockEnvOverrides { number: None, timestamp: Some(timestamp) }),
     };
-    let total_supply = vault.call(AlloyAddress::ZERO, &totalSupplyCall {}, None, "totalSupply")?;
+    let total_supply = vault.call(AlloyAddress::ZERO, &totalSupplyCall {}, None)?;
 
     let share_price = vault.call(
         AlloyAddress::ZERO,
         &convertToAssetsCall { shares: U256::from(10).pow(U256::from(share_token.decimals)) },
         None,
-        "convertToAssets",
     )?;
 
     let asset_price = vault.call(
         AlloyAddress::ZERO,
         &convertToSharesCall { assets: U256::from(10).pow(U256::from(asset_token.decimals)) },
         None,
-        "convertToShares",
     )?;
 
     vm_engine
@@ -123,8 +122,7 @@ where
 
     // Assume the caller has sufficient tokens. In simulation we only care about
     // the protocol limits, not the caller’s actual token balance.
-    let max_deposit =
-        vault.call(caller, &maxDepositCall { caller }, Some(token_overwrites), "maxDeposit")?;
+    let max_deposit = vault.call(caller, &maxDepositCall { caller }, Some(token_overwrites))?;
 
     let max_redeem = read_max_redeem(&vault, caller, total_supply)?;
 
@@ -160,7 +158,6 @@ where
         caller: AlloyAddress,
         call: &Call,
         overrides: Option<HashMap<AlloyAddress, Overwrites>>,
-        method: &str,
     ) -> Result<Ret, SimulationError>
     where
         Call: SolCall<Return = Ret>,
@@ -177,10 +174,13 @@ where
         let res = self
             .engine
             .simulate(&params)
-            .map_err(|e| SimulationError::FatalError(format!("{method} simulate failed: {e}")))?;
+            .map_err(|e| {
+                SimulationError::FatalError(format!("{} simulate failed: {e}", Call::SIGNATURE))
+            })?;
 
-        Call::abi_decode_returns(res.result.as_ref())
-            .map_err(|e| SimulationError::FatalError(format!("{method} decode failed: {e}")))
+        Call::abi_decode_returns(res.result.as_ref()).map_err(|e| {
+            SimulationError::FatalError(format!("{} decode failed: {e}", Call::SIGNATURE))
+        })
     }
 }
 
@@ -203,7 +203,7 @@ where
         AlloyAddress::from_bytes(vault.address),
         HashMap::from([(balance_slot, total_supply)]),
     )]);
-    vault.call(owner, &maxRedeemCall { owner }, Some(whole_supply_overrides), "maxRedeem")
+    vault.call(owner, &maxRedeemCall { owner }, Some(whole_supply_overrides))
 }
 
 /// Returns the storage slot of the vault holding `owner`'s share balance.
@@ -231,7 +231,6 @@ where
         owner,
         &balanceOfCall { owner },
         Some(HashMap::from([(AlloyAddress::from_bytes(vault.address), candidates)])),
-        "balanceOf",
     )?;
 
     balance
@@ -264,7 +263,7 @@ mod test {
         Bytes,
     };
 
-    use super::{decode_at, decode_from_vm, find_share_balance_slot, Vault, BALANCE_SLOT_SENTINEL};
+    use super::{decode_at, decode_from_vm, find_share_balance_slot, Vault};
     use crate::evm::{
         engine_db::{
             engine_db_interface::EngineDatabaseInterface,
@@ -368,11 +367,6 @@ mod test {
         );
     }
 
-    #[test]
-    fn test_balance_slot_sentinel_value() {
-        assert_eq!(BALANCE_SLOT_SENTINEL, U256::from(0x5e17_1e10_u64) << 160);
-    }
-
     fn token(address: &str, symbol: &str, decimals: u32) -> Token {
         Token::new(
             &Bytes::from_str(address).unwrap(),
@@ -416,6 +410,18 @@ mod test {
         .expect("decoding failed");
     }
 
+    fn block_26332682() -> BlockHeader {
+        BlockHeader {
+            number: 26332682,
+            hash: Bytes::from_str(
+                "0xaf14ba2c3bc28c67197fbf5b38f3e2f3aed42b174f86e612ea219308a670a2bd",
+            )
+            .unwrap(),
+            timestamp: 1793689739,
+            ..Default::default()
+        }
+    }
+
     /// The redeem limit decoded at block 26332682 equals the vault's `maxRedeem` for an owner of
     /// the whole supply, read from chain at that block.
     #[rstest]
@@ -452,19 +458,14 @@ mod test {
     ) {
         let asset = token(asset, asset_symbol, 18);
         let share = token(vault, symbol, 18);
-        let block = BlockHeader {
-            number: 26332682,
-            hash: Bytes::from_str(
-                "0xaf14ba2c3bc28c67197fbf5b38f3e2f3aed42b174f86e612ea219308a670a2bd",
-            )
-            .unwrap(),
-            timestamp: 1793689739,
-            ..Default::default()
-        };
 
-        let state =
-            decode_from_vm(&Bytes::from_str(vault).unwrap(), &asset, &share, rpc_engine(block))
-                .expect("decoding failed");
+        let state = decode_from_vm(
+            &Bytes::from_str(vault).unwrap(),
+            &asset,
+            &share,
+            rpc_engine(block_26332682()),
+        )
+        .expect("decoding failed");
 
         let (max_shares_in, _) = state
             .get_limits(share.address, asset.address)
@@ -485,16 +486,8 @@ mod test {
     ) {
         let usds = token("0xdc035d45d973e3ec169d2276ddab16f1e407384f", "USDS", 18);
         let stusds = token("0x99cd4ec3f88a45940936f469e4bb72a2a701eeb9", "stUSDS", 18);
-        let timestamp = 1793689739;
-        let block = BlockHeader {
-            number: 26332682,
-            hash: Bytes::from_str(
-                "0xaf14ba2c3bc28c67197fbf5b38f3e2f3aed42b174f86e612ea219308a670a2bd",
-            )
-            .unwrap(),
-            timestamp,
-            ..Default::default()
-        };
+        let block = block_26332682();
+        let timestamp = block.timestamp;
 
         let state = decode_at(
             &stusds.address,
