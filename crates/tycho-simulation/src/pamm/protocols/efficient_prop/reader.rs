@@ -1043,7 +1043,7 @@ impl Header {
 }
 
 /// One listing a next-block read took: what the reads before its door's answered of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct TakenListing {
     /// The front's `doorView` of it, whole (its `view` hash), and the door derived from it.
     listing: Listing,
@@ -1081,7 +1081,7 @@ struct TakenListing {
 /// made. A read is kept only where its doors were so pinned and every word and block asked for
 /// them was answered ([`Answered`]). A node that names no block, or refuses a block named by its
 /// hash, is asked by number, and nothing of it is kept ([`HashForm`] says for how long).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 struct SampledOn {
     head: B256,
     head_number: u64,
@@ -5290,121 +5290,6 @@ mod tests {
     #[test]
     fn a_transport_failure_refuses_no_form() {
         assert!(!refuses_the_form(&TransportErrorKind::custom_str("timed out")));
-    }
-    use crate::pamm::protocols::efficient_prop::slots::DeskHead;
-
-    /// What a read of one listing reading a print was asked on.
-    fn sampled_on() -> SampledOn {
-        let desk = Address::repeat_byte(0xde);
-        let listing = Listing {
-            id: 7,
-            view: B256::repeat_byte(0x71),
-            token0: Address::repeat_byte(0xa0),
-            token1: Address::repeat_byte(0xa1),
-            door: Address::repeat_byte(0xd0),
-            runs_out_ms: 1,
-            tip_cap_wei: None,
-            desk: 3,
-            desk_contract: desk,
-            word_index: 0,
-            indices: (0, 1),
-            credit: false,
-            pool: Address::repeat_byte(0xb0),
-            quote: Quote { mantissa: 1, bid_offset_ppm: 0, ask_offset_ppm: 0, high: 0 },
-            pair_word: U256::ZERO,
-            step_ppm: 10,
-        };
-        SampledOn {
-            head: B256::repeat_byte(0xb1),
-            head_number: 100,
-            target_number: 101,
-            target_time: 1_790_000_012,
-            implementation: Address::repeat_byte(0x1a),
-            min_tip_cap_wei: U256::ZERO,
-            rungs: 8,
-            state: serde_json::json!({
-                desk.to_string(): { "stateDiff": { "0x100": "0x01", "0x200": "0x02" } },
-                Address::repeat_byte(0x9c).to_string(): { "stateDiff": { "0x0": "0x03" } },
-            }),
-            listings: vec![TakenListing {
-                listing,
-                probes: (U256::from(1u8), U256::from(2u8)),
-                settings: U256::from(3u8),
-                price: Some(U256::from(4u8)),
-                desk: U256::from(5u8),
-                slots: ListingSlots {
-                    account: desk,
-                    quote_slot: B256::from(U256::from(0x100u64)),
-                    firm_slot: B256::from(U256::from(0x200u64)),
-                    head: DeskHead { epoch: 0, stopped: false },
-                    head_quote: B256::ZERO,
-                    head_firm: B256::ZERO,
-                },
-            }],
-        }
-    }
-
-    fn desk_diff(on: &mut SampledOn) -> &mut serde_json::Value {
-        &mut on.state[Address::repeat_byte(0xde).to_string()]["stateDiff"]
-    }
-
-    /// A read is answered from the last one sampled only where it is asked on the same: one
-    /// differing in any one thing the doors' answers are read from is asked on another, and its
-    /// doors are asked again.
-    #[rstest]
-    #[case::the_heads_hash(|on: &mut SampledOn| on.head = B256::repeat_byte(0xb2))]
-    #[case::the_heads_number(|on: &mut SampledOn| on.head_number += 1)]
-    #[case::the_next_blocks_number(|on: &mut SampledOn| on.target_number += 1)]
-    #[case::the_next_blocks_second(|on: &mut SampledOn| on.target_time += 12)]
-    #[case::the_fronts_implementation(
-        |on: &mut SampledOn| on.implementation = Address::repeat_byte(0x1b)
-    )]
-    #[case::the_tip_cap_floor(|on: &mut SampledOn| on.min_tip_cap_wei = U256::from(1u8))]
-    #[case::the_sizes_sampled(|on: &mut SampledOn| on.rungs += 1)]
-    #[case::a_quote_word_of_the_state_answer(
-        |on: &mut SampledOn| desk_diff(on)["0x100"] = "0x11".into()
-    )]
-    #[case::a_firm_word_of_the_state_answer(
-        |on: &mut SampledOn| desk_diff(on)["0x200"] = "0x12".into()
-    )]
-    #[case::a_price_contracts_slot_of_the_state_answer(|on: &mut SampledOn| {
-        on.state[Address::repeat_byte(0x9c).to_string()]["stateDiff"]["0x0"] = "0x13".into();
-    })]
-    #[case::an_account_more_in_the_state_answer(|on: &mut SampledOn| {
-        on.state[Address::repeat_byte(0x9d).to_string()] = serde_json::json!({ "stateDiff": {} });
-    })]
-    #[case::a_listing_less(|on: &mut SampledOn| on.listings.clear())]
-    #[case::a_listings_door_view(
-        |on: &mut SampledOn| on.listings[0].listing.view = B256::repeat_byte(0x72)
-    )]
-    #[case::a_listings_tip_cap(
-        |on: &mut SampledOn| on.listings[0].listing.tip_cap_wei = Some(U256::from(1u8))
-    )]
-    #[case::a_listings_pool(
-        |on: &mut SampledOn| on.listings[0].listing.pool = Address::repeat_byte(0xb9)
-    )]
-    #[case::a_listings_credit_mode(|on: &mut SampledOn| on.listings[0].listing.credit = true)]
-    #[case::a_listings_probes(|on: &mut SampledOn| on.listings[0].probes.0 = U256::from(9u8))]
-    #[case::a_listings_settings_word(|on: &mut SampledOn| on.listings[0].settings = U256::ZERO)]
-    #[case::a_listings_live_source_word(|on: &mut SampledOn| on.listings[0].price = None)]
-    #[case::a_listings_desk_word(|on: &mut SampledOn| on.listings[0].desk = U256::from(6u8))]
-    #[case::a_listings_desk_epoch(|on: &mut SampledOn| on.listings[0].slots.head.epoch = 1)]
-    #[case::a_listings_quote_word_at_the_head(
-        |on: &mut SampledOn| on.listings[0].slots.head_quote = B256::repeat_byte(1)
-    )]
-    #[case::a_listings_firm_word_at_the_head(
-        |on: &mut SampledOn| on.listings[0].slots.head_firm = B256::repeat_byte(1)
-    )]
-    fn a_read_differing_in_one_thing_its_doors_read_is_asked_on_another(
-        #[case] change: fn(&mut SampledOn),
-    ) {
-        let sampled = sampled_on();
-        let mut asked = sampled.clone();
-
-        change(&mut asked);
-
-        assert_ne!(asked, sampled);
-        assert_eq!(sampled, sampled_on());
     }
 
     /// A source's price contract is the CREATE3 child of the front at its id, as the front derives

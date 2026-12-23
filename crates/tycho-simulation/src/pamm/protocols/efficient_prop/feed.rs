@@ -7987,9 +7987,7 @@ mod tests {
         /// A change in any one thing the doors' answers are read from makes the next poll ask
         /// them again, and it publishes what a source that never sampled publishes there; the
         /// poll after it, finding that again, asks none. Each case moves one thing alone, but a
-        /// new block, which moves its numbers, its time and the words' stamps together (each of
-        /// those alone is another read in
-        /// `a_read_differing_in_one_thing_its_doors_read_is_asked_on_another`).
+        /// new block, which moves its numbers, its time and the words' stamps together.
         #[rstest]
         #[case::the_heads_hash(Moved::HeadHash)]
         #[case::the_next_blocks_second(Moved::NextSecond)]
