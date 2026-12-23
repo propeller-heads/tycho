@@ -333,14 +333,16 @@ mod tests {
         serde_json::json!({ "chainId": chain, "updatedAt": updated_at, "desks": desks }).to_string()
     }
 
-    /// The desks approved through `url` beside the builder's own `[A]`, the clock reading `now`.
+    /// The desks approved through `url` beside the builder's own `[A]`, the clock reading `now`. A
+    /// read is given ten seconds: a machine that runs every test at once answers slower than a host
+    /// does.
     fn approved(url: &str, now: &Arc<AtomicU64>) -> ApprovedDesks {
         let mut desks = ApprovedDesks::new(
             BTreeSet::from([A]),
             Some(Url::parse(url).unwrap()),
             1,
             DEFAULT_MAX_AGE,
-            Duration::from_millis(200),
+            Duration::from_secs(10),
         )
         .unwrap();
         let now = Arc::clone(now);

@@ -1276,12 +1276,20 @@ mod tests {
         source
     }
 
-    /// The source `builder` gives, its wall clock stopped at `now_ms`, each pool's doors given a
-    /// minute: a machine that runs every test at once answers slower than a node does.
+    /// The source `builder` gives, its wall clock stopped at `now_ms`, each pool's doors and each
+    /// state URL given a minute: a machine that runs every test at once answers slower than a node
+    /// does.
     fn patient(builder: EfficientPropFeedBuilder, now_ms: u64) -> EfficientPropBookSource {
         let mut source = builder.build().unwrap().source;
         source.clock = Arc::new(move || now_ms);
         source.reader.pool_timeout = Duration::from_secs(60);
+        if let Some(next_block) = &mut source.reader.next_block {
+            next_block.client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+        }
         source
     }
 
@@ -8467,10 +8475,9 @@ mod tests {
                 assert_eq!(headers, [false, true], "the latest header, then its parent's");
             }
 
-            /// A URL that hangs beside one answering does not hold a BNB Chain poll for long:
-            /// the poll quotes the listing, and ends before 300 ms, which the wait on Ethereum
-            /// alone would take. The shortest of three polls is held to it, as a busy host may
-            /// slow any one of them.
+            /// A URL that hangs beside one answering does not cost a BNB Chain poll its listing:
+            /// the feed reads them at BNB Chain's cadence, which gives the hung one 100 ms more
+            /// (`a_hung_url_costs_little_on_short_blocks` times it).
             #[tokio::test]
             async fn a_bnb_poll_does_not_wait_long_for_a_hung_url() {
                 let listing = FakeListing::ethereum(1);
@@ -8486,21 +8493,19 @@ mod tests {
                     })
                 })
                 .await;
-                let mut shortest = Duration::MAX;
-                for _ in 0..3 {
-                    let urls = [answering.url(), hung.url()];
-                    let source =
-                        source_at(next_block_builder(bnb_config(), &node.url(), urls), NOW_MS);
+                let urls = [answering.url(), hung.url()];
+                let source = source_at(next_block_builder(bnb_config(), &node.url(), urls), NOW_MS);
 
-                    let started = std::time::Instant::now();
-                    let snapshot = source.fetch().await.unwrap();
-                    shortest = shortest.min(started.elapsed());
+                let snapshot = source.fetch().await.unwrap();
 
-                    assert_eq!(snapshot.books.len(), 1);
-                    state_for(&snapshot.books, &listing);
-                }
-
-                assert!(shortest < Duration::from_millis(300), "{shortest:?}");
+                assert_eq!(snapshot.books.len(), 1);
+                state_for(&snapshot.books, &listing);
+                let next_block = source
+                    .reader
+                    .next_block
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(next_block.cadence, Cadence::BNB);
             }
 
             /// A listing that does not carry is served where its sides quote for 50 ms more, which

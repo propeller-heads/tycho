@@ -1389,7 +1389,7 @@ pub(super) struct DoorsReader {
     /// On a chain whose builders land makers' updates in the block that fills them (Ethereum), the
     /// reader of the next block's state map, which every call runs under (see
     /// [`Self::read_next_block`]); `None` on Base, whose makers store their words.
-    next_block: Option<NextBlockReader>,
+    pub(super) next_block: Option<NextBlockReader>,
     /// Whether the last read found the front's clock able to step back: its warning is logged
     /// when a read first finds it so, not on every poll.
     pub(super) stepping_back: Arc<AtomicBool>,

@@ -588,7 +588,7 @@ struct Answer {
 #[derive(Clone, derive_more::Debug)]
 pub(super) struct NextBlockReader {
     #[debug(skip)]
-    client: Client,
+    pub(super) client: Client,
     #[debug(skip)]
     urls: Vec<Url>,
     /// How the chain spaces its blocks.
