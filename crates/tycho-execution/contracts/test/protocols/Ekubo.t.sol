@@ -4,10 +4,22 @@ import "../TestUtils.sol";
 import "../TychoRouterTestSetup.sol";
 import "@src/executors/EkuboExecutor.sol";
 import {TransferManager} from "@src/TransferManager.sol";
-import {Constants} from "../Constants.sol";
+import {
+    ALICE,
+    Constants,
+    USDC_ADDR,
+    USDE_ADDR,
+    USDT_ADDR,
+    WETH_ADDR
+} from "../Constants.sol";
 import {ICore} from "@ekubo/interfaces/ICore.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {console} from "forge-std/Test.sol";
+import {
+    EKUBO_CORE,
+    EKUBO_MEV_RESIST,
+    EkuboDeployment
+} from "../deployments/Ekubo.sol";
 
 contract EkuboExecutorTest is Constants, TestUtils {
     address constant EXECUTOR_ADDRESS =
@@ -22,10 +34,6 @@ contract EkuboExecutorTest is Constants, TestUtils {
     // locked(uint256) selector
     bytes4 constant LOCKED_SELECTOR = 0xb45a3c0e;
 
-    address constant CORE_ADDRESS = 0xe0e0e08A6A4b9Dc7bD67BCB7aadE5cF48157d444;
-    address constant MEV_RESIST_ADDRESS =
-        0x553a2EFc570c9e104942cEC6aC1c18118e54C091;
-
     bytes32 constant ORACLE_CONFIG =
         0x51d02a5948496a67827242eabc5725531342527c000000000000000000000000;
 
@@ -38,7 +46,7 @@ contract EkuboExecutorTest is Constants, TestUtils {
 
         deployCodeTo(
             "executors/EkuboExecutor.sol",
-            abi.encode(CORE_ADDRESS, MEV_RESIST_ADDRESS),
+            abi.encode(EKUBO_CORE, EKUBO_MEV_RESIST),
             EXECUTOR_ADDRESS
         );
         executor = EkuboExecutor(payable(EXECUTOR_ADDRESS));
@@ -50,10 +58,10 @@ contract EkuboExecutorTest is Constants, TestUtils {
 
         deal(address(executor), amountIn);
 
-        uint256 ethBalanceBeforeCore = CORE_ADDRESS.balance;
+        uint256 ethBalanceBeforeCore = EKUBO_CORE.balance;
         uint256 ethBalanceBeforeExecutor = address(executor).balance;
 
-        uint256 usdcBalanceBeforeCore = USDC.balanceOf(CORE_ADDRESS);
+        uint256 usdcBalanceBeforeCore = USDC.balanceOf(EKUBO_CORE);
         uint256 usdcBalanceBeforeExecutor = USDC.balanceOf(address(executor));
 
         bytes memory data = abi.encodePacked(
@@ -67,12 +75,18 @@ contract EkuboExecutorTest is Constants, TestUtils {
         uint256 amountOut =
             USDC.balanceOf(address(executor)) - usdcBalanceBeforeExecutor;
 
-        assertEq(CORE_ADDRESS.balance, ethBalanceBeforeCore + amountIn);
+        assertEq(EKUBO_CORE.balance, ethBalanceBeforeCore + amountIn);
         assertEq(address(executor).balance, ethBalanceBeforeExecutor - amountIn);
 
-        assertEq(
-            USDC.balanceOf(CORE_ADDRESS), usdcBalanceBeforeCore - amountOut
-        );
+        assertEq(USDC.balanceOf(EKUBO_CORE), usdcBalanceBeforeCore - amountOut);
+    }
+
+    function testSwapRevertsAboveInt128Max() public setUpFork(22722989) {
+        bytes memory data =
+            abi.encodePacked(ETH_ADDRESS, USDC_ADDR, ORACLE_CONFIG);
+
+        vm.expectRevert(SafeCastLib.Overflow.selector);
+        executor.swap(2 ** 127, data, address(executor));
     }
 
     // Expects input that encodes the same test case as swap_encoder::tests::ekubo::test_encode_swap_multi
@@ -81,10 +95,10 @@ contract EkuboExecutorTest is Constants, TestUtils {
 
         deal(address(executor), amountIn);
 
-        uint256 ethBalanceBeforeCore = CORE_ADDRESS.balance;
+        uint256 ethBalanceBeforeCore = EKUBO_CORE.balance;
         uint256 ethBalanceBeforeExecutor = address(executor).balance;
 
-        uint256 usdtBalanceBeforeCore = USDT.balanceOf(CORE_ADDRESS);
+        uint256 usdtBalanceBeforeCore = USDT.balanceOf(EKUBO_CORE);
         uint256 usdtBalanceBeforeExecutor = USDT.balanceOf(address(executor));
 
         executor.swap(amountIn, data, address(executor));
@@ -92,12 +106,10 @@ contract EkuboExecutorTest is Constants, TestUtils {
         uint256 amountOut =
             USDT.balanceOf(address(executor)) - usdtBalanceBeforeExecutor;
 
-        assertEq(CORE_ADDRESS.balance, ethBalanceBeforeCore + amountIn);
+        assertEq(EKUBO_CORE.balance, ethBalanceBeforeCore + amountIn);
         assertEq(address(executor).balance, ethBalanceBeforeExecutor - amountIn);
 
-        assertEq(
-            USDT.balanceOf(CORE_ADDRESS), usdtBalanceBeforeCore - amountOut
-        );
+        assertEq(USDT.balanceOf(EKUBO_CORE), usdtBalanceBeforeCore - amountOut);
     }
 
     function testGetCallbackTransferDataPayCallback() internal {
@@ -109,7 +121,7 @@ contract EkuboExecutorTest is Constants, TestUtils {
         assertEq(
             uint8(transferType), uint8(TransferManager.TransferType.Transfer)
         );
-        assertEq(receiver, CORE_ADDRESS);
+        assertEq(receiver, EKUBO_CORE);
     }
 
     function testGetCallbackTransferDataLockedERC20() internal {
@@ -155,7 +167,7 @@ contract EkuboExecutorTest is Constants, TestUtils {
     }
 }
 
-contract TychoRouterForEkuboTest is TychoRouterTestSetup {
+contract TychoRouterForEkuboTest is TychoRouterTestSetup, EkuboDeployment {
     function getForkBlock() public view virtual override returns (uint256) {
         return 23518049;
     }
@@ -224,7 +236,7 @@ contract TychoRouterForEkuboTest is TychoRouterTestSetup {
     }
 }
 
-contract TychoRouterForEkuboMevTest is TychoRouterTestSetup {
+contract TychoRouterForEkuboMevTest is TychoRouterTestSetup, EkuboDeployment {
     function getForkBlock() public view virtual override returns (uint256) {
         return 22722989;
     }

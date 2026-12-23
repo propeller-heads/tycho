@@ -1,0 +1,234 @@
+{
+ "schemaVersion": "aqua0-rfq-state-v1",
+ "componentId": "0x3fa34f9eb61c1e9e5f5d18740b2cca6a071377f37f81c84635b41d0207c99abe",
+ "protocolSystem": "rfq:aqua0",
+ "protocolTypeName": "aqua0_jit_pool",
+ "chainId": 42161,
+ "poolId": "0x965541076071101461aa3b6c24ef3793f14df9a84cf2e40437285d27e3b21909",
+ "classId": "67997558100384780323585161060279730224918908167181633854351584924199417944329",
+ "poolManager": "0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32",
+ "tokens": [
+  "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+  "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1"
+ ],
+ "fee": 100,
+ "tickSpacing": 1,
+ "hooks": "0x90a99a9c0B2Fe748e6600dc4A9A8b814292428C0",
+ "quotable": true,
+ "directions": {
+  "zeroForOne": [
+   {
+    "requestedAmountIn": "1000136",
+    "amountIn": "1000136",
+    "amountOut": "999927451671027634",
+    "fullySupported": true,
+    "currentTick": 276323,
+    "sqrtPriceX96": "79225306407547382759197377124746859",
+    "ranges": [
+     {
+      "tickLower": 276321,
+      "tickUpper": 276323,
+      "liquidity": "203599116316705756"
+     }
+    ],
+    "gasEstimate": "718399",
+    "routePlan": {
+     "routeType": "same_chain",
+     "swapDirection": "zeroForOne",
+     "requestedAmount0": "1000136",
+     "requestedAmount1": "0",
+     "totalCapital0": "0",
+     "totalCapital1": "999927451671027636",
+     "sameChainCapital0": "0",
+     "sameChainCapital1": "999927451671027636",
+     "crossChainCapital0": "0",
+     "crossChainCapital1": "0",
+     "ranges": [
+      {
+       "tickLower": 276321,
+       "tickUpper": 276323,
+       "liquidity": "203599116316705756",
+       "lp": "0x9b080ef51af94d120ce7b23b9a375bc7b0f8a044",
+       "position": 0
+      }
+     ],
+     "executorContributions": [
+      {
+       "lp": "0x9b080ef51af94d120ce7b23b9a375bc7b0f8a044",
+       "sourceChainId": 42161,
+       "token": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
+       "amount": "999927451671027636"
+      }
+     ],
+     "backingContributions": [
+      {
+       "lp": "0x9b080ef51af94d120ce7b23b9a375bc7b0f8a044",
+       "sourceChainId": 42161,
+       "token": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
+       "amount": "999927451671027636"
+      }
+     ],
+     "routeLegs": [
+      {
+       "routeKind": "same_chain",
+       "reservationRole": "same_chain_lp",
+       "actor": "0x9b080ef51af94d120ce7b23b9a375bc7b0f8a044",
+       "actorChainId": 42161,
+       "token": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
+       "amount": "999927451671027636",
+       "tickLower": 276321,
+       "tickUpper": 276323,
+       "targetChainId": 42161
+      }
+     ],
+     "deltaExposures": [],
+     "repaymentObligations": [],
+     "diagnostics": []
+    }
+   },
+   {
+    "requestedAmountIn": "10000000",
+    "amountIn": "10000000",
+    "amountOut": "9997482803695462804",
+    "fullySupported": true,
+    "currentTick": 276323,
+    "sqrtPriceX96": "79225306407547382759197377124746859",
+    "ranges": [
+     {
+      "tickLower": 276321,
+      "tickUpper": 276323,
+      "liquidity": "203599116316705756"
+     }
+    ],
+    "gasEstimate": "718399",
+    "routePlan": {
+     "routeType": "same_chain",
+     "swapDirection": "zeroForOne",
+     "requestedAmount0": "10000000",
+     "requestedAmount1": "0",
+     "totalCapital0": "0",
+     "totalCapital1": "9997482803695462806",
+     "sameChainCapital0": "0",
+     "sameChainCapital1": "9997482803695462806",
+     "crossChainCapital0": "0",
+     "crossChainCapital1": "0",
+     "ranges": [
+      {
+       "tickLower": 276321,
+       "tickUpper": 276323,
+       "liquidity": "203599116316705756",
+       "lp": "0x9b080ef51af94d120ce7b23b9a375bc7b0f8a044",
+       "position": 0
+      }
+     ],
+     "executorContributions": [
+      {
+       "lp": "0x9b080ef51af94d120ce7b23b9a375bc7b0f8a044",
+       "sourceChainId": 42161,
+       "token": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
+       "amount": "9997482803695462806"
+      }
+     ],
+     "backingContributions": [
+      {
+       "lp": "0x9b080ef51af94d120ce7b23b9a375bc7b0f8a044",
+       "sourceChainId": 42161,
+       "token": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
+       "amount": "9997482803695462806"
+      }
+     ],
+     "routeLegs": [
+      {
+       "routeKind": "same_chain",
+       "reservationRole": "same_chain_lp",
+       "actor": "0x9b080ef51af94d120ce7b23b9a375bc7b0f8a044",
+       "actorChainId": 42161,
+       "token": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
+       "amount": "9997482803695462806",
+       "tickLower": 276321,
+       "tickUpper": 276323,
+       "targetChainId": 42161
+      }
+     ],
+     "deltaExposures": [],
+     "repaymentObligations": [],
+     "diagnostics": []
+    }
+   },
+   {
+    "requestedAmountIn": "59873187",
+    "amountIn": "59873187",
+    "amountOut": "59843458879683795555",
+    "fullySupported": true,
+    "currentTick": 276323,
+    "sqrtPriceX96": "79225306407547382759197377124746859",
+    "ranges": [
+     {
+      "tickLower": 276317,
+      "tickUpper": 276323,
+      "liquidity": "203599116316705756"
+     }
+    ],
+    "gasEstimate": "718399",
+    "routePlan": {
+     "routeType": "same_chain",
+     "swapDirection": "zeroForOne",
+     "requestedAmount0": "59873187",
+     "requestedAmount1": "0",
+     "totalCapital0": "0",
+     "totalCapital1": "59843458879683795556",
+     "sameChainCapital0": "0",
+     "sameChainCapital1": "59843458879683795556",
+     "crossChainCapital0": "0",
+     "crossChainCapital1": "0",
+     "ranges": [
+      {
+       "tickLower": 276317,
+       "tickUpper": 276323,
+       "liquidity": "203599116316705756",
+       "lp": "0x9b080ef51af94d120ce7b23b9a375bc7b0f8a044",
+       "position": 0
+      }
+     ],
+     "executorContributions": [
+      {
+       "lp": "0x9b080ef51af94d120ce7b23b9a375bc7b0f8a044",
+       "sourceChainId": 42161,
+       "token": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
+       "amount": "59843458879683795556"
+      }
+     ],
+     "backingContributions": [
+      {
+       "lp": "0x9b080ef51af94d120ce7b23b9a375bc7b0f8a044",
+       "sourceChainId": 42161,
+       "token": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
+       "amount": "59843458879683795556"
+      }
+     ],
+     "routeLegs": [
+      {
+       "routeKind": "same_chain",
+       "reservationRole": "same_chain_lp",
+       "actor": "0x9b080ef51af94d120ce7b23b9a375bc7b0f8a044",
+       "actorChainId": 42161,
+       "token": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
+       "amount": "59843458879683795556",
+       "tickLower": 276317,
+       "tickUpper": 276323,
+       "targetChainId": 42161
+      }
+     ],
+     "deltaExposures": [],
+     "repaymentObligations": [],
+     "diagnostics": []
+    }
+   }
+  ],
+  "oneForZero": []
+ },
+ "gasEstimateSource": "fills",
+ "generatedAt": 1796631904,
+ "expiresAt": 1796631914,
+ "stateVersion": "0x0bffd3be7565de8521a9a0e78182bf215bccb3939661c2ee3ebcd195fe003269"
+}

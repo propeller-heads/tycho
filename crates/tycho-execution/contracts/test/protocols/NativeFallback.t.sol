@@ -23,6 +23,12 @@ import {
     NativeFallbackRouter__InvalidSelector,
     NativeFallbackRouter__UnexpectedOverride
 } from "../../src/fallback/NativeFallbackRouter.sol";
+import {ALICE, USDC_ADDR, WETH_ADDR} from "../Constants.sol";
+import {NATIVE_ROUTER_V6_ETHEREUM} from "../deployments/Native.sol";
+import {FLUIDV1_LIQUIDITY} from "../deployments/FluidV1.sol";
+import {USDC_WETH_USV3} from "../deployments/UniswapV3.sol";
+import {ETHEREUM_STATIC_QUOTER} from "../deployments/TychoFallbackRouter.sol";
+import {ETHEREUM_POOL_MANAGER} from "../deployments/UniswapV4.sol";
 
 /// @dev Uses `NativeExecutorForkTest`'s recorded quote, whose recipient is `ALICE`.
 contract NativeFallbackRouterTest is FallbackRouterAssertions, TestUtils {
@@ -44,9 +50,9 @@ contract NativeFallbackRouterTest is FallbackRouterAssertions, TestUtils {
         deployCodeTo(
             "NativeFallbackRouter.sol:NativeFallbackRouter",
             abi.encode(
-                IPoolManager(POOL_MANAGER),
+                IPoolManager(ETHEREUM_POOL_MANAGER),
                 FLUIDV1_LIQUIDITY,
-                IUniswapV3StaticQuoter(UNISWAP_V3_STATIC_QUOTER),
+                IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER),
                 NATIVE_ROUTER_V6_ETHEREUM
             ),
             ALICE
@@ -60,7 +66,7 @@ contract NativeFallbackRouterTest is FallbackRouterAssertions, TestUtils {
         deal(USDC_ADDR, address(router), SIGNED_USDC_IN);
 
         vm.expectCall(
-            UNISWAP_V3_STATIC_QUOTER,
+            ETHEREUM_STATIC_QUOTER,
             abi.encodeWithSelector(IUniswapV3StaticQuoter.quote.selector),
             uint64(0)
         );
@@ -165,9 +171,9 @@ contract NativeFallbackRouterTest is FallbackRouterAssertions, TestUtils {
     function testConstructorZeroAddress() public {
         vm.expectRevert(NativeFallbackRouter__AddressZero.selector);
         new NativeFallbackRouter(
-            IPoolManager(POOL_MANAGER),
+            IPoolManager(ETHEREUM_POOL_MANAGER),
             FLUIDV1_LIQUIDITY,
-            IUniswapV3StaticQuoter(UNISWAP_V3_STATIC_QUOTER),
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER),
             address(0)
         );
     }

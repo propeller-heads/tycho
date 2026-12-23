@@ -5,7 +5,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use deepsize::DeepSizeOf;
 use metrics::{counter, gauge};
 use tracing::{debug, info, instrument, span, trace, warn, Instrument, Level};
 use tycho_common::{
@@ -216,12 +215,12 @@ where
                 }
 
                 // Update the component_id_to_entrypoint_params cache (new params only)
-                if let Some(component_ids) = self
+                if let Some(component_id_sets) = self
                     .cache
                     .ep_id_to_component_id
-                    .get(entrypoint_id)
+                    .get_all(entrypoint_id.clone())
                 {
-                    for component_id in component_ids {
+                    for component_id in component_id_sets.flatten() {
                         self.cache
                             .component_id_to_entrypoint_params
                             .pending_entry(&block_changes.block, component_id)?
@@ -408,29 +407,23 @@ where
                         .accessed_slots
                         .iter()
                     {
-                        // Check if account is new (not previously tracked)
-                        let is_new_account = !self
+                        // Each layer holds only the slots its block added, so check them all.
+                        let tracked_slot_sets: Vec<&HashSet<StoreKey>> = self
                             .cache
                             .tracked_contracts
-                            .contains_key(account);
-
-                        // Determine which slots are new (not previously tracked)
-                        let new_slots: HashSet<StoreKey> = if let Some(tracked_slots) = self
-                            .cache
-                            .tracked_contracts
-                            .get(account)
-                        {
-                            // Account is tracked
-                            // Filter out already tracked slots
-                            slots
-                                .iter()
-                                .filter(|slot| !tracked_slots.contains(*slot))
-                                .cloned()
-                                .collect()
-                        } else {
-                            // Account is not tracked at all, all slots are new
-                            slots.iter().cloned().collect()
-                        };
+                            .get_all(account.clone())
+                            .map(Iterator::collect)
+                            .unwrap_or_default();
+                        let is_new_account = tracked_slot_sets.is_empty();
+                        let new_slots: HashSet<StoreKey> = slots
+                            .iter()
+                            .filter(|slot| {
+                                !tracked_slot_sets
+                                    .iter()
+                                    .any(|tracked| tracked.contains(*slot))
+                            })
+                            .cloned()
+                            .collect();
 
                         // Add account if it's new OR has new slots and is not full-indexed
                         if is_new_account ||
@@ -670,10 +663,6 @@ where
     async fn process_revert(&mut self, target_block: &BlockHash) -> Result<(), ExtractionError> {
         self.cache.revert_to(target_block)?;
         Ok(())
-    }
-
-    fn cache_size(&self) -> usize {
-        self.cache.deep_size_of()
     }
 
     fn emit_cache_metrics(&self, chain: &str, extractor: &str) {
@@ -999,11 +988,7 @@ where
                                 retriggered_locations
                                     .entry(location.clone())
                                     .or_default()
-                                    .push(
-                                        entrypoint_with_params
-                                            .entry_point
-                                            .clone(),
-                                    );
+                                    .push(entrypoint_with_params.entry_point);
                             }
                         }
                     }
@@ -1893,6 +1878,84 @@ mod tests {
             .unwrap();
 
         assert_eq!(block_changes, get_block_changes(1));
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_block_already_in_the_loaded_state_keeps_tracked_changes_without_a_trace() {
+        let mut entrypoint_tracer = MockEntryPointTracer::new();
+        entrypoint_tracer.expect_trace().never();
+        let mut dci = DynamicContractIndexer::new(
+            Chain::Ethereum,
+            "test".to_string(),
+            get_mock_gateway(),
+            MockAccountExtractor::new(),
+            entrypoint_tracer,
+        );
+        dci.initialize().await.unwrap();
+        let tracked_before = dci
+            .cache
+            .tracked_contracts
+            .get_full_permanent_state()
+            .clone();
+        // The block that first traced entrypoint 1 with params 1, which tracks contract 0x01.
+        let tracked_contract = Bytes::from("0x01");
+        let tracked_slot = Bytes::from("0x11");
+        let tx = get_transaction(3);
+        let mut block_changes = BlockChanges::new(
+            "test".to_string(),
+            Chain::Ethereum,
+            testing::block(3),
+            3,
+            false,
+            vec![TxWithChanges {
+                tx: tx.clone(),
+                entrypoints: HashMap::from([(
+                    "component_1".to_string(),
+                    HashSet::from([get_entrypoint(1)]),
+                )]),
+                entrypoint_params: HashMap::from([(
+                    "entrypoint_1".to_string(),
+                    HashSet::from([(get_tracing_params(1), "component_1".to_string())]),
+                )]),
+                ..Default::default()
+            }],
+            vec![TxWithContractChanges {
+                tx: tx.clone(),
+                contract_changes: HashMap::from([(
+                    tracked_contract.clone(),
+                    ContractChanges::new(
+                        tracked_contract.clone(),
+                        HashMap::from([(
+                            tracked_slot.clone(),
+                            ContractStorageChange::initial(Bytes::from(0x100_u16).lpad(32, 0)),
+                        )]),
+                        None,
+                    ),
+                )]),
+            }],
+        );
+
+        dci.process_block_update(&mut block_changes)
+            .await
+            .unwrap();
+
+        let delta = block_changes
+            .txs_with_update
+            .iter()
+            .find(|update| update.tx.hash == tx.hash)
+            .and_then(|update| {
+                update
+                    .account_deltas
+                    .get(&tracked_contract)
+            })
+            .expect("the storage change of a tracked contract stays in the block");
+        assert!(delta.slots.contains_key(&tracked_slot));
+        assert_eq!(
+            dci.cache
+                .tracked_contracts
+                .get_full_permanent_state(),
+            &tracked_before
+        );
     }
 
     #[test_log::test(tokio::test)]
@@ -2853,6 +2916,64 @@ mod tests {
         assert!(token_deltas
             .iter()
             .all(|delta| delta.change_type() == ChangeType::Update));
+    }
+
+    #[tokio::test]
+    async fn test_process_block_update_does_not_refetch_finalized_slots_of_token_contract() {
+        let gateway = get_mock_gateway();
+        let mut account_extractor = MockAccountExtractor::new();
+        let mut entrypoint_tracer = MockEntryPointTracer::new();
+
+        let token_address = Bytes::from("0xA0b86991c6218a36c1d19D4a2e9Eb0cE3606eB48");
+        let finalized_slot = Bytes::from(0xAA_u8);
+        let unfinalized_slot = Bytes::from(0xBB_u8);
+
+        entrypoint_tracer
+            .expect_trace()
+            .times(1)
+            .return_once({
+                let token_address = token_address.clone();
+                let slots = vec![finalized_slot.clone(), unfinalized_slot.clone()];
+                move |_, _| {
+                    vec![Ok(TracedEntryPoint::new(
+                        EntryPointWithTracingParams::new(get_entrypoint(9), get_tracing_params(9)),
+                        Bytes::zero(32),
+                        get_tracing_result_with_addresses_and_slots(vec![(token_address, slots)]),
+                    ))]
+                }
+            });
+        account_extractor
+            .expect_get_accounts_at_block()
+            .never();
+
+        let mut dci = DynamicContractIndexer::new(
+            Chain::Ethereum,
+            "test".to_string(),
+            gateway,
+            account_extractor,
+            entrypoint_tracer,
+        );
+        dci.initialize().await.unwrap();
+
+        dci.cache
+            .erc20_addresses
+            .insert_permanent(token_address.clone(), true);
+        dci.cache
+            .tracked_contracts
+            .insert_permanent(token_address.clone(), HashSet::from([finalized_slot]));
+        dci.cache
+            .tracked_contracts
+            .validate_and_ensure_block_layer_test(&testing::block(1))
+            .unwrap();
+        dci.cache
+            .tracked_contracts
+            .insert_pending(&testing::block(1), token_address, HashSet::from([unfinalized_slot]))
+            .unwrap();
+
+        let mut block_changes = get_block_changes(2);
+        dci.process_block_update(&mut block_changes)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -3996,6 +4117,7 @@ mod tests {
         let mut entrypoint_tracer = MockEntryPointTracer::new();
 
         let component_id = "component_1".to_string();
+        let unfinalized_component_id = "component_2".to_string();
         let entrypoint_id = "entrypoint_1".to_string();
         let entrypoint = EntryPoint::new(
             entrypoint_id.clone(),
@@ -4060,6 +4182,18 @@ mod tests {
             .ep_id_to_component_id
             .insert_permanent(entrypoint_id.clone(), HashSet::from([component_id.clone()]));
         dci.cache
+            .ep_id_to_component_id
+            .validate_and_ensure_block_layer_test(&testing::block(1))
+            .unwrap();
+        dci.cache
+            .ep_id_to_component_id
+            .insert_pending(
+                &testing::block(1),
+                entrypoint_id.clone(),
+                HashSet::from([unfinalized_component_id.clone()]),
+            )
+            .unwrap();
+        dci.cache
             .ep_id_to_entrypoint
             .insert_permanent(entrypoint_id.clone(), entrypoint.clone());
 
@@ -4078,14 +4212,15 @@ mod tests {
             .await
             .unwrap();
 
-        // Verify component_id_to_entrypoint_params was updated
-        let cached_params = dci
-            .cache
-            .component_id_to_entrypoint_params
-            .get(&component_id);
-        assert!(cached_params.is_some());
-
-        let params_set = cached_params.unwrap();
-        assert!(params_set.contains(&EntryPointWithTracingParams::new(entrypoint, tracing_params,)));
+        // Both components linked to the entrypoint get the params, finalized link or not.
+        let expected_params = EntryPointWithTracingParams::new(entrypoint, tracing_params);
+        for component in [&component_id, &unfinalized_component_id] {
+            let has_params = dci
+                .cache
+                .component_id_to_entrypoint_params
+                .get(component)
+                .is_some_and(|params| params.contains(&expected_params));
+            assert!(has_params, "{component} misses the params");
+        }
     }
 }

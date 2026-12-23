@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Fynd-License-1.1
 pragma solidity ^0.8.26;
 
+import {SafeTransferLib} from "@solady/utils/SafeTransferLib.sol";
 import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {
@@ -33,6 +34,7 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
     struct Roles {
         address signerSetter;
         address budgetManager;
+        address routerSetter;
         address pauserAdmin;
         address unpauser;
         address[] pausers;
@@ -43,6 +45,9 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
         keccak256("SIGNER_SETTER_ROLE");
     // Gates `withdraw`
     bytes32 public constant BUDGET_ROLE = keccak256("BUDGET_ROLE");
+    // Gates `setRouter`
+    bytes32 public constant ROUTER_SETTER_ROLE =
+        keccak256("ROUTER_SETTER_ROLE");
     // Gates `unpause`
     bytes32 public constant UNPAUSER_ROLE = keccak256("UNPAUSER_ROLE");
     // Grants and revokes `PAUSER_ROLE`
@@ -63,20 +68,24 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
     // running the swap out of gas.
     uint256 private constant _ETH_TRANSFER_GAS = 20_000;
 
-    address public immutable router;
+    // The only address allowed to call `pay`. Changes with `setRouter` when
+    // the router is redeployed, so the payer and its executor carry over.
+    address public router;
     address public signer;
 
     // Unordered nonces: word `nonce >> 8`, bit `nonce & 0xff`
     mapping(uint256 => uint256) private _nonceBitmap;
 
     event SignerUpdated(address indexed oldSigner, address indexed newSigner);
+    event RouterUpdated(address indexed oldRouter, address indexed newRouter);
     event NoncesInvalidated(uint256 indexed word, uint256 mask);
     event Withdrawal(
         address indexed token, uint256 amount, address indexed receiver
     );
 
     /**
-     * @param router_ The only address allowed to call `pay`
+     * @param router_ The initial `router`, the only address allowed to call
+     *        `pay`
      * @param signer_ The initial `signer`, whose signatures `pay` accepts
      * @param roles Initial holder of each role
      */
@@ -87,27 +96,32 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
             router_ == address(0) || signer_ == address(0)
                 || roles.signerSetter == address(0)
                 || roles.budgetManager == address(0)
+                || roles.routerSetter == address(0)
                 || roles.pauserAdmin == address(0)
                 || roles.unpauser == address(0)
         ) {
             revert SubsidyPayer__AddressZero();
         }
         router = router_;
+        emit RouterUpdated(address(0), router_);
         signer = signer_;
         emit SignerUpdated(address(0), signer_);
 
         _setRoleAdmin(SIGNER_SETTER_ROLE, SIGNER_SETTER_ROLE);
         _setRoleAdmin(BUDGET_ROLE, BUDGET_ROLE);
+        _setRoleAdmin(ROUTER_SETTER_ROLE, ROUTER_SETTER_ROLE);
         _setRoleAdmin(UNPAUSER_ROLE, UNPAUSER_ROLE);
         _setRoleAdmin(PAUSER_ADMIN_ROLE, PAUSER_ADMIN_ROLE);
         _setRoleAdmin(PAUSER_ROLE, PAUSER_ADMIN_ROLE);
 
         _grantRole(SIGNER_SETTER_ROLE, roles.signerSetter);
         _grantRole(BUDGET_ROLE, roles.budgetManager);
+        _grantRole(ROUTER_SETTER_ROLE, roles.routerSetter);
         _grantRole(UNPAUSER_ROLE, roles.unpauser);
         _grantRole(PAUSER_ADMIN_ROLE, roles.pauserAdmin);
         for (uint256 i = 0; i < roles.pausers.length; i++) {
             if (roles.pausers[i] == address(0)) {
+                // forge-lint: disable-next-line(require-revert-in-loop) Deployment fails on a zero pauser, as on any other zero role.
                 revert SubsidyPayer__AddressZero();
             }
             _grantRole(PAUSER_ROLE, roles.pausers[i]);
@@ -147,7 +161,7 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
         // Emitted after the transfer on purpose: only then is it paid. A
         // re-entering receiver cannot pay twice, because the nonce is
         // marked first and only the nonReentrant router can call `pay`.
-        // slither-disable-next-line reentrancy-events
+        // slither-disable-next-line reentrancy-events The event follows the transfer on purpose, see above.
         emit SubsidyPaid(
             nonce, subsidy.boundTo, to, subsidy.token, subsidy.amount
         );
@@ -169,6 +183,18 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
         signer = newSigner;
     }
 
+    /// @notice Sets the router allowed to call `pay`, for a router redeploy.
+    function setRouter(address newRouter)
+        external
+        onlyRole(ROUTER_SETTER_ROLE)
+    {
+        if (newRouter == address(0)) {
+            revert SubsidyPayer__AddressZero();
+        }
+        emit RouterUpdated(router, newRouter);
+        router = newRouter;
+    }
+
     /// @notice Sends `amount` of `token` from the budget to `to`. Use
     ///         ETH_ADDRESS for native ETH.
     function withdraw(address token, address to, uint256 amount)
@@ -178,6 +204,7 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
         if (to == address(0)) revert SubsidyPayer__AddressZero();
         emit Withdrawal(token, amount, to);
         if (token == ETH_ADDRESS) {
+            // forge-lint: disable-next-line(arbitrary-send-eth) Only BUDGET_ROLE withdraws, to the recipient it names.
             Address.sendValue(payable(to), amount);
         } else {
             IERC20(token).safeTransfer(to, amount);
@@ -217,7 +244,6 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
         returns (uint256 word, uint256 bit)
     {
         word = nonce >> 8;
-        // forge-lint: disable-next-line(incorrect-shift)
         bit = 1 << (nonce & 0xff);
     }
 
@@ -237,8 +263,7 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
         if (paused()) {
             return SkipReason.Paused;
         }
-        // A few seconds of validator drift on the deadline is harmless
-        // slither-disable-next-line timestamp
+        // forge-lint: disable-next-line(block-timestamp) A signed deadline expires to the second; seconds of block-time drift are harmless.
         if (block.timestamp > subsidy.deadline) {
             return SkipReason.Expired;
         }
@@ -254,9 +279,8 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
         // - `tx.origin` covers a user EOA that calls the router through an
         //   integrator contract, so the router's caller is the integrator.
         // A copied signature sent by anyone else matches neither and is
-        // skipped without using the nonce. tx.origin only decides who earns
-        // the subsidy; it guards no funds.
-        // slither-disable-next-line tx-origin
+        // skipped without using the nonce.
+        // forge-lint: disable-next-line(tx-origin) tx.origin only decides who earns the subsidy; it guards no funds.
         if (subsidy.boundTo != routerMsgSender && subsidy.boundTo != tx.origin)
         {
             return SkipReason.CallerMismatch;
@@ -278,9 +302,7 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
         // Every Subsidy field is static, so `abi.encode` lays them out in
         // order, as EIP-712 `encodeData` requires
         bytes32 structHash = keccak256(abi.encode(SUBSIDY_TYPEHASH, subsidy));
-        // The ignored third return value only adds detail to `err`; `err`
-        // alone decides the rejection
-        // slither-disable-next-line unused-return
+        // slither-disable-next-line unused-return The third return value only adds detail to err, and err alone decides.
         (address recovered, ECDSA.RecoverError err,) =
             ECDSA.tryRecoverCalldata(_hashTypedDataV4(structHash), signature);
         return err == ECDSA.RecoverError.NoError && recovered == signer;
@@ -295,23 +317,7 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
         returns (uint256 tokenBalance)
     {
         if (token == ETH_ADDRESS) return address(this).balance;
-        bytes4 selector = IERC20.balanceOf.selector;
-        bool success;
-        uint256 returnSize;
-        // Assembly, because a Solidity call copies all return data into
-        // memory, and memory gas grows quadratically. Copying at most 32
-        // bytes means a token returning a huge payload cannot make `pay`
-        // spend its gas on that copy.
-        // slither-disable-next-line assembly
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, selector)
-            mstore(add(ptr, 0x04), address())
-            success := staticcall(gas(), token, ptr, 0x24, 0x00, 0x20)
-            returnSize := returndatasize()
-            tokenBalance := mload(0x00)
-        }
-        if (!success || returnSize < 32) return 0;
+        return SafeTransferLib.balanceOf(token, address(this));
     }
 
     /// @dev Sends `amount` of `token` to `to`; returns false instead of
@@ -327,7 +333,7 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
         // huge payload only loses its subsidy: it cannot spend more than the
         // cap, which also bounds the return data copied back
         // (testPayEthFailingReceiver measures that copy).
-        // slither-disable-next-line low-level-calls,arbitrary-send-eth,return-bomb
+        // forge-lint: disable-next-line(arbitrary-send-eth, low-level-calls, return-bomb) Only the router calls pay, and `to` is where it measures the hop's output.
         (success,) = to.call{value: amount, gas: _ETH_TRANSFER_GAS}("");
     }
 }

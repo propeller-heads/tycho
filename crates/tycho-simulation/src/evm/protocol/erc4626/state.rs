@@ -1,7 +1,7 @@
 use std::{any::Any, collections::HashMap, fmt::Debug};
 
-use alloy::primitives::U256;
-use num_bigint::{BigUint, ToBigUint};
+use alloy::primitives::{address, Address as AlloyAddress, U256};
+use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use tracing::trace;
 use tycho_common::{
@@ -18,9 +18,68 @@ use crate::evm::{
     engine_db::{create_engine, SHARED_TYCHO_DB},
     protocol::{
         erc4626::vm,
-        u256_num::{biguint_to_u256, u256_to_biguint, u256_to_f64},
+        u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
     },
 };
+
+/// Gas of one vault's swap, excluding what the router's estimate adds around it (the approval, the
+/// transfer of the input in and of the output out).
+struct SwapGas {
+    vault: AlloyAddress,
+    deposit: u64,
+    redeem: u64,
+}
+
+/// Median gas measured on Ethereum at blocks 26,505,000–26,510,500 by replaying swaps through
+/// the deployed TychoRouter with cold storage (40 blocks per vault and direction, spread under
+/// 0.3%), minus the router estimate's other terms.
+const SWAP_GAS: [SwapGas; 4] = [
+    // spETH: Spark vault over WETH.
+    SwapGas {
+        vault: address!("0xfe6eb3b609a7c8352a241f7f3a21cea4e9209b8f"),
+        deposit: 85_000,
+        redeem: 70_000,
+    },
+    // sUSDS
+    SwapGas {
+        vault: address!("0xa3931d71877c0e7a3148cb7eb4463524fec27fbd"),
+        deposit: 138_000,
+        redeem: 147_000,
+    },
+    // sUSDC: converts USDC through the PSM into sUSDS.
+    SwapGas {
+        vault: address!("0xbc65ad17c5c0a2a4d159fa5a503f4992c7b545fe"),
+        deposit: 300_000,
+        redeem: 275_000,
+    },
+    // sDAI
+    SwapGas {
+        vault: address!("0x83f20f44975d03b1b09e64809b757c47f942beea"),
+        deposit: 172_000,
+        redeem: 170_000,
+    },
+];
+
+/// Gas of a vault without a measurement: about the median of `SWAP_GAS`.
+const DEFAULT_SWAP_GAS: u64 = 160_000;
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Deposit,
+    Redeem,
+}
+
+fn swap_gas(vault: &Bytes, direction: Direction) -> BigUint {
+    let measured = SWAP_GAS
+        .iter()
+        .find(|gas| gas.vault.as_slice() == vault.as_ref());
+    let gas = match (measured, direction) {
+        (Some(gas), Direction::Deposit) => gas.deposit,
+        (Some(gas), Direction::Redeem) => gas.redeem,
+        (None, Direction::Deposit | Direction::Redeem) => DEFAULT_SWAP_GAS,
+    };
+    BigUint::from(gas)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ERC4626State {
@@ -85,7 +144,7 @@ impl ProtocolSim for ERC4626State {
         token_in: &Token,
         token_out: &Token,
     ) -> Result<GetAmountOutResult, SimulationError> {
-        let amount_in = biguint_to_u256(&amount_in);
+        let amount_in = biguint_to_uint(&amount_in)?;
         // A swap uses up its direction's limit; the opposite limit is left as decoded, since
         // whether a deposit frees redeemable funds (or a redeem frees deposit cap) is
         // vault-specific.
@@ -107,7 +166,7 @@ impl ProtocolSim for ERC4626State {
                     amount_in * self.asset_price /
                         U256::from(10).pow(U256::from(self.asset_token.decimals)),
                 ),
-                gas: 297000.to_biguint().expect("infallible"),
+                gas: swap_gas(&self.pool_address, Direction::Deposit),
                 new_state: Box::new(new_state),
             })
         } else if token_in.address == self.share_token.address &&
@@ -127,7 +186,7 @@ impl ProtocolSim for ERC4626State {
                     amount_in * self.share_price /
                         U256::from(10).pow(U256::from(self.share_token.decimals)),
                 ),
-                gas: 287000.to_biguint().expect("infallible"),
+                gas: swap_gas(&self.pool_address, Direction::Redeem),
                 new_state: Box::new(new_state),
             })
         } else {
@@ -239,21 +298,25 @@ mod test {
         Token::new(&Bytes::from_str(address).unwrap(), symbol, 18, 0, &[], Chain::Ethereum, 100)
     }
 
-    fn usds() -> Token {
-        token("0xdc035d45d973e3ec169d2276ddab16f1e407384f", "USDS")
+    fn weth() -> Token {
+        token("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "WETH")
     }
 
-    fn stusds() -> Token {
-        token("0x99cd4ec3f88a45940936f469e4bb72a2a701eeb9", "stUSDS")
+    fn speth() -> Token {
+        token("0xfe6eb3b609a7c8352a241f7f3a21cea4e9209b8f", "spETH")
     }
 
-    /// A vault at one asset per share with limits well below its supply, as for stUSDS.
+    /// A vault at one asset per share with limits well below its supply, as for spETH.
     fn state() -> ERC4626State {
+        state_of(&speth())
+    }
+
+    fn state_of(vault: &Token) -> ERC4626State {
         let one = U256::from(10).pow(U256::from(18));
         ERC4626State::new(
-            &stusds().address,
-            &usds(),
-            &stusds(),
+            &vault.address,
+            &weth(),
+            vault,
             one,
             one,
             U256::from(MAX_DEPOSIT),
@@ -269,8 +332,8 @@ mod test {
     }
 
     #[rstest]
-    #[case::deposit(usds(), stusds(), MAX_DEPOSIT)]
-    #[case::redeem(stusds(), usds(), MAX_REDEEM)]
+    #[case::deposit(weth(), speth(), MAX_DEPOSIT)]
+    #[case::redeem(speth(), weth(), MAX_REDEEM)]
     fn test_swap_at_limit_uses_up_its_direction(
         #[case] sell: Token,
         #[case] buy: Token,
@@ -293,8 +356,8 @@ mod test {
     }
 
     #[rstest]
-    #[case::deposit(usds(), stusds(), MAX_DEPOSIT, "exceeds the vault's maxDeposit 1000")]
-    #[case::redeem(stusds(), usds(), MAX_REDEEM, "exceeds the vault's maxRedeem 500")]
+    #[case::deposit(weth(), speth(), MAX_DEPOSIT, "exceeds the vault's maxDeposit 1000")]
+    #[case::redeem(speth(), weth(), MAX_REDEEM, "exceeds the vault's maxRedeem 500")]
     fn test_swap_above_limit_is_refused(
         #[case] sell: Token,
         #[case] buy: Token,
@@ -307,5 +370,27 @@ mod test {
             panic!("a swap above the limit was quoted: {result:?}")
         };
         assert!(err.contains(message), "{err}");
+    }
+
+    fn unmeasured_vault() -> Token {
+        token("0x0000000000000000000000000000000000004626", "vault")
+    }
+
+    #[rstest]
+    #[case::deposit(speth(), weth(), speth(), 85_000)]
+    #[case::redeem(speth(), speth(), weth(), 70_000)]
+    #[case::unmeasured_deposit(unmeasured_vault(), weth(), unmeasured_vault(), 160_000)]
+    #[case::unmeasured_redeem(unmeasured_vault(), unmeasured_vault(), weth(), 160_000)]
+    fn test_swap_gas_is_the_vaults_measurement(
+        #[case] vault: Token,
+        #[case] sell: Token,
+        #[case] buy: Token,
+        #[case] gas: u64,
+    ) {
+        let result = state_of(&vault)
+            .get_amount_out(BigUint::from(1u8), &sell, &buy)
+            .expect("a swap within the limits");
+
+        assert_eq!(result.gas, BigUint::from(gas));
     }
 }

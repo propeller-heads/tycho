@@ -2,6 +2,8 @@ pragma solidity ^0.8.26;
 
 import "../TychoRouterTestSetup.sol";
 import {SlipstreamsExecutorExposed} from "./Slipstreams.t.sol";
+import {ALICE, BASE_WETH, BASE_cbBTC} from "../Constants.sol";
+import {SlipstreamsDeployment} from "../deployments/Slipstreams.sol";
 
 /// Swaps directly on a CL pool and pays from its own balance in the callback: the reference for
 /// what an executor or the router must deliver.
@@ -18,8 +20,6 @@ contract AeroClDirectSwapper {
             .swap(
                 address(this),
                 zeroForOne,
-                // Test amounts are far below int256's maximum.
-                // forge-lint: disable-next-line(unsafe-typecast)
                 int256(amountIn),
                 zeroForOne ? MIN_SQRT_PRICE_LIMIT : MAX_SQRT_PRICE_LIMIT,
                 ""
@@ -33,8 +33,6 @@ contract AeroClDirectSwapper {
         bytes calldata
     ) external {
         if (amount0Delta > 0) {
-            // Positive, so the cast is exact.
-            // forge-lint: disable-next-line(unsafe-typecast)
             uint256 amount = uint256(amount0Delta);
             require(
                 IERC20(IUniswapV3Pool(msg.sender).token0())
@@ -42,8 +40,6 @@ contract AeroClDirectSwapper {
             );
         }
         if (amount1Delta > 0) {
-            // Positive, so the cast is exact.
-            // forge-lint: disable-next-line(unsafe-typecast)
             uint256 amount = uint256(amount1Delta);
             require(
                 IERC20(IUniswapV3Pool(msg.sender).token1())
@@ -128,7 +124,11 @@ contract AeroClExecutorTest is Constants, AeroClReference {
     }
 }
 
-contract TychoRouterForAeroClTest is TychoRouterTestSetup, AeroClReference {
+contract TychoRouterForAeroClTest is
+    TychoRouterTestSetup,
+    AeroClReference,
+    SlipstreamsDeployment
+{
     function getChain() public pure override returns (string memory) {
         return "base";
     }

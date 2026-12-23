@@ -2,7 +2,7 @@ pragma solidity ^0.8.26;
 
 import "@src/Vault.sol";
 import {TestUtils} from "./TestUtils.sol";
-import {Constants} from "./Constants.sol";
+import {ALICE, Constants, ETH_ADDR, USDC_ADDR} from "./Constants.sol";
 
 contract VaultExposed is Vault {
     function updateDeltaAccountingFrom(
@@ -38,9 +38,7 @@ contract VaultExposed is Vault {
         address inputToken,
         uint256 inputAmount
     ) external {
-        assembly {
-            tstore(_USE_VAULT_SLOT, useVault)
-        }
+        TransientSlot.tstore(_USE_VAULT_SLOT, useVault);
         _setNonZeroDeltaCount(nonZeroCount);
         _setDelta(inputToken, inputDelta);
         _finalizeBalances(user, inputToken, inputAmount);

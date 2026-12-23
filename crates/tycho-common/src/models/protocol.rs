@@ -12,7 +12,7 @@ use crate::{
     dto,
     models::{
         token::Token, Address, AttrStoreKey, Balance, Chain, ChangeType, ComponentId, MergeError,
-        StoreVal, TxHash,
+        ProtocolSystem, StoreVal, TxHash,
     },
     Bytes,
 };
@@ -254,6 +254,63 @@ impl ComponentBalance {
             balance_float,
             modify_tx,
             component_id: component_id.to_string(),
+        }
+    }
+}
+
+/// An admin pause of one component, with optional audit details for operators.
+///
+/// `reason`, `actor` and `evidence_url` are notes for operators; no logic depends on them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseRecord {
+    /// External id of the component to pause.
+    pub component_id: ComponentId,
+    /// Why the component is paused.
+    pub reason: Option<String>,
+    /// Who asked for the pause: an operator, or the service that called the admin API.
+    pub actor: Option<String>,
+    /// Link to evidence for the pause, such as a failing quote or an incident report.
+    pub evidence_url: Option<String>,
+}
+
+/// The end of admin pauses, with optional audit details for operators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnpauseRecord {
+    /// Why the pauses ended.
+    pub reason: Option<String>,
+    /// Who ended the pauses: an operator, or the service that called the admin API.
+    pub actor: Option<String>,
+}
+
+/// An admin pause that is in effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentPause {
+    pub protocol_system: ProtocolSystem,
+    pub record: PauseRecord,
+    /// When the pause started.
+    pub paused_at: NaiveDateTime,
+}
+
+/// A component's admin pause starting or ending.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PauseEvent {
+    Pause(ComponentId),
+    Unpause(ComponentId),
+}
+
+impl PauseEvent {
+    /// Records this event in a message's sets of paused and unpaused components. It replaces any
+    /// earlier event for the same component, so the component ends up in exactly one set.
+    pub fn apply(self, paused: &mut HashSet<ComponentId>, unpaused: &mut HashSet<ComponentId>) {
+        match self {
+            PauseEvent::Pause(id) => {
+                unpaused.remove(&id);
+                paused.insert(id);
+            }
+            PauseEvent::Unpause(id) => {
+                paused.remove(&id);
+                unpaused.insert(id);
+            }
         }
     }
 }

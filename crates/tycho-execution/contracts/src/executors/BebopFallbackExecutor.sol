@@ -10,12 +10,14 @@ import {BebopFallbackRouter} from "../fallback/BebopFallbackRouter.sol";
 
 /// @title BebopFallbackExecutor
 /// @notice Runs one swap through `BebopFallbackRouter`.
+/// @dev Data: tokenIn (20) | tokenOut (20) | target (20) | bebopData length (4) |
+/// bebopData | fallback.
 contract BebopFallbackExecutor is FallbackExecutor {
     uint256 private constant _BEBOP_DATA_START = 64;
 
     constructor(address fallbackRouter_) FallbackExecutor(fallbackRouter_) {}
 
-    // slither-disable-next-line locked-ether
+    // slither-disable-next-line locked-ether The router delegatecalls swap, so any ETH it receives is held by the router.
     function swap(uint256 amountIn, bytes calldata data, address receiver)
         external
         payable

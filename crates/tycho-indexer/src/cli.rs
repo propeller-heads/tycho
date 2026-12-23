@@ -1,13 +1,17 @@
-use clap::{builder::TypedValueParser as _, Args, Parser, Subcommand, ValueEnum};
-use tycho_common::{models::Chain, Bytes};
+use clap::{
+    builder::TypedValueParser as _, error::ErrorKind, Arg, ArgGroup, ArgMatches, Args,
+    FromArgMatches, Parser, Subcommand, ValueEnum,
+};
+use tycho_common::models::Chain;
 use tycho_ethereum::rpc::{
     config::{RPCBatchingConfig, RPCRetryConfig},
     EthereumRpcClient,
 };
 
 use crate::{
-    extractor::ExtractionError,
+    extractor::{supervisor::InitializedAccount, ExtractionError},
     services::{EntityCacheMode, RpcCacheKind, WindowConfig},
+    substreams::SubstreamsAuth,
 };
 
 /// Tycho Indexer using Substreams
@@ -111,6 +115,11 @@ pub struct GlobalArgs {
     /// requested page. On by default; `false` serves these requests entirely from SQL.
     #[clap(long, env = "COMPONENT_INDEX", default_value_t = true, action = clap::ArgAction::Set)]
     pub component_index: bool,
+
+    /// How many seconds old the newest block of each streamed extractor may be for `/v1/ready`
+    /// to report a follower as ready.
+    #[clap(long, env = "READY_HEAD_TOLERANCE_SECS", default_value_t = 60)]
+    pub ready_head_tolerance_secs: u32,
 
     /// Name of the s3 bucket used to retrieve spkgs
     #[clap(env = "TYCHO_S3_BUCKET", long, default_value = "repo.propellerheads-propellerheads")]
@@ -244,12 +253,69 @@ impl RPCArgs {
 
 #[derive(Args, Debug, Clone, PartialEq)]
 pub struct SubstreamsArgs {
-    /// Substreams API token
-    #[clap(long, env, hide_env_values = true, alias = "api_token")]
-    pub substreams_api_token: String,
+    #[clap(flatten)]
+    pub auth: SubstreamsAuth,
     /// Enable partial blocks
     #[clap(long, default_value = "false")]
     pub enable_partial_blocks: bool,
+}
+
+/// Id and environment variable of `--substreams-api-token`.
+const SUBSTREAMS_API_TOKEN: &str = "SUBSTREAMS_API_TOKEN";
+/// Id and environment variable of `--substreams-api-key`.
+const SUBSTREAMS_API_KEY: &str = "SUBSTREAMS_API_KEY";
+
+/// Exactly one of `--substreams-api-token` and `--substreams-api-key`.
+impl Args for SubstreamsAuth {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        cmd.arg(
+            Arg::new(SUBSTREAMS_API_TOKEN)
+                .long("substreams-api-token")
+                .alias("api_token")
+                .env(SUBSTREAMS_API_TOKEN)
+                .hide_env_values(true)
+                .value_parser(clap::value_parser!(String))
+                .help("Substreams JWT, sent as the `authorization` header"),
+        )
+        .arg(
+            Arg::new(SUBSTREAMS_API_KEY)
+                .long("substreams-api-key")
+                .env(SUBSTREAMS_API_KEY)
+                .hide_env_values(true)
+                .value_parser(clap::value_parser!(String))
+                .help("Substreams API key, sent as the `x-api-key` header"),
+        )
+        .group(
+            ArgGroup::new("substreams_auth")
+                .args([SUBSTREAMS_API_TOKEN, SUBSTREAMS_API_KEY])
+                .required(true)
+                .multiple(false),
+        )
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
+impl FromArgMatches for SubstreamsAuth {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        if let Some(token) = matches.get_one::<String>(SUBSTREAMS_API_TOKEN) {
+            return Ok(SubstreamsAuth::Jwt(token.clone()));
+        }
+        if let Some(key) = matches.get_one::<String>(SUBSTREAMS_API_KEY) {
+            return Ok(SubstreamsAuth::ApiKey(key.clone()));
+        }
+        Err(clap::Error::raw(
+            ErrorKind::MissingRequiredArgument,
+            "one of --substreams-api-token and --substreams-api-key is required",
+        ))
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
 }
 
 #[derive(Args, Debug, Clone, PartialEq)]
@@ -326,9 +392,11 @@ pub struct RunSpkgArgs {
     #[clap(long)]
     stop_block: Option<String>,
 
-    /// Account addresses to be initialized before indexing
+    /// Accounts to be initialized before indexing, comma separated. `<address>` reads the full
+    /// storage with `debug_storageRangeAt`; `<address>:<slot>:<slot>` reads only the listed
+    /// slots with `eth_getStorageAt`, and `<address>:` reads none.
     #[clap(long, value_delimiter = ',')]
-    pub initialized_accounts: Vec<Bytes>,
+    pub initialized_accounts: Vec<InitializedAccount>,
 
     /// Block number to initialize the accounts at
     #[clap(long, default_value = "0")]
@@ -449,6 +517,7 @@ mod cli_tests {
                 entity_cache_shadow_sample_rate: 0.0,
                 disabled_rpc_caches: DisabledRpcCaches::default(),
                 component_index: true,
+                ready_head_tolerance_secs: 60,
                 s3_bucket: Some("repo.propellerheads-propellerheads".to_string()),
                 server_ip: "0.0.0.0".to_string(),
                 server_port: 4242,
@@ -472,7 +541,7 @@ mod cli_tests {
                 start_block: 17361664,
                 stop_block: None,
                 substreams_args: SubstreamsArgs {
-                    substreams_api_token: "your_api_token".to_string(),
+                    auth: SubstreamsAuth::Jwt("your_api_token".to_string()),
                     enable_partial_blocks: false,
                 },
                 initialized_accounts: vec![],
@@ -485,6 +554,68 @@ mod cli_tests {
         };
 
         assert_eq!(cli, expected_args);
+    }
+
+    fn run_args_with_auth(auth: &[&'static str]) -> Vec<&'static str> {
+        let mut args = vec![
+            "tycho-indexer",
+            "--endpoint",
+            "http://example.com",
+            "--database-url",
+            "my_db",
+            "--rpc-url",
+            "http://example.com",
+            "run",
+            "--spkg",
+            "package.spkg",
+            "--module",
+            "module_name",
+            "--protocol-type-names",
+            "pt1",
+            "--protocol-system",
+            "test_protocol",
+            "--start-block",
+            "17361664",
+        ];
+        args.extend_from_slice(auth);
+        args
+    }
+
+    fn parsed_auth(auth: &[&'static str]) -> SubstreamsAuth {
+        let cli = Cli::try_parse_from(run_args_with_auth(auth)).expect("parse errored");
+        let Command::Run(run_args) = cli.command else {
+            panic!("expected the run command");
+        };
+        run_args.substreams_args.auth
+    }
+
+    #[test]
+    fn substreams_api_token_is_a_jwt() {
+        assert_eq!(
+            parsed_auth(&["--substreams-api-token", "a.b.c"]),
+            SubstreamsAuth::Jwt("a.b.c".to_string())
+        );
+    }
+
+    #[test]
+    fn substreams_api_key_is_an_api_key() {
+        assert_eq!(
+            parsed_auth(&["--substreams-api-key", "server_0123"]),
+            SubstreamsAuth::ApiKey("server_0123".to_string())
+        );
+    }
+
+    #[test]
+    fn substreams_token_and_key_together_are_rejected() {
+        let err = Cli::try_parse_from(run_args_with_auth(&[
+            "--substreams-api-token",
+            "a.b.c",
+            "--substreams-api-key",
+            "server_0123",
+        ]))
+        .expect_err("both credentials should be rejected");
+
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     fn args_with_delta_window(depth: &'static str, fold_batch: &'static str) -> Vec<&'static str> {
@@ -669,6 +800,7 @@ mod cli_tests {
                 entity_cache_shadow_sample_rate: 0.0,
                 disabled_rpc_caches: DisabledRpcCaches::default(),
                 component_index: true,
+                ready_head_tolerance_secs: 60,
                 s3_bucket: Some("repo.propellerheads-propellerheads".to_string()),
                 server_ip: "0.0.0.0".to_string(),
                 server_port: 4242,
@@ -684,7 +816,7 @@ mod cli_tests {
             },
             command: Command::Index(IndexArgs {
                 substreams_args: SubstreamsArgs {
-                    substreams_api_token: "your_api_token".to_string(),
+                    auth: SubstreamsAuth::Jwt("your_api_token".to_string()),
                     enable_partial_blocks: true,
                 },
                 chains: vec!["ethereum".to_string()],

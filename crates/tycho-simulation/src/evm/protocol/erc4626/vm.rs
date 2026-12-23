@@ -396,24 +396,38 @@ mod test {
     /// The redeem limit decoded at block 26332682 equals the vault's `maxRedeem` for an owner of
     /// the whole supply, read from chain at that block.
     #[rstest]
+    #[case::speth_idle_liquidity(
+        // 10.0% of the 23,746.5 spETH supply: only the WETH held by the vault can be withdrawn.
+        "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+        "WETH",
+        "0xfe6eb3b609a7c8352a241f7f3a21cea4e9209b8f",
+        "spETH",
+        2_374_640_878_418_395_742_859
+    )]
     #[case::stusds_unused_funds(
         // 10.7% of the 166.9M stUSDS supply: the rest is lent to Lockstake borrowers.
+        "0xdc035d45d973e3ec169d2276ddab16f1e407384f",
+        "USDS",
         "0x99cd4ec3f88a45940936f469e4bb72a2a701eeb9",
         "stUSDS",
         17_863_966_528_431_831_941_791_025
     )]
     #[case::susds_whole_supply(
+        "0xdc035d45d973e3ec169d2276ddab16f1e407384f",
+        "USDS",
         "0xa3931d71877c0e7a3148cb7eb4463524fec27fbd",
         "sUSDS",
         4_072_928_603_697_856_501_415_619_567
     )]
     #[ignore = "Requires RPC_URL to be set in environment variables or .env file"]
     fn test_redeem_limit_is_max_redeem_of_whole_supply(
+        #[case] asset: &str,
+        #[case] asset_symbol: &str,
         #[case] vault: &str,
         #[case] symbol: &str,
         #[case] expected: u128,
     ) {
-        let usds = token("0xdc035d45d973e3ec169d2276ddab16f1e407384f", "USDS", 18);
+        let asset = token(asset, asset_symbol, 18);
         let share = token(vault, symbol, 18);
         let block = BlockHeader {
             number: 26332682,
@@ -426,11 +440,11 @@ mod test {
         };
 
         let state =
-            decode_from_vm(&Bytes::from_str(vault).unwrap(), &usds, &share, rpc_engine(block))
+            decode_from_vm(&Bytes::from_str(vault).unwrap(), &asset, &share, rpc_engine(block))
                 .expect("decoding failed");
 
         let (max_shares_in, _) = state
-            .get_limits(share.address, usds.address)
+            .get_limits(share.address, asset.address)
             .expect("limits");
         assert_eq!(max_shares_in, BigUint::from(expected));
     }

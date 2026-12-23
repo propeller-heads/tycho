@@ -2,8 +2,8 @@
 
 Indexes LunarBase Prop AMM state on Base and BNB Smart Chain into Tycho-compatible
 `BlockChanges`. Both manifests use `base_lunarbase.wasm`. Changes carry absolute
-values at transaction level, including Base Flashblocks, so consumers can apply
-partial-block updates and Substreams rollback messages consistently.
+values at transaction level, so consumers can apply partial-block updates and
+Substreams rollback messages consistently.
 
 ## Configured pools
 
@@ -148,9 +148,15 @@ observed fee by 100; this is not a new on-chain parity check.
 ## Validation and release
 
 The Base execution fixture uses `test-base-lunarbase.yaml`, a test-only
-manifest with a complete parent snapshot for blocks **52636221–52636230**.
-`bootstrap/base-execution.json` records the parent/stop getters, range logs and
-six observed router quotes in both directions, without state overrides. The
+manifest with a complete parent snapshot for blocks **59015523–59015569**, read
+from the Pool's getters at block 59015522. The Pool whitelisted the router in
+`router_addresses.json` at block 59015475; a range before that executes at the
+non-partner fee, so a redeployed router needs a new range and snapshot.
+
+`bootstrap/base-execution.json` is a separate capture for the native regressions,
+of blocks **52636221–52636230**. It records the parent/stop getters, range logs and
+six observed quotes for the router of that time in both directions, without state
+overrides. That router's
 partner activation transaction is `0xb9cc388195cedcf714d5d308a826f1031144b75bc34e6cafdfda9caf2f1dd04c`
 at Base block **52636217**. Native regressions replay the captured events to the
 stop-state getters and compare simulator outputs/fees with the six RPC quotes.
@@ -177,7 +183,7 @@ The BSC harness uses `https://bnb.streamingfast.io:443`, listed in the
 This authenticated Substreams endpoint is separate from the archive JSON-RPC URL
 used to validate state and execute simulated swaps.
 
-See [the test harness instructions](../../testing/CLAUDE.md) for RPC, Substreams and
+See [the test harness instructions](../../testing/README.md) for RPC, Substreams and
 isolated database requirements; the harness resets its configured database.
 The complete Substreams/RPC/database end-to-end range tests have not been run as
 part of preparing these captures; the presence of their configurations does not

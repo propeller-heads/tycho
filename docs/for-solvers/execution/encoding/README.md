@@ -128,6 +128,73 @@ via `.with_split(...)` on the builder.
 
 </details>
 
+#### ElFomoFi swaps <a href="#elfomofi-swaps" id="elfomofi-swaps"></a>
+
+ElFomoFi (`pamm:elfomofi`, on Base, BSC and Robinhood) needs no `user_data`. As with the other pAMMs, a swap carries
+no minimum of its own: the route's `min_amount_out` is the price check.
+
+ElFomoFi pays at most the output at the end of its book and keeps the whole input, so an input past the end of the
+book buys nothing more. Size each ElFomoFi swap within the input limit its `protocol_state` reports in `get_limits`.
+A later hop of a sequential route, or the remainder leg of a split (`split` 0), receives what the swaps before it
+actually paid, and the book can shrink before the transaction lands. Input that ends up past the book is lost unless
+the route's `min_amount_out` reverts the transaction, so keep that minimum as tight as your slippage allows.
+
+`fallback:pamm:elfomofi` runs the swap through `ElfomofiFallbackRouter`. Its `user_data` names the fallback pool, as
+for the other fallback venues, e.g. `{"fallback_protocol":"uniswap_v3","pool":"0x…"}`. The router quotes ElFomoFi on
+chain for the input that arrives, where a stale book quotes zero and an input past the book quotes the book's last
+output, and runs whichever of ElFomoFi and the pool quotes more. The quote costs about half an ElFomoFi swap's gas on
+top.
+
+What to expect from the venue:
+
+- ElFomoFi prices in unverified contracts that its operator can replace without an event. Tycho reads the books the
+  venue's helper publishes and does not model the pricing; if a helper upgrade changes its answer's layout, the feed
+  fails and publishes nothing rather than wrong books.
+- A quote can lapse within its block, for example when the reference pool a pair follows moves. The swap then fills
+  worse, down to the route's `min_amount_out`, or reverts on it.
+- All pairs pay out of one vault. Each book counts the vault's whole balance of its output token, so when several
+  ElFomoFi swaps in one solution or block together exceed that balance, the first ones fill and a later one pays only
+  what is left and keeps its whole input; the route's `min_amount_out` decides whether the transaction reverts.
+- A fill makes the next levels of the same direction slightly worse (about 0.1% measured), which a continued quote does
+  not include; the route's slippage absorbs it. A book that the solution already filled in one direction refuses to
+  quote the other.
+- The venue can charge an extra, caller-dependent price term; it was zero on all three chains when last measured, and
+  fills deviate from the books while it is not.
+- The gas Tycho reports for an ElFomoFi swap is a constant measured on a fork. The real cost changes with the venue's
+  state: on Base it rose about 20% in the four days from 2026-11-27 to 2026-12-01 as the venue's fee registry grew. Set the
+  transaction's gas limit from an estimate of the transaction itself, not from the reported gas.
+- A load-balanced or reorging RPC can briefly serve an older block. The feed refuses blocks older than one it already
+  read and withdraws books after a few seconds, and the route's `min_amount_out` covers the rest.
+
+#### LiquidFi swaps <a href="#liquidfi-swaps" id="liquidfi-swaps"></a>
+
+LiquidFi (`pamm:liquidfi`, PancakeSwap's pAMM on BSC and Base) needs no `user_data`. As with the other pAMMs, a swap
+carries no minimum of its own: the route's `min_amount_out` is the price check. Its executor is not deployed yet: until
+`config/executor_addresses.json` lists it, encoding a LiquidFi swap fails for want of an executor.
+
+A feed set up with discount vouchers puts one per direction in the component's static attributes
+(`voucher:<sold token>`), and its quotes for that direction include the discount. The encoder appends the voucher to the
+swap when the venue would accept it from the router encoding the swap: issued to that router, for the swap's direction,
+reusable, and with at least 15 seconds left. Otherwise the swap goes without it, at the standard price, at most the
+discount below the quote. The voucher changes about once a minute under the same component id, so encode a route
+with the component from the snapshot that priced it. If the venue still refuses the voucher when the swap lands (it expired in flight or was
+revoked), the executor makes the swap again at the standard price instead of reverting the route, and the router
+emits `LiquidfiVoucherRefused` with the venue's error.
+
+What to expect from the venue:
+
+- LiquidFi prices each pair on chain from a price its operator pushes every few seconds, the volume the pair has
+  already taken since that push, and the vault's balances. Tycho samples the entry's `quoteExactInput` at several sizes
+  once a second and interpolates between them, which never quotes more than the venue pays.
+- Each price is valid until a block the push names. A swap that lands after it reverts, as does one past the pair's
+  capacity for the current push or past what the vault holds of the output token. The venue never fills part of a swap
+  and keeps the rest of the input. Size each LiquidFi swap within the input limit its `protocol_state` reports in
+  `get_limits`.
+- All pairs pay out of one vault, and each pair's quote counts the vault's whole balance of its output token. When
+  several LiquidFi swaps in one solution or block together exceed that balance, a later one reverts.
+- A swap moves the rest of the same direction's curve, which a continued quote on the same state includes. A state
+  that the solution already filled in one direction refuses to quote the other.
+
 ### Swap Group <a href="#swap-group" id="swap-group"></a>
 
 Protocols like Uniswap V4 eliminate token transfers between consecutive swaps through flash accounting. If your solution

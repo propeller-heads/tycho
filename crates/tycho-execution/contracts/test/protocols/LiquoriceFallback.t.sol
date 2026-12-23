@@ -21,6 +21,15 @@ import {
     LiquoriceFallbackRouter__InvalidDataLength,
     LiquoriceFallbackRouter__InvalidSelector
 } from "../../src/fallback/LiquoriceFallbackRouter.sol";
+import {USDC_ADDR, WETH_ADDR} from "../Constants.sol";
+import {
+    LIQUORICE_BALANCE_MANAGER,
+    LIQUORICE_SETTLEMENT
+} from "../deployments/Liquorice.sol";
+import {FLUIDV1_LIQUIDITY} from "../deployments/FluidV1.sol";
+import {USDC_WETH_USV3} from "../deployments/UniswapV3.sol";
+import {ETHEREUM_STATIC_QUOTER} from "../deployments/TychoFallbackRouter.sol";
+import {ETHEREUM_POOL_MANAGER} from "../deployments/UniswapV4.sol";
 
 /// @dev Uses `LiquoriceExecutorTest.testSettleSingle`'s signed quote, whose trader and receiver
 /// is `TRADER`.
@@ -39,9 +48,9 @@ contract LiquoriceFallbackRouterTest is
         _setUpLiquorice(SIGNED_WETH_OUT);
 
         router = new LiquoriceFallbackRouter(
-            IPoolManager(POOL_MANAGER),
+            IPoolManager(ETHEREUM_POOL_MANAGER),
             FLUIDV1_LIQUIDITY,
-            IUniswapV3StaticQuoter(UNISWAP_V3_STATIC_QUOTER),
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER),
             LIQUORICE_SETTLEMENT,
             LIQUORICE_BALANCE_MANAGER
         );
@@ -65,7 +74,7 @@ contract LiquoriceFallbackRouterTest is
         deal(USDC_ADDR, address(router), SIGNED_USDC_IN);
 
         vm.expectCall(
-            UNISWAP_V3_STATIC_QUOTER,
+            ETHEREUM_STATIC_QUOTER,
             abi.encodeWithSelector(IUniswapV3StaticQuoter.quote.selector),
             uint64(0)
         );
@@ -164,9 +173,9 @@ contract LiquoriceFallbackRouterTest is
     function testConstructorZeroAddress() public {
         vm.expectRevert(LiquoriceFallbackRouter__AddressZero.selector);
         new LiquoriceFallbackRouter(
-            IPoolManager(POOL_MANAGER),
+            IPoolManager(ETHEREUM_POOL_MANAGER),
             FLUIDV1_LIQUIDITY,
-            IUniswapV3StaticQuoter(UNISWAP_V3_STATIC_QUOTER),
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER),
             LIQUORICE_SETTLEMENT,
             address(0)
         );

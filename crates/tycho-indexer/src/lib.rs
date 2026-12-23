@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod extractor;
+pub mod leadership;
 #[allow(
     clippy::all,
     clippy::pedantic,
@@ -12,6 +13,8 @@ pub mod pb;
 pub mod services;
 pub mod substreams;
 
+#[cfg(test)]
+mod admin_pause_tests;
 #[cfg(test)]
 mod testing;
 

@@ -1,22 +1,26 @@
-use alloy::primitives::U256;
-use tycho_common::{
-    simulation::{errors::SimulationError, protocol_sim::Price},
-    Bytes,
-};
+use alloy::primitives::{U256, U512};
+use tycho_common::simulation::errors::SimulationError;
 
 use crate::{
     evm::protocol::{
         safe_math::{
-            div_mod_u256, safe_add_u256, safe_div_u256, safe_mul_u256, safe_sub_u256, sqrt_u256,
+            div_mod_u256, safe_add_u256, safe_div_u256, safe_div_u512, safe_mul_u256,
+            safe_sub_u256, sqrt_u512,
         },
-        u256_num::{biguint_to_u256, u256_to_f64},
-        utils::solidity_math::{mul_div, mul_div_q96_rounding_up, mul_div_rounding_up},
+        u256_num::u256_to_f64,
+        utils::{
+            solidity_math::{mul_div, mul_div_q96_rounding_up, mul_div_rounding_up},
+            uniswap::{
+                tick_math::{MAX_SQRT_RATIO, MIN_SQRT_RATIO},
+                FEE_PIPS_DENOMINATOR,
+            },
+        },
     },
     utils::decimals_exponent,
 };
 
-const Q96: U256 = U256::from_limbs([0, 4294967296, 0, 0]);
-const Q192: U256 = U256::from_limbs([0, 0, 0, 1]); // 2^192
+/// One in a square-root price's fixed point (2^96).
+pub const Q96: U256 = U256::from_limbs([0, 4294967296, 0, 0]);
 const RESOLUTION: U256 = U256::from_limbs([96, 0, 0, 0]);
 const U160_MAX: U256 = U256::from_limbs([u64::MAX, u64::MAX, 4294967295, 0]);
 
@@ -201,66 +205,143 @@ pub fn sqrt_price_q96_to_f64(
     Ok(price.powi(2) * token_correction)
 }
 
-/// Computes sqrt(price_0/price_1) * 2^96
+/// Computes `sqrt(price_0 / price_1) * 2^96`, rounded down.
 ///
-/// This function calculates the square root price in Q96 format from a price ratio.
-/// The computation is: sqrt(price_0/price_1) * 2^96 = sqrt(price_0 * 2^192 / price_1)
+/// The ratio is scaled by `2^192` in 512-bit arithmetic before the square root, so a ratio above
+/// `2^64` does not overflow.
 ///
-/// # Arguments
-/// * `price_0` - Numerator of the price ratio
-/// * `price_1` - Denominator of the price ratio
+/// # Errors
 ///
-/// # Returns
-/// The sqrt price in Q96 format as U256
+/// `FatalError` when `price_1` is zero.
+#[cfg(test)]
 pub fn get_sqrt_price_q96(price_0: U256, price_1: U256) -> Result<U256, SimulationError> {
-    // sqrt(price_0/price_1) * 2^96 = sqrt(price_0 * 2^192 / price_1)
-    // We need to compute this carefully to avoid overflow
-
-    let ratio = mul_div(price_0, Q192, price_1)?;
-
-    // Compute integer square root
-    sqrt_u256(ratio)
+    sqrt_price_q96_u512(U512::from(price_0), U512::from(price_1))
 }
 
-/// Converts a target price to sqrt_price_x96 format with fee adjustment
+/// Computes `sqrt(numerator / denominator) * 2^96`, rounded down. Uses 512 bits for
+/// `numerator * 2^192 / denominator` before taking the square root, so `numerator` must be below
+/// 2^320.
 ///
-/// # Arguments
-/// * `token_in` - The token being sold
-/// * `token_out` - The token being bought
-/// * `target_price` - The target price as token_out/token_in (tycho convention)
+/// # Errors
 ///
-/// # Returns
-/// The sqrt price limit in Q96 format
-pub fn get_sqrt_price_limit(
-    token_in: &Bytes,
-    token_out: &Bytes,
-    target_price: &Price,
+/// `FatalError` when `denominator` is zero.
+fn sqrt_price_q96_u512(numerator: U512, denominator: U512) -> Result<U256, SimulationError> {
+    let root = sqrt_u512(safe_div_u512(numerator << 192, denominator)?);
+    // The square root of a value below 2^512 is below 2^256.
+    Ok(root.to::<U256>())
+}
+
+/// Returns `(price_0, price_1)` for a swap to the target price `target_num / target_den`
+/// (`token_out / token_in`), after taking the fee of `fee_tier` pips from the sell price.
+///
+/// Multiplies the sell price by `1_000_000 - fee_tier` and the buy price by `1_000_000`, which
+/// keeps the fee factor `(1_000_000 - fee_tier) / 1_000_000` exact. Both products fit 512 bits.
+///
+/// # Errors
+///
+/// `FatalError` when `fee_tier` is above 1_000_000 pips.
+fn fee_adjusted_token_prices(
+    zero_for_one: bool,
+    target_num: U256,
+    target_den: U256,
     fee_tier: U256,
-) -> Result<U256, SimulationError> {
-    let zero_for_one = token_in < token_out;
-
-    // Convert target pool price (token_out/token_in) to swap price (token_in/token_out)
-    // by flipping numerator and denominator
-    let swap_price_numerator = biguint_to_u256(&target_price.denominator);
-    let swap_price_denominator = biguint_to_u256(&target_price.numerator);
-
-    // Apply fee to the sell price (numerator) using integer division to match APEX behavior
-    // For Uniswap V3: adjusted_price = price * (1 - fee)
-    let fee_precision = U256::from_limbs([1_000_000, 0, 0, 0]);
-    let sell_price_after_fee =
-        safe_div_u256(swap_price_numerator * (fee_precision - fee_tier), fee_precision)?;
-    let buy_price = swap_price_denominator;
-
-    // Determine which price goes to which parameter based on swap direction
-    // For Uniswap V3, sqrt_price_x96 = sqrt(token1/token0) * 2^96
-    let (price_0, price_1) = if zero_for_one {
+) -> Result<(U512, U512), SimulationError> {
+    let fee_precision = U256::from(FEE_PIPS_DENOMINATOR);
+    let fee_complement = fee_precision
+        .checked_sub(fee_tier)
+        .ok_or_else(|| {
+            SimulationError::FatalError(format!(
+                "Fee of {fee_tier} pips exceeds the maximum of {fee_precision} pips"
+            ))
+        })?;
+    // The swap price (`token_in / token_out`) is the reciprocal of the target price.
+    let sell_price_after_fee = U512::from(target_den) * U512::from(fee_complement);
+    let buy_price = U512::from(target_num) * U512::from(fee_precision);
+    Ok(if zero_for_one {
         (sell_price_after_fee, buy_price)
     } else {
         (buy_price, sell_price_after_fee)
-    };
+    })
+}
 
-    // Convert to sqrt price: sqrt(price_1 / price_0) * 2^96
-    get_sqrt_price_q96(price_1, price_0)
+/// Converts a raw U256 target price (`target_num / target_den` = `token_out / token_in`) to
+/// `sqrt_price_x96` format with fee adjustment, returning `Ok(None)` if the target price is
+/// already on the unreachable side of `current_sqrt_price` without computing a 512-bit square root.
+///
+/// A target of zero gives the extreme price limit in the swap's direction, and a target with a
+/// zero denominator is unreachable.
+///
+/// # Errors
+///
+/// `FatalError` when `fee_tier` is above 1_000_000 pips, or is 1_000_000 pips on a zero-for-one
+/// swap.
+pub fn get_reachable_sqrt_price_limit_u256(
+    zero_for_one: bool,
+    current_sqrt_price: U256,
+    target_num: U256,
+    target_den: U256,
+    fee_tier: U256,
+) -> Result<Option<U256>, SimulationError> {
+    if target_den.is_zero() {
+        return Ok(None);
+    }
+    if target_num.is_zero() {
+        let extreme_price_limit =
+            if zero_for_one { MIN_SQRT_RATIO + U256::ONE } else { MAX_SQRT_RATIO - U256::ONE };
+        return Ok(Some(extreme_price_limit));
+    }
+    let (price_0, price_1) =
+        fee_adjusted_token_prices(zero_for_one, target_num, target_den, fee_tier)?;
+
+    if price_0.is_zero() {
+        return Err(SimulationError::FatalError("Division by zero".to_string()));
+    }
+
+    // Exact pre-sqrt reachability check using U512:
+    //   sqrt_price_limit = floor(sqrt(floor(price_1 * 2^192 / price_0)))
+    // - zero_for_one rejects when limit >= current_sqrt_price <=> price_1 * 2^192 >=
+    //   current_sqrt_price^2 * price_0
+    // - !zero_for_one rejects when limit <= current_sqrt_price <=> price_1 * 2^192 <
+    //   (current_sqrt_price + 1)^2 * price_0
+    // Both prices are below 2^276, so `price_1 * 2^192` is below 2^468.
+    let lhs = price_1 << 192;
+    let bound = if zero_for_one {
+        U512::from(current_sqrt_price)
+    } else {
+        U512::from(current_sqrt_price) + U512::from(1u64)
+    };
+    let bound_sq = bound * bound;
+    match bound_sq.checked_mul(price_0) {
+        Some(rhs) => {
+            if (zero_for_one && lhs >= rhs) || (!zero_for_one && lhs < rhs) {
+                return Ok(None);
+            }
+        }
+        None => {
+            // rhs >= 2^512 > lhs, so limit < bound.
+            // For !zero_for_one that means limit <= current_sqrt_price (unreachable).
+            if !zero_for_one {
+                return Ok(None);
+            }
+        }
+    }
+
+    sqrt_price_q96_u512(price_1, price_0).map(Some)
+}
+
+/// Converts a raw U256 target price (`target_num / target_den` = `token_out / token_in`) to
+/// `sqrt_price_x96` format with fee adjustment, without `BigUint` conversions.
+#[cfg(test)]
+pub fn get_sqrt_price_limit_u256(
+    zero_for_one: bool,
+    target_num: U256,
+    target_den: U256,
+    fee_tier: U256,
+) -> Result<U256, SimulationError> {
+    let (price_0, price_1) =
+        fee_adjusted_token_prices(zero_for_one, target_num, target_den, fee_tier)?;
+    // For Uniswap V3, sqrt_price_x96 = sqrt(token1/token0) * 2^96
+    sqrt_price_q96_u512(price_1, price_0)
 }
 
 #[cfg(test)]
@@ -497,5 +578,121 @@ mod tests {
             true,
         );
         assert!(matches!(result, Err(SimulationError::FatalError(_))));
+    }
+
+    #[test]
+    fn test_reachable_sqrt_price_limit_at_boundaries() {
+        let fee = U256::from(3000u64);
+        let target_num = U256::from(2_500_000_000u64);
+        let target_den = U256::from(1_000_000_000_000_000_000u128);
+
+        for zero_for_one in [true, false] {
+            let exact =
+                get_sqrt_price_limit_u256(zero_for_one, target_num, target_den, fee).unwrap();
+            for offset in [-2i64, -1, 0, 1, 2] {
+                let current = if offset < 0 {
+                    exact - U256::from(offset.unsigned_abs())
+                } else {
+                    exact + U256::from(offset.unsigned_abs())
+                };
+                let expected =
+                    if (zero_for_one && exact >= current) || (!zero_for_one && exact <= current) {
+                        None
+                    } else {
+                        Some(exact)
+                    };
+                let got = get_reachable_sqrt_price_limit_u256(
+                    zero_for_one,
+                    current,
+                    target_num,
+                    target_den,
+                    fee,
+                )
+                .unwrap();
+                assert_eq!(got, expected, "zfo={zero_for_one} offset={offset}");
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::reduced_fraction(101, 5100)]
+    #[case::one_to_one(1, 1)]
+    fn test_sqrt_price_limit_reduced_fraction(
+        #[case] target_num: u64,
+        #[case] target_den: u64,
+        #[values(true, false)] zero_for_one: bool,
+    ) {
+        let fee = U256::from(3000u64);
+        let scale = U256::from(10u64).pow(U256::from(18u64));
+        let (num, den) = (U256::from(target_num), U256::from(target_den));
+        let scaled =
+            get_sqrt_price_limit_u256(zero_for_one, num * scale, den * scale, fee).unwrap();
+
+        let reduced = get_sqrt_price_limit_u256(zero_for_one, num, den, fee).unwrap();
+
+        assert_eq!(reduced, scaled);
+    }
+
+    #[test]
+    fn test_reachable_sqrt_price_limit_reduced_fraction() {
+        // 101/5100 with a 0.3% fee: sqrt(101 * 1e6 / (5100 * 997000)) * 2^96, rounded down.
+        let limit = get_reachable_sqrt_price_limit_u256(
+            true,
+            Q96,
+            U256::from(101u64),
+            U256::from(5100u64),
+            U256::from(3000u64),
+        )
+        .unwrap();
+
+        assert_eq!(limit, Some(u256("11166256593183210214191171596")));
+    }
+
+    #[test]
+    fn test_sqrt_price_q96_u512_ratio_above_two_pow_64() {
+        // sqrt(2^255) * 2^96 = 2^223.5, rounded down.
+        let expected = u256("19063561108769878656033240617946635072004849200892084525390959717509");
+
+        let sqrt_price = sqrt_price_q96_u512(U512::from(1u64) << 255, U512::from(1u64)).unwrap();
+
+        assert_eq!(sqrt_price, expected);
+    }
+
+    #[test]
+    fn test_reachable_sqrt_price_limit_ratio_above_two_pow_64() {
+        // Selling token 1 for token 0 without a fee gives the sqrt price limit
+        // sqrt(target_den / target_num) * 2^96 = 2^50 * 2^96.
+        let limit = get_reachable_sqrt_price_limit_u256(
+            false,
+            Q96,
+            U256::from(1u64),
+            U256::from(1u64) << 100,
+            U256::ZERO,
+        )
+        .unwrap();
+
+        assert_eq!(limit, Some(U256::from(1u64) << 146));
+    }
+
+    #[test]
+    fn test_sqrt_price_limit_full_width_target() {
+        // The numerator and denominator each use 256 bits, and their ratio is just below 1.
+        let limit =
+            get_sqrt_price_limit_u256(true, U256::MAX - U256::from(1u64), U256::MAX, U256::ZERO)
+                .unwrap();
+
+        assert_eq!(limit, Q96 - U256::from(1u64));
+    }
+
+    #[test]
+    fn test_sqrt_price_limit_fee_above_one_hundred_percent() {
+        let result = get_sqrt_price_limit_u256(
+            true,
+            U256::from(1u64),
+            U256::from(1u64),
+            U256::from(1_000_001u64),
+        );
+
+        assert!(matches!(result, Err(SimulationError::FatalError(_))), "{result:?}");
     }
 }

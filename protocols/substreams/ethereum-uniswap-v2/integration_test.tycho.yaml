@@ -1,10 +1,15 @@
+harness: strict
 substreams_yaml_path: ./ethereum-uniswap-v2.yaml
 protocol_system: "uniswap_v2"
 protocol_type_names:
   - "uniswap_v2_pool"
 module_name: "map_pool_events"
-skip_balance_check: false
-initialized_accounts:
+# The pair contract holds its own reserves, so its balance is the pair's own `balanceOf`.
+balance_lens: ComponentIdBalances
+# The pair's `_update` reverts with `UniswapV2: OVERFLOW` once a token balance exceeds uint112,
+# so the simulated limit is the room left below it, and one unit more is refused.
+limits:
+  kind: hard
 tests:
   - name: test_wolf_weth_pool
     start_block: 19701395
@@ -17,4 +22,41 @@ tests:
         static_attributes:
           fee: "0x1e"
         creation_tx: "0x5e01ae1522722340871708a3c55e1395dda647a57767781230317319fa36ea7b"
-        skip_simulation: false
+  # The router needs opcodes of the Cancun upgrade (block 19426587), so every range is past it. The
+  # first pairs of these tokens are older, so the tests below use later ones.
+  # USDC has 6 decimals.
+  - name: test_tru_usdc_pool
+    start_block: 22522564
+    stop_block: 22522574
+    expected_components:
+      - id: "0xeb76255659672a9bc19b77074b1cb1f4aa2a05b1"
+        tokens:
+          - "0x8a92fddee980c69f1f21cb859b1c0a154b79bb21"
+          - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+        static_attributes:
+          fee: "0x1e"
+        creation_tx: "0x404374145d3131acd7793e3d5019699c5f8ed268ce88f90166973b4a206a6247"
+  # USDT's transfer returns no value, which the router's transfer handling must tolerate.
+  - name: test_eetn_usdt_pool
+    start_block: 20662575
+    stop_block: 20662585
+    expected_components:
+      - id: "0x587efd3fd80c825d642887853e25c34e6b479526"
+        tokens:
+          - "0x74efd06e318012cb89266f1af03a0520f694a674"
+          - "0xdac17f958d2ee523a2206206994597c13d831ec7"
+        static_attributes:
+          fee: "0x1e"
+        creation_tx: "0x53a65390a8edf70813fbed2245dcb4d37a29e9b3b21cd4e6a958c64dd9a2ccc9"
+  # WBTC has 8 decimals.
+  - name: test_wbtc_zik_pool
+    start_block: 20422668
+    stop_block: 20422678
+    expected_components:
+      - id: "0x0f742873e253671ecf321717140cfed701efe7b1"
+        tokens:
+          - "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+          - "0xd4419c2d3daa986dc30444fa333a846be44fd1eb"
+        static_attributes:
+          fee: "0x1e"
+        creation_tx: "0xde727b624ba0ae8732d2d338bf364d52dab2de2ff0b91d2e06a15fa7887d7a09"

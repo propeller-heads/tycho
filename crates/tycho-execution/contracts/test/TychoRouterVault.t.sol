@@ -9,6 +9,7 @@ import {
 import {
     Vault__UnexpectedInputDelta,
     Vault__UnexpectedNonZeroCount,
+    Vault__Paused,
     ERC6909
 } from "@src/Vault.sol";
 import {TransferManager__DifferentTokenIn} from "@src/TransferManager.sol";
@@ -18,12 +19,37 @@ import {
     SafeERC20
 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IWETH} from "../lib/IWETH.sol";
 import {
     IUniswapV2Pair
 } from "@uniswap-v2/contracts/interfaces/IUniswapV2Pair.sol";
 import "./TychoRouterTestSetup.sol";
-import {NativeWrapExecutor} from "../src/executors/NativeWrapExecutor.sol";
+import {
+    ALICE,
+    ALICE_PK,
+    DAI_ADDR,
+    ETH_ADDR,
+    RETH_ADDR,
+    USDC_ADDR,
+    WBTC_ADDR,
+    WETH_ADDR
+} from "./Constants.sol";
+import {CurveDeployment} from "./deployments/Curve.sol";
+import {ERC4626Deployment} from "./deployments/ERC4626.sol";
+import {NativeWrapDeployment} from "./deployments/NativeWrap.sol";
+import {RocketpoolDeployment} from "./deployments/Rocketpool.sol";
+import {
+    DAI_USDC_POOL,
+    DAI_WETH_UNIV2_POOL,
+    UniswapV2Deployment,
+    USDC_WBTC_POOL,
+    USDC_WETH_USV2,
+    WETH_WBTC_POOL
+} from "./deployments/UniswapV2.sol";
+import {UniswapV3Deployment, USDC_WETH_USV3} from "./deployments/UniswapV3.sol";
+import {UniswapV4Deployment} from "./deployments/UniswapV4.sol";
 
 /**
  * @title VaultSwapBatcher
@@ -68,10 +94,45 @@ contract VaultSwapBatcher {
 }
 
 /**
+ * @title SharesWithoutAssetsVault
+ * @notice Hostile ERC4626 target: `deposit` mints a fixed number of shares
+ *         without taking any assets, and `redeem` pays nothing.
+ */
+contract SharesWithoutAssetsVault is ERC20 {
+    address public immutable asset;
+    uint256 private immutable _sharesPerDeposit;
+
+    constructor(address asset_, uint256 sharesPerDeposit)
+        ERC20("Fake shares", "FAKE")
+    {
+        asset = asset_;
+        _sharesPerDeposit = sharesPerDeposit;
+    }
+
+    function deposit(uint256, address receiver) external returns (uint256) {
+        _mint(receiver, _sharesPerDeposit);
+        return _sharesPerDeposit;
+    }
+
+    function redeem(uint256, address, address) external pure returns (uint256) {
+        return 0;
+    }
+}
+
+/**
  * @title TychoRouterUsingVaultTest
  * @notice Test cases for different swap scenarios relating to the Vault
  */
-contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
+contract TychoRouterUsingVaultTest is
+    TychoRouterTestSetup,
+    CurveDeployment,
+    ERC4626Deployment,
+    NativeWrapDeployment,
+    RocketpoolDeployment,
+    UniswapV2Deployment,
+    UniswapV3Deployment,
+    UniswapV4Deployment
+{
     function getForkBlock() public pure override returns (uint256) {
         return 24480104;
     }
@@ -91,6 +152,148 @@ contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
         assertEq(tychoRouter.balanceOf(ALICE, uint256(uint160(WETH_ADDR))), 0);
     }
 
+    // ==================== Wrapping amount tests ====================
+    function testVaultSwapWithWrappingAmountIn() public {
+        // An amountIn of 2^256 - B used to wrap to a credit of B tokenIn in
+        // the delta bookkeeping. Hop 1 mints fake shares, hop 2 cancels
+        // them, and settlement paid out B USDC held for other users'
+        // vault balances.
+        uint256 backing = 9_226_944_590;
+        deal(USDC_ADDR, BOB, backing);
+        vm.startPrank(BOB);
+        IERC20(USDC_ADDR).approve(tychoRouterAddr, backing);
+        tychoRouter.deposit(USDC_ADDR, backing);
+        vm.stopPrank();
+
+        // The deployed FeeCalculator captures positive slippage, which routes
+        // every output through the router.
+        uint32 maxBps = uint32(feeCalculator.MAX_BPS());
+        vm.prank(FEE_SETTER);
+        feeCalculator.setRouterPositiveSlippageBps(maxBps);
+
+        SharesWithoutAssetsVault fake =
+            new SharesWithoutAssetsVault(USDC_ADDR, backing);
+        uint256 amountIn = type(uint256).max - backing + 1;
+
+        bytes[] memory swaps = new bytes[](2);
+        // Hop 1: "deposit" USDC into the fake vault, minting shares
+        swaps[0] = encodeSplitSwap(
+            uint8(0),
+            uint8(1),
+            0,
+            _erc4626Executor,
+            abi.encodePacked(USDC_ADDR, address(fake))
+        );
+        // Hop 2: "redeem" the shares for nothing
+        swaps[1] = encodeSplitSwap(
+            uint8(1),
+            uint8(1),
+            0,
+            _erc4626Executor,
+            abi.encodePacked(address(fake), address(fake))
+        );
+
+        vm.prank(ALICE);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                SafeCast.SafeCastOverflowedUintToInt.selector, amountIn
+            )
+        );
+        tychoRouter.splitSwapUsingVault(
+            amountIn,
+            address(0xbeef),
+            USDC_ADDR,
+            backing,
+            backing,
+            2,
+            ALICE,
+            noClientFee(),
+            pleEncode(swaps)
+        );
+
+        assertEq(IERC20(USDC_ADDR).balanceOf(tychoRouterAddr), backing);
+        assertEq(IERC20(USDC_ADDR).balanceOf(ALICE), 0);
+    }
+
+    // ==================== Vault pause tests ====================
+    function testVaultPausedRejectsDepositsAndVaultSwaps() public {
+        vm.prank(PAUSER);
+        tychoRouter.pauseVault();
+
+        bytes memory swap = new bytes(0); // IRRELEVANT - should fail before this
+
+        vm.startPrank(ALICE);
+        vm.expectRevert(Vault__Paused.selector);
+        tychoRouter.deposit(WETH_ADDR, 1 ether);
+        vm.expectRevert(Vault__Paused.selector);
+        tychoRouter.singleSwapUsingVault(
+            1 ether, WETH_ADDR, WBTC_ADDR, 1, 1, ALICE, noClientFee(), swap
+        );
+        vm.expectRevert(Vault__Paused.selector);
+        tychoRouter.sequentialSwapUsingVault(
+            1 ether, WETH_ADDR, WBTC_ADDR, 1, 1, ALICE, noClientFee(), swap
+        );
+        vm.expectRevert(Vault__Paused.selector);
+        tychoRouter.splitSwapUsingVault(
+            1 ether, WETH_ADDR, WBTC_ADDR, 1, 1, 2, ALICE, noClientFee(), swap
+        );
+        vm.stopPrank();
+    }
+
+    function testVaultPausedKeepsSwapsAndWithdrawals() public {
+        uint256 amountIn = 1 ether;
+        deal(WETH_ADDR, ALICE, amountIn * 2);
+        bytes memory swap = encodeSingleSwap(
+            _uniswapV2Executor,
+            encodeUniswapV2Swap(WETH_WBTC_POOL, WETH_ADDR, WBTC_ADDR)
+        );
+
+        vm.startPrank(ALICE);
+        IERC20(WETH_ADDR).approve(tychoRouterAddr, amountIn * 2);
+        tychoRouter.deposit(WETH_ADDR, amountIn);
+        vm.stopPrank();
+
+        vm.prank(PAUSER);
+        tychoRouter.pauseVault();
+
+        vm.startPrank(ALICE);
+        uint256 amountOut = tychoRouter.singleSwap(
+            amountIn, WETH_ADDR, WBTC_ADDR, 1, 1, ALICE, noClientFee(), swap
+        );
+        tychoRouter.withdraw(WETH_ADDR, amountIn);
+        vm.stopPrank();
+
+        assertGt(amountOut, 0);
+        assertEq(IERC20(WBTC_ADDR).balanceOf(ALICE), amountOut);
+        assertEq(IERC20(WETH_ADDR).balanceOf(ALICE), amountIn);
+        assertEq(tychoRouter.balanceOf(ALICE, uint256(uint160(WETH_ADDR))), 0);
+    }
+
+    function testUnpauseVaultRestoresDepositsAndVaultSwaps() public {
+        uint256 amountIn = 1 ether;
+        deal(WETH_ADDR, ALICE, amountIn);
+        bytes memory swap = encodeSingleSwap(
+            _uniswapV2Executor,
+            encodeUniswapV2Swap(WETH_WBTC_POOL, WETH_ADDR, WBTC_ADDR)
+        );
+
+        vm.prank(PAUSER);
+        tychoRouter.pauseVault();
+        vm.prank(UNPAUSER);
+        tychoRouter.unpauseVault();
+
+        vm.startPrank(ALICE);
+        IERC20(WETH_ADDR).approve(tychoRouterAddr, amountIn);
+        tychoRouter.deposit(WETH_ADDR, amountIn);
+        uint256 amountOut = tychoRouter.singleSwapUsingVault(
+            amountIn, WETH_ADDR, WBTC_ADDR, 1, 1, ALICE, noClientFee(), swap
+        );
+        vm.stopPrank();
+
+        assertEq(IERC20(WBTC_ADDR).balanceOf(ALICE), amountOut);
+        assertEq(tychoRouter.balanceOf(ALICE, uint256(uint160(WETH_ADDR))), 0);
+    }
+
     // ==================== Transfer tests ====================
     function testSplitSwapUsesVaultBalance() public {
         // A correctly encoded split swap uses vault's funds
@@ -105,7 +308,7 @@ contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
             uint8(0),
             uint8(1),
             (0xffffff * 60) / 100, // 60%
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(WETH_WBTC_POOL, WETH_ADDR, WBTC_ADDR)
         );
 
@@ -114,7 +317,7 @@ contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
             uint8(0),
             uint8(1),
             0, // 40%
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(WETH_WBTC_POOL, WETH_ADDR, WBTC_ADDR)
         );
 
@@ -180,7 +383,7 @@ contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
     // ==================== Native Transfer tests ====================
     function _rocketpoolEthRethSwap() private view returns (bytes memory swap) {
         swap = encodeSingleSwap(
-            address(rocketpoolExecutor),
+            _rocketpoolExecutor,
             abi.encodePacked(
                 uint8(1) // isDeposit = true
             )
@@ -305,7 +508,7 @@ contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
             pool
         );
 
-        swaps[0] = encodeSingleSwap(address(usv4Executor), protocolData);
+        swaps[0] = encodeSingleSwap(_uniswapV4Executor, protocolData);
 
         // Second swap: ETH -> rETH (use credit from first swap)
         swaps[1] = _rocketpoolEthRethSwap();
@@ -425,8 +628,8 @@ contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
             encodeUniswapV2Swap(USDC_WETH_USV2, WETH_ADDR, USDC_ADDR);
 
         bytes[] memory swaps = new bytes[](2);
-        swaps[0] = encodeSequentialSwap(address(usv3Executor), usdcWethV3Data);
-        swaps[1] = encodeSequentialSwap(address(usv2Executor), wethUsdcV2Data);
+        swaps[0] = encodeSequentialSwap(_uniswapV3Executor, usdcWethV3Data);
+        swaps[1] = encodeSequentialSwap(_uniswapV2Executor, wethUsdcV2Data);
 
         bytes memory encodedSwaps = pleEncode(swaps);
         ClientFeeParams memory feeParams = makeClientFeeParams(
@@ -484,10 +687,10 @@ contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
         // Hop 1: WETH → ETH (unwrap), Hop 2: ETH → WETH (wrap)
         bytes[] memory swaps = new bytes[](2);
         swaps[0] = encodeSequentialSwap(
-            address(nativeWrapExecutor), abi.encodePacked(uint8(0))
+            _nativeWrapExecutor, abi.encodePacked(uint8(0))
         );
         swaps[1] = encodeSequentialSwap(
-            address(nativeWrapExecutor), abi.encodePacked(uint8(1))
+            _nativeWrapExecutor, abi.encodePacked(uint8(1))
         );
 
         // Client contributes up to amountIn to cover the break-even shortfall.
@@ -544,8 +747,7 @@ contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
         bytes memory protocolData =
             encodeUniswapV2Swap(DAI_WETH_UNIV2_POOL, WETH_ADDR, DAI_ADDR);
 
-        bytes memory swap =
-            encodeSingleSwap(address(usv2Executor), protocolData);
+        bytes memory swap = encodeSingleSwap(_uniswapV2Executor, protocolData);
 
         uint256 expectedAmountOut = 1900 * 1e18;
         uint256 amountOut = tychoRouter.singleSwap(
@@ -612,8 +814,8 @@ contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
             encodeUniswapV2Swap(USDC_WETH_USV2, WETH_ADDR, USDC_ADDR);
 
         bytes[] memory swaps = new bytes[](2);
-        swaps[0] = encodeSequentialSwap(address(usv3Executor), usdcWethV3Data);
-        swaps[1] = encodeSequentialSwap(address(usv2Executor), wethUsdcV2Data);
+        swaps[0] = encodeSequentialSwap(_uniswapV3Executor, usdcWethV3Data);
+        swaps[1] = encodeSequentialSwap(_uniswapV2Executor, wethUsdcV2Data);
 
         uint256 amountOut = tychoRouter.sequentialSwapUsingVault(
             amountIn,
@@ -677,8 +879,8 @@ contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
             encodeUniswapV2Swap(USDC_WETH_USV2, WETH_ADDR, USDC_ADDR);
 
         bytes[] memory swaps = new bytes[](2);
-        swaps[0] = encodeSequentialSwap(address(usv3Executor), usdcWethV3Data);
-        swaps[1] = encodeSequentialSwap(address(usv2Executor), wethUsdcV2Data);
+        swaps[0] = encodeSequentialSwap(_uniswapV3Executor, usdcWethV3Data);
+        swaps[1] = encodeSequentialSwap(_uniswapV2Executor, wethUsdcV2Data);
 
         uint256 amountOut = tychoRouter.sequentialSwap(
             amountIn,
@@ -730,28 +932,28 @@ contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
             uint8(0),
             uint8(1),
             (0xffffff * 60) / 100,
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(WETH_WBTC_POOL, WETH_ADDR, WBTC_ADDR)
         );
         swaps[1] = encodeSplitSwap(
             uint8(1),
             uint8(3),
             uint24(0),
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(USDC_WBTC_POOL, WBTC_ADDR, USDC_ADDR)
         );
         swaps[2] = encodeSplitSwap(
             uint8(0),
             uint8(2),
             uint24(0),
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(DAI_WETH_UNIV2_POOL, WETH_ADDR, DAI_ADDR)
         );
         swaps[3] = encodeSplitSwap(
             uint8(2),
             uint8(3),
             uint24(0),
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(DAI_USDC_POOL, DAI_ADDR, USDC_ADDR)
         );
 
@@ -797,7 +999,7 @@ contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
         deal(WETH_ADDR, address(batcher), totalDeposit);
 
         bytes memory swap = encodeSingleSwap(
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(DAI_WETH_UNIV2_POOL, WETH_ADDR, DAI_ADDR)
         );
 
@@ -839,8 +1041,7 @@ contract TychoRouterUsingVaultTest is TychoRouterTestSetup {
 
         bytes memory protocolData =
             encodeUniswapV2Swap(DAI_WETH_UNIV2_POOL, WETH_ADDR, DAI_ADDR);
-        bytes memory swap =
-            encodeSingleSwap(address(usv2Executor), protocolData);
+        bytes memory swap = encodeSingleSwap(_uniswapV2Executor, protocolData);
 
         uint256 expectedAmountOut = 1988227843622901622874;
         uint256 amountOut = tychoRouter.singleSwapUsingVault(

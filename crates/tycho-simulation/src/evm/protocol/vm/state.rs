@@ -40,7 +40,7 @@ use crate::{
         engine_db::{engine_db_interface::EngineDatabaseInterface, tycho_db::PreCachedDB},
         override_stream::{FailurePolicy, OverrideSnapshot},
         protocol::{
-            u256_num::{u256_to_biguint, u256_to_f64},
+            u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
             utils::bytes_to_address,
         },
         simulation::BlockEnvOverrides,
@@ -192,7 +192,8 @@ where
     /// the pool.
     manual_updates: bool,
     /// Caller (`tx.origin`) for the adapter's `price()` query; `None` defaults to
-    /// `EXTERNAL_ACCOUNT`. Set per protocol in the decoder (see `spot_price_caller`).
+    /// `EXTERNAL_ACCOUNT`. Set with
+    /// [`spot_price_caller`](super::state_builder::EVMPoolStateBuilder::spot_price_caller).
     spot_price_caller: Option<Address>,
     /// The adapter contract. This is used to interact with the protocol when running simulations
     adapter_contract: TychoSimulationContract<D>,
@@ -723,12 +724,11 @@ where
         self.caches.invalidate();
 
         // Set balances. Component balances and contract balances are refreshed independently:
-        // hybrid pools (e.g. Balancer V3) carry both, and `get_balance_overwrites` layers
+        // hybrid pools carry both, and `get_balance_overwrites` layers
         // contract balances over component balances. Skipping the contract-balance refresh
         // whenever component balances exist would freeze contract balances at their snapshot
         // values while the contract's indexed storage keeps advancing, which breaks any
-        // simulation that compares `balanceOf` against stored reserves (e.g. Balancer V3
-        // `settle` reverting with `BalanceNotSettled`).
+        // simulation that compares `balanceOf` against stored reserves.
         if let Some(bals) = balances
             .component_balances
             .get(&self.id)
@@ -947,7 +947,7 @@ where
     ) -> Result<GetAmountOutResult, SimulationError> {
         let sell_token_address = bytes_to_address(&token_in.address)?;
         let buy_token_address = bytes_to_address(&token_out.address)?;
-        let sell_amount = U256::from_be_slice(&amount_in.to_bytes_be());
+        let sell_amount = biguint_to_uint(amount_in)?;
         let block_overrides = self.block_env(live_snapshot);
         let overwrites = self.get_overwrites(
             &[sell_token_address, buy_token_address],
@@ -1379,7 +1379,6 @@ mod tests {
                         code_hash: KECCAK_EMPTY,
                         code: account
                             .code
-                            .clone()
                             .map(|arg0: Vec<u8>| Bytecode::new_raw(arg0.into())),
                     },
                     None,
@@ -2029,14 +2028,14 @@ mod tests {
     }
 
     /// `update_pool_state` must refresh BOTH component balances and tracked contract balances,
-    /// not treat them as mutually exclusive. Balancer V3 is hybrid (component balances at the
-    /// vault owner + tracked vault contract balances); freezing contract balances while the
-    /// vault's indexed reserves advance is what caused the WETH-in `BalanceNotSettled` failures.
+    /// not treat them as mutually exclusive. A hybrid pool has both: component balances at the
+    /// vault owner and tracked vault contract balances. Freezing the contract balances while the
+    /// vault's indexed reserves advance makes a vault that compares the two revert.
     #[tokio::test]
     async fn test_delta_transition_refreshes_both_balance_maps() {
         let mut pool_state = setup_pool_state().await;
         let vault = Address::from_str("0xBA12222222228d8Ba445958a75a0704d566BF2C8").unwrap();
-        // Non-manual pool (how Balancer V3 behaves once `manual_updates` is dropped): a contract
+        // Non-manual pool: a contract
         // change routes the pool through delta_transition, which refreshes its balances.
         pool_state.manual_updates = false;
         pool_state.involved_contracts = HashSet::from([vault]);

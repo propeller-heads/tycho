@@ -2,10 +2,34 @@ pragma solidity ^0.8.26;
 
 import "forge-std/Test.sol";
 import "@src/uniswap_x/UniswapXFiller.sol";
+import {
+    InputToken,
+    OrderInfo,
+    OutputToken,
+    ResolvedOrder,
+    SignedOrder
+} from "@src/uniswap_x/IStructs.sol";
 import {TychoRouterV3, ClientFeeParams} from "@src/TychoRouterV3.sol";
 import "../TychoRouterTestSetup.sol";
+import {
+    DAI_ADDR,
+    ETH_ADDR,
+    USDC_ADDR,
+    USDT_ADDR,
+    WETH_ADDR
+} from "../Constants.sol";
+import {
+    DAI_WETH_UNIV2_POOL,
+    UniswapV2Deployment
+} from "../deployments/UniswapV2.sol";
+import {DAI_USDT_USV3, UniswapV3Deployment} from "../deployments/UniswapV3.sol";
 
-contract UniswapXFillerTest is Test, TychoRouterTestSetup {
+contract UniswapXFillerTest is
+    Test,
+    TychoRouterTestSetup,
+    UniswapV2Deployment,
+    UniswapV3Deployment
+{
     address EXECUTOR = address(0xCe79b081c0c924cb67848723ed3057234d10FC6b);
     address REACTOR = address(0x00000011F84B9aa48e5f8aA8B9897600006289Be);
 
@@ -47,8 +71,7 @@ contract UniswapXFillerTest is Test, TychoRouterTestSetup {
         bytes memory protocolData =
             encodeUniswapV2Swap(DAI_WETH_UNIV2_POOL, WETH_ADDR, DAI_ADDR);
 
-        bytes memory swap =
-            encodeSingleSwap(address(usv2Executor), protocolData);
+        bytes memory swap = encodeSingleSwap(_uniswapV2Executor, protocolData);
 
         uint256 expectedAmountOut = 2008817438608734439722;
         bytes memory tychoRouterData = abi.encodeWithSelector(
@@ -165,8 +188,7 @@ contract UniswapXFillerTest is Test, TychoRouterTestSetup {
         bytes memory protocolData =
             encodeUniswapV3Swap(DAI_ADDR, USDT_ADDR, DAI_USDT_USV3, zeroForOne);
 
-        bytes memory swap =
-            encodeSingleSwap(address(usv3Executor), protocolData);
+        bytes memory swap = encodeSingleSwap(_uniswapV3Executor, protocolData);
 
         bytes memory tychoRouterData = abi.encodeWithSelector(
             tychoRouter.singleSwap.selector,
@@ -240,9 +262,7 @@ contract UniswapXFillerTest is Test, TychoRouterTestSetup {
 
         // Check balances after withdrawing
         for (uint256 i = 0; i < tokens.length; i++) {
-            // slither-disable-next-line calls-loop
             assertEq(tokens[i].balanceOf(fillerAddr), 0);
-            // slither-disable-next-line calls-loop
             assertEq(tokens[i].balanceOf(ADMIN), 100 ether);
         }
         vm.stopPrank();

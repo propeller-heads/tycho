@@ -129,8 +129,17 @@ pub const UNISWAP_V2_FORKS: &[&str] =
     &["uniswap_v2", "sushiswap_v2", "pancakeswap_v2", "quickswap_v2"];
 
 /// Uniswap V3 and its forks share `UniswapV3SwapEncoder`; see [`UNISWAP_V2_FORKS`].
-pub const UNISWAP_V3_FORKS: &[&str] =
-    &["uniswap_v3", "pancakeswap_v3", "sushiswap_v3", "robinswap_v3", "gigadex_v3"];
+pub const UNISWAP_V3_FORKS: &[&str] = &[
+    "uniswap_v3",
+    "pancakeswap_v3",
+    "sushiswap_v3",
+    "robinswap_v3",
+    "gigadex_v3",
+    "swaphood_v3",
+    "kleos_v3",
+    "elyspump_v3",
+    "stockiumswap_v3",
+];
 
 /// Slipstream deployments and forks. They share `SlipstreamsSwapEncoder`, which packs
 /// `tick_spacing` where `UniswapV3SwapEncoder` packs the fee. The pool ABI is Uniswap V3's.
@@ -162,6 +171,38 @@ pub const SUBSIDY_KEY: &str = "subsidy";
 
 /// Protocol system of the native token wrap/unwrap.
 pub const NATIVE_WRAPPER_PROTOCOL_SYSTEM: &str = "native_wrapper";
+
+/// Protocol system of BaiBai components.
+pub const BAIBAI_PROTOCOL_SYSTEM: &str = "pamm:baibai";
+/// Static attribute of a BaiBai component naming the pair's base token.
+pub const BAIBAI_BASE_ATTRIBUTE: &str = "base";
+/// Static attribute of a BaiBai component naming the pair's quote token.
+pub const BAIBAI_QUOTE_ATTRIBUTE: &str = "quote";
+
+/// BaiBai components executed through `BaibaiFallbackRouter`.
+pub const BAIBAI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:baibai";
+
+/// Protocol system of ElFomoFi components.
+pub const ELFOMOFI_PROTOCOL_SYSTEM: &str = "pamm:elfomofi";
+/// ElFomoFi components executed through `ElfomofiFallbackRouter`.
+pub const ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:elfomofi";
+/// Protocol system of LiquidFi components.
+pub const LIQUIDFI_PROTOCOL_SYSTEM: &str = "pamm:liquidfi";
+/// Prefix of the static attribute of a LiquidFi component holding a discount voucher's
+/// `pricingData` for one direction; the sold token's address follows, as `0x`-prefixed lowercase
+/// hex. The feed renews the voucher about once a minute under the same component id, so encode with
+/// the component from the snapshot that priced the route.
+pub const LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX: &str = "voucher:";
+/// The seconds a LiquidFi voucher must have left for a swap to carry it: the transaction has to
+/// land before the deadline for the discount to apply. Below the margin the feed keeps before it
+/// stops quoting with a voucher, so a route priced from a fresh snapshot still carries one.
+pub const LIQUIDFI_VOUCHER_MIN_REMAINING_SECS: u64 = 15;
+/// Protocol system of Hanji components.
+pub const HANJI_PROTOCOL_SYSTEM: &str = "pamm:hanji";
+/// Static attribute of a Hanji component holding the market's proxy orderbook.
+pub const HANJI_ORDERBOOK_ATTRIBUTE: &str = "orderbook";
+/// Hanji components executed through `HanjiFallbackRouter`.
+pub const HANJI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:hanji";
 
 /// Metric components executed through `MetricFallbackRouter`.
 pub const METRIC_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:rfq:metric";

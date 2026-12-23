@@ -7,6 +7,7 @@ import {
     IPancakeswapInfinityVault,
     IPancakeswapInfinityCLPoolManager,
     IPancakeswapInfinityBinPoolManager,
+    IPancakeswapInfinityLockCallback,
     InfinityPoolKey
 } from "@interfaces/IPancakeswapInfinity.sol";
 import {ETH_ADDRESS} from "../../lib/NativeETH.sol";
@@ -51,14 +52,12 @@ contract PancakeswapInfinityRobinhoodExecutor is IExecutor, ICallback {
     uint256 private constant _DATA_LENGTH = 97;
     /// @dev Lock payload: 32 + 20 + _DATA_LENGTH.
     // Used only as a calldata slice bound, which Slither does not count as a use.
-    // slither-disable-next-line unused-state
     uint256 private constant _PAYLOAD_LENGTH = 149;
     /// @dev lockAcquired header: 4 + 32 + 32.
     // Same slice-bound false positive as _PAYLOAD_LENGTH.
-    // slither-disable-next-line unused-state
     uint256 private constant _CALLBACK_HEADER = 68;
     bytes4 private constant _LOCK_ACQUIRED =
-        bytes4(keccak256("lockAcquired(bytes)"));
+        IPancakeswapInfinityLockCallback.lockAcquired.selector;
     uint8 private constant _POOL_TYPE_CL = 0;
     uint8 private constant _POOL_TYPE_BIN = 1;
 
@@ -69,7 +68,9 @@ contract PancakeswapInfinityRobinhoodExecutor is IExecutor, ICallback {
     /// @dev Zero manager: its pool type reverts. At least one required.
     constructor(
         IPancakeswapInfinityVault vault_,
+        // forge-lint: disable-next-line(missing-zero-check) A zero pool manager disables its pool type; the constructor requires one.
         address clPoolManager_,
+        // forge-lint: disable-next-line(missing-zero-check) A zero pool manager disables its pool type; the constructor requires one.
         address binPoolManager_
     ) {
         if (
@@ -103,7 +104,6 @@ contract PancakeswapInfinityRobinhoodExecutor is IExecutor, ICallback {
         _;
     }
 
-    // slither-disable-next-line locked-ether
     function swap(uint256 amountIn, bytes calldata data, address receiver)
         external
         payable
@@ -119,7 +119,7 @@ contract PancakeswapInfinityRobinhoodExecutor is IExecutor, ICallback {
             vault.sync(tokenIn);
         }
         // Vault re-enters the router with lockAcquired -> handleCallback.
-        // slither-disable-next-line unused-return
+        // slither-disable-next-line unused-return The Dispatcher derives the output from balance diffs, not from return values.
         vault.lock(abi.encodePacked(amountIn, receiver, data));
     }
 
@@ -240,9 +240,9 @@ contract PancakeswapInfinityRobinhoodExecutor is IExecutor, ICallback {
 
         // Exact input is a NEGATIVE amountSpecified in both managers. Both deltas ignored on
         // purpose: take amount comes from _getFullCredit. Sizing a transfer from a returned
-        // delta is forbidden (executor checklist in crates/tycho-execution/CLAUDE.md).
+        // delta is forbidden: the Dispatcher's balance diff is the only trusted measure of output.
         if (poolType == _POOL_TYPE_CL) {
-            // slither-disable-next-line unused-return
+            // slither-disable-next-line unused-return The Dispatcher derives the output from balance diffs, not from return values.
             IPancakeswapInfinityCLPoolManager(manager)
                 .swap(
                     key,
@@ -257,7 +257,7 @@ contract PancakeswapInfinityRobinhoodExecutor is IExecutor, ICallback {
                 );
         } else {
             // swapForY == zeroForOne: spend token0/X, receive token1/Y.
-            // slither-disable-next-line unused-return
+            // slither-disable-next-line unused-return The Dispatcher derives the output from balance diffs, not from return values.
             IPancakeswapInfinityBinPoolManager(manager)
                 .swap(key, zeroForOne, -swapAmountIn.toInt128(), "");
         }
@@ -266,6 +266,7 @@ contract PancakeswapInfinityRobinhoodExecutor is IExecutor, ICallback {
 
     /// @dev Full amount the Vault owes this locker. address(this) is the router, not this
     /// contract: the Dispatcher delegatecalls, so the router is the recorded locker.
+    // slither-disable-next-line dead-code Called from _swap, which Slither cannot convert to IR while two libraries named SafeCast (OpenZeppelin's and v4-core's) are in the build.
     function _getFullCredit(address currency)
         internal
         view
@@ -275,23 +276,26 @@ contract PancakeswapInfinityRobinhoodExecutor is IExecutor, ICallback {
         if (_amount < 0) {
             revert PancakeswapInfinityRobinhoodExecutor__DeltaNegative(currency);
         }
+        // forge-lint: disable-next-line(unsafe-typecast) The check above reverts on a negative delta.
         amount = uint256(_amount);
     }
 
     /// @dev Pays the Vault. Native by value; ERC20 credited against the sync snapshot taken in
     /// swap, so the token must already have landed. No-op on 0.
+    // slither-disable-next-line dead-code Called from _swap, which Slither cannot convert to IR while two libraries named SafeCast (OpenZeppelin's and v4-core's) are in the build.
     function _settle(address currency, uint256 amount) internal {
         if (amount == 0) return;
         if (currency == address(0)) {
-            // slither-disable-next-line unused-return
+            // slither-disable-next-line unused-return settle returns the amount paid, which is the amount just transferred.
             vault.settle{value: amount}();
         } else {
-            // slither-disable-next-line unused-return
+            // slither-disable-next-line unused-return settle returns the amount paid, which is the amount just transferred.
             vault.settle();
         }
     }
 
     /// @dev Infinity's native currency is address(0), the router's is ETH_ADDRESS.
+    // slither-disable-next-line dead-code Called from _swap, which Slither cannot convert to IR while two libraries named SafeCast (OpenZeppelin's and v4-core's) are in the build.
     function _toInfinityCurrency(address token)
         internal
         pure
@@ -300,6 +304,7 @@ contract PancakeswapInfinityRobinhoodExecutor is IExecutor, ICallback {
         return token == ETH_ADDRESS ? address(0) : token;
     }
 
+    // slither-disable-next-line dead-code Called from _swap, which Slither cannot convert to IR while two libraries named SafeCast (OpenZeppelin's and v4-core's) are in the build.
     function _take(address currency, address recipient, uint256 amount)
         internal
     {

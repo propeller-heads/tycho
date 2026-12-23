@@ -8,7 +8,7 @@ locked = true
 [env]
 # The toolchain for rustfmt and clippy, because the formatter configuration uses unstable
 # options. Commands pass it explicitly as `cargo +$RUST_NIGHTLY`.
-RUST_NIGHTLY = "nightly-2026-06-28"
+RUST_NIGHTLY = "nightly-2026-11-01"
 
 [tools]
 # Rust is deliberately absent. Its toolchains are pinned in the rust-toolchain.toml files, which
@@ -24,7 +24,7 @@ RUST_NIGHTLY = "nightly-2026-06-28"
 
 # Solidity: forge, cast, anvil. solc is pinned per project in each foundry.toml.
 foundry = "1.9.0"
-"pipx:slither-analyzer" = "0.11.4"
+"pipx:slither-analyzer" = "0.11.6"
 node = "26.12.1"
 
 # Substreams

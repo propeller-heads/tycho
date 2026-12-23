@@ -14,17 +14,17 @@ use tycho_common::{
         },
         contract::{Account, AccountBalance, AccountDelta},
         protocol::{
-            ComponentBalance, ProtocolComponent, ProtocolComponentState,
-            ProtocolComponentStateDelta, QualityRange,
+            ComponentBalance, ComponentPause, PauseRecord, ProtocolComponent,
+            ProtocolComponentState, ProtocolComponentStateDelta, QualityRange, UnpauseRecord,
         },
         token::Token,
         Address, Chain, ComponentId, ContractId, EntryPointId, ExtractionState, PaginationParams,
-        ProtocolType, TxHash,
+        ProtocolSystem, ProtocolType, TxHash,
     },
     storage::{
-        BlockIdentifier, BlockOrTimestamp, ChainGateway, ContractStateGateway, EntryPointFilter,
-        EntryPointGateway, ExtractionStateGateway, Gateway, ProtocolGateway, StorageError, Version,
-        WithTotal,
+        BlockIdentifier, BlockOrTimestamp, ChainGateway, ComponentPauseGateway,
+        ContractStateGateway, EntryPointFilter, EntryPointGateway, ExtractionStateGateway, Gateway,
+        ProtocolGateway, StorageError, Version, WithTotal,
     },
     Bytes,
 };
@@ -390,6 +390,25 @@ mod gateway_mock {
                 'life4: 'async_trait,
                 Self: 'async_trait;
 
+            #[allow(clippy::type_complexity, clippy::type_repetition_in_bounds, reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`")]
+            fn get_component_protocol_systems<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+                &'life0 self,
+                chain: &'life1 Chain,
+                ids: &'life2 [&'life3 str],
+            ) -> ::core::pin::Pin<
+                Box<
+                    dyn ::core::future::Future<
+                        Output = Result<HashMap<ComponentId, ProtocolSystem>, StorageError>,
+                    > + ::core::marker::Send + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                'life3: 'async_trait,
+                Self: 'async_trait;
+
             #[allow(clippy::type_complexity, reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`")]
             fn get_token_owners<'life0, 'life1, 'life2, 'async_trait>(
                 &'life0 self,
@@ -705,7 +724,51 @@ mod gateway_mock {
                 Self: 'async_trait;
         }
 
+        #[async_trait]
+        impl ComponentPauseGateway for Gateway {
+            async fn pause_components(
+                &self,
+                chain: &Chain,
+                system: &str,
+                pauses: &[PauseRecord],
+            ) -> Result<Vec<ComponentId>, StorageError>;
+            #[allow(
+                clippy::type_complexity,
+                clippy::type_repetition_in_bounds,
+                reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`"
+            )]
+            fn unpause_components<'life0, 'life1, 'life2, 'life3, 'life4, 'life5, 'async_trait>(
+                &'life0 self,
+                chain: &'life1 Chain,
+                system: &'life2 str,
+                component_ids: &'life3 [&'life4 str],
+                unpause: &'life5 UnpauseRecord,
+            ) -> ::core::pin::Pin<
+                Box<
+                    dyn ::core::future::Future<Output = Result<Vec<ComponentId>, StorageError>>
+                        + ::core::marker::Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                'life3: 'async_trait,
+                'life4: 'async_trait,
+                'life5: 'async_trait,
+                Self: 'async_trait;
+            async fn get_component_pauses(
+                &self,
+                chain: &Chain,
+            ) -> Result<Vec<ComponentPause>, StorageError>;
+        }
+
         impl Gateway for Gateway {}
+
+        impl Clone for Gateway {
+            fn clone(&self) -> Self;
+        }
     }
 }
 pub use gateway_mock::MockGateway;
@@ -779,6 +842,64 @@ pub fn with_state_delta(
 }
 
 #[cfg(test)]
+/// A mocked Ethereum node that serves blocks.
+pub mod mock_node {
+    use mockito::{Matcher, ServerGuard};
+    use serde_json::json;
+    use tycho_ethereum::rpc::{config::RPCRetryConfig, EthereumRpcClient};
+
+    /// An `eth_getBlockByNumber` response for block `number` in second `second`.
+    pub fn block_response(number: u64, second: i64) -> String {
+        let zero_hash = format!("0x{:064x}", 0);
+        json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {
+                "number": format!("{number:#x}"),
+                "hash": format!("0x{number:064x}"),
+                "parentHash": format!("0x{:064x}", number.saturating_sub(1)),
+                "timestamp": format!("{second:#x}"),
+                "sha3Uncles": zero_hash,
+                "miner": format!("0x{:040x}", 0),
+                "stateRoot": zero_hash,
+                "transactionsRoot": zero_hash,
+                "receiptsRoot": zero_hash,
+                "logsBloom": format!("0x{}", "0".repeat(512)),
+                "difficulty": "0x0",
+                "gasLimit": "0x0",
+                "gasUsed": "0x0",
+                "extraData": "0x",
+                "mixHash": zero_hash,
+                "nonce": "0x0000000000000000",
+                "size": "0x0",
+                "transactions": [],
+            },
+        })
+        .to_string()
+    }
+
+    /// Starts a node that serves the given blocks, as (number, second) pairs, and a client for
+    /// it that does not retry.
+    pub async fn node(blocks: &[(u64, i64)]) -> (ServerGuard, EthereumRpcClient) {
+        let mut server = mockito::Server::new_async().await;
+        for &(number, second) in blocks {
+            server
+                .mock("POST", "/")
+                .match_body(Matcher::PartialJson(json!({
+                    "method": "eth_getBlockByNumber",
+                    "params": [format!("{number:#x}"), false],
+                })))
+                .with_body(block_response(number, second))
+                .create_async()
+                .await;
+        }
+        let rpc = EthereumRpcClient::new(&server.url())
+            .expect("valid url")
+            .with_retry(RPCRetryConfig::new(0, 1, 1));
+        (server, rpc)
+    }
+}
+
 pub mod fixtures {
     use std::{collections::HashSet, str::FromStr};
 

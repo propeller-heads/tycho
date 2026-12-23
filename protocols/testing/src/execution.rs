@@ -22,9 +22,18 @@ const UNISWAP_V4_BYTECODE_JSON: &str = include_str!("../fixtures/UniswapV4.runti
 const UNISWAP_V4_ANGSTROM_BYTECODE_JSON: &str =
     include_str!("../fixtures/UniswapV4Angstrom.runtime.json");
 const AERO_BASIC_BYTECODE_JSON: &str = include_str!("../fixtures/AeroBasic.runtime.json");
+const AERODROME_V1_BYTECODE_JSON: &str = include_str!("../fixtures/AerodromeV1.runtime.json");
 const BALANCER_V2_BYTECODE_JSON: &str = include_str!("../fixtures/BalancerV2.runtime.json");
-const BALANCER_V3_BYTECODE_JSON: &str = include_str!("../fixtures/BalancerV3.runtime.json");
 const CURVE_BYTECODE_JSON: &str = include_str!("../fixtures/Curve.runtime.json");
+const DODO_AMM_V2_ARBITRUM_BYTECODE_JSON: &str =
+    include_str!("../fixtures/DodoAmmV2Arbitrum.runtime.json");
+const DODO_AMM_V2_BASE_BYTECODE_JSON: &str = include_str!("../fixtures/DodoAmmV2Base.runtime.json");
+const DODO_AMM_V2_BSC_BYTECODE_JSON: &str = include_str!("../fixtures/DodoAmmV2Bsc.runtime.json");
+const DODO_AMM_V2_ETHEREUM_BYTECODE_JSON: &str =
+    include_str!("../fixtures/DodoAmmV2Ethereum.runtime.json");
+const DODO_AMM_V2_POLYGON_BYTECODE_JSON: &str =
+    include_str!("../fixtures/DodoAmmV2Polygon.runtime.json");
+const DOLLARSTORE_BYTECODE_JSON: &str = include_str!("../fixtures/DollarStore.runtime.json");
 const FERMISWAP_BYTECODE_JSON: &str = include_str!("../fixtures/FermiSwap.runtime.json");
 const MAVERICK_V2_BYTECODE_JSON: &str = include_str!("../fixtures/MaverickV2.runtime.json");
 const EKUBO_V3_BYTECODE_JSON: &str = include_str!("../fixtures/EkuboV3.runtime.json");
@@ -33,6 +42,8 @@ const EKUBO_V3_ROBINHOOD_BYTECODE_JSON: &str =
 const ERC4626_BYTECODE_JSON: &str = include_str!("../fixtures/ERC4626.runtime.json");
 const UNISWAP_V4_ROBINHOOD_BYTECODE_JSON: &str =
     include_str!("../fixtures/UniswapV4Robinhood.runtime.json");
+const UNISWAP_V4_ELYSIUM_BYTECODE_JSON: &str =
+    include_str!("../fixtures/UniswapV4Elysium.runtime.json");
 const FLUIDV1_BYTECODE_JSON: &str = include_str!("../fixtures/FluidV1.runtime.json");
 const LIQUIDITYPARTY_BYTECODE_JSON: &str = include_str!("../fixtures/LiquidityParty.runtime.json");
 const BICONOMY_BYTECODE_JSON: &str = include_str!("../fixtures/Biconomy.runtime.json");
@@ -40,7 +51,7 @@ const LUNARBASE_BYTECODE_JSON: &str = include_str!("../fixtures/LunarBase.runtim
 const SKY_BYTECODE_JSON: &str = include_str!("../fixtures/Sky.runtime.json");
 const SLIPSTREAMS_BYTECODE_JSON: &str = include_str!("../fixtures/Slipstreams.runtime.json");
 const LIDO_V4_BYTECODE_JSON: &str = include_str!("../fixtures/LidoV4.runtime.json");
-const PANCAKESWAP_INFINITY_CL_BYTECODE_JSON: &str =
+const PANCAKESWAP_INFINITY_BYTECODE_JSON: &str =
     include_str!("../fixtures/PancakeswapInfinity.runtime.json");
 const PANCAKESWAP_INFINITY_CL_ROBINHOOD_BYTECODE_JSON: &str =
     include_str!("../fixtures/PancakeswapInfinityRobinhood.runtime.json");
@@ -50,19 +61,26 @@ static EXECUTOR_MAPPING: LazyLock<HashMap<&'static str, &'static str>> = LazyLoc
     let mut map = HashMap::new();
     map.insert("uniswap_v2", UNISWAP_V2_BYTECODE_JSON);
     map.insert("sushiswap", UNISWAP_V2_BYTECODE_JSON);
+    map.insert("sushiswap_v2", UNISWAP_V2_BYTECODE_JSON);
     map.insert("ring_swap_v2", RING_SWAP_V2_BYTECODE_JSON);
     map.insert("pancakeswap_v2", UNISWAP_V2_BYTECODE_JSON);
     map.insert("uniswap_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("pancakeswap_v3", UNISWAP_V3_BYTECODE_JSON);
+    map.insert("sushiswap_v3", UNISWAP_V3_BYTECODE_JSON);
+    map.insert("robinswap_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("gigadex_v3", UNISWAP_V3_BYTECODE_JSON);
+    map.insert("swaphood_v3", UNISWAP_V3_BYTECODE_JSON);
+    map.insert("kleos_v3", UNISWAP_V3_BYTECODE_JSON);
+    map.insert("elyspump_v3", UNISWAP_V3_BYTECODE_JSON);
+    map.insert("stockiumswap_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("ramses_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("uniswap_v4", UNISWAP_V4_BYTECODE_JSON);
     // If you would like to test any other hook, replace this bytecode with the
     // desired hook bytecode
     map.insert("uniswap_v4_hooks", UNISWAP_V4_ANGSTROM_BYTECODE_JSON);
     map.insert("vm:balancer_v2", BALANCER_V2_BYTECODE_JSON);
-    map.insert("vm:balancer_v3", BALANCER_V3_BYTECODE_JSON);
     map.insert("vm:curve", CURVE_BYTECODE_JSON);
+    map.insert("dollarstore", DOLLARSTORE_BYTECODE_JSON);
     map.insert("vm:fermiswap", FERMISWAP_BYTECODE_JSON);
     map.insert("vm:maverick_v2", MAVERICK_V2_BYTECODE_JSON);
     map.insert("ekubo_v3", EKUBO_V3_BYTECODE_JSON);
@@ -73,12 +91,14 @@ static EXECUTOR_MAPPING: LazyLock<HashMap<&'static str, &'static str>> = LazyLoc
     map.insert("biconomy", BICONOMY_BYTECODE_JSON);
     map.insert("sky", SKY_BYTECODE_JSON);
     map.insert("aerodrome_slipstreams", SLIPSTREAMS_BYTECODE_JSON);
+    map.insert("aerodrome_v1", AERODROME_V1_BYTECODE_JSON);
     map.insert("aero_basic", AERO_BASIC_BYTECODE_JSON);
     map.insert("aero_cl", SLIPSTREAMS_BYTECODE_JSON);
     map.insert("lido_v4", LIDO_V4_BYTECODE_JSON);
     map.insert("up_v3", SLIPSTREAMS_BYTECODE_JSON);
-    map.insert("pancakeswap_infinity_cl", PANCAKESWAP_INFINITY_CL_BYTECODE_JSON);
-    map.insert("pancakeswap_infinity_cl_hooks", PANCAKESWAP_INFINITY_CL_BYTECODE_JSON);
+    map.insert("pancakeswap_infinity_cl", PANCAKESWAP_INFINITY_BYTECODE_JSON);
+    map.insert("pancakeswap_infinity_cl_hooks", PANCAKESWAP_INFINITY_BYTECODE_JSON);
+    map.insert("pancakeswap_infinity_bin", PANCAKESWAP_INFINITY_BYTECODE_JSON);
     map
 });
 
@@ -88,9 +108,17 @@ static CHAIN_SPECIFIC_EXECUTORS: LazyLock<HashMap<(Chain, &'static str), &'stati
     LazyLock::new(|| {
         HashMap::from([
             ((Chain::Bsc, "ring_swap_v2"), RING_SWAP_V2_BSC_BYTECODE_JSON),
+            // The executor's factory immutable differs per chain, and it has no default chain.
+            ((Chain::Ethereum, "dodo_amm_v2"), DODO_AMM_V2_ETHEREUM_BYTECODE_JSON),
+            ((Chain::Arbitrum, "dodo_amm_v2"), DODO_AMM_V2_ARBITRUM_BYTECODE_JSON),
+            ((Chain::Base, "dodo_amm_v2"), DODO_AMM_V2_BASE_BYTECODE_JSON),
+            ((Chain::Bsc, "dodo_amm_v2"), DODO_AMM_V2_BSC_BYTECODE_JSON),
+            ((Chain::Polygon, "dodo_amm_v2"), DODO_AMM_V2_POLYGON_BYTECODE_JSON),
             ((Chain::Robinhood, "ekubo_v3"), EKUBO_V3_ROBINHOOD_BYTECODE_JSON),
             ((Chain::Robinhood, "uniswap_v4"), UNISWAP_V4_ROBINHOOD_BYTECODE_JSON),
             ((Chain::Robinhood, "uniswap_v4_hooks"), UNISWAP_V4_ROBINHOOD_BYTECODE_JSON),
+            ((Chain::Elysium, "uniswap_v4"), UNISWAP_V4_ELYSIUM_BYTECODE_JSON),
+            ((Chain::Elysium, "uniswap_v4_hooks"), UNISWAP_V4_ELYSIUM_BYTECODE_JSON),
             (
                 (Chain::Robinhood, "pancakeswap_infinity_cl"),
                 PANCAKESWAP_INFINITY_CL_ROBINHOOD_BYTECODE_JSON,
@@ -201,6 +229,23 @@ mod tests {
     }
 
     #[test]
+    fn elysium_uniswap_v4_and_hooks_use_the_elysium_specific_executor() {
+        let ethereum_v4 = load_executor_bytecode(Chain::Ethereum, "uniswap_v4").unwrap();
+        let elysium_v4 = load_executor_bytecode(Chain::Elysium, "uniswap_v4").unwrap();
+        let elysium_v4_hooks = load_executor_bytecode(Chain::Elysium, "uniswap_v4_hooks").unwrap();
+
+        assert!(!elysium_v4.is_empty());
+        assert_eq!(
+            elysium_v4, elysium_v4_hooks,
+            "both Elysium protocol systems must use the same chain-specific executor"
+        );
+        assert_ne!(
+            elysium_v4, ethereum_v4,
+            "Elysium must not silently fall back to the Ethereum executor"
+        );
+    }
+
+    #[test]
     fn ethereum_uniswap_v4_hooks_bytecode_is_unaffected_by_the_robinhood_override() {
         let expected =
             decode_runtime_bytecode(UNISWAP_V4_ANGSTROM_BYTECODE_JSON, "executor").unwrap();
@@ -222,5 +267,24 @@ mod tests {
         let bsc = load_executor_bytecode(Chain::Bsc, "uniswap_v2").unwrap();
 
         assert_eq!(ethereum, bsc);
+    }
+
+    /// Each chain's executor carries that chain's factory, and a chain without a deployment has
+    /// no executor rather than another chain's.
+    #[test]
+    fn dodo_amm_v2_uses_the_executor_with_each_chains_factory() {
+        let factories = [
+            (Chain::Ethereum, "7386f6f2375a38fbd1f4da1d3eb39cd8dd8d1b40"),
+            (Chain::Arbitrum, "38886ede1fc92886f9a11c37a1f5e75474858eaa"),
+            (Chain::Base, "1909b6842964030af3897bdf8ba760bd91439463"),
+            (Chain::Bsc, "562723560131c47417dfcd6bb1a089e4d7c7943c"),
+            (Chain::Polygon, "562723560131c47417dfcd6bb1a089e4d7c7943c"),
+        ];
+        for (chain, factory) in factories {
+            let bytecode = hex::encode(load_executor_bytecode(chain, "dodo_amm_v2").unwrap());
+            assert!(bytecode.contains(factory), "{chain}: factory {factory} not in the executor");
+        }
+
+        assert!(load_executor_bytecode(Chain::Unichain, "dodo_amm_v2").is_err());
     }
 }

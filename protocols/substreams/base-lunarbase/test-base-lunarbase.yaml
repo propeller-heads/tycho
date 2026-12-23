@@ -21,7 +21,7 @@ binaries:
 modules:
   - name: map_protocol_components
     kind: map
-    initialBlock: 52636221
+    initialBlock: 59015523
     inputs:
       - params: string
       - source: sf.ethereum.type.v2.Block
@@ -30,7 +30,7 @@ modules:
 
   - name: store_protocol_components
     kind: store
-    initialBlock: 52636221
+    initialBlock: 59015523
     updatePolicy: set_if_not_exists
     valueType: proto:tycho.evm.v1.ProtocolComponent
     inputs:
@@ -38,7 +38,7 @@ modules:
 
   - name: map_protocol_changes
     kind: map
-    initialBlock: 52636221
+    initialBlock: 59015523
     inputs:
       - params: string
       - source: sf.ethereum.type.v2.Block
@@ -48,7 +48,7 @@ modules:
       type: proto:tycho.evm.v1.BlockChanges
 
 params:
-  map_protocol_components: 'pool=0x0000efc4ec03a7c47d3a38a9be7ff1d52dd01b99&token_x=0x0000000000000000000000000000000000000000&token_y=0x833589fcd6edb6e08f4c7c32d4f71b54bda02913&bootstrap_block=52636221&bootstrap_states={"0x0000efc4ec03a7c47d3a38a9be7ff1d52dd01b99":{"block_number":52636220,"block_hash":"0x92eacfb9fc8804785cf8cfb41cbc8bdd41b65cd846a9385ed9ffcaee2631e7a0","attributes":{"anchor_price_x96":"0x000000000000000000032fe65c099a6880000000","fee_ask_x24":"0x0000047c","fee_bid_x24":"0x00000c7c","latest_update_block":"0x0000000003232a3b","reserve_x":"0x00000000000000007aece2cf629e036f","reserve_y":"0x000000000000000000000004186fa148","max_punishment_x24":"0x00003a98","block_delay":"0x0000000000000003","paused":"0x00"}}}'
-  map_protocol_changes: 'pool=0x0000efc4ec03a7c47d3a38a9be7ff1d52dd01b99&token_x=0x0000000000000000000000000000000000000000&token_y=0x833589fcd6edb6e08f4c7c32d4f71b54bda02913&bootstrap_block=52636221&bootstrap_states={"0x0000efc4ec03a7c47d3a38a9be7ff1d52dd01b99":{"block_number":52636220,"block_hash":"0x92eacfb9fc8804785cf8cfb41cbc8bdd41b65cd846a9385ed9ffcaee2631e7a0","attributes":{"anchor_price_x96":"0x000000000000000000032fe65c099a6880000000","fee_ask_x24":"0x0000047c","fee_bid_x24":"0x00000c7c","latest_update_block":"0x0000000003232a3b","reserve_x":"0x00000000000000007aece2cf629e036f","reserve_y":"0x000000000000000000000004186fa148","max_punishment_x24":"0x00003a98","block_delay":"0x0000000000000003","paused":"0x00"}}}'
+  map_protocol_components: 'pool=0x0000efc4ec03a7c47d3a38a9be7ff1d52dd01b99&token_x=0x0000000000000000000000000000000000000000&token_y=0x833589fcd6edb6e08f4c7c32d4f71b54bda02913&bootstrap_block=59015523&bootstrap_states={"0x0000efc4ec03a7c47d3a38a9be7ff1d52dd01b99":{"block_number":59015522,"block_hash":"0xe10c20d0b1064e2cc10884f6a6cd253849ebf19f6a877ab4f138a3b6e8bb989a","attributes":{"anchor_price_x96":"0x00000000000000000002ca0045406134c0000000","fee_ask_x24":"0x00000182","fee_bid_x24":"0x00000115","latest_update_block":"0x0000000003848130","reserve_x":"0x000000000000000076af1c608b02e6a1","reserve_y":"0x000000000000000000000003c7fbed31","max_punishment_x24":"0x00002710","block_delay":"0x000000000000004b","paused":"0x00"}}}'
+  map_protocol_changes: 'pool=0x0000efc4ec03a7c47d3a38a9be7ff1d52dd01b99&token_x=0x0000000000000000000000000000000000000000&token_y=0x833589fcd6edb6e08f4c7c32d4f71b54bda02913&bootstrap_block=59015523&bootstrap_states={"0x0000efc4ec03a7c47d3a38a9be7ff1d52dd01b99":{"block_number":59015522,"block_hash":"0xe10c20d0b1064e2cc10884f6a6cd253849ebf19f6a877ab4f138a3b6e8bb989a","attributes":{"anchor_price_x96":"0x00000000000000000002ca0045406134c0000000","fee_ask_x24":"0x00000182","fee_bid_x24":"0x00000115","latest_update_block":"0x0000000003848130","reserve_x":"0x000000000000000076af1c608b02e6a1","reserve_y":"0x000000000000000000000003c7fbed31","max_punishment_x24":"0x00002710","block_delay":"0x000000000000004b","paused":"0x00"}}}'
 
 network: base

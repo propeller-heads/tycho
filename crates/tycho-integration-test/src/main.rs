@@ -1,5 +1,7 @@
 mod fee_fetcher;
+mod limit_probes;
 mod metrics;
+mod packages;
 mod statistics;
 mod stream_processor;
 
@@ -18,7 +20,7 @@ use alloy::{
     rpc::types::{state::AccountOverride, Block, BlockId},
 };
 use clap::Parser;
-use dotenv::dotenv;
+use dotenvy::dotenv;
 use itertools::Itertools;
 use miette::{miette, IntoDiagnostic, NarratableReportHandler, WrapErr};
 use num_bigint::BigUint;
@@ -45,8 +47,11 @@ use tycho_simulation::{
 use tycho_test::{
     execution::{
         encoding::{encode_swap, pamm_account_overwrites},
-        models::{RouterOverwritesData, TychoExecutionInput, TychoExecutionResult},
-        simulate_swap_transaction, simulate_swap_transaction_before_block, tenderly,
+        models::{
+            RouterOverwritesData, TychoExecutionInput, TychoExecutionResult, NODE_ERROR_PREFIX,
+        },
+        simulate_swap_transaction, simulate_swap_transaction_before_block,
+        simulate_swap_transaction_next_block, tenderly,
     },
     is_block_not_found,
     token_prices::{cap_amount_to_eth_value, load_token_prices},
@@ -55,9 +60,11 @@ use tycho_test::{
 
 use crate::{
     fee_fetcher::{fetch_router_fee_on_output, RouterFeeOnOutput},
+    limit_probes::{NotRun, Probe, StrictChecks},
+    packages::StrictPackages,
     statistics::TestStatistics,
     stream_processor::{
-        book_stream_processor::BookStreamProcessor,
+        book_stream_processor::{BookStreamProcessor, PammSelection, PammVenue, RfqSelection},
         price_level_stream_processor::PriceLevelStreamProcessor,
         protocol_stream_processor::{ProtocolStreamProcessor, ProtocolTvlThreshold},
         StreamUpdate, StreamUpdatePayload,
@@ -102,13 +109,22 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     disable_onchain: bool,
 
-    /// Disable the RFQ book feeds (Bebop, Hashflow, Liquorice, Native)
+    /// Disable the RFQ book feeds (Bebop, Hashflow, Liquorice, Native, Euclid)
     #[arg(long, default_value_t = false)]
     disable_rfq: bool,
 
-    /// Disable the pAMM book feeds (Metric)
+    /// Disable the pAMM book feeds
     #[arg(long, default_value_t = false)]
     disable_pamm: bool,
+
+    /// pAMM book feeds to run, comma-separated (e.g. metric,baibai,hanji). Replaces the default
+    /// list (metric). BaiBai and Hanji run on Base only; ElFomoFi runs on Base, BSC and Robinhood;
+    /// LiquidFi runs on BSC and Base. All four read their books over --rpc-url. A listed venue
+    /// missing its credentials, or whose feed fails to build, fails the run; a default venue is
+    /// skipped instead. A feed that builds but fails once it runs, for example on a chain its
+    /// venue does not serve, ends with a warning like any other feed.
+    #[arg(long, value_delimiter = ',', conflicts_with = "disable_pamm")]
+    pamm: Option<Vec<PammVenue>>,
 
     /// Publish each RFQ venue as one component for every pair it prices, which a route may
     /// take one quote from, rather than one component per pair. The number of directions
@@ -230,7 +246,7 @@ struct Cli {
     disable_execution: bool,
 
     /// Mark all known executors as activated on the router in the execution simulation's state
-    /// overrides, so executors that are unapproved or still inside their 3-day activation timelock
+    /// overrides, so executors that are unapproved or still inside their 1-day activation timelock
     /// can be validated. Read-only: this affects the simulation call only, never a real
     /// transaction. Leave off to keep the test failing when an executor was never activated.
     #[arg(long, default_value_t = false)]
@@ -331,10 +347,6 @@ fn hashflow_min_amount_in(
 }
 
 #[tokio::main]
-#[expect(
-    clippy::unwrap_in_result,
-    reason = "`#[tokio::main]` from tokio-macros below 2.7 expands to an `expect` on building the runtime; 2.7 (tokio 1.52) allows the lint in its expansion"
-)]
 async fn main() -> miette::Result<()> {
     miette::set_hook(Box::new(|_| Box::new(NarratableReportHandler::new())))?;
     match dotenv() {
@@ -401,7 +413,10 @@ async fn main() -> miette::Result<()> {
     match result {
         Ok(_) => std::process::exit(0),
         Err(e) => {
-            eprintln!("Error: {}", e);
+            eprintln!("Error: {e}");
+            for cause in e.chain().skip(1) {
+                eprintln!("  caused by: {cause}");
+            }
             std::process::exit(1);
         }
     }
@@ -447,6 +462,23 @@ async fn run(cli: Cli) -> miette::Result<()> {
         "Loaded router fee on output from on-chain FeeCalculator"
     );
 
+    // The strict packages' declarations, embedded at build time; their protocols get limit
+    // probes on top of the realistic swap.
+    let strict = Arc::new(StrictChecks::new(StrictPackages::load(chain)?));
+    for (protocol, package) in strict.packages() {
+        // The package's own `bps`, which applies to its components that declare none: zero
+        // without a declaration, since strict mode is then exact, and none for a declaration of
+        // `wei` only, which no bps line describes.
+        let bps = match &package.execution_tolerance {
+            None => Some(0.0),
+            Some(declared) => declared
+                .bps
+                .map(|bps| f64::from(bps.centi()) / 100.0),
+        };
+        info!(protocol, ?bps, "Strict package: probing its limits");
+        metrics::record_strict_protocol(protocol, bps);
+    }
+
     // Load tokens from Tycho
     info!(%cli.tycho_url, "Loading tokens...");
     let all_tokens = Arc::new(
@@ -475,11 +507,10 @@ async fn run(cli: Cli) -> miette::Result<()> {
     // processing cannot block protocol update consumption
     let (protocol_tx, mut protocol_rx) =
         tokio::sync::mpsc::channel::<miette::Result<StreamUpdate>>(64);
-    let (rfq_tx, mut rfq_rx) = tokio::sync::mpsc::channel::<miette::Result<StreamUpdate>>(64);
+    let (book_tx, mut book_rx) = tokio::sync::mpsc::channel::<miette::Result<StreamUpdate>>(64);
     let (price_level_tx, mut price_level_rx) =
         tokio::sync::mpsc::channel::<miette::Result<StreamUpdate>>(64);
     let mut protocol_handle = None;
-    let mut rfq_handle = None;
     let mut price_level_handle = None;
 
     if !cli.disable_onchain {
@@ -500,23 +531,19 @@ async fn run(cli: Cli) -> miette::Result<()> {
                 .await?,
         );
     }
-    if !cli.disable_rfq || !cli.disable_pamm {
-        let book_stream_processor = BookStreamProcessor::new(
-            chain,
-            tvl_threshold,
-            cli.max_simulations as usize,
-            Duration::from_secs(cli.skip_messages_duration),
-            !cli.disable_rfq,
-            !cli.disable_pamm,
-            cli.rfq_all_pairs,
-        )
-        .unwrap_or_else(|e| panic!("Failed to create book stream processor: {e}"));
-        rfq_handle = Some(
-            book_stream_processor
-                .run_stream(Arc::clone(&all_tokens), rfq_tx)
-                .await?,
-        );
-    }
+    let book_stream_processor = BookStreamProcessor::new(
+        chain,
+        tvl_threshold,
+        cli.max_simulations as usize,
+        Duration::from_secs(cli.skip_messages_duration),
+        RfqSelection::from_cli(cli.disable_rfq, |name| std::env::var(name).ok()),
+        PammSelection::from_cli(cli.disable_pamm, cli.pamm.clone()),
+        cli.rpc_url.clone(),
+        cli.rfq_all_pairs,
+    );
+    let mut book_handle = book_stream_processor
+        .run_stream(Arc::clone(&all_tokens), book_tx)
+        .await?;
     if !cli.disable_price_level_stream {
         if let Some(price_level_stream_processor) = PriceLevelStreamProcessor::new(
             chain,
@@ -550,10 +577,10 @@ async fn run(cli: Cli) -> miette::Result<()> {
     }
     info!("Waiting for first protocol update...");
     let protocol_semaphore = Arc::new(Semaphore::new(cli.parallel_updates as usize));
-    let rfq_semaphore = Arc::new(Semaphore::new(cli.parallel_updates as usize));
+    let book_semaphore = Arc::new(Semaphore::new(cli.parallel_updates as usize));
     let price_level_semaphore = Arc::new(Semaphore::new(cli.parallel_updates as usize));
     let mut protocol_stream_open = true;
-    let mut book_stream_open = !cli.disable_rfq || !cli.disable_pamm;
+    let mut book_stream_open = book_handle.is_some();
     let mut price_level_stream_open = price_level_handle.is_some();
 
     // Staleness watchdog: if no protocol update arrives within stale_threshold_secs, mark all
@@ -596,13 +623,13 @@ async fn run(cli: Cli) -> miette::Result<()> {
 
             // Monitor book stream termination
             result = async {
-                if let Some(handle) = rfq_handle.as_mut() {
+                if let Some(handle) = book_handle.as_mut() {
                     handle.await
                 } else {
                     std::future::pending().await
                 }
-            }, if rfq_handle.is_some() => {
-                rfq_handle = None;
+            }, if book_handle.is_some() => {
+                book_handle = None;
                 match result {
                     Ok(()) => {
                         warn!("Book stream terminated");
@@ -687,6 +714,7 @@ async fn run(cli: Cli) -> miette::Result<()> {
                         let statistics = statistics.clone();
                         let token_prices = token_prices.clone();
                         let router_overwrites_data = router_overwrites_data.clone();
+                        let strict = strict.clone();
                         let permit = protocol_semaphore
                             .clone()
                             .acquire_owned()
@@ -694,7 +722,7 @@ async fn run(cli: Cli) -> miette::Result<()> {
                             .into_diagnostic()
                             .wrap_err("Failed to acquire protocol permit")?;
                         tokio::spawn(async move {
-                            if let Err(e) = process_update(cli, chain, rpc_tools, tycho_state, statistics, token_prices, router_fee, &update, router_overwrites_data).await {
+                            if let Err(e) = process_update(cli, chain, rpc_tools, tycho_state, statistics, token_prices, router_fee, &update, router_overwrites_data, strict).await {
                                 warn!("{}", format_error_chain(&e));
                             }
                             drop(permit);
@@ -708,7 +736,7 @@ async fn run(cli: Cli) -> miette::Result<()> {
             }
 
             // Process book updates independently
-            update = rfq_rx.recv(), if book_stream_open => {
+            update = book_rx.recv(), if book_stream_open => {
                 match update {
                     Some(update) => {
                         let update = match update {
@@ -725,14 +753,15 @@ async fn run(cli: Cli) -> miette::Result<()> {
                         let statistics = statistics.clone();
                         let token_prices = token_prices.clone();
                         let router_overwrites_data = router_overwrites_data.clone();
-                        let permit = rfq_semaphore
+                        let strict = strict.clone();
+                        let permit = book_semaphore
                             .clone()
                             .acquire_owned()
                             .await
                             .into_diagnostic()
                             .wrap_err("Failed to acquire book permit")?;
                         tokio::spawn(async move {
-                            if let Err(e) = process_update(cli, chain, rpc_tools, tycho_state, statistics, token_prices, router_fee, &update, router_overwrites_data).await {
+                            if let Err(e) = process_update(cli, chain, rpc_tools, tycho_state, statistics, token_prices, router_fee, &update, router_overwrites_data, strict).await {
                                 warn!("{}", format_error_chain(&e));
                             }
                             drop(permit);
@@ -768,6 +797,7 @@ async fn run(cli: Cli) -> miette::Result<()> {
                         let statistics = statistics.clone();
                         let token_prices = token_prices.clone();
                         let router_overwrites_data = router_overwrites_data.clone();
+                        let strict = strict.clone();
                         let permit = price_level_semaphore
                             .clone()
                             .acquire_owned()
@@ -775,7 +805,7 @@ async fn run(cli: Cli) -> miette::Result<()> {
                             .into_diagnostic()
                             .wrap_err("Failed to acquire price level stream permit")?;
                         tokio::spawn(async move {
-                            if let Err(e) = process_update(cli, chain, rpc_tools, tycho_state, statistics, token_prices, router_fee, &update, router_overwrites_data).await {
+                            if let Err(e) = process_update(cli, chain, rpc_tools, tycho_state, statistics, token_prices, router_fee, &update, router_overwrites_data, strict).await {
                                 warn!("{}", format_error_chain(&e));
                             }
                             drop(permit);
@@ -995,7 +1025,7 @@ async fn poll_rpc_for_block(
 /// Creates the router overwrites for the execution simulation: no bytecode is replaced, since the
 /// deployed contracts are what this test validates, but every executor known for `chain` is marked
 /// as activated on the router. That lets an executor be validated while it is unapproved or still
-/// inside its 3-day activation timelock, which `Dispatcher._validateExecutor` would otherwise
+/// inside its 1-day activation timelock, which `Dispatcher._validateExecutor` would otherwise
 /// reject.
 ///
 /// This cannot help an executor that has no bytecode deployed at its address.
@@ -1039,6 +1069,7 @@ async fn process_update(
     router_fee: RouterFeeOnOutput,
     update: &StreamUpdate,
     router_overwrites_data: RouterOverwritesData,
+    strict: Arc<StrictChecks>,
 ) -> miette::Result<()> {
     match &update.payload {
         StreamUpdatePayload::Protocol(protocol_update) => info!(
@@ -1389,6 +1420,7 @@ async fn process_update(
         let block = block.clone();
         let statistics = statistics.clone();
         let token_prices = token_prices.clone();
+        let strict = strict.clone();
         let permit = semaphore
             .clone()
             .acquire_owned()
@@ -1408,6 +1440,7 @@ async fn process_update(
                 statistics,
                 token_prices,
                 max_swap_directions,
+                &strict,
             )
             .await;
             drop(permit);
@@ -1417,11 +1450,13 @@ async fn process_update(
     }
 
     let mut block_execution_info = HashMap::new();
+    let mut probes = HashMap::new();
 
     for task in tasks {
         match task.await {
-            Ok(execution_data) => {
+            Ok((execution_data, state_probes)) => {
                 block_execution_info.extend(execution_data);
+                probes.extend(state_probes);
             }
             Err(e) => {
                 warn!("Task failed: {:?}", e);
@@ -1435,51 +1470,81 @@ async fn process_update(
     }
 
     if cli.disable_execution {
+        limit_probes::abandon(&probes, NotRun::ExecutionDisabled);
         return Ok(());
     }
 
     // A price level quote prices the block Titan was building, and its swaps carry the account
     // state the quote was priced on (`account_overwrites`) whenever the stream attached one. So
     // they are simulated the way a consumer tests the quote before that block exists: on the
-    // quoted block's parent, with the quoted block's number and timestamp. Every other swap, a
-    // pinned component's say, is simulated on the block's own state.
+    // quoted block's parent, with the quoted block's number and timestamp. A full block's update
+    // of a protocol in `NEXT_BLOCK_PROTOCOLS`, or of a chain and protocol pair in
+    // `NEXT_BLOCK_CHAIN_PROTOCOLS`, is priced for the block after it. A swap quoted on it
+    // executes there at the earliest. So those swaps are simulated on the block's state in the
+    // next block's context. Every other swap, a pinned component's say, is simulated on the
+    // block's own state.
     let (before_block, after_block): (HashMap<_, _>, HashMap<_, _>) = block_execution_info
         .clone()
         .into_iter()
         .partition(|(_, info)| simulates_before_block(&info.protocol_system));
+    let full_block_update = match &update.payload {
+        StreamUpdatePayload::Protocol(protocol_update) => !protocol_update.is_partial,
+        StreamUpdatePayload::Book { .. } | StreamUpdatePayload::PriceLevelStream(_) => false,
+    };
+    let (next_block, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
+        .into_iter()
+        .partition(|(_, info)| {
+            full_block_update && executes_in_next_block(chain, &info.protocol_system)
+        });
     record_swaps_without_simulation_overrides(&before_block);
+    // A batch that fails ends the update: the probes of the batches before it are judged, and
+    // the others' checks are recorded as not run.
+    let batch_failed = |e: miette::Report, results: &HashMap<String, TychoExecutionResult>| {
+        limit_probes::judge_after_failed_batch(&probes, &block_execution_info, results, router_fee);
+        e
+    };
     let mut results = HashMap::new();
     if !before_block.is_empty() {
-        results.extend(
-            simulate_swap_transaction_before_block(
-                &rpc_tools,
-                before_block,
-                &block,
-                router_overwrites_data.clone(),
-                None,
-            )
-            .await
-            .map_err(|(e, _, _)| e)?,
-        );
+        let batch = simulate_swap_transaction_before_block(
+            &rpc_tools,
+            before_block,
+            &block,
+            router_overwrites_data.clone(),
+        )
+        .await
+        .map_err(|(e, _, _)| batch_failed(e, &results))?;
+        results.extend(batch);
+    }
+    if !next_block.is_empty() {
+        let batch = simulate_swap_transaction_next_block(
+            &rpc_tools,
+            next_block,
+            &block,
+            router_overwrites_data.clone(),
+            chain.block_time_secs(),
+        )
+        .await
+        .map_err(|(e, _, _)| batch_failed(e, &results))?;
+        results.extend(batch);
     }
     if !after_block.is_empty() {
-        results.extend(
-            simulate_swap_transaction(
-                &rpc_tools,
-                after_block,
-                &block,
-                router_overwrites_data,
-                None,
-            )
-            .await
-            .map_err(|(e, _, _)| e)?,
-        );
+        let batch =
+            simulate_swap_transaction(&rpc_tools, after_block, &block, router_overwrites_data)
+                .await
+                .map_err(|(e, _, _)| batch_failed(e, &results))?;
+        results.extend(batch);
     }
+
+    limit_probes::judge(&probes, &block_execution_info, &results, router_fee);
 
     let mut n_reverts = 0;
     let mut n_failures = 0;
     let total_simulations = results.len();
     for (simulation_id, result) in &results {
+        // A probe is judged on its own, apart from the realistic swaps' metrics.
+        if probes.contains_key(simulation_id) {
+            continue;
+        }
         let execution_info = match block_execution_info.get(simulation_id) {
             Some(info) => info,
             None => {
@@ -1578,8 +1643,8 @@ fn select_components_to_process(
         Vec::new();
 
     // Collect updated components
-    // As the component ordering is semi-random, it is safe to just take the first N components and
-    // have a good coverage
+    // The first N updated states, in the order the update holds them; stale components are added
+    // at random below
     match &update.payload {
         StreamUpdatePayload::Protocol(protocol_update) => {
             for (id, state) in protocol_update
@@ -1740,11 +1805,12 @@ async fn process_state(
     statistics: Option<Arc<RwLock<TestStatistics>>>,
     token_prices: Arc<HashMap<Bytes, f64>>,
     max_swap_directions: usize,
-) -> HashMap<String, TychoExecutionInput> {
+    strict: &StrictChecks,
+) -> (HashMap<String, TychoExecutionInput>, HashMap<String, Probe>) {
     let tokens_len = component.tokens.len();
     if tokens_len < 2 {
         error!("Component has less than 2 tokens, skipping...");
-        return HashMap::new();
+        return Default::default();
     }
     // Get all the possible swap directions
     let swap_directions = match component
@@ -1758,7 +1824,7 @@ async fn process_state(
             Ok(directions) => sample_swap_directions(directions, max_swap_directions),
             Err(e) => {
                 error!("Invalid swap directions attribute, skipping: {e}");
-                return HashMap::new();
+                return Default::default();
             }
         },
         None => component
@@ -1768,8 +1834,10 @@ async fn process_state(
             .map(|perm| (perm[0].clone(), perm[1].clone()))
             .collect(),
     };
-    let account_overwrites = simulation_overwrites(state.as_ref());
+    let account_overwrites = simulation_overwrites(state.as_ref(), block.header.number);
+    let package = strict.package(&component.protocol_system);
     let mut execution_infos = HashMap::new();
+    let mut probes = HashMap::new();
     for (i, (token_in, token_out)) in swap_directions.iter().enumerate() {
         debug!(
             "Processing {} pool {state_id}, from {} to {}",
@@ -1821,6 +1889,32 @@ async fn process_state(
             "Retrieved limits: max input {max_input} {}; max output {max_output} {}",
             token_in.symbol, token_out.symbol
         );
+
+        if let Some(package) = package {
+            match unprobeable(chain, &component.protocol_system) {
+                Some(reason) => {
+                    limit_probes::not_probed(strict, &component, token_in, token_out, reason)
+                }
+                None => {
+                    let target = limit_probes::Target {
+                        chain,
+                        component: &component,
+                        state: state.as_ref(),
+                        token_in,
+                        token_out,
+                        max_input: &max_input,
+                        max_output: &max_output,
+                        simulation_id: format!("{simulation_id}-{i}"),
+                    };
+                    for (id, input, probe) in
+                        limit_probes::probe_direction(strict, package, &target)
+                    {
+                        execution_infos.insert(id.clone(), input);
+                        probes.insert(id, probe);
+                    }
+                }
+            }
+        }
 
         // Cap the limit to a realistic input value (~10k USD) using the weekly token prices.
         // Tick-based protocols (Uniswap V3/V4) report near-infinite limits; tokens missing
@@ -1919,7 +2013,7 @@ async fn process_state(
             Some(Arc::from(state.clone_box())),
             token_in,
             token_out,
-            amount_in.clone(),
+            amount_in,
             chain,
             None,
             amount_out_result.gas,
@@ -1946,7 +2040,22 @@ async fn process_state(
             },
         );
     }
-    execution_infos
+    (execution_infos, probes)
+}
+
+/// Why a strict protocol's swaps cannot be probed, if they cannot: a price level venue quotes a
+/// block not built yet, a next-block protocol's quote moves with the block it executes in, and
+/// CoWAMM is not executed at all.
+fn unprobeable(chain: Chain, protocol_system: &str) -> Option<NotRun> {
+    if simulates_before_block(protocol_system) {
+        Some(NotRun::BookVenue)
+    } else if executes_in_next_block(chain, protocol_system) {
+        Some(NotRun::NextBlock)
+    } else if protocol_system == COWAMM_PROTOCOL_SYSTEM {
+        Some(NotRun::NotExecutable)
+    } else {
+        None
+    }
 }
 
 /// Processes the result of a Tycho simulation execution and emits metrics.
@@ -2001,12 +2110,11 @@ fn process_execution_result(
             // deducts this fee from the swap output, so the simulated amount out (which is
             // fee-free) must be reduced by the same fraction before comparing against the
             // executed amount.
-            let simulated_amount_out_without_fee = &execution_info.expected_amount_out -
-                (&execution_info.expected_amount_out * BigUint::from(router_fee.numerator())) /
-                    BigUint::from(router_fee.denominator());
+            let simulated_amount_out_without_fee =
+                router_fee.deduct(&execution_info.expected_amount_out);
 
-            // Calculate slippage: positive = simulated > expected, negative = simulated <
-            // expected
+            // Slippage in percent of the fee-deducted quote: positive when the execution paid more
+            // than simulated, negative when it paid less
             let slippage = if amount_out >= &simulated_amount_out_without_fee {
                 let diff = amount_out - &simulated_amount_out_without_fee;
                 ((diff * BigUint::from(10000u32)) / &simulated_amount_out_without_fee)
@@ -2129,7 +2237,7 @@ fn process_execution_result(
             } else {
                 String::new()
             };
-            let error_category = categorize_error(revert_reason);
+            let error_category = categorize_error(revert_reason).label();
             error!(
                 event_type = "simulation_execution_revert",
                 error_message = %revert_reason,
@@ -2153,7 +2261,7 @@ fn process_execution_result(
         TychoExecutionResult::Failed { error_msg } => {
             *n_failures += 1;
 
-            let error_category = categorize_error(error_msg);
+            let error_category = categorize_error(error_msg).label();
             error!(
                 event_type = "simulation_execution_failure",
                 error_message = %error_msg,
@@ -2202,6 +2310,18 @@ const STALE_UPDATE_SELECTOR: &str = "666a2814";
 /// feed.
 const FEED_STALLED_SELECTOR: &str = "9a0423af";
 
+/// Venue-specific freshness errors, by the venue that raises each: its name and its selector.
+const VENUE_FRESHNESS_ERRORS: &[(&str, &str, &str)] = &[
+    // Stelaxis's oracle reverts `StaleBook()` when the registry reverts `StaleUpdate()`.
+    ("stelaxis", "StaleBook", "9c3d724b"),
+    // Jolt reverts `Inactive()` when its `isActive` check finds the registry's lane stale.
+    ("jolt", "Inactive", "2e8acb0d"),
+    // Wilbrr reverts `InactivePair(address,address)` in any block its executor has not posted
+    // the pair's levels in: each update records its block number and `isActive` holds for that
+    // block only.
+    ("wilbrr", "InactivePair", "b830c139"),
+];
+
 /// The bare venue name of a pAMM component, or `None` for any other protocol system.
 fn pamm_venue(protocol_system: &str) -> Option<&str> {
     protocol_system.strip_prefix(PRICE_LEVEL_STREAM_PREFIX)
@@ -2211,6 +2331,32 @@ fn pamm_venue(protocol_system: &str) -> Option<&str> {
 /// block's parent: true for a price level stream venue, whose quote prices a block not built yet.
 fn simulates_before_block(protocol_system: &str) -> bool {
     pamm_venue(protocol_system).is_some()
+}
+
+/// Protocol systems whose quotes move with the block they execute in and that the decoder prices
+/// for the block after the update's, via `ProtocolSim::apply_block`. The v4 families whose pools
+/// can carry VM hooks stay out although the `pancakeswap_clalpha` hook implements it: their pools
+/// with VM hooks are priced on the update's block. `dollarstore` stays out although its
+/// `apply_block` moves the feed staleness clock: a next-block protocol's swaps are not probed
+/// (`unprobeable`), and its limits are strict. Out of the list, the simulation can refuse a feed
+/// within about one block of `max_staleness` that execution still accepts, which skips a swap but
+/// never fails one.
+const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
+    ["aerodrome_slipstreams", "biconomy", "etherfi", "lido_v4", "lunarbase"];
+
+/// Protocol systems that execute in the next block on one chain only. A protocol whose state
+/// implements `apply_block` on every chain, and whose pools carry no VM hooks, belongs in
+/// `NEXT_BLOCK_PROTOCOLS`. `uniswap_v4_hooks` on Elysium is in, which holds while two facts of
+/// `tycho-simulation` do: Elysium is not in its `GENERIC_VM_HOOK_CHAINS`, and the hooks there are
+/// the native handlers registered for Elysium in `hook_handler_creator.rs`, whose quotes depend on
+/// the block timestamp. Revisit the entry when either changes.
+const NEXT_BLOCK_CHAIN_PROTOCOLS: [(Chain, &str); 1] = [(Chain::Elysium, "uniswap_v4_hooks")];
+
+/// Whether a swap of `protocol_system` from a full block's update is simulated in the next block's
+/// context, the block its quote priced.
+fn executes_in_next_block(chain: Chain, protocol_system: &str) -> bool {
+    NEXT_BLOCK_PROTOCOLS.contains(&protocol_system) ||
+        NEXT_BLOCK_CHAIN_PROTOCOLS.contains(&(chain, protocol_system))
 }
 
 /// The block a Tenderly link replays a swap of `block` in. `None` keeps the link's default, the
@@ -2235,12 +2381,24 @@ fn record_swaps_without_simulation_overrides(
 
 /// The account overwrites a state's swaps are simulated with: for a price level stream state, the
 /// account state Titan priced its quote on. `None` for any other state, and for a price level
-/// stream state that carries no simulation overrides.
-fn simulation_overwrites(state: &dyn ProtocolSim) -> Option<AddressHashMap<AccountOverride>> {
+/// stream state that carries no simulation overrides. Overrides that name a block other than
+/// `block_number`, the block the swaps are simulated at, are logged at debug level.
+fn simulation_overwrites(
+    state: &dyn ProtocolSim,
+    block_number: u64,
+) -> Option<AddressHashMap<AccountOverride>> {
     let overrides = state
         .as_any()
         .downcast_ref::<PriceLevelStreamState>()?
         .simulation_overrides()?;
+    // A freshness-guard revert of such a swap may come from the block mismatch rather than from
+    // the overridden values, and `is_stale_quote` counts it as a real revert.
+    if let Some(overrides_block) = overrides
+        .block_number
+        .filter(|overrides_block| *overrides_block != block_number)
+    {
+        debug!(overrides_block, block_number, "Simulation overrides name a different block");
+    }
     Some(pamm_account_overwrites(overrides))
 }
 
@@ -2252,7 +2410,8 @@ fn is_stale_quote(pamm: &str, reason: &str, simulated_with_overrides: bool) -> b
 }
 
 /// Returns whether a revert reason is the freshness guard of `pamm`: `StaleUpdate()` for every
-/// pAMM, plus `FeedStalled()` for Metric.
+/// pAMM, `FeedStalled()` for Metric, and the venue's own freshness error (see
+/// [`VENUE_FRESHNESS_ERRORS`]).
 ///
 /// Selectors are matched without a `0x` prefix, because a wrapped error carries the inner
 /// selector as ABI-encoded bytes.
@@ -2260,7 +2419,17 @@ fn is_oracle_stale_revert(pamm: &str, reason: &str) -> bool {
     if reason.contains("StaleUpdate") || reason.contains(STALE_UPDATE_SELECTOR) {
         return true;
     }
-    pamm == "metric" && (reason.contains("FeedStalled") || reason.contains(FEED_STALLED_SELECTOR))
+    if pamm == "metric" &&
+        (reason.contains("FeedStalled") || reason.contains(FEED_STALLED_SELECTOR))
+    {
+        return true;
+    }
+    for (venue, name, selector) in VENUE_FRESHNESS_ERRORS {
+        if pamm == *venue && (reason.contains(name) || reason.contains(selector)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extract the error name from a revert reason string
@@ -2285,15 +2454,50 @@ fn extract_error_name(revert_reason: &str) -> String {
     }
 }
 
-fn categorize_error(error_message: &str) -> &'static str {
+fn categorize_error(error_message: &str) -> ErrorCategory {
     // We can add more categories here when we find new meaningful ones
     match error_message {
-        e if e.contains("Couldn't find storage slot") => "Storage slot not found",
-        e if e.contains("TychoRouter__NegativeSlippage") => "TychoRouter__NegativeSlippage",
-        e if e.contains("0xf7bf5832") => "Fee token", /* Decodes to TychoRouter__AmountOutNotFullyReceived */
-        e if e.contains("UniswapV2: K") => "Fee token",
-        e if e.contains("Insufficient balance for amount + tax") => "Fee token",
-        _ => "other",
+        e if e.contains("Couldn't find storage slot") => ErrorCategory::StorageSlot,
+        // OpenZeppelin's `Pausable`: the router is paused, and reverts every swap before it
+        // reaches an executor.
+        e if e.contains("EnforcedPause()") => ErrorCategory::RouterPaused,
+        e if e.contains("TychoRouter__NegativeSlippage") => ErrorCategory::NegativeSlippage,
+        e if e.contains("0xf7bf5832") => ErrorCategory::FeeToken, /* Decodes to TychoRouter__AmountOutNotFullyReceived */
+        e if e.contains("UniswapV2: K") => ErrorCategory::FeeToken,
+        e if e.contains("Insufficient balance for amount + tax") => ErrorCategory::FeeToken,
+        // A node error on one call of a batch: nothing executed.
+        e if e.contains(NODE_ERROR_PREFIX) => ErrorCategory::Node,
+        _ => ErrorCategory::Other,
+    }
+}
+
+/// What an execution error is about, by its message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorCategory {
+    /// The token's balance slot was not found, so the swap could not be simulated.
+    StorageSlot,
+    /// The router paid less than the swap's minimum.
+    NegativeSlippage,
+    /// A fee-on-transfer token.
+    FeeToken,
+    /// The node failed the call.
+    Node,
+    /// The router is paused, so the swap never reached the venue.
+    RouterPaused,
+    Other,
+}
+
+impl ErrorCategory {
+    /// The metric's and the log's label.
+    fn label(self) -> &'static str {
+        match self {
+            ErrorCategory::StorageSlot => "Storage slot not found",
+            ErrorCategory::NegativeSlippage => "TychoRouter__NegativeSlippage",
+            ErrorCategory::FeeToken => "Fee token",
+            ErrorCategory::Node => "Node error",
+            ErrorCategory::RouterPaused => "Router paused",
+            ErrorCategory::Other => "other",
+        }
     }
 }
 
@@ -2326,15 +2530,27 @@ mod tests {
     use tycho_simulation::tycho_common::models::Chain;
 
     use super::{
-        book_swap_directions, is_oracle_stale_revert, is_stale_quote, pamm_venue,
-        sample_swap_directions, should_fetch_block_by_number, Cli, TychoState,
+        book_swap_directions, categorize_error, executes_in_next_block, is_oracle_stale_revert,
+        is_stale_quote, pamm_venue, sample_swap_directions, should_fetch_block_by_number, Cli,
+        ErrorCategory, PammVenue, TychoState,
     };
+
+    #[test]
+    fn a_node_error_on_one_call_is_its_own_category() {
+        assert_eq!(categorize_error("Transaction failed: rate limited"), ErrorCategory::Node);
+        assert_eq!(
+            categorize_error("Couldn't find storage slot for token"),
+            ErrorCategory::StorageSlot
+        );
+        assert_eq!(categorize_error("EnforcedPause()"), ErrorCategory::RouterPaused);
+        assert_eq!(categorize_error("something else"), ErrorCategory::Other);
+    }
 
     #[rstest]
     #[case::direct("pricelevelstream:fermiswap", Some("fermiswap"))]
     #[case::auto_detected(
-        "pricelevelstream:0x5979458912f80b96d30d4220af8e2e4925a33320",
-        Some("0x5979458912f80b96d30d4220af8e2e4925a33320")
+        "pricelevelstream:0xf6d5b2fefec7b420d9990b95790adfd3d4c4f977",
+        Some("0xf6d5b2fefec7b420d9990b95790adfd3d4c4f977")
     )]
     #[case::indexed_pamm("vm:fermiswap", None)]
     #[case::other_protocol("uniswap_v3", None)]
@@ -2343,6 +2559,43 @@ mod tests {
         #[case] expected: Option<&str>,
     ) {
         assert_eq!(pamm_venue(protocol_system), expected);
+    }
+
+    #[rstest]
+    #[case::aerodrome_slipstreams(Chain::Ethereum, "aerodrome_slipstreams", true)]
+    #[case::biconomy(Chain::Ethereum, "biconomy", true)]
+    #[case::dollarstore(Chain::Ethereum, "dollarstore", false)]
+    #[case::etherfi(Chain::Ethereum, "etherfi", true)]
+    #[case::lido_v4(Chain::Ethereum, "lido_v4", true)]
+    #[case::lunarbase(Chain::Ethereum, "lunarbase", true)]
+    #[case::uniswap_v4_hooks_on_elysium(Chain::Elysium, "uniswap_v4_hooks", true)]
+    #[case::uniswap_v4_hooks_on_ethereum(Chain::Ethereum, "uniswap_v4_hooks", false)]
+    #[case::uniswap_v4_hooks_on_robinhood(Chain::Robinhood, "uniswap_v4_hooks", false)]
+    #[case::uniswap_v4_on_elysium(Chain::Elysium, "uniswap_v4", false)]
+    #[case::uniswap_v4(Chain::Ethereum, "uniswap_v4", false)]
+    #[case::unlisted_native(Chain::Ethereum, "uniswap_v3", false)]
+    #[case::vm(Chain::Ethereum, "vm:curve", false)]
+    fn only_listed_protocols_execute_in_the_next_block(
+        #[case] chain: Chain,
+        #[case] protocol_system: &str,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(executes_in_next_block(chain, protocol_system), expected);
+    }
+
+    /// The `uniswap_v4_hooks` entries of `NEXT_BLOCK_CHAIN_PROTOCOLS` hold only while their chain
+    /// prices hook pools with native handlers alone: a chain the generic VM hook handler serves
+    /// prices its VM hook pools on the update's block.
+    #[test]
+    fn next_block_hook_chains_have_no_generic_vm_hooks() {
+        use tycho_simulation::evm::protocol::uniswap_v4::hooks::hook_handler_creator::GENERIC_VM_HOOK_CHAINS;
+        for (chain, protocol_system) in super::NEXT_BLOCK_CHAIN_PROTOCOLS {
+            assert!(
+                protocol_system != "uniswap_v4_hooks" || !GENERIC_VM_HOOK_CHAINS.contains(&chain),
+                "{chain} serves generic VM hooks, so its uniswap_v4_hooks pools are not all \
+                 priced for the next block"
+            );
+        }
     }
 
     #[rstest]
@@ -2358,6 +2611,15 @@ mod tests {
          0x9a0423af00000000000000000000000000000000000000000000000000000000, 0x)"
     )]
     #[case::feed_stalled_name("metric", "execution reverted: FeedStalled()")]
+    #[case::stale_book_bare_selector("stelaxis", "execution reverted: 0x9c3d724b")]
+    #[case::stale_book_name("stelaxis", "execution reverted: StaleBook()")]
+    #[case::inactive_bare_selector("jolt", "execution reverted: 0x2e8acb0d")]
+    #[case::inactive_pair_bare_selector("wilbrr", "execution reverted: 0xb830c139")]
+    #[case::inactive_pair_name(
+        "wilbrr",
+        "execution reverted: InactivePair(0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48, \
+         0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2)"
+    )]
     fn stale_guard_reverts_are_expected(#[case] pamm: &str, #[case] reason: &str) {
         assert!(is_oracle_stale_revert(pamm, reason));
     }
@@ -2367,6 +2629,9 @@ mod tests {
     #[case::plain_revert("fermiswap", "execution reverted")]
     #[case::arithmetic("fermiswap", "arithmetic underflow or overflow")]
     #[case::feed_stalled_on_non_metric_pamm("fermiswap", "execution reverted: FeedStalled()")]
+    #[case::stale_book_on_another_pamm("goliath", "execution reverted: 0x9c3d724b")]
+    #[case::inactive_on_another_pamm("stelaxis", "execution reverted: Inactive()")]
+    #[case::inactive_pair_on_another_pamm("jolt", "0xb830c139")]
     fn other_reverts_stay_real_failures(#[case] pamm: &str, #[case] reason: &str) {
         assert!(!is_oracle_stale_revert(pamm, reason));
     }
@@ -2448,6 +2713,45 @@ mod tests {
             .map(|t| (t.protocol.as_str(), t.threshold))
             .collect();
         assert_eq!(parsed, [("lunarbase", 10.0), ("pancakeswap_infinity_cl", 3.0)]);
+    }
+
+    fn parse(extra: &[&str]) -> Result<Cli, clap::Error> {
+        let mut args = vec![
+            "tycho-integration-test",
+            "--tycho-url",
+            "localhost:4242",
+            "--rpc-url",
+            "http://localhost:8545",
+        ];
+        args.extend_from_slice(extra);
+        Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn pamm_defaults_to_none() {
+        assert_eq!(parse(&[]).unwrap().pamm, None);
+    }
+
+    #[test]
+    fn pamm_parses_comma_separated_venues() {
+        let cli = parse(&["--pamm", "metric,metric"]).unwrap();
+        assert_eq!(cli.pamm, Some(vec![PammVenue::Metric, PammVenue::Metric]));
+    }
+
+    #[test]
+    fn pamm_rejects_an_unknown_venue() {
+        let error = parse(&["--pamm", "metric,unknown"])
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn pamm_conflicts_with_disable_pamm() {
+        let error = parse(&["--pamm", "metric", "--disable-pamm"])
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

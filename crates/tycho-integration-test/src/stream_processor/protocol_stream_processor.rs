@@ -17,10 +17,11 @@ use tycho_simulation::{
             aero_basic::state::AeroBasicState,
             aerodrome_slipstreams::state::AerodromeSlipstreamsState,
             aerodrome_v1::state::AerodromeV1State,
-            balancer_v3::BalancerV3State,
             biconomy::BiconomyState,
             cowamm::state::CowAMMState,
             curve::CurveState,
+            dodo_amm_v2::state::DodoAmmV2State,
+            dollarstore::state::DollarStoreState,
             ekubo::state::EkuboState,
             ekubo_v3::state::EkuboV3State,
             erc4626::state::ERC4626State,
@@ -32,6 +33,7 @@ use tycho_simulation::{
             fluid::FluidV1,
             lido_v4::state::LidoV4State,
             lunarbase::LunarBaseState,
+            pancakeswap_infinity_bin::state::PancakeswapInfinityBinState,
             pancakeswap_v2::state::PancakeswapV2State,
             ramses_v3::state::RamsesV3State,
             ring_swap_v2::state::RingSwapV2State,
@@ -290,9 +292,10 @@ impl ProtocolStreamProcessor {
                 "vm:fermiswap".to_string(),
                 "vm:bopamm".to_string(),
                 "ring_swap_v2".to_string(),
-                "vm:balancer_v3".to_string(),
                 "aero_cl".to_string(),
                 "aero_basic".to_string(),
+                "dodo_amm_v2".to_string(),
+                "dollarstore".to_string(),
             ],
             Chain::Base => vec![
                 "uniswap_v2".to_string(),
@@ -307,6 +310,8 @@ impl ProtocolStreamProcessor {
                 "aero_cl".to_string(),
                 "aero_basic".to_string(),
                 "biconomy".to_string(),
+                "pancakeswap_infinity_bin".to_string(),
+                "dodo_amm_v2".to_string(),
             ],
             Chain::Bsc => vec![
                 "uniswap_v2".to_string(),
@@ -318,6 +323,8 @@ impl ProtocolStreamProcessor {
                 "pancakeswap_infinity_cl".to_string(),
                 "pancakeswap_infinity_cl_hooks".to_string(),
                 "lunarbase".to_string(),
+                "pancakeswap_infinity_bin".to_string(),
+                "dodo_amm_v2".to_string(),
             ],
             Chain::Unichain => {
                 vec![
@@ -336,6 +343,7 @@ impl ProtocolStreamProcessor {
                     "uniswap_v4".to_string(),
                     "quickswap_v2".to_string(),
                     "ramses_v3".to_string(),
+                    "dodo_amm_v2".to_string(),
                 ]
             }
             Chain::Robinhood => {
@@ -347,6 +355,7 @@ impl ProtocolStreamProcessor {
                     "sushiswap_v3".to_string(),
                     "robinswap_v3".to_string(),
                     "gigadex_v3".to_string(),
+                    "swaphood_v3".to_string(),
                     "ramses_v3".to_string(),
                     "ekubo_v3".to_string(),
                     "up_v3".to_string(),
@@ -363,6 +372,7 @@ impl ProtocolStreamProcessor {
                     "pancakeswap_v3".to_string(),
                     "aero_cl".to_string(),
                     "aero_basic".to_string(),
+                    "dodo_amm_v2".to_string(),
                 ]
             }
             Chain::Starknet | Chain::ZkSync | Chain::Plasma | Chain::Arc | Chain::Custom(_) | _ => {
@@ -385,6 +395,9 @@ impl ProtocolStreamProcessor {
                 stream =
                     stream.exchange::<UniswapV2State>("sushiswap_v2", tvl_filter.clone(), None);
             }
+            "dodo_amm_v2" => {
+                stream = stream.exchange::<DodoAmmV2State>("dodo_amm_v2", tvl_filter.clone(), None);
+            }
             "pancakeswap_v2" => {
                 stream = stream.exchange::<PancakeswapV2State>(
                     "pancakeswap_v2",
@@ -392,23 +405,9 @@ impl ProtocolStreamProcessor {
                     None,
                 );
             }
-            "uniswap_v3" => {
-                stream = stream.exchange::<UniswapV3State>("uniswap_v3", tvl_filter.clone(), None);
-            }
-            "sushiswap_v3" => {
-                stream =
-                    stream.exchange::<UniswapV3State>("sushiswap_v3", tvl_filter.clone(), None);
-            }
-            "robinswap_v3" => {
-                stream =
-                    stream.exchange::<UniswapV3State>("robinswap_v3", tvl_filter.clone(), None);
-            }
-            "gigadex_v3" => {
-                stream = stream.exchange::<UniswapV3State>("gigadex_v3", tvl_filter.clone(), None);
-            }
-            "pancakeswap_v3" => {
-                stream =
-                    stream.exchange::<UniswapV3State>("pancakeswap_v3", tvl_filter.clone(), None);
+            "uniswap_v3" | "sushiswap_v3" | "robinswap_v3" | "gigadex_v3" | "pancakeswap_v3" |
+            "swaphood_v3" | "kleos_v3" | "elyspump_v3" | "stockiumswap_v3" => {
+                stream = stream.exchange::<UniswapV3State>(protocol, tvl_filter.clone(), None);
             }
             "vm:balancer_v2" => {
                 stream = stream.exchange::<EVMPoolState<PreCachedDB>>(
@@ -422,6 +421,13 @@ impl ProtocolStreamProcessor {
             }
             "pancakeswap_infinity_cl" | "pancakeswap_infinity_cl_hooks" => {
                 stream = stream.exchange::<UniswapV4State>(protocol, tvl_filter.clone(), None);
+            }
+            "pancakeswap_infinity_bin" => {
+                stream = stream.exchange::<PancakeswapInfinityBinState>(
+                    "pancakeswap_infinity_bin",
+                    tvl_filter.clone(),
+                    None,
+                );
             }
             "ekubo_v2" => {
                 stream = stream.exchange::<EkuboState>("ekubo_v2", tvl_filter.clone(), None);
@@ -542,6 +548,10 @@ impl ProtocolStreamProcessor {
                     None,
                 );
             }
+            "dollarstore" => {
+                stream =
+                    stream.exchange::<DollarStoreState>("dollarstore", tvl_filter.clone(), None);
+            }
             "lunarbase" => {
                 stream = stream.exchange::<LunarBaseState>("lunarbase", tvl_filter.clone(), None);
             }
@@ -551,10 +561,6 @@ impl ProtocolStreamProcessor {
             "ring_swap_v2" => {
                 stream =
                     stream.exchange::<RingSwapV2State>("ring_swap_v2", tvl_filter.clone(), None);
-            }
-            "vm:balancer_v3" => {
-                stream =
-                    stream.exchange::<BalancerV3State>("vm:balancer_v3", tvl_filter.clone(), None);
             }
             _ => {
                 return Err(miette::miette!("Unknown protocol: {}", protocol));
@@ -587,6 +593,15 @@ mod tests {
         assert!(
             defaults.contains(&"uniswap_v4_hooks".to_string()),
             "Robinhood defaults must include uniswap_v4_hooks: {defaults:?}"
+        );
+    }
+
+    #[test]
+    fn ethereum_defaults_include_dollarstore() {
+        let defaults = processor(Chain::Ethereum).get_default_protocols_for_chain();
+        assert!(
+            defaults.contains(&"dollarstore".to_string()),
+            "Ethereum defaults must include dollarstore: {defaults:?}"
         );
     }
 

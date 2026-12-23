@@ -4,7 +4,10 @@ use alloy::primitives::U256;
 use serde::{Deserialize, Serialize};
 use tycho_common::simulation::errors::SimulationError;
 
-use super::tick_math::{get_sqrt_ratio_at_tick, MAX_TICK, MIN_TICK};
+use super::{
+    liquidity_math::add_liquidity_delta,
+    tick_math::{get_sqrt_ratio_at_tick, MAX_SQRT_RATIO, MAX_TICK, MIN_SQRT_RATIO, MIN_TICK},
+};
 
 /// An initialized tick and the sqrt price at its index.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +39,20 @@ impl TickInfo {
         //  compared to the Python implementation, likely more correct
         let sqrt_price = get_sqrt_ratio_at_tick(index)?;
         Ok(TickInfo { index, net_liquidity, sqrt_price })
+    }
+
+    /// The active liquidity once a swap in the direction given by `zero_for_one` crosses this
+    /// tick from `liquidity`: v4-core's `Pool.swap` adds the tick's `liquidityNet` on the way up
+    /// and subtracts it on the way down.
+    ///
+    /// Fails if the result leaves the `u128` range.
+    pub(crate) fn liquidity_after_crossing(
+        &self,
+        liquidity: u128,
+        zero_for_one: bool,
+    ) -> Result<u128, SimulationError> {
+        let liquidity_net = if zero_for_one { -self.net_liquidity } else { self.net_liquidity };
+        add_liquidity_delta(liquidity, liquidity_net)
     }
 }
 
@@ -190,9 +207,9 @@ impl TickList {
     }
 
     fn is_below_safe_tick(&self, tick: i32) -> bool {
-        let smallest = self.ticks[0].index;
-        let minimum = smallest - self.tick_spacing as i32;
-        tick < minimum || tick < MIN_TICK
+        tick < MIN_TICK ||
+            self.safe_tick(true)
+                .is_some_and(|safe_tick| tick < safe_tick)
     }
 
     fn is_at_or_above_largest(&self, tick: i32) -> bool {
@@ -200,9 +217,24 @@ impl TickList {
     }
 
     fn is_at_or_above_safe_tick(&self, tick: i32) -> bool {
-        let largest = self.ticks[self.ticks.len() - 1].index;
-        let maximum = largest + self.tick_spacing as i32;
-        tick >= maximum || tick >= MAX_TICK
+        tick >= MAX_TICK ||
+            self.safe_tick(false)
+                .is_some_and(|safe_tick| tick >= safe_tick)
+    }
+
+    /// The tick one spacing past the outermost initialized tick in the direction `zero_for_one`,
+    /// or `None` without ticks. A swap that moves past it fails with `TicksExeeded`.
+    fn safe_tick(&self, zero_for_one: bool) -> Option<i32> {
+        let spacing = self.tick_spacing as i32;
+        if zero_for_one {
+            self.ticks
+                .first()
+                .map(|tick| tick.index - spacing)
+        } else {
+            self.ticks
+                .last()
+                .map(|tick| tick.index + spacing)
+        }
     }
 
     #[cfg(test)]
@@ -262,6 +294,32 @@ impl TickList {
             };
             Ok(&self.ticks[idx])
         }
+    }
+
+    /// The sqrt price at the safe tick in the direction `zero_for_one`: one tick spacing past the
+    /// outermost initialized tick in that direction, kept strictly between `MIN_SQRT_RATIO` and
+    /// `MAX_SQRT_RATIO`. Without ticks, it is the extreme price limit in that direction.
+    ///
+    /// `next_initialized_tick_within_one_word` returns `TicksExeeded` only beyond this price, so a
+    /// swap whose price limit is this price stops there.
+    pub(crate) fn sqrt_price_at_safe_tick(
+        &self,
+        zero_for_one: bool,
+    ) -> Result<U256, SimulationError> {
+        let extreme_price_limit =
+            if zero_for_one { MIN_SQRT_RATIO + U256::ONE } else { MAX_SQRT_RATIO - U256::ONE };
+        let Some(safe_tick) = self
+            .safe_tick(zero_for_one)
+            .filter(|tick| (MIN_TICK..=MAX_TICK).contains(tick))
+        else {
+            return Ok(extreme_price_limit);
+        };
+        let sqrt_price = get_sqrt_ratio_at_tick(safe_tick)?;
+        Ok(if zero_for_one {
+            sqrt_price.max(extreme_price_limit)
+        } else {
+            sqrt_price.min(extreme_price_limit)
+        })
     }
 
     /// The next tick a swap step moves to, within the word of `tick`: the next initialized tick
@@ -325,6 +383,26 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    /// Crossing a tick upwards adds its net liquidity and crossing it downwards subtracts it; a
+    /// result outside the `u128` range fails.
+    #[rstest]
+    #[case::up_adds(false, 1_000, 5, Some(1_005))]
+    #[case::down_subtracts(true, 1_000, 5, Some(995))]
+    #[case::down_adds_a_negative_net(true, 1_000, -5, Some(1_005))]
+    #[case::down_below_zero_fails(true, 3, 5, None)]
+    fn test_liquidity_after_crossing(
+        #[case] zero_for_one: bool,
+        #[case] liquidity: u128,
+        #[case] net_liquidity: i128,
+        #[case] expected: Option<u128>,
+    ) {
+        let tick = TickInfo::new(60, net_liquidity).unwrap();
+
+        let result = tick.liquidity_after_crossing(liquidity, zero_for_one);
+
+        assert_eq!(result.ok(), expected);
+    }
 
     /// The next tick within one word, and whether it is initialized.
     fn next_tick(tick_list: &TickList, tick: i32, lte: bool) -> Result<(i32, bool), TickListError> {
@@ -740,5 +818,35 @@ mod tests {
         let err = serde_json::from_value::<TickList>(json).unwrap_err();
 
         assert!(err.to_string().contains("not ordered"), "unexpected error: {err}");
+    }
+
+    /// One tick spacing past the outermost initialized tick in the swap's direction, kept strictly
+    /// inside the price range; without ticks, the extreme price limit in that direction.
+    #[rstest]
+    #[case::down(vec![-600, 600], 60, true, get_sqrt_ratio_at_tick(-660).unwrap())]
+    #[case::up(vec![-600, 600], 60, false, get_sqrt_ratio_at_tick(660).unwrap())]
+    #[case::down_to_min_tick(vec![-887264], 8, true, MIN_SQRT_RATIO + U256::ONE)]
+    #[case::up_to_max_tick(vec![887264], 8, false, MAX_SQRT_RATIO - U256::ONE)]
+    #[case::down_past_min_tick(vec![-887220], 60, true, MIN_SQRT_RATIO + U256::ONE)]
+    #[case::up_past_max_tick(vec![887220], 60, false, MAX_SQRT_RATIO - U256::ONE)]
+    #[case::down_without_ticks(vec![], 60, true, MIN_SQRT_RATIO + U256::ONE)]
+    #[case::up_without_ticks(vec![], 60, false, MAX_SQRT_RATIO - U256::ONE)]
+    fn test_sqrt_price_at_safe_tick(
+        #[case] indices: Vec<i32>,
+        #[case] tick_spacing: u16,
+        #[case] zero_for_one: bool,
+        #[case] expected: U256,
+    ) {
+        let ticks = indices
+            .into_iter()
+            .map(|index| TickInfo::new(index, 1).unwrap())
+            .collect();
+        let tick_list = TickList::from(tick_spacing, ticks).unwrap();
+
+        let sqrt_price = tick_list
+            .sqrt_price_at_safe_tick(zero_for_one)
+            .unwrap();
+
+        assert_eq!(sqrt_price, expected);
     }
 }

@@ -3,7 +3,11 @@ use std::collections::HashMap;
 use alloy::primitives::{Address, U256};
 use itertools::Itertools;
 use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader};
-use tycho_common::{models::token::Token, simulation::protocol_sim::ProtocolSim, Bytes};
+use tycho_common::{
+    models::token::Token,
+    simulation::{errors::SimulationError, protocol_sim::ProtocolSim},
+    Bytes,
+};
 
 use super::state::UniswapV4State;
 use crate::{
@@ -15,7 +19,7 @@ use crate::{
                 },
                 utils::{has_permission, HookOptions},
             },
-            state::UniswapV4Fees,
+            state::{SwapGasCosts, UniswapV4Fees},
         },
         utils::{
             bytes_to_address,
@@ -31,6 +35,16 @@ use crate::{
 /// The protocol system whose pool manager reads hook permissions from the pool key rather than
 /// the hook address, and which only emits pools whose hook takes part in swaps.
 const POOL_KEY_PERMISSION_SYSTEM: &str = "pancakeswap_infinity_cl_hooks";
+
+/// The gas costs of the pool manager behind `protocol_system`.
+fn gas_costs_for(protocol_system: &str) -> SwapGasCosts {
+    match protocol_system {
+        "pancakeswap_infinity_cl" | "pancakeswap_infinity_cl_hooks" => {
+            SwapGasCosts::PANCAKESWAP_INFINITY_CL
+        }
+        _ => SwapGasCosts::UNISWAP_V4,
+    }
+}
 
 /// Whether a hook can take part in a swap at all, which it can exactly when its address carries
 /// the `beforeSwap` or the `afterSwap` permission bit. Uniswap V4 encodes a hook's permissions in
@@ -180,6 +194,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
                 );
                 InvalidSnapshotError::ValueError(err.to_string())
             })?;
+        state.set_gas_costs(gas_costs_for(&snapshot.component.protocol_system));
 
         // Every Uniswap V4 component carries a `hooks` attribute, so its presence says nothing
         // about whether the pool has a hook: the zero address is what "no hook" looks like on the
@@ -237,6 +252,27 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
             let hook_handler = instantiate_hook_handler(chain, &hook_address, hook_params)?;
             state.set_hook_handler(hook_handler);
         };
+
+        // A pool whose hook refuses the pool's current terms (`spot_fees` fails with
+        // `InvalidInput`) cannot price until a delta changes those terms, so it skips the probe
+        // below and decodes: failing the decode would drop the pool, or stop the stream, and that
+        // delta would never reach it. Every quote of such a pool reports the refusal.
+        if let Some(hook) = &state.hook {
+            match hook.spot_fees(true) {
+                Ok(_) => {}
+                Err(SimulationError::InvalidInput(reason, _)) => {
+                    tracing::warn!(
+                        pool_id = %snapshot.component.id,
+                        %reason,
+                        "uniswap v4 pool decoded unpriced: its hook refuses the pool's terms"
+                    );
+                    return Ok(state);
+                }
+                Err(
+                    err @ (SimulationError::FatalError(_) | SimulationError::RecoverableError(_)),
+                ) => return Err(err.into()),
+            }
+        }
 
         for tokens in snapshot
             .component
@@ -438,7 +474,14 @@ mod tests {
     use super::*;
     use crate::evm::protocol::{
         test_utils::try_decode_snapshot_with_defaults,
-        uniswap_v4::hooks::pancakeswap_clalpha::hook_handler::CLALPHA_BEFORE_SWAP_GAS,
+        uniswap_v4::hooks::{
+            hook_handler_creator::register_hook_handler,
+            models::HookSpotFees,
+            pancakeswap_clalpha::hook_handler::CLALPHA_BEFORE_SWAP_GAS,
+            test_hook::{
+                ExtensionTestHook, ExtensionTestHookCreator, SpotFeesAnswer, TEST_HOOK_CHAIN,
+            },
+        },
     };
 
     fn usv4_component() -> ProtocolComponent {
@@ -789,7 +832,8 @@ mod tests {
             .expect("an open CLAlphaHook pool decodes on BSC");
         assert!(decoded.hook.is_some(), "the registered handler is installed despite the bits");
 
-        let reference = reference_hookless_state();
+        let mut reference = reference_hookless_state();
+        reference.set_gas_costs(SwapGasCosts::PANCAKESWAP_INFINITY_CL);
         let (t0, t1) = (token0(), token1());
         assert_eq!(decoded.spot_price(&t0, &t1).unwrap(), reference.spot_price(&t0, &t1).unwrap());
         assert_eq!(
@@ -964,6 +1008,36 @@ mod tests {
         assert!(message.contains("hooks"), "{message}");
     }
 
+    #[rstest]
+    #[case::uniswap_v4("uniswap_v4", SwapGasCosts::UNISWAP_V4)]
+    #[case::infinity_cl("pancakeswap_infinity_cl", SwapGasCosts::PANCAKESWAP_INFINITY_CL)]
+    #[tokio::test]
+    async fn test_decoded_pool_prices_gas_for_its_protocol_system(
+        #[case] protocol_system: &str,
+        #[case] gas_costs: SwapGasCosts,
+    ) {
+        let mut snapshot = hookless_snapshot_with_hook(ZERO_HOOK);
+        snapshot.component.protocol_system = protocol_system.to_string();
+        let decoded = decode_with_chain(snapshot, Some(Chain::Bsc))
+            .await
+            .expect("a hookless pool decodes");
+        let mut reference = reference_hookless_state();
+        reference.set_gas_costs(gas_costs);
+
+        let amount_in = BigUint::from(1_000_000_000_000_000_u64);
+        let (t0, t1) = (token0(), token1());
+        assert_eq!(
+            decoded
+                .get_amount_out(amount_in.clone(), &t0, &t1)
+                .unwrap()
+                .gas,
+            reference
+                .get_amount_out(amount_in, &t0, &t1)
+                .unwrap()
+                .gas
+        );
+    }
+
     /// A `liquidity` attribute longer than a `u128` is a bad snapshot, not a panic: the stream
     /// decoder logs the component and skips it, and every other pool keeps decoding.
     #[tokio::test]
@@ -982,6 +1056,63 @@ mod tests {
         };
         assert!(message.contains(&address_sized.to_string()), "{message}");
         assert!(message.contains("u128"), "{message}");
+    }
+
+    /// A hook whose `spot_fees` refuses the pool's terms leaves the pool decoded and unpriced;
+    /// any other `spot_fees` failure fails the decode, and a hook that answers is probed as usual.
+    #[tokio::test]
+    #[rstest]
+    #[case::refusal(SpotFeesAnswer::Refuses, DecodeOutcome::DecodesUnpriced)]
+    #[case::failure(SpotFeesAnswer::Fails, DecodeOutcome::Fails)]
+    #[case::fees(
+        SpotFeesAnswer::Fees(HookSpotFees { lp_fee_override: None, hook_fee_pips: 0 }),
+        DecodeOutcome::DecodesPriced
+    )]
+    async fn test_hook_spot_fees_scope_the_decode(
+        #[case] answer: SpotFeesAnswer,
+        #[case] expected: DecodeOutcome,
+    ) {
+        // One address per case: the registry is shared by every test in the process.
+        let hook_address = match expected {
+            DecodeOutcome::DecodesUnpriced => "0x0000000000000000000000000000000000000e01",
+            DecodeOutcome::Fails => "0x0000000000000000000000000000000000000e02",
+            DecodeOutcome::DecodesPriced => "0x0000000000000000000000000000000000000e03",
+        };
+        let hook = ExtensionTestHook {
+            address: Address::from_str(hook_address).unwrap(),
+            spot_fees: answer,
+            ..Default::default()
+        };
+        register_hook_handler(
+            TEST_HOOK_CHAIN,
+            hook.address,
+            Box::new(ExtensionTestHookCreator(hook)),
+        )
+        .expect("registration should succeed");
+
+        let result =
+            decode_with_chain(hookless_snapshot_with_hook(hook_address), Some(TEST_HOOK_CHAIN))
+                .await;
+
+        match (expected, result) {
+            (DecodeOutcome::DecodesUnpriced, Ok(state)) => {
+                let (t0, t1) = (token0(), token1());
+                assert!(state.hook.is_some());
+                assert!(matches!(
+                    state.spot_price(&t0, &t1),
+                    Err(SimulationError::InvalidInput(..))
+                ));
+            }
+            (DecodeOutcome::Fails, Err(_)) | (DecodeOutcome::DecodesPriced, Ok(_)) => {}
+            (expected, result) => panic!("expected {expected:?}, got {:?}", result.map(|_| ())),
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum DecodeOutcome {
+        DecodesUnpriced,
+        Fails,
+        DecodesPriced,
     }
 
     #[tokio::test]

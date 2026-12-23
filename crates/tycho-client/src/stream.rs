@@ -162,18 +162,19 @@ impl TychoStreamBuilder {
     /// Returns the default `(block_time, timeout, max_missed_blocks, startup_timeout)` for the
     /// given blockchain network. Times are in seconds.
     ///
-    /// A silent synchronizer holds every round while it is Delayed, and stays Delayed for
-    /// `block_time * max_missed_blocks`. The consumer falls about that far behind the chain head
-    /// before the synchronizer goes stale and stops holding rounds. Chains whose blocks come
-    /// faster than their one-second `block_time` therefore use 20 missed blocks, keeping that
-    /// lag near 20 s. The startup timeout is set apart, so large first snapshots keep their time.
+    /// A synchronizer holds every round while it is Delayed, and stays Delayed for at most
+    /// `block_time * max_missed_blocks`, whether it is silent or keeps sending blocks that leave it
+    /// behind. The consumer falls about that far behind the chain head before the synchronizer
+    /// goes stale and stops holding rounds. Chains whose blocks come faster than their one-second
+    /// `block_time` therefore use 20 missed blocks, keeping that lag near 20 s. The startup
+    /// timeout is set apart, so large first snapshots keep their time.
     fn default_timing(chain: &Chain) -> (u64, u64, u64, u64) {
         match chain {
             Chain::Ethereum => (12, 36, 50, 600),
             Chain::Starknet => (2, 8, 50, 100),
             Chain::ZkSync => (3, 12, 50, 150),
             Chain::Arbitrum => (1, 9, 20, 100), // Typically closer to 0.25s
-            Chain::Base => (2, 12, 50, 100),
+            Chain::Base => (1, 5, 20, 100),     // Typically closer to 0.2s
             Chain::Bsc => (1, 12, 50, 50),
             Chain::Unichain => (1, 10, 20, 100),
             Chain::Polygon => (2, 12, 50, 100),  // ~2s block time
@@ -310,7 +311,7 @@ impl TychoStreamBuilder {
         self
     }
 
-    /// Enables the client to receive partial block updates (flashblocks).
+    /// Enables the client to receive partial block updates on chains that have them.
     pub fn enable_partial_blocks(mut self) -> Self {
         self.partial_blocks = true;
         self
@@ -820,6 +821,11 @@ mod tests {
     #[test]
     fn arc_uses_fast_chain_default_timing() {
         assert_eq!(TychoStreamBuilder::default_timing(&Chain::Arc), (1, 5, 20, 100));
+    }
+
+    #[test]
+    fn base_uses_fast_chain_default_timing() {
+        assert_eq!(TychoStreamBuilder::default_timing(&Chain::Base), (1, 5, 20, 100));
     }
 
     #[test]
