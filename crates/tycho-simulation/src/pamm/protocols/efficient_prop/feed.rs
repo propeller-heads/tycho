@@ -8295,6 +8295,24 @@ mod tests {
                 );
             }
 
+            /// A parent's header the node did not answer is asked again at the same head: the poll
+            /// that missed it serves nothing, and the next serves the listing.
+            #[tokio::test]
+            async fn a_bnb_parent_not_answered_is_asked_again_at_the_same_head() {
+                let mut node = FakeNode::bnb(vec![FakeListing::ethereum(1)]);
+                node.parent_refused = true;
+                let node = Arc::new(Mutex::new(node));
+                let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+                let state = spawn_state_server(bnb_map(&[(1, false)])).await;
+                let builder = next_block_builder(bnb_config(), &server.url(), [state.url()]);
+                let source = source_at(builder, NOW_MS);
+
+                assert!(quoted_by(&source).await.is_empty());
+                node.lock().unwrap().parent_refused = false;
+
+                assert_eq!(quoted_by(&source).await, ids([1]));
+            }
+
             /// Each side is served until its life's end on the host's clock: one running behind
             /// the chain's serves it past its block's seal. A poll ending on a clock that reads
             /// earlier than the head's milliseconds serves nothing, and is warned of once.

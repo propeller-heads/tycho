@@ -1176,9 +1176,9 @@ struct HeadAnswers {
     hash: B256,
     words: HashMap<(Address, U256), U256>,
     calls: HashMap<B256, Vec<Call3Result>>,
-    /// Whether the milliseconds between the block and its parent were asked, and what they came
-    /// to where the headers name them: see [`Also::ImplementationAndParentOf`].
-    parent_asked: bool,
+    /// Whether the header of the block's parent was answered, and the milliseconds it names, where
+    /// it names any: see [`Also::ImplementationAndParentOf`].
+    parent_answered: bool,
     parent_ms: Option<u64>,
 }
 
@@ -4082,15 +4082,15 @@ impl DoorsReader {
                     .copied()
             })
         };
-        // The milliseconds between the head the batch is pinned to by its hash and its parent,
-        // where an earlier batch at that hash asked for them.
+        // The milliseconds of the parent of the head the batch is pinned to by its hash, where an
+        // earlier batch at that hash was answered the parent's header.
         let kept_parent_ms = || {
             also.parent_of()
                 .filter(|latest| kept_at == Some(latest.hash))
                 .and_then(|latest| {
                     let mut kept = head_answers();
                     let kept = kept.at(latest.hash);
-                    kept.parent_asked
+                    kept.parent_answered
                         .then_some(kept.parent_ms)
                 })
         };
@@ -4239,9 +4239,9 @@ impl DoorsReader {
             Some(kept) => kept,
             None => {
                 let ms = parent.as_ref().and_then(Header::ms);
-                if also.parent_of().is_some() {
+                if also.parent_of().is_some() && parent.is_some() {
                     keep(&|kept| {
-                        kept.parent_asked = true;
+                        kept.parent_answered = true;
                         kept.parent_ms = ms;
                     });
                 }

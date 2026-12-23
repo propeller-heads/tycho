@@ -1042,6 +1042,9 @@ pub(super) struct FakeNode {
     /// The hash the latest block's parent's header answers: the one the latest block's header
     /// names as its parent, [`PARENT_HASH`], by default.
     pub parent_hash: B256,
+    /// Whether the node answers the latest block's parent's header with an error, as a rate limit
+    /// on one request of a batch does.
+    pub parent_refused: bool,
     /// What BNB Chain's millisecond precompile at `0x70` answers.
     pub precompile: FakePrecompile,
     /// What the node does with a request naming its block by that hash.
@@ -1335,6 +1338,7 @@ impl FakeNode {
             head_ms: None,
             head_spacing_ms: Some(450),
             parent_hash: PARENT_HASH,
+            parent_refused: false,
             precompile: FakePrecompile::Silent,
             hash_pins: HashPins::Taken,
             implementation_by_hash: None,
@@ -1585,6 +1589,13 @@ impl FakeNode {
                         Chain::Bsc.id(),
                         "a parent's header is read on BNB Chain alone"
                     );
+                    if self.parent_refused {
+                        return serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": { "code": -32005, "message": "limit exceeded" },
+                        });
+                    }
                     let ms = self
                         .head_ms
                         .zip(self.head_spacing_ms)
