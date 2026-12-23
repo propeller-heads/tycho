@@ -3,13 +3,13 @@ use std::{any::Any, collections::HashMap, fmt::Debug};
 use alloy::primitives::{address, Address as AlloyAddress, U256};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
-use tracing::trace;
+use tracing::{trace, warn};
 use tycho_common::{
     dto::ProtocolStateDelta,
     models::token::Token,
     simulation::{
         errors::{SimulationError, TransitionError},
-        protocol_sim::{Balances, GetAmountOutResult, ProtocolSim},
+        protocol_sim::{Balances, BlockContext, GetAmountOutResult, ProtocolSim},
     },
     Bytes,
 };
@@ -100,6 +100,9 @@ pub struct ERC4626State {
     share_price: U256,
     max_deposit: U256,
     max_redeem: U256,
+    /// Timestamp of the block a quote executes in, set by `apply_block`. The vault is read at
+    /// it; `None` reads it at the indexed block.
+    execution_timestamp: Option<u64>,
 }
 
 impl ERC4626State {
@@ -120,7 +123,32 @@ impl ERC4626State {
             share_price,
             max_deposit,
             max_redeem,
+            execution_timestamp: None,
         }
+    }
+
+    /// Re-reads prices and limits from the vault in the shared database, at the execution
+    /// timestamp.
+    fn read_vault(&mut self) -> Result<(), SimulationError> {
+        let engine = create_engine(SHARED_TYCHO_DB.clone(), false)?;
+        let state = vm::decode_at(
+            &self.pool_address,
+            &self.asset_token,
+            &self.share_token,
+            &engine,
+            self.execution_timestamp,
+        )?;
+        trace!(?state, "Read vault {}", &self.pool_address);
+
+        self.asset_price = state.asset_price;
+        self.share_price = state.share_price;
+        self.max_deposit = state.max_deposit;
+        self.max_redeem = state.max_redeem;
+        Ok(())
+    }
+
+    fn quote_inputs(&self) -> [U256; 4] {
+        [self.asset_price, self.share_price, self.max_deposit, self.max_redeem]
     }
 }
 
@@ -164,13 +192,15 @@ impl ProtocolSim for ERC4626State {
         {
             // asset → share: this corresponds to an ERC4626.deposit operation.
             // The user deposits underlying assets and receives vault shares.
-            if amount_in > self.max_deposit {
-                return Err(SimulationError::RecoverableError(format!(
-                    "deposit of {amount_in} exceeds the vault's maxDeposit {}",
-                    self.max_deposit
-                )));
-            }
-            new_state.max_deposit -= amount_in;
+            new_state.max_deposit = self
+                .max_deposit
+                .checked_sub(amount_in)
+                .ok_or_else(|| {
+                    SimulationError::RecoverableError(format!(
+                        "deposit of {amount_in} exceeds the vault's maxDeposit {}",
+                        self.max_deposit
+                    ))
+                })?;
             Ok(GetAmountOutResult {
                 amount: u256_to_biguint(
                     amount_in * self.asset_price /
@@ -184,13 +214,15 @@ impl ProtocolSim for ERC4626State {
         {
             // share → asset: this corresponds to an ERC4626.redeem operation.
             // The user burns vault shares and receives underlying assets.
-            if amount_in > self.max_redeem {
-                return Err(SimulationError::RecoverableError(format!(
-                    "redeem of {amount_in} shares exceeds the vault's maxRedeem {}",
-                    self.max_redeem
-                )));
-            }
-            new_state.max_redeem -= amount_in;
+            new_state.max_redeem = self
+                .max_redeem
+                .checked_sub(amount_in)
+                .ok_or_else(|| {
+                    SimulationError::RecoverableError(format!(
+                        "redeem of {amount_in} shares exceeds the vault's maxRedeem {}",
+                        self.max_redeem
+                    ))
+                })?;
             Ok(GetAmountOutResult {
                 amount: u256_to_biguint(
                     amount_in * self.share_price /
@@ -242,17 +274,33 @@ impl ProtocolSim for ERC4626State {
         _tokens: &HashMap<Bytes, Token>,
         _balances: &Balances,
     ) -> Result<(), TransitionError> {
-        let engine = create_engine(SHARED_TYCHO_DB.clone(), false)?;
-
-        let state =
-            vm::decode_from_vm(&self.pool_address, &self.asset_token, &self.share_token, engine)?;
-        trace!(?state, "Calling delta transition for {}", &self.pool_address);
-
-        self.asset_price = state.asset_price;
-        self.share_price = state.share_price;
-        self.max_deposit = state.max_deposit;
-        self.max_redeem = state.max_redeem;
+        self.read_vault()?;
         Ok(())
+    }
+
+    /// Re-reads the vault at the block a quote executes in. Rates such as sUSDS's `chi` and
+    /// limits such as stUSDS's unused funds accrue per second, so values read at the vault's
+    /// last storage change go stale on the blocks in between.
+    ///
+    /// When the read fails, both limits drop to zero until a later block reads the vault again.
+    fn apply_block(&mut self, block: &BlockContext) -> bool {
+        let timestamp = Some(block.timestamp());
+        if timestamp == self.execution_timestamp {
+            return false;
+        }
+        self.execution_timestamp = timestamp;
+        let before = self.quote_inputs();
+        if let Err(err) = self.read_vault() {
+            warn!(
+                pool = %self.pool_address,
+                block = block.number(),
+                %err,
+                "ERC4626 vault read failed; quoting no swaps until it succeeds"
+            );
+            self.max_deposit = U256::ZERO;
+            self.max_redeem = U256::ZERO;
+        }
+        before != self.quote_inputs()
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolSim> {
@@ -278,7 +326,8 @@ impl ProtocolSim for ERC4626State {
                 self.asset_price == other_state.asset_price &&
                 self.share_price == other_state.share_price &&
                 self.max_deposit == other_state.max_deposit &&
-                self.max_redeem == other_state.max_redeem
+                self.max_redeem == other_state.max_redeem &&
+                self.execution_timestamp == other_state.execution_timestamp
         } else {
             false
         }
@@ -380,6 +429,23 @@ mod test {
             panic!("a swap above the limit was quoted: {result:?}")
         };
         assert!(err.contains(message), "{err}");
+    }
+
+    /// Without the vault in the shared database the read fails, so the state quotes nothing
+    /// until a later block reads it; the same block again changes nothing.
+    #[test]
+    fn test_apply_block_failed_read_zeroes_limits_once_per_block() {
+        let mut state = state();
+
+        assert!(state.apply_block(&BlockContext::new(2, 24)));
+        assert!(!state.apply_block(&BlockContext::new(2, 24)));
+
+        for (sell, buy) in [(weth(), speth()), (speth(), weth())] {
+            let (max_in, max_out) = state
+                .get_limits(sell.address, buy.address)
+                .expect("limits");
+            assert_eq!((max_in, max_out), (BigUint::ZERO, BigUint::ZERO));
+        }
     }
 
     fn stusds() -> Token {
