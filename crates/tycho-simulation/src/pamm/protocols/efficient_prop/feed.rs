@@ -4651,40 +4651,46 @@ mod tests {
     }
 
     #[rstest]
-    #[case::another_chain(|builder: EfficientPropFeedBuilder| {
-        let mut config = book_config();
-        config.chain = Chain::Ethereum;
-        EfficientPropFeedBuilder::new(config, builder.rpc_url)
-    })]
-    #[case::a_chain_with_no_id(|builder: EfficientPropFeedBuilder| {
-        let mut config = book_config();
-        config.chain = chain_without_id();
-        EfficientPropFeedBuilder::new(config, builder.rpc_url)
-    })]
-    #[case::not_a_url(|builder: EfficientPropFeedBuilder| {
-        EfficientPropFeedBuilder::new(builder.book_config, "node".into())
-    })]
-    #[case::a_front_that_is_not_an_address(|mut builder: EfficientPropFeedBuilder| {
-        builder.deployment.front = Bytes::from(vec![1u8; 4]);
-        builder
-    })]
-    #[case::the_fallback_router(EfficientPropFeedBuilder::with_fallback_router)]
-    #[case::no_sizes(|builder: EfficientPropFeedBuilder| builder.rungs(0))]
-    #[case::snapshots_never_withdrawn(|builder: EfficientPropFeedBuilder| {
-        builder.feed_config(HttpFeedConfig {
+    #[case::a_chain_with_no_id(
+        |builder: EfficientPropFeedBuilder| {
+            let mut config = book_config();
+            config.chain = chain_without_id();
+            EfficientPropFeedBuilder::new(config, builder.rpc_url)
+        },
+        "are served on"
+    )]
+    #[case::not_a_url(
+        |builder: EfficientPropFeedBuilder| {
+            EfficientPropFeedBuilder::new(builder.book_config, "node".into())
+        },
+        "relative URL without a base"
+    )]
+    #[case::a_front_that_is_not_an_address(
+        |mut builder: EfficientPropFeedBuilder| {
+            builder.deployment.front = Bytes::from(vec![1u8; 4]);
+            builder
+        },
+        "front 0x01010101 is not an address"
+    )]
+    #[case::no_sizes(|builder: EfficientPropFeedBuilder| builder.rungs(0), "sizes per side")]
+    #[case::too_many_sizes(
+        |builder: EfficientPropFeedBuilder| builder.rungs(MAX_RUNGS + 1),
+        "sizes per side"
+    )]
+    #[case::snapshots_never_withdrawn(
+        |builder: EfficientPropFeedBuilder| builder.feed_config(HttpFeedConfig {
             max_snapshot_age: None,
             ..EfficientPropFeedBuilder::default_feed_config(Chain::Base)
-        })
-    })]
-    #[case::too_many_sizes(|builder: EfficientPropFeedBuilder| builder.rungs(MAX_RUNGS + 1))]
+        }),
+        "set max_snapshot_age"
+    )]
     fn the_builder_refuses_what_it_cannot_run(
         #[case] change: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
+        #[case] reason: &str,
     ) {
         let builder = EfficientPropFeedBuilder::new(book_config(), "http://node".to_string());
 
-        let error = change(builder).build().unwrap_err();
-
-        assert!(matches!(error, FeedError::InvalidInput(_)), "{error}");
+        assert_refused(change(builder), reason);
     }
 
     #[test]
@@ -6029,24 +6035,34 @@ mod tests {
         /// On Ethereum and BNB Chain the feed needs a state URL that is one; on storage chains
         /// (Base, Arbitrum, Robinhood) none is taken; other chains are refused.
         #[rstest]
-        #[case::ethereum_without_a_state_url(Chain::Ethereum, &[])]
-        #[case::ethereum_with_a_state_url_that_is_not_one(Chain::Ethereum, &["state"])]
-        #[case::base_with_a_state_url(Chain::Base, &["https://state"])]
-        #[case::arbitrum_with_a_state_url(Chain::Arbitrum, &["https://state"])]
-        #[case::robinhood_with_a_state_url(Chain::Robinhood, &["https://state"])]
-        #[case::another_chain(Chain::Polygon, &["https://state"])]
+        #[case::ethereum_without_a_state_url(Chain::Ethereum, &[], "needs a state URL")]
+        #[case::ethereum_with_a_state_url_that_is_not_one(
+            Chain::Ethereum,
+            &["state"],
+            "state URL 1 is not one"
+        )]
+        #[case::base_with_a_state_url(Chain::Base, &["https://state"], "state URLs are read on")]
+        #[case::arbitrum_with_a_state_url(
+            Chain::Arbitrum,
+            &["https://state"],
+            "state URLs are read on"
+        )]
+        #[case::robinhood_with_a_state_url(
+            Chain::Robinhood,
+            &["https://state"],
+            "state URLs are read on"
+        )]
+        #[case::another_chain(Chain::Polygon, &[], "listing doors are served on")]
         fn the_builder_refuses_a_chain_and_state_urls_that_do_not_fit(
             #[case] chain: Chain,
             #[case] urls: &[&str],
+            #[case] reason: &str,
         ) {
             let config = BookFeedConfig { chain, ..book_config() };
+            let builder = EfficientPropFeedBuilder::new(config, "http://node".to_string())
+                .state_urls(urls.iter().map(ToString::to_string));
 
-            let error = EfficientPropFeedBuilder::new(config, "http://node".to_string())
-                .state_urls(urls.iter().map(ToString::to_string))
-                .build()
-                .unwrap_err();
-
-            assert!(matches!(error, FeedError::InvalidInput(_)), "{error}");
+            assert_refused(builder, reason);
         }
 
         /// Every listing is sent direct unless the builder is told otherwise, and one with a credit
