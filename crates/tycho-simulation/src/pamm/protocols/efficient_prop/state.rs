@@ -32,16 +32,16 @@ use crate::{
 /// the same on every pool, chain, price source and side. Each figure is set under the least first
 /// fill in a fresh block measured of its kind, so a slightly cheaper build of the front or the pool
 /// needs no change here. The fills are measured through `PropAMMExecutor`, net of their refund.
-/// This kind's least is 91,944, measured in December 2026 at Ethereum block 26,685,400: a fill that
-/// takes all its pool holds of the output, on a listing that reads no price and has no credit mode,
-/// on a pool with no safety hook. One that leaves some costs 4,800 more. The receiver already held
-/// some of the token: one that holds none pays 17,100 more. Measure each figure again when the
-/// front's or the pool's code changes.
+/// This kind's least is 91,944, measured in December 2026 on a fork of Ethereum at block 26,685,400
+/// with a test pool: a fill that takes all its pool holds of the output, on a listing that reads no
+/// price and has no credit mode, on a pool with no safety hook. One that leaves some costs 4,800
+/// more. The receiver already held some of the token: one that holds none pays 17,100 more. Measure
+/// each figure again when the front's or the pool's code changes.
 pub(super) const OWN_TOKENS_GAS: u64 = 91_000;
 
 /// What a swap sent direct is charged where its fill takes the pool's credit route, the same on
 /// every pool, chain, side and lender but a cToken market ([`CTOKEN_ROUTE_GAS`]). The least is
-/// 422,673, measured at the same block as [`OWN_TOKENS_GAS`]'s: a fill that takes back all the
+/// 422,673, measured on the same fork as [`OWN_TOKENS_GAS`]'s: a fill that takes back all the
 /// pool's collateral at Morpho Blue, where it owes nothing any more. A route there was measured up
 /// to about 213,000 above the figure. A route after its lender's market was already touched in the
 /// same block can cost less, 392,805 measured at Morpho Blue and 1,257,258 at Venus: no figure
@@ -52,8 +52,9 @@ pub(super) const OWN_TOKENS_GAS: u64 = 91_000;
 pub(super) const ROUTE_GAS: u64 = 420_000;
 
 /// The same where the lender is a cToken market, such as Venus's. The least measured there is
-/// 1,328,500, the same kind of fill on BNB Chain at block 140,838,285, and the most 2,219,235. The
-/// figure is under every Venus fill measured, with room for a cheaper build of the pool.
+/// 1,328,500, the same kind of fill on a fork of BNB Chain at block 140,838,285 with a test pool,
+/// and the most 2,219,235. The figure is under every Venus fill measured, with room for a cheaper
+/// build of the pool.
 pub(super) const CTOKEN_ROUTE_GAS: u64 = 1_100_000;
 
 /// What one swap's call adds to a transaction's gas limit, named by every book
@@ -232,6 +233,10 @@ pub struct PricedBlock {
 /// sampled. On a credit listing it quotes nothing between the largest size its pool's custody
 /// fills and the smallest its credit route was sampled at. A fill is charged one of three fixed gas
 /// figures, by the path it takes and the lender that path draws on.
+///
+/// A side may stop quoting at a wall-clock moment, and a state read back from its serialized form
+/// refuses from that same moment: to replay a recording, set its `bid_until` and `ask_until` to
+/// null.
 #[derive(Clone, derive_more::Debug, PartialEq, Serialize, Deserialize)]
 pub struct EfficientPropState {
     pub(super) base_token: Token,

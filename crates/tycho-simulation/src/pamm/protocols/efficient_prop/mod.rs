@@ -382,7 +382,9 @@
 //! order given, never by the URL. Each URL is given half the request timeout (at most 400 ms on BNB
 //! Chain), so one that hangs does not fail the poll, and an answer over 4 MiB is not read. A key of
 //! an answer that names no `stateOverride` (a `timestamp`) is passed over; a slot's value, a
-//! balance and a nonce are read as hex numbers, compact or padded, and reach the node re-encoded.
+//! balance and a nonce are read as hex numbers, compact or padded, and reach the node re-encoded. A
+//! `code` or a full `state` in an entry is not read, and an account given only a `state` counts as
+//! not written.
 //!
 //! Only a map for the block after the node's latest is used, and only at the slot right after the
 //! latest block's, its time 12 s after the latest block's: a map at or behind the latest block is
@@ -683,7 +685,7 @@
 //!
 //! What asks for a change of a feed's settings later: a new maker (its desk), another front, and a
 //! pool version past 5. A new pool, pair, lender, price source or safety hook, and an upgrade of
-//! the front, ask for none.
+//! the front, ask for none. A change of BNB Chain's block time needs a release of the crate.
 
 use alloy::primitives::{address, Address};
 use tycho_common::Bytes;

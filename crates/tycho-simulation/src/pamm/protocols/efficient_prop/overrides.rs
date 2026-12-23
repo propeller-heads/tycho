@@ -2187,11 +2187,11 @@ mod tests {
     }
 
     /// A conflict on the firm word costs the listing only where its quote word counts the firm
-    /// word (bit 205).
+    /// word (bit 252).
     #[rstest::rstest]
     #[case::firm_counts(true, Err(NotTaken::Conflict))]
     #[case::firm_does_not(false, Ok(()))]
-    fn a_conflict_on_the_firm_word_matters_only_under_bit_205(
+    fn a_conflict_on_the_firm_word_matters_only_under_the_firm_bit(
         #[case] firm: bool,
         #[case] expected: Result<(), NotTaken>,
     ) {
@@ -2327,7 +2327,7 @@ mod tests {
 
     /// An answer with any entry the parser cannot read whole covers no listing for its block,
     /// whatever that entry was meant to write: a desk word (slot 1) under a numeric nonce or a
-    /// compact slot key, a firm word under bit 205, another listing's slot. It fails closed.
+    /// compact slot key, a firm word under bit 252, another listing's slot. It fails closed.
     #[rstest::rstest]
     #[case::a_balance_not_hex(0)]
     #[case::a_numeric_nonce(1)]

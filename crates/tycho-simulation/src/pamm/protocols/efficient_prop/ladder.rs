@@ -45,9 +45,8 @@ pub(super) struct Ladder {
     walk: Option<SideWalk>,
 }
 
-/// A ladder as it is serialized: its points alone where every one fills inside custody, the form
-/// every ladder had before credit listings were served, with the index of its first routed point
-/// where it routes, and with its walk where it carries one.
+/// A ladder as it is serialized: its points alone where every one fills inside custody, with the
+/// index of its first routed point where it routes, and with its walk where it carries one.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum LadderWire {
