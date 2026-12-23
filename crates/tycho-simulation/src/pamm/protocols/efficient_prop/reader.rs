@@ -1396,8 +1396,8 @@ pub(super) struct DoorsReader {
     /// How many times that warning was logged.
     #[cfg(test)]
     pub(super) step_back_warnings: Arc<std::sync::atomic::AtomicUsize>,
-    /// Whether the last read of a listing reading a print was shown no quote at the life's end: its
-    /// warning is logged when a read first finds it so (see [`Self::sample`]).
+    /// Whether the last read of a listing reading a print was shown no quote at the life's end:
+    /// its warning is logged when a read first finds it so (see [`Self::sample`]).
     life_unseen: Arc<AtomicBool>,
     /// How many times that warning was logged.
     #[cfg(test)]
