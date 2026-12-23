@@ -110,8 +110,6 @@ const TITAN_URL_ENV: &str = "TITAN_PAMM_STREAM_URL";
 const FERMISWAP_PROTOCOL_SYSTEM: &str = "vm:fermiswap";
 /// Kipseli protocol system identifier as indexed by Tycho.
 const KIPSELI_PROTOCOL_SYSTEM: &str = "vm:kipseli";
-/// bopAMM protocol system identifier as indexed by Tycho.
-const BOPAMM_PROTOCOL_SYSTEM: &str = "vm:bopamm";
 
 /// FermiSwap venue on Titan's quote stream: the FermiSwapper router, which Titan keys its books and
 /// overrides by.
@@ -120,9 +118,6 @@ const FERMISWAP_VENUES: &[&str] = &["0xf6d5b2fefec7b420d9990b95790adfd3d4c4f977"
 /// router, both carrying the same registry diffs.
 const KIPSELI_VENUES: &[&str] =
     &["0x5cdbe59400cc2efdcc2b54acca4a99fe00dd588c", "0x71e790dd841c8a9061487cb3e78c288e75ce0b3d"];
-/// bopAMM (Bebop) venue on Titan's quote stream: a self-storage pAMM whose frames write the
-/// maker's signed quote into the venue's own storage.
-const BOPAMM_VENUES: &[&str] = &["0x160141a205f5ddcf096ba3f48b7ed21eb52c62ea"];
 
 /// Longest gap between Titan messages tolerated before the socket is treated as dead and
 /// re-established. Titan pushes several updates per second, so a multi-second silence means a
@@ -158,7 +153,7 @@ const MAX_LANE_TIMESTAMP_LEAD_SECS: u64 = 2 * SECONDS_PER_SLOT;
 
 /// Returns the pAMM `protocol_system`s this provider knows how to serve.
 fn known_pamm_protocols() -> &'static [&'static str] {
-    &[FERMISWAP_PROTOCOL_SYSTEM, KIPSELI_PROTOCOL_SYSTEM, BOPAMM_PROTOCOL_SYSTEM]
+    &[FERMISWAP_PROTOCOL_SYSTEM, KIPSELI_PROTOCOL_SYSTEM]
 }
 
 /// Default override providers contributed by Titan, keyed by `protocol_system`.
@@ -377,7 +372,6 @@ impl TitanProvider {
         let raw = match protocol_system {
             FERMISWAP_PROTOCOL_SYSTEM => FERMISWAP_VENUES,
             KIPSELI_PROTOCOL_SYSTEM => KIPSELI_VENUES,
-            BOPAMM_PROTOCOL_SYSTEM => BOPAMM_VENUES,
             _ => return None,
         };
         let venues = raw
@@ -475,9 +469,9 @@ impl TitanProvider {
     ///    [`max_lane_timestamp`](Self::max_lane_timestamp)): Titan stamps lanes with the pending
     ///    block's timestamp, so a genuine lane timestamp equals the slot-derived value. Only
     ///    accepted when it lies within [`MAX_LANE_TIMESTAMP_LEAD_SECS`] ahead of the frame's wall
-    ///    clock, so packed venue data that merely looks like a timestamp (e.g. bopAMM's signed
-    ///    quote encoding) can never be injected as the block timestamp. Without a wall clock to
-    ///    validate against, a lane timestamp is never trusted.
+    ///    clock, so packed venue data that merely looks like a timestamp (e.g. a maker's signed
+    ///    quote) can never be injected as the block timestamp. Without a wall clock to validate
+    ///    against, a lane timestamp is never trusted.
     /// 3. The frame's nanosecond wall-clock `timestamp`. Up to one slot earlier than the pending
     ///    block, so registry-backed venues may still reject it as stale, but it is the best
     ///    remaining approximation.
@@ -573,7 +567,6 @@ mod tests {
         let cases = [
             (FERMISWAP_PROTOCOL_SYSTEM, FERMISWAP_VENUES),
             (KIPSELI_PROTOCOL_SYSTEM, KIPSELI_VENUES),
-            (BOPAMM_PROTOCOL_SYSTEM, BOPAMM_VENUES),
         ];
         for (protocol, expected) in cases {
             let venues = TitanProvider::venues_for_protocol(protocol).expect("venues must resolve");
@@ -758,8 +751,8 @@ mod tests {
 
     #[test]
     fn pending_block_timestamp_rejects_implausible_lane_timestamps() {
-        // Top bytes of bopAMM's packed quote data decode to 1557751927 (2019) — far outside the
-        // wall-clock window, so the fallback must skip it and use the wall clock.
+        // Top bytes of a maker's packed quote data can decode to 1557751927 (2019) — far outside
+        // the wall-clock window, so the fallback must skip it and use the wall clock.
         let message = message(None, Some(WALL_CLOCK_NS));
         assert_eq!(
             TitanProvider::pending_block_timestamp(&message, &lane_overrides(1_557_751_927)),

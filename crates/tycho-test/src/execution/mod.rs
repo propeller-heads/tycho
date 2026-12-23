@@ -50,7 +50,7 @@ const MAX_CONCURRENT_BATCHES: usize = 4;
 /// `router_overwrites_data` decides which contracts are simulated as deployed and which are
 /// overwritten — see [`RouterOverwritesData`]; its default simulates everything as deployed.
 ///
-/// The balance, allowance, router and FermiSwap/BopAMM overwrites apply first; an Angstrom hook's
+/// The balance, allowance, router and FermiSwap overwrites apply first; an Angstrom hook's
 /// overwrites come after them and replace that account's entry whole. Each input's own
 /// [`account_overwrites`](TychoExecutionInput::account_overwrites) are merged in last, to that
 /// simulation only. An empty `execution_info` returns no results.
@@ -78,7 +78,7 @@ pub async fn simulate_swap_transaction(
 
 /// [`simulate_swap_transaction`], but on the state `block` was built on — its parent's — with
 /// `block`'s number and timestamp: the call a client makes before `block` exists, such as one
-/// simulating a quote for the block a builder is building. The FermiSwap and BopAMM registry lanes
+/// simulating a quote for the block a builder is building. The FermiSwap registry lanes
 /// are read from the parent's state too. A pending block, whose hash is zero, simulates on the
 /// pending state as [`simulate_swap_transaction`] does.
 pub async fn simulate_swap_transaction_before_block(
@@ -179,23 +179,6 @@ async fn simulate_swap_transaction_on(
         )
     };
 
-    let bopamm_asset_ids =
-        collect_bopamm_asset_ids(&execution_info).map_err(|e| (e, None, None))?;
-    let bopamm_overwrites = if bopamm_asset_ids.is_empty() {
-        None
-    } else {
-        Some(
-            encoding::setup_bopamm_overwrites(
-                rpc_tools,
-                block,
-                base.state_block_id(block),
-                &bopamm_asset_ids,
-            )
-            .await
-            .map_err(|e| (e, None, None))?,
-        )
-    };
-
     for (simulation_id, info) in &execution_info {
         let request = match encoding::swap_request(&info.transaction, block) {
             Ok(request) => request,
@@ -270,14 +253,9 @@ async fn simulate_swap_transaction_on(
         }
         let state_overwrites = match state_overwrites(
             user_overwrites,
-            [
-                Some(&router_overwrites),
-                fermiswap_overwrites.as_ref(),
-                bopamm_overwrites.as_ref(),
-                angstrom_overwrites.as_ref(),
-            ]
-            .into_iter()
-            .flatten(),
+            [Some(&router_overwrites), fermiswap_overwrites.as_ref(), angstrom_overwrites.as_ref()]
+                .into_iter()
+                .flatten(),
             info.account_overwrites.as_ref(),
         ) {
             Ok(state_overwrites) => state_overwrites,
@@ -540,34 +518,6 @@ fn collect_fermiswap_pairs(
     }
 
     Ok(pairs.into_iter().collect())
-}
-
-fn collect_bopamm_asset_ids(
-    execution_info: &HashMap<String, TychoExecutionInput>,
-) -> miette::Result<Vec<U256>> {
-    let mut asset_ids = HashSet::new();
-
-    for info in execution_info.values() {
-        for swap in info.solution.swaps() {
-            let component = swap.component();
-            if component.protocol_system != "vm:bopamm" {
-                continue;
-            }
-
-            let asset_id = component
-                .static_attributes
-                .get("asset_id")
-                .ok_or_else(|| {
-                    miette!(
-                        "BopAMM component {:?} is missing the asset_id static attribute",
-                        component.id
-                    )
-                })?;
-            asset_ids.insert(U256::from_be_slice(asset_id.as_ref()));
-        }
-    }
-
-    Ok(asset_ids.into_iter().collect())
 }
 
 #[cfg(test)]

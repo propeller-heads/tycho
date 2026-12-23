@@ -66,10 +66,6 @@ const FERMISWAP_REGISTRY_ADDRESS: &str = "0xDA7AFeEd01fe625cF15D187A19F94B45F00b
 // by re-pointing the swapper (last: 2026-07-21, block 25581704); update this together with
 // `engine_address` in the fermiswap substreams params, or lane overwrites patch a dead slot.
 const FERMISWAP_TARGET_ADDRESS: &str = "0x90f73fEA1Ee2Dc514d4dbAc0bfF7ff04b933767f";
-// BopAMM prices its books from the same PrioUpdateRegistry as FermiSwap; only the registry
-// `target` differs — it is the pricing module, and the lane index is the book's `assetId`.
-const BOPAMM_REGISTRY_ADDRESS: &str = "0xDA7AFeEd01fe625cF15D187A19F94B45F00b8C5f";
-const BOPAMM_MODULE_ADDRESS: &str = "0xbc60639345dfa607d73b74e88c2d54d8b8ad7cc3";
 
 /// Where the sender's sell-token balance lives.
 #[derive(Debug, Clone)]
@@ -674,71 +670,6 @@ fn overwrite_fermiswap_lane_timestamp(stored_value: B256, timestamp: u32) -> B25
     B256::from(value)
 }
 
-/// Sets up BopAMM registry storage overwrites for simulation.
-///
-/// BopAMM prices each book from the same PrioUpdateRegistry as FermiSwap, but its lane is keyed
-/// by `keccak256(abi.encode(module, assetId))` — the pricing module is the registry `target` and
-/// the book's `assetId` is the lane index. The first 4 bytes of that lane's slot store the update
-/// timestamp; the registry's exact-window `getState` gate reverts (`StaleUpdate`) unless
-/// `block.timestamp` matches it. This reads each lane's current value at `state_block`, the block
-/// whose state the simulation runs on, and only replaces the timestamp prefix with
-/// `block.timestamp`, leaving the quote payload intact.
-pub async fn setup_bopamm_overwrites(
-    rpc_tools: &RPCTools,
-    block: &Block,
-    state_block: BlockId,
-    asset_ids: &[U256],
-) -> miette::Result<AddressHashMap<AccountOverride>> {
-    let registry_address = Address::from_str(BOPAMM_REGISTRY_ADDRESS).into_diagnostic()?;
-    let module_address = Address::from_str(BOPAMM_MODULE_ADDRESS).into_diagnostic()?;
-    let timestamp = u32::try_from(block.header.timestamp).map_err(|_out_of_range| {
-        miette!("Block timestamp {} exceeds uint32", block.header.timestamp)
-    })?;
-
-    let mut state_diff = Vec::new();
-    for asset_id in asset_ids {
-        let storage_slot = calculate_bopamm_registry_storage_slot(module_address, *asset_id);
-        let stored_value = rpc_tools
-            .provider
-            .get_storage_at(registry_address, U256::from_be_slice(storage_slot.as_slice()))
-            .block_id(state_block)
-            .await
-            .into_diagnostic()
-            .wrap_err_with(|| {
-                format!(
-                    "Failed to fetch BopAMM registry storage slot 0x{storage_slot:x} for asset id {asset_id}"
-                )
-            })?;
-        let storage_value = overwrite_bopamm_lane_timestamp(
-            B256::from_slice(&stored_value.to_be_bytes::<32>()),
-            timestamp,
-        );
-
-        state_diff.push((storage_slot, storage_value));
-    }
-
-    let mut overwrites = AddressHashMap::default();
-    if !state_diff.is_empty() {
-        overwrites.insert(registry_address, AccountOverride::default().with_state_diff(state_diff));
-    }
-    Ok(overwrites)
-}
-
-fn calculate_bopamm_registry_storage_slot(target: Address, asset_id: U256) -> B256 {
-    // Mirrors `keccak256(abi.encode(target, laneIndex))` where `laneIndex == assetId`.
-    let mut encoded = [0u8; 64];
-    encoded[12..32].copy_from_slice(target.as_slice());
-    encoded[32..64].copy_from_slice(&asset_id.to_be_bytes::<32>());
-    keccak256(encoded)
-}
-
-fn overwrite_bopamm_lane_timestamp(stored_value: B256, timestamp: u32) -> B256 {
-    let mut value = [0u8; 32];
-    value.copy_from_slice(stored_value.as_slice());
-    value[..4].copy_from_slice(&timestamp.to_be_bytes());
-    B256::from(value)
-}
-
 /// Builds the state overwrites described by `data` for the router at `router_address`.
 ///
 /// Every executor in `data.executors` gets its `executorsActivationTimestamp` slot set to `1` on
@@ -1059,30 +990,6 @@ mod tests {
             keccak256((target, U256::from_be_slice(lane_index.as_slice())).abi_encode());
 
         assert_eq!(lane_index, expected_lane_index);
-        assert_eq!(storage_slot, expected_storage_slot);
-    }
-
-    #[test]
-    fn test_bopamm_lane_timestamp_preserves_payload() {
-        let stored_value = B256::from_slice(
-            &hex::decode("1111111122222222333333334444444455555555666666667777777788888888")
-                .unwrap(),
-        );
-        let updated = overwrite_bopamm_lane_timestamp(stored_value, 0x01020304);
-
-        let updated_bytes = updated.as_slice();
-        assert_eq!(&updated_bytes[..4], &[0x01, 0x02, 0x03, 0x04]);
-        assert_eq!(&updated_bytes[4..], &stored_value.as_slice()[4..]);
-    }
-
-    #[test]
-    fn test_bopamm_storage_slot_matches_solidity_layout() {
-        let module = Address::from_str(BOPAMM_MODULE_ADDRESS).unwrap();
-        let asset_id = U256::from(2);
-
-        let storage_slot = calculate_bopamm_registry_storage_slot(module, asset_id);
-        let expected_storage_slot = keccak256((module, asset_id).abi_encode());
-
         assert_eq!(storage_slot, expected_storage_slot);
     }
 
