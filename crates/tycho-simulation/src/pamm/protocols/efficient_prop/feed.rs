@@ -3058,7 +3058,8 @@ mod tests {
 
     /// Whether `books` quote the credit listing `listing` through its route, past the 0.1 WETH its
     /// pool's custody pays. Its bid is held to the door's own answer at every size, and every size
-    /// to its path's charge: a routed one to that of its pool's lenders.
+    /// to its path's charge: a routed one to that of its pool's own tokens where they pay it, else
+    /// of its lenders.
     fn routes(books: &HashMap<String, Book>, listing: &FakeListing) -> bool {
         let custody_most = U256::from(100_000_000_000_000_000u64);
         let at_venus = listing
@@ -3072,7 +3073,13 @@ mod tests {
             .points();
         for &(amount, output) in bid {
             assert_eq!(Some(output), listing.bid.quote(amount), "the door's own answer");
-            let gas = if amount > custody_most { route_gas } else { 91_000 };
+            let gas = if amount <= custody_most {
+                91_000
+            } else if output <= listing.bid.own_out() {
+                210_000
+            } else {
+                route_gas
+            };
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
                 BigUint::from(gas),
@@ -6304,7 +6311,8 @@ mod tests {
         /// A credit listing is served on Ethereum: its bid quotes the door's own answers in the
         /// next block, the sizes inside custody and those its credit route fills alike, each
         /// charged its path's gas, and nothing between the largest custody size and the smallest
-        /// routed one; its ask, all inside custody, is charged the custody's. The front's plan is
+        /// routed one, which pays less, at the route's price, than the pool holds; its ask, all
+        /// inside custody, is charged the custody's. The front's plan is
         /// asked beside each quote (the fake front asserts it is asked at no tip, with the door as
         /// the taker).
         #[tokio::test]
@@ -6326,7 +6334,7 @@ mod tests {
             };
             let bid_gas = |amount| charged(state, SwapDirection::BaseToQuote, amount);
             assert_eq!(bid_gas(custody_most).unwrap(), BigUint::from(91_000u64));
-            assert_eq!(bid_gas(route_least).unwrap(), BigUint::from(420_000u64));
+            assert_eq!(bid_gas(route_least).unwrap(), BigUint::from(210_000u64));
             assert_eq!(bid_gas(bid.last().unwrap().0).unwrap(), BigUint::from(420_000u64));
             let across = bid_gas(custody_most + U256::from(1u8)).unwrap_err();
             let SimulationError::InvalidInput(_, Some(partial)) = across else {
@@ -6488,6 +6496,105 @@ mod tests {
             assert!(!samples(state, SwapDirection::QuoteToBase).is_empty());
         }
 
+        /// The most USDC [`FakeSide::weth_bid`] pays, and the most WETH [`FakeSide::weth_ask`].
+        const MOST_USDC: u64 = 2_990_000_000;
+        const MOST_WETH: u64 = 1_000_000_000_000_000_000;
+
+        /// What a pool answers that holds `custody` of a token and keeps `floor` of it idle.
+        fn holds(custody: u64, floor: u64) -> Vec<u8> {
+            answer(&[word(custody), word(floor)])
+        }
+
+        /// A pool whose direct lane is shut fills every size of its listing through its own swap,
+        /// which pays from the pool's own tokens before it asks a lender. A size whose output they
+        /// cover, over the floor kept idle, is charged 210,000 to the unit, and any larger one its
+        /// lender's figure, whatever the pool holds of the other token. An answer that is not whole
+        /// covers nothing. The same goes for Base, whose words stand in storage.
+        #[rstest]
+        #[case::all_each_side_pays(
+            Some(holds(MOST_USDC, 0)), Some(holds(MOST_WETH, 0)), [MOST_USDC, MOST_WETH]
+        )]
+        #[case::a_unit_less(
+            Some(holds(MOST_USDC - 1, 0)), Some(holds(MOST_WETH - 1, 0)),
+            [MOST_USDC - 1, MOST_WETH - 1]
+        )]
+        #[case::half_over_a_floor(
+            Some(holds(MOST_USDC, MOST_USDC / 2)), Some(holds(MOST_WETH, MOST_WETH / 2)),
+            [MOST_USDC / 2, MOST_WETH / 2]
+        )]
+        #[case::less_than_the_floor(
+            Some(holds(MOST_USDC, u64::MAX)), Some(holds(MOST_WETH, u64::MAX)), [0, 0]
+        )]
+        #[case::what_the_bid_pays_alone(
+            Some(holds(MOST_USDC, 0)), Some(holds(0, 0)), [MOST_USDC, 0]
+        )]
+        #[case::what_the_ask_pays_alone(
+            Some(holds(0, 0)), Some(holds(MOST_WETH, 0)), [0, MOST_WETH]
+        )]
+        #[case::no_answer(None, None, [0, 0])]
+        #[case::an_answer_a_word_short(
+            Some(answer(&[word(MOST_USDC)])), Some(answer(&[word(MOST_WETH)])), [0, 0]
+        )]
+        #[tokio::test]
+        async fn a_routed_size_is_charged_by_whether_its_pool_holds_what_it_pays(
+            #[case] usdc: Option<Vec<u8>>,
+            #[case] weth: Option<Vec<u8>>,
+            #[case] covered: [u64; 2],
+            #[values((0, 420_000), (2, 1_100_000))] lender: (u8, u64),
+            #[values(0, 1)] base_index: u8,
+            #[values(false, true)] next_block: bool,
+        ) {
+            let mut listing =
+                if next_block { FakeListing::ethereum(1) } else { FakeListing::weth_usdc(1) };
+            listing.credit_mode = 2;
+            listing.base_index = base_index;
+            let (kind, lenders_figure) = lender;
+            listing.lenders = vec![FakeLender { flags: LENDING, ..FakeLender::of(kind) }];
+            listing.pool_answers = vec![
+                (PoolView::Custody(1 - base_index), usdc),
+                (PoolView::Custody(base_index), weth),
+            ];
+            for side in [&mut listing.bid, &mut listing.ask] {
+                side.credit_route = Some((U256::ZERO, side.price));
+            }
+
+            let books = if next_block {
+                ethereum_books(vec![listing.clone()], vec![next_map(&[(1, false)])]).await
+            } else {
+                books(FakeNode::new(vec![listing.clone()])).await
+            };
+
+            let state = state_for(&books, &listing);
+            for (direction, covered) in [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase]
+                .into_iter()
+                .zip(covered)
+            {
+                let sampled = samples(state, direction);
+                let between = sampled
+                    .windows(2)
+                    .map(|pair| (pair[0].0 + pair[1].0) / U256::from(2u8));
+                let mut charges = BTreeSet::new();
+                for amount in sampled
+                    .iter()
+                    .map(|&(amount, _)| amount)
+                    .chain(between)
+                {
+                    let (output, _) = state
+                        .side(direction)
+                        .quote(amount)
+                        .unwrap();
+                    let figure =
+                        if output <= U256::from(covered) { 210_000 } else { lenders_figure };
+                    let charge = charged(state, direction, amount).unwrap();
+                    assert_eq!(charge, BigUint::from(figure), "{direction:?} {amount}");
+                    charges.insert(charge);
+                }
+                let most = sampled.last().unwrap().1;
+                let split = covered > 0 && U256::from(covered) < most;
+                assert_eq!(charges.len(), if split { 2 } else { 1 }, "{direction:?}");
+            }
+        }
+
         /// The floor counts in USD and holds for a listing quoted in a USD stablecoin alone, here a
         /// WETH/USDC one worth about 6,000 USD. A WETH/cbBTC listing is served whatever the floor
         /// is, whatever the listing beside it pays for WETH.
@@ -6622,7 +6729,8 @@ mod tests {
 
         /// A size the front's plan answers otherwise than the door (untagged and another output)
         /// is no sample: a middle custody size so answered ends the bid's run below it, and where
-        /// every custody size is, the bid starts at the route, every point of it routed.
+        /// every custody size is, the bid starts at the route, every point of it routed, the first
+        /// for less than the pool holds.
         #[rstest]
         #[case::a_middle_custody_size(31_250_000_000_000_000, 31_250_000_000_000_000)]
         #[case::every_custody_size(0, 100_000_000_000_000_000)]
@@ -6650,7 +6758,7 @@ mod tests {
                 );
                 assert_eq!(
                     charged(state, SwapDirection::BaseToQuote, bid[0].0).unwrap(),
-                    BigUint::from(420_000u64)
+                    BigUint::from(210_000u64)
                 );
             } else {
                 assert!(
@@ -6685,8 +6793,14 @@ mod tests {
             let state = state_for(&books, &listing);
             let bid = samples(state, SwapDirection::BaseToQuote);
             let gas = |amount| charged(state, SwapDirection::BaseToQuote, amount);
-            for &(amount, _) in &bid {
-                let path_gas = if amount <= moved { 91_000u64 } else { 420_000 };
+            for &(amount, output) in &bid {
+                let path_gas = if amount <= moved {
+                    91_000u64
+                } else if output <= listing.bid.own_out() {
+                    210_000
+                } else {
+                    420_000
+                };
                 assert_eq!(gas(amount).unwrap(), BigUint::from(path_gas), "{amount}");
                 assert!(amount <= moved || amount > credit_prefix(), "{bid:?}");
             }

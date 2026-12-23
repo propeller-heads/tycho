@@ -164,6 +164,7 @@ pub(super) const HOLD_LANE: Address = Address::repeat_byte(0x77);
 alloy::sol! {
     function HOLD_MS() external view returns (uint256);
     function extSloads(bytes32[] calldata slots) external view returns (bytes32[] memory words);
+    function custodyOf(uint8 token) external view returns (uint128 custody, uint128 idleFloor);
 }
 
 /// The fake front's cap on a word's life, ms, as Base's front sets it.
@@ -462,7 +463,7 @@ impl FakeSide {
 
     /// What the pool pays on the side out of its own balance: the ladder's output for the largest
     /// input its custody fills.
-    fn own_out(&self) -> U256 {
+    pub(super) fn own_out(&self) -> U256 {
         let most = self
             .credit_route
             .map(|(prefix, _)| prefix)
@@ -579,6 +580,8 @@ pub(super) enum PoolView {
     Lender(u8),
     /// What it pays of its own tokens on the side this word names.
     LaneState(U256),
+    /// What it holds of its token of this index.
+    Custody(u8),
 }
 
 impl PoolView {
@@ -594,6 +597,9 @@ impl PoolView {
             laneStateOfCall::SELECTOR => laneStateOfCall::abi_decode(data)
                 .ok()
                 .map(|call| Self::LaneState(call.sidePair)),
+            custodyOfCall::SELECTOR => custodyOfCall::abi_decode(data)
+                .ok()
+                .map(|call| Self::Custody(call.token)),
             _ => None,
         }
     }
@@ -1101,6 +1107,19 @@ impl FakeListing {
             .then(|| self.side_at(token_in, token_out, now_ms))
             .flatten()
             .map(|side| (side.own_out(), U256::ZERO))
+    }
+
+    /// What its pool holds at `now_ms` of the pool's token `token`, as much as it pays of its own
+    /// tokens on the side that pays it ([`Self::lane_state`]), and no floor under it; `None` for a
+    /// token that is neither of the listing's.
+    fn custody(&self, token: u8, now_ms: u64) -> Option<(U256, U256)> {
+        let view = self.door_view();
+        let bid = token == view.quoteIndex;
+        if !bid && token != view.baseIndex {
+            return None;
+        }
+        let (held, _) = self.lane_state(self.side_pair(bid), now_ms)?;
+        Some((held, U256::ZERO))
     }
 
     /// The side `token_in -> token_out` fills at `now_ms`, its credit route's prefix moved where
@@ -2537,6 +2556,12 @@ impl FakeNode {
                     .filter(|listing| listing.pool == target)
                     .find_map(|listing| listing.lane_state(side_pair, self.front_ms(at)))
                     .map(|state| state.abi_encode()),
+                PoolView::Custody(token) => self
+                    .listings
+                    .iter()
+                    .filter(|listing| listing.pool == target)
+                    .find_map(|listing| listing.custody(token, self.front_ms(at)))
+                    .map(|custody| custody.abi_encode()),
                 PoolView::LenderCount => Some(U256::from(listing.lenders.len()).abi_encode()),
                 PoolView::Lender(id) => listing
                     .lenders
