@@ -1426,6 +1426,9 @@ pub(super) struct DoorsReader {
     /// The pools whose doors the last read of them ran out of that time, each with when it is
     /// asked again where that was not the first in a row: see [`Self::by_pool`].
     slow: Arc<Mutex<BTreeMap<Address, Option<Instant>>>>,
+    /// The pools whose doors a poll did not read since it last did, where it read others': each is
+    /// warned of once.
+    unread: Arc<Mutex<BTreeSet<Address>>>,
 }
 
 impl DoorsReader {
@@ -1474,6 +1477,7 @@ impl DoorsReader {
             out_of_gas: Arc::default(),
             pool_timeout: Duration::from_secs(1),
             slow: Arc::default(),
+            unread: Arc::default(),
         }
     }
 
@@ -1486,8 +1490,14 @@ impl DoorsReader {
     /// [`Self::by_pool`]).
     #[cfg(test)]
     pub(super) fn end_pauses(&self) {
-        for until in self.slow.lock().unwrap().values_mut() {
-            *until = Some(Instant::now());
+        for until in self
+            .slow
+            .lock()
+            .unwrap()
+            .values_mut()
+            .flatten()
+        {
+            *until = Instant::now();
         }
     }
 
@@ -2081,6 +2091,11 @@ impl DoorsReader {
             let read = timeout(given, read(served));
             async move { (pool, listings, read.await) }
         });
+        let unread = || {
+            self.unread
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
         let mut doors = Vec::with_capacity(served.len());
         let mut kept = Vec::new();
         let mut failed = Vec::new();
@@ -2093,6 +2108,13 @@ impl DoorsReader {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&pool);
+                    if unread().remove(&pool) {
+                        info!(
+                            front = %self.front,
+                            %pool,
+                            "serving the listings of a pool again: its doors were read"
+                        );
+                    }
                 }
                 Ok(Err(error @ FeedError::Fatal(_))) => return Err(error),
                 Ok(Err(error)) => failed.push((pool, listings, error, false)),
@@ -2115,13 +2137,23 @@ impl DoorsReader {
             return Err(failed.swap_remove(0).2);
         };
         for (pool, listings, error, _) in &failed {
-            warn!(
-                front = %self.front,
-                %pool,
-                ?listings,
-                %error,
-                "leaving out the listings of a pool whose doors were not read on this poll"
-            );
+            if unread().insert(*pool) {
+                warn!(
+                    front = %self.front,
+                    %pool,
+                    ?listings,
+                    %error,
+                    "leaving out the listings of a pool until its doors are read again"
+                );
+            } else {
+                debug!(
+                    front = %self.front,
+                    %pool,
+                    ?listings,
+                    %error,
+                    "leaving out the listings of a pool: its doors were not read on this poll"
+                );
+            }
         }
         doors.sort_by_key(|door| door.listing);
         // One reason where every pool has it. Where they differ, some were answered by hash.
@@ -2143,18 +2175,26 @@ impl DoorsReader {
             .slow
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let pause = slow
-            .contains_key(&pool)
-            .then(|| self.pool_timeout * POOL_LEFT_OUT);
-        if let Some(pause) = pause {
-            warn!(
-                front = %self.front,
-                %pool,
-                ?pause,
-                "leaving out a pool for a pause: its doors ran out of their time twice in a row"
-            );
-        }
-        slow.insert(pool, pause.map(|pause| Instant::now() + pause));
+        let until = slow.get(&pool).copied().map(|last| {
+            let pause = self.pool_timeout * POOL_LEFT_OUT;
+            if last.is_none() {
+                warn!(
+                    front = %self.front,
+                    %pool,
+                    ?pause,
+                    "leaving out a pool for a pause: its doors ran out of their time twice in a row"
+                );
+            } else {
+                debug!(
+                    front = %self.front,
+                    %pool,
+                    ?pause,
+                    "leaving out a pool for another pause: its doors ran out of their time again"
+                );
+            }
+            Instant::now() + pause
+        });
+        slow.insert(pool, until);
     }
 
     /// The third and fourth requests of a next-block read, and a fifth with a credit listing: the

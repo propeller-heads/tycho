@@ -5463,6 +5463,20 @@ mod tests {
         #[derive(Clone, Default)]
         struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
 
+        impl Logs {
+            /// Takes what is logged at WARN or above on this thread, until the guard is dropped.
+            fn warnings(&self) -> tracing::subscriber::DefaultGuard {
+                let writer = self.clone();
+                tracing::subscriber::set_default(
+                    tracing_subscriber::fmt()
+                        .with_max_level(tracing::Level::WARN)
+                        .with_ansi(false)
+                        .with_writer(move || writer.clone())
+                        .finish(),
+                )
+            }
+        }
+
         impl std::io::Write for Logs {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 self.0
@@ -5645,14 +5659,7 @@ mod tests {
         #[tokio::test]
         async fn a_pool_slow_to_quote_leaves_the_other_pools_book_served(#[case] chain: Chain) {
             let logs = Logs::default();
-            let writer = logs.clone();
-            let _logging = tracing::subscriber::set_default(
-                tracing_subscriber::fmt()
-                    .with_max_level(tracing::Level::WARN)
-                    .with_ansi(false)
-                    .with_writer(move || writer.clone())
-                    .finish(),
-            );
+            let _logging = logs.warnings();
             let (node, source) = two_pools(chain).await;
             node.lock().unwrap().hung_doors = vec![2];
 
@@ -5706,6 +5713,44 @@ mod tests {
                 .clear();
 
             assert_eq!(polled(&source).await, ids([1, 2]));
+        }
+
+        /// A pool left out of one poll after another is warned of as it is first left out and,
+        /// where it is slow, as it is first paused: again only once its doors were read in between.
+        #[rstest]
+        #[case::refused(|node: &mut FakeNode| node.refused_doors = vec![2], 1)]
+        #[case::slow(|node: &mut FakeNode| node.hung_doors = vec![2], 2)]
+        #[tokio::test]
+        async fn a_pool_left_out_of_every_poll_is_warned_of_as_that_starts(
+            #[case] fail: fn(&mut FakeNode),
+            #[case] warnings: usize,
+        ) {
+            let logs = Logs::default();
+            let _logging = logs.warnings();
+            let (node, source) = two_pools(Chain::Base).await;
+            let warned = || {
+                String::from_utf8(logs.0.lock().unwrap().clone())
+                    .unwrap()
+                    .matches("leaving out")
+                    .count()
+            };
+            fail(&mut node.lock().unwrap());
+            for _ in 0..3 {
+                assert_eq!(polled(&source).await, ids([1]));
+                source.reader.end_pauses();
+            }
+            assert_eq!(warned(), warnings);
+
+            {
+                let mut node = node.lock().unwrap();
+                node.refused_doors.clear();
+                node.hung_doors.clear();
+            }
+            assert_eq!(polled(&source).await, ids([1, 2]));
+            fail(&mut node.lock().unwrap());
+            assert_eq!(polled(&source).await, ids([1]));
+
+            assert_eq!(warned(), warnings + 1);
         }
 
         /// While a pool is left out for its pause, the others' reads are kept: a poll that finds
