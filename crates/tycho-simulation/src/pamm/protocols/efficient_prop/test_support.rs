@@ -230,6 +230,38 @@ fn u(value: u128) -> U256 {
     U256::from(value)
 }
 
+/// Everything the feed and the HTTP client log, at every level, on this test's thread.
+#[derive(Clone, Default)]
+pub(super) struct Logs(pub Arc<Mutex<Vec<u8>>>);
+
+impl Logs {
+    /// Takes what is logged at WARN or above on this thread, until the guard is dropped.
+    pub(super) fn warnings(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+    }
+}
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|e| std::io::Error::other(e.to_string()))?
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A WETH/USDC door that sells 0.5 WETH for 1,499 USDC and 1 WETH for 2,990 USDC, and buys
 /// 0.5 WETH for 1,505 USDC and 1 WETH for 3,010 USDC.
 pub(super) fn weth_usdc_state() -> EfficientPropState {

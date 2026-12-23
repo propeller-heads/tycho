@@ -4776,8 +4776,8 @@ mod tests {
                 test_support::{
                     left_out_of_a_poll, price_contract, quote_word, spawn_shared_state_server,
                     spawn_state_server, state_map, state_map_of, with_account, HashPins,
-                    LatestHeader, ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT, FENCE_NONE,
-                    HEAD_HASH, IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
+                    LatestHeader, Logs, ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT,
+                    FENCE_NONE, HEAD_HASH, IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
                 },
             },
             protocol::models::ProtocolComponent,
@@ -5556,38 +5556,6 @@ mod tests {
 
             assert!(matches!(error, FeedError::Connection(_)), "{error}");
             assert!(!error.to_string().contains("secret_key"), "{error}");
-        }
-
-        /// Everything the feed and the HTTP client log, at every level, on this test's thread.
-        #[derive(Clone, Default)]
-        struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
-
-        impl Logs {
-            /// Takes what is logged at WARN or above on this thread, until the guard is dropped.
-            fn warnings(&self) -> tracing::subscriber::DefaultGuard {
-                let writer = self.clone();
-                tracing::subscriber::set_default(
-                    tracing_subscriber::fmt()
-                        .with_max_level(tracing::Level::WARN)
-                        .with_ansi(false)
-                        .with_writer(move || writer.clone())
-                        .finish(),
-                )
-            }
-        }
-
-        impl std::io::Write for Logs {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .lock()
-                    .map_err(|e| std::io::Error::other(e.to_string()))?
-                    .extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
         }
 
         /// A URL may carry a key in its query or its userinfo: neither the node's nor a state

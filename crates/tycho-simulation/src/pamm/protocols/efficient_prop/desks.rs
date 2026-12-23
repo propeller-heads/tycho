@@ -33,7 +33,7 @@ use std::{
 use alloy::primitives::Address;
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
-use tracing::warn;
+use tracing::{warn, Instrument as _};
 
 use crate::{
     pamm::protocols::efficient_prop::overrides::capped_body, snapshot_feed::errors::FeedError,
@@ -171,10 +171,11 @@ impl ApprovedDesks {
         };
         if due {
             let read = Arc::clone(remote).refresh(Arc::clone(&self.fixed), now);
+            let read = tokio::spawn(read.in_current_span());
             if first {
-                read.await;
-            } else {
-                tokio::spawn(read);
+                if let Err(error) = read.await {
+                    warn!(%error, "Efficient PropAMM desk list read ended early");
+                }
             }
         }
         let held = remote
@@ -276,8 +277,13 @@ impl Remote {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use tracing::error_span;
+
     use super::*;
-    use crate::snapshot_feed::http::test_support::{spawn_http_server, MockResponse};
+    use crate::{
+        pamm::protocols::efficient_prop::test_support::Logs,
+        snapshot_feed::http::test_support::{spawn_http_server, MockResponse},
+    };
 
     const A: Address = Address::repeat_byte(0xa);
     const B: Address = Address::repeat_byte(0xb);
@@ -335,6 +341,49 @@ mod tests {
         let held = tokio::time::timeout(Duration::from_millis(100), desks.current()).await;
 
         assert_eq!(*held.unwrap(), BTreeSet::from([B]));
+    }
+
+    /// A poll that ends before the first read is answered leaves that read running: a later poll
+    /// goes by its list, with the URL asked once.
+    #[tokio::test]
+    async fn a_poll_cut_short_leaves_the_first_read_running() {
+        let server = spawn_http_server(|_| Some(("200 OK", list(1, NOW, &[B])))).await;
+        let desks = approved(&server.url(), &Arc::new(AtomicU64::new(NOW)));
+
+        assert!(futures::poll!(std::pin::pin!(desks.current())).is_pending());
+
+        assert_eq!(settled(&desks).await, BTreeSet::from([B]));
+        assert_eq!(server.request_count(), 1);
+    }
+
+    /// A read beside a later poll warns inside the span of the feed that asked for it, which names
+    /// whose list was not read.
+    #[tokio::test]
+    async fn a_later_reads_warning_names_its_feed() {
+        let logs = Logs::default();
+        let _logging = logs.warnings();
+        let up = Arc::new(AtomicU64::new(1));
+        let served = Arc::clone(&up);
+        let server = spawn_http_server(move |_| {
+            (served.load(Ordering::Relaxed) == 1).then(|| ("200 OK", list(1, NOW, &[B])))
+        })
+        .await;
+        let now = Arc::new(AtomicU64::new(NOW));
+        let desks = approved(&server.url(), &now);
+        desks.current().await;
+
+        up.store(0, Ordering::Relaxed);
+        now.store(NOW + READ_EVERY.as_secs(), Ordering::Relaxed);
+        settled(&desks)
+            .instrument(error_span!("snapshot_feed", provider = "test"))
+            .await;
+
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let warning = logged
+            .lines()
+            .find(|line| line.contains("desk list not read"))
+            .unwrap();
+        assert!(warning.contains(r#"snapshot_feed{provider="test"}"#), "{warning}");
     }
 
     /// A panic while the list's state is held leaves it readable: the next poll takes it as it
