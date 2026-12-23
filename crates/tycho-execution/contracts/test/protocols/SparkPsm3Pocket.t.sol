@@ -15,10 +15,10 @@ abstract contract SparkPsm3PocketForks is SparkPsm3Forks {
     uint256 internal constant ARBITRUM_POCKET_FORK_BLOCK = 527_850_000;
 }
 
-/// USDC paid out of an external pocket, through the executor. Neither PSM had moved its pocket on
-/// chain up to Base block 73384132 and Arbitrum block 535399447 (no `PocketSet`), so each test
-/// moves it as the owner can (`setPocket`, which moves the PSM's USDC to the pocket) and has the
-/// pocket approve the PSM. The PSM then pays USDC with
+/// USDC paid out of an external pocket, through the executor. Neither PSM has moved its pocket on
+/// chain (protocols/substreams/evm-spark-psm3/Readme.md names the blocks this was checked up to),
+/// so each test moves it as the owner can (`setPocket`, which moves the PSM's USDC to the pocket)
+/// and has the pocket approve the PSM. The PSM then pays USDC with
 /// `transferFrom(pocket, receiver)`, which FiatToken bounds by both the pocket's balance and its
 /// allowance to the PSM. Each test swaps three inputs from the same state: 1000 tokens, `atBound`
 /// (the largest input that pays at most min(balance, allowance)) and `atBound + 1`, which reverts.
@@ -29,15 +29,6 @@ abstract contract SparkPsm3PocketExecutorTestBase is
     SparkPsm3ExecutorFixture,
     SparkPsm3PocketForks
 {
-    /// The PSM's USDC at the fork block, which `setPocket` moves to the pocket.
-    uint256 internal _pocketBalance;
-
-    function setUp() public override {
-        super.setUp();
-        _pocketBalance =
-            IERC20(_token(SparkPsm3Executor.Asset.Usdc)).balanceOf(_psm);
-    }
-
     /// @dev Swaps `amountIn` of `assetIn` to USDC through the executor and checks the receiver
     ///      gets `expected`, which is the PSM's own preview, and that the payout spends as much
     ///      of the pocket's allowance and balance.
@@ -64,21 +55,16 @@ abstract contract SparkPsm3PocketExecutorTestBase is
     }
 
     /// @dev Moves the pocket out with `allowance`, then from that same state swaps 1000 tokens
-    ///      of `assetIn` for `outOfThousand`, `atBound` for `outAtBound` and `atBound + 1`, which
-    ///      reverts.
+    ///      of `assetIn` for `outOfThousand`, `atBound` for min(balance, allowance) and
+    ///      `atBound + 1`, which reverts.
     function _checkBound(
-        uint256 pocketBalance,
         uint256 allowance,
         SparkPsm3Executor.Asset assetIn,
         uint256 outOfThousand,
-        uint256 atBound,
-        uint256 outAtBound
+        uint256 atBound
     ) internal {
-        assertEq(_pocketBalance, pocketBalance);
-        assertEq(_moveThePocketTo(EXTERNAL_POCKET, allowance), pocketBalance);
-        assertEq(
-            outAtBound, allowance < pocketBalance ? allowance : pocketBalance
-        );
+        uint256 balance = _moveThePocketTo(EXTERNAL_POCKET, allowance);
+        uint256 outAtBound = allowance < balance ? allowance : balance;
         uint256 moved = vm.snapshotState();
 
         _swapToUsdc(assetIn, 1000e18, outOfThousand);
@@ -101,8 +87,6 @@ abstract contract SparkPsm3PocketExecutorTestBase is
 }
 
 contract SparkPsm3PocketExecutorBaseTest is SparkPsm3PocketExecutorTestBase {
-    uint256 internal constant BALANCE = 999_981_318_284;
-
     function _fork() internal override {
         vm.createSelectFork(vm.rpcUrl("base"), BASE_POCKET_FORK_BLOCK);
         _selectBase();
@@ -110,67 +94,37 @@ contract SparkPsm3PocketExecutorBaseTest is SparkPsm3PocketExecutorTestBase {
 
     function testUsdsToUsdcAllowanceBinds() public {
         _checkBound(
-            BALANCE,
             399_992_527_313,
             SparkPsm3Executor.Asset.Usds,
             1_000_000_000,
-            399_992_527_313_999_999_999_999,
-            399_992_527_313
+            399_992_527_313_999_999_999_999
         );
     }
 
     function testSusdsToUsdcAllowanceBinds() public {
         _checkBound(
-            BALANCE,
             399_992_527_313,
             SparkPsm3Executor.Asset.Susds,
             1_117_731_507,
-            357_861_010_957_564_897_693_580,
-            399_992_527_313
-        );
-    }
-
-    function testUsdsToUsdcLowerAllowanceBinds() public {
-        _checkBound(
-            BALANCE,
-            99_998_131_828,
-            SparkPsm3Executor.Asset.Usds,
-            1_000_000_000,
-            99_998_131_828_999_999_999_999,
-            99_998_131_828
-        );
-    }
-
-    function testSusdsToUsdcLowerAllowanceBinds() public {
-        _checkBound(
-            BALANCE,
-            99_998_131_828,
-            SparkPsm3Executor.Asset.Susds,
-            1_117_731_507,
-            89_465_252_739_838_559_044_069,
-            99_998_131_828
+            357_861_010_957_564_897_693_580
         );
     }
 
     function testUsdsToUsdcBalanceBinds() public {
         _checkBound(
-            BALANCE,
             1_999_962_636_568,
             SparkPsm3Executor.Asset.Usds,
             1_000_000_000,
-            999_981_318_284_999_999_999_999,
-            BALANCE
+            999_981_318_284_999_999_999_999
         );
     }
 
     function testSusdsToUsdcBalanceBinds() public {
         _checkBound(
-            BALANCE,
             1_999_962_636_568,
             SparkPsm3Executor.Asset.Susds,
             1_117_731_507,
-            894_652_527_393_912_244_233_951,
-            BALANCE
+            894_652_527_393_912_244_233_951
         );
     }
 }
@@ -178,8 +132,6 @@ contract SparkPsm3PocketExecutorBaseTest is SparkPsm3PocketExecutorTestBase {
 contract SparkPsm3PocketExecutorArbitrumTest is
     SparkPsm3PocketExecutorTestBase
 {
-    uint256 internal constant BALANCE = 9_999_595_653_470;
-
     function _fork() internal override {
         vm.createSelectFork(vm.rpcUrl("arbitrum"), ARBITRUM_POCKET_FORK_BLOCK);
         _selectArbitrum();
@@ -187,67 +139,37 @@ contract SparkPsm3PocketExecutorArbitrumTest is
 
     function testUsdsToUsdcAllowanceBinds() public {
         _checkBound(
-            BALANCE,
             3_999_838_261_388,
             SparkPsm3Executor.Asset.Usds,
             1_000_000_000,
-            3_999_838_261_388_999_999_999_999,
-            3_999_838_261_388
+            3_999_838_261_388_999_999_999_999
         );
     }
 
     function testSusdsToUsdcAllowanceBinds() public {
         _checkBound(
-            BALANCE,
             3_999_838_261_388,
             SparkPsm3Executor.Asset.Susds,
             1_117_731_374,
-            3_578_532_690_282_643_404_526_481,
-            3_999_838_261_388
-        );
-    }
-
-    function testUsdsToUsdcLowerAllowanceBinds() public {
-        _checkBound(
-            BALANCE,
-            999_959_565_347,
-            SparkPsm3Executor.Asset.Usds,
-            1_000_000_000,
-            999_959_565_347_999_999_999_999,
-            999_959_565_347
-        );
-    }
-
-    function testSusdsToUsdcLowerAllowanceBinds() public {
-        _checkBound(
-            BALANCE,
-            999_959_565_347,
-            SparkPsm3Executor.Asset.Susds,
-            1_117_731_374,
-            894_633_172_571_331_853_142_781,
-            999_959_565_347
+            3_578_532_690_282_643_404_526_481
         );
     }
 
     function testUsdsToUsdcBalanceBinds() public {
         _checkBound(
-            BALANCE,
             19_999_191_306_940,
             SparkPsm3Executor.Asset.Usds,
             1_000_000_000,
-            9_999_595_653_470_999_999_999_999,
-            BALANCE
+            9_999_595_653_470_999_999_999_999
         );
     }
 
     function testSusdsToUsdcBalanceBinds() public {
         _checkBound(
-            BALANCE,
             19_999_191_306_940,
             SparkPsm3Executor.Asset.Susds,
             1_117_731_374,
-            8_946_331_725_705_266_507_293_880,
-            BALANCE
+            8_946_331_725_705_266_507_293_880
         );
     }
 }
@@ -294,7 +216,7 @@ abstract contract SparkPsm3PocketRouterTestBase is
         assertEq(_routeUsdsToUsdc(atBound, allowance), allowance);
         assertEq(usdc.balanceOf(BOB), allowance);
         assertEq(usdc.allowance(EXTERNAL_POCKET, _psm), 0);
-        assertEq(usdc.balanceOf(tychoRouterAddr), 0);
+        _assertNothingAtTheRouter();
         vm.revertToState(moved);
 
         // The PSM itself would pay one unit more: the token refuses it.

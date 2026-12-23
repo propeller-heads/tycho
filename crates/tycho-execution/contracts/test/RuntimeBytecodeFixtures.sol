@@ -115,7 +115,7 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         _executor("Sky", "ethereum", "sky");
         _executor("Slipstreams", "base", "aerodrome_slipstreams");
         // The constructor reads the PSM's three tokens, so each chain bakes in its own.
-        _executor("SparkPsm3", "base", "spark_psm3");
+        _executor("SparkPsm3Base", "base", "spark_psm3");
         _executor("SparkPsm3Arbitrum", "arbitrum", "spark_psm3");
         _executor("UniswapV2", "ethereum", "uniswap_v2");
         _executor("UniswapV3", "ethereum", "uniswap_v3");
@@ -146,12 +146,12 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         // that check it for code can run.
         if (chain.eq(ETHEREUM)) return 23_000_000;
         // No BSC, Polygon or Robinhood constructor reads chain state yet; these only pin the fork.
-        // BaiBai's constructor on Base pins its own block. Spark PSM3's, on Base and Arbitrum,
-        // reads the PSM's tokens, which exist from the PSMs' creation blocks, Base 21452622 and
-        // Arbitrum 302358827. All are past every address the deployment config names on the chain, with
-        // three exceptions. BaiBai's entrypoint on Base has no code at this block; its fixture
-        // pins its own. Kipseli's router and the DODO AMM V2 factory on BSC have no code at this
-        // block; their constructors only check that the address is non-zero.
+        // Spark PSM3's, on Base and Arbitrum, reads the tokens of the PSM, created at Base block
+        // 21452622 and Arbitrum block 302358827. The blocks below are past every address the
+        // deployment config names on their chain, with three exceptions. BaiBai's entrypoint on
+        // Base has no code at this block; its fixture pins its own. Kipseli's router and the DODO
+        // AMM V2 factory on BSC have no code at this block; their constructors only check that the
+        // address is non-zero.
         if (chain.eq("base")) return 46_500_000;
         if (chain.eq("bsc")) return 46_793_446;
         if (chain.eq("robinhood")) return 80_000_000;
