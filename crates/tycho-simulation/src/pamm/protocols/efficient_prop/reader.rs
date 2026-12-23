@@ -3215,16 +3215,10 @@ impl DoorsReader {
                 "the node refused, ignored or failed a call under a block override, or ran it at \
                  another moment on the front's clock; samples hold only on listings that cannot age"
             );
-            let prints: Vec<_> = doors
-                .iter()
-                .filter(|door| door.prints)
-                .map(|door| door.listing)
-                .collect();
-            if !prints.is_empty() && self.warned.due(Fault::NoLaterQuote) {
+            if doors.iter().any(|door| door.prints) && self.warned.due(Fault::NoLaterQuote) {
                 warn!(
                     front = %self.front,
                     block = clock.number,
-                    listings = ?prints,
                     "leaving out listings that read a price print: the node refused, ignored or \
                      failed an `eth_call` under a block override, so no quote at a later block is \
                      known"

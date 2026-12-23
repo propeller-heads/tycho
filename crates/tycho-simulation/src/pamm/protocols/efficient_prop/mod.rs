@@ -400,8 +400,8 @@
 //! Otherwise every later request is pinned to the latest block and runs each call there under the
 //! next block's number and time (its slot's time, as a block override) and the listings' accounts
 //! (as a state override). A node that refuses or ignores either override shows no quote, since the
-//! latest block's state alone has none: the poll fails, or, where it left a slow pool unasked,
-//! leaves out each pool it asked with a warning.
+//! latest block's state alone has none: the poll fails, or, where the maps hold no update of some
+//! pool it knows, leaves out each pool it asked with a warning.
 //!
 //! A listing is read there by one slot rule (`slots.rs`). Its maker has one desk contract, the
 //! CREATE2 child of the front at salt `(1 << 252) | desk` under the creation code hash the front

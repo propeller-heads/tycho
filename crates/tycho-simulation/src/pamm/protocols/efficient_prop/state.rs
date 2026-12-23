@@ -727,8 +727,8 @@ impl ProtocolSim for EfficientPropState {
             ));
         }
         // From the largest sizes down, so that a trade found in one span is larger than any in the
-        // spans below it, a side whose limit clears is answered in one quote, and credit-route
-        // gaps are never probed.
+        // spans below it, a side whose limit clears is found in one quote, and credit-route gaps
+        // are never probed.
         for (span_lo, span_hi) in side.quotable_spans().into_iter().rev() {
             let span_lo = u256_to_biguint(span_lo);
             let span_hi = u256_to_biguint(span_hi);
