@@ -137,11 +137,12 @@ pub struct EfficientPropFeedBuilder {
 
 impl EfficientPropFeedBuilder {
     /// A feed of the front on `book_config`'s chain, one of Ethereum, BNB Chain, Base, Arbitrum
-    /// and Robinhood, polling the node at `rpc_url`. The front and its listing-door factory have
-    /// the same two addresses on all five ([`EfficientPropDeployment::default`]). What is left to
-    /// set is whose listings to serve ([`Self::with_approved_desks`]: the feed serves nothing
-    /// without) and, on Ethereum and BNB Chain, where the next block's state comes from
-    /// ([`Self::state_urls`], one URL at least: it does not build without).
+    /// and Robinhood, polling the node at `rpc_url`: an http or https URL that answers for itself,
+    /// as a redirect is not followed. The front and its listing-door factory have the same two
+    /// addresses on all five ([`EfficientPropDeployment::default`]). What is left to set is whose
+    /// listings to serve ([`Self::with_approved_desks`]: the feed serves nothing without) and, on
+    /// Ethereum and BNB Chain, where the next block's state comes from ([`Self::state_urls`], one
+    /// URL at least: it does not build without).
     ///
     /// ```
     /// # use tycho_simulation::{
