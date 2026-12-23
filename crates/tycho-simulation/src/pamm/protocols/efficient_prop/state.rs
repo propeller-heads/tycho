@@ -197,12 +197,13 @@ mod until_ms {
     }
 }
 
-/// The block a book on a chain whose builders land makers' updates (Ethereum, BNB Chain) was
-/// priced for, and the overrides its doors were asked under there. A consumer that simulates a
-/// swap of the book meets the context its quotes were read in by running it in this block's
-/// context (its number and time, as a block override), on the state after the block before it,
-/// under this state override: on the mined head alone, without them, the door refuses (`NoWord`)
-/// or fills at another block's word.
+/// The block a book on a chain whose builders land makers' updates (Ethereum, BNB Chain) was priced
+/// for, and the state override of every listing its poll took from the state maps, each pool's
+/// doors asked under their own listings' part of it. A consumer that simulates a swap of the book
+/// meets the context its quotes were read in by running it in this block's context (its number and
+/// time, as a block override), on the state after the block before it, under this state override:
+/// on the mined head alone, without them, the door refuses (`NoWord`) or fills at another block's
+/// word.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PricedBlock {
     /// The block's number: the one after the node's latest at the read.
@@ -228,9 +229,9 @@ pub struct PricedBlock {
 /// sizes sampled.
 ///
 /// Quotes exactly what the door quoted at a sampled size and the chord between two neighbouring
-/// sizes, rounded down; it refuses sizes below the smallest sampled or above the largest, the
-/// most the listing filled. A fill is the door's all or nothing, so the state after a swap quotes
-/// nothing: the listing's next quote depends on how the fill moved the front, which was not
+/// sizes, rounded down; it refuses sizes below the smallest or above the largest the door quoted at
+/// the read. A fill is the door's all or nothing, so the state after a swap quotes nothing: the
+/// listing's next quote depends on how the fill moved the front, which was not
 /// sampled. On a credit listing it quotes nothing between the largest size its pool's custody
 /// fills and the smallest its credit route was sampled at. A fill is charged one of three fixed gas
 /// figures, by the path it takes and the lender that path draws on.
@@ -267,9 +268,9 @@ pub struct EfficientPropState {
     /// The same for the ask.
     #[serde(with = "until_ms")]
     pub(super) ask_until: Option<Deadline>,
-    /// On a chain whose builders land makers' updates, the block the state was priced for and
-    /// the overrides its doors were asked under there ([`PricedBlock`]), shared by every state of
-    /// one read. Absent from the serialized state elsewhere.
+    /// On a chain whose builders land makers' updates, the block the state was priced for and its
+    /// poll's state override there ([`PricedBlock`]), shared by every state of one read. Absent
+    /// from the serialized state elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[debug(skip)]
     pub(super) priced_block: Option<Arc<PricedBlock>>,
@@ -303,10 +304,9 @@ impl EfficientPropState {
         self
     }
 
-    /// The block the state was priced for and the overrides its doors were asked under, on a
-    /// chain whose builders land makers' updates (Ethereum, BNB Chain); `None` on storage-lane
-    /// chains (Base, Arbitrum, Robinhood), whose doors are read at the node's latest block as it
-    /// stands.
+    /// The block the state was priced for and its poll's state override there, on a chain whose
+    /// builders land makers' updates (Ethereum, BNB Chain); `None` on storage-lane chains (Base,
+    /// Arbitrum, Robinhood), whose doors are read at the node's latest block as it stands.
     pub fn priced_block(&self) -> Option<&PricedBlock> {
         self.priced_block.as_deref()
     }
@@ -636,8 +636,8 @@ impl ProtocolSim for EfficientPropState {
         }
     }
 
-    /// The most a solver may size a swap to, and its output: a margin under the most the side
-    /// fills at the read ([`Ladder::limit`]). Zero both ways where it fills nothing.
+    /// The most a solver may size a swap to, and its output: a margin under the largest size the
+    /// door quoted at the read ([`Ladder::limit`]). Zero both ways where it fills nothing.
     fn get_limits(
         &self,
         sell_token: Bytes,

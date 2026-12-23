@@ -164,7 +164,7 @@
 //! block). Between the phases the door refuses every size, so the side has no quote. A listing is
 //! left out where the node does not answer its session word, and where a nonzero `closedAfter` is
 //! less than two seconds over the listing's maximum print age: the feed samples a print's life once
-//! a second, and a shorter gap could pass between two asks. A new print ends the closed phase. A
+//! a second, and a shorter gap could pass between two asks. A fresh print ends the closed phase. A
 //! route priced in it then fills on that print, and may be paid less than quoted or be refused. A
 //! SESSION listing with a zero `closedAfter` has no closed phase and is served as a PRINT listing.
 //!
@@ -173,11 +173,14 @@
 //!
 //! A listing of a tokenized stock (an asset-module pair, `doorView`'s pair word bit 15) is served
 //! as any other. The front asks the pair's asset module inside every quote and every fill. The
-//! module refuses while the listing is halted or latched, while the token's issuer has paused it,
-//! and around a change of the token's multiplier, as at a split. While the listing's print is fresh
-//! it also refuses outside the trading sessions the listing allows, and after a price jump its
-//! operator has not acknowledged. The door then refuses every size, and a poll reads no quote. Any
-//! of these can come between a quote and its fill, which then reverts at the cost of its gas.
+//! module refuses while the listing is halted or latched, around a change of the token's
+//! multiplier, as at a split, and while a pause it reads for that kind of token is on. While the
+//! listing's print is fresh it also refuses outside the trading sessions the listing allows, for
+//! the first 30 to 120 seconds of each, and after a price jump its operator has not acknowledged.
+//! The door then refuses every size, and a poll reads no quote. Any of these can come between a
+//! quote and its fill, which then reverts at the cost of its gas. An issuer can also stop the
+//! token's transfers, or block an account, where the module does not read it: the book then stays
+//! up while every fill reverts.
 //!
 //! A listing reading a print from a guarded source is served, sampled through its lane's hold. A
 //! guarded source (its registration's guard bit, which the listing's copy of its live source,
@@ -465,15 +468,14 @@
 //! the live source alone, and a backup's price contract is neither taken nor in the way of a
 //! listing whose live source it is. A SESSION listing's closed phase asks for the same write: where
 //! no answer writes its price contract, as while its source posts nothing, it is not served there.
-//! A
-//! listing's slots are taken from its answer alone, never some from one URL and some from
-//! another, and a listing that would take a slot an earlier listing took from another answer is
-//! not served, while the earlier one is: listings sharing a desk contract, each with its own pair
-//! of slots, are each served from the answer that covers them. No other account or slot of any
-//! map is overridden: a map cannot move a door's quote through the front, its pool, its tokens,
-//! the desk word or another listing's slots. A listing no map covers has no update in the next
-//! block: it is not served, though its door may still fill there on a word that carries. A listing
-//! bound to no desk reads desk 0, which no maker updates, and is not served.
+//! A listing's slots are taken from its answer alone, never some from one URL and some from
+//! another, and a listing that would take a slot an earlier listing took from another answer is not
+//! served, while the earlier one is: listings sharing a desk contract, each with its own pair of
+//! slots, are each served from the answer that covers them. No other account or slot of any map is
+//! overridden: a map cannot move a door's quote through the front, its pool, its tokens, the desk
+//! word or another listing's slots. A listing no map covers has no update in the next block: it is
+//! not served, though its door may still fill there on a word that carries. A listing bound to no
+//! desk reads desk 0, which no maker updates, and is not served.
 //!
 //! Each side is sampled at the next block and, where its listing carries, at the block after under
 //! the same state, a slot later. A side lives through the block after only where the door fills

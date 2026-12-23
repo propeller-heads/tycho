@@ -1104,7 +1104,7 @@ async fn process_update(
 
     // A book set priced for the block after the node's latest (Efficient PropAMM on Ethereum):
     // its swaps run on the state after the block the feed read, in the priced block's context,
-    // under the state override its doors were asked under (see `priced_block`).
+    // under the state override its poll took from the state map (see `priced_block`).
     let priced = match &update.payload {
         StreamUpdatePayload::Book { books, .. } => priced_block(books),
         StreamUpdatePayload::Protocol(_) | StreamUpdatePayload::PriceLevelStream(_) => None,
@@ -1510,7 +1510,7 @@ async fn process_update(
     // executes there at the earliest. So those swaps are simulated on the block's state in the
     // next block's context. So are an Efficient PropAMM book's on Ethereum, priced for the block
     // after the one fetched under the builder's state map: in that block's context at the time its
-    // read set, under the map's state override, as its doors were asked. Every other swap, a
+    // read set, under the state override its poll took from that map. Every other swap, a
     // pinned component's say, is simulated on the block's own state.
     let (before_block, after_block): (HashMap<_, _>, HashMap<_, _>) = block_execution_info
         .clone()
@@ -1522,7 +1522,7 @@ async fn process_update(
     };
     // A book set priced for the block after the one fetched (Efficient PropAMM on Ethereum) runs
     // in that block's context, at the time its block override set, under the state override its
-    // doors were asked under (each swap's `account_overwrites`, see `simulation_overwrites`).
+    // poll took from the map (each swap's `account_overwrites`, see `simulation_overwrites`).
     let (next_block, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
         .into_iter()
         .partition(|(_, info)| {
@@ -2415,7 +2415,7 @@ fn record_swaps_without_simulation_overrides(
 /// The block an Efficient PropAMM book set was priced for, where its feed prices the block after
 /// the node's latest under the builder's state map (Ethereum, BNB Chain): its swaps are simulated
 /// in that block's context, on the state after the block before it, under the state override its
-/// doors were asked under. All the books of one poll share it. `None` for any other book set, and
+/// poll took from that map. All the books of one poll share it. `None` for any other book set, and
 /// for one read at the node's latest block as it stands (Base, Arbitrum, Robinhood).
 fn priced_block(books: &HashMap<String, Book>) -> Option<PricedBlock> {
     books.values().find_map(|book| {
@@ -2487,9 +2487,10 @@ fn needs_prev_randao(priced: Option<&PricedBlock>, protocol_system: &str) -> boo
 
 /// The account overwrites a state's swaps are simulated with: for a price level stream state, the
 /// account state Titan priced its quote on; for an Efficient PropAMM state priced for the block
-/// after `block_number`, the state override its doors were asked under there (see
-/// [`priced_block`]). `None` for any other state, for a price level stream state that carries no
-/// simulation overrides, and for an Efficient PropAMM state read at the node's latest block.
+/// after `block_number`, the state override of every listing its poll took there, of which its
+/// doors were asked under a part (see [`priced_block`]). `None` for any other state, for a price
+/// level stream state that carries no simulation overrides, and for an Efficient PropAMM state read
+/// at the node's latest block.
 /// Overrides that name a block other than `block_number` (or, for Efficient PropAMM, the one after
 /// it), the block the swaps are simulated at, are logged at debug level.
 fn simulation_overwrites(

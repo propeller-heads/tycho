@@ -156,10 +156,10 @@ pub(super) enum NotCovered {
     OtherAnswer,
     /// A state answer covers it, and the read holds no door of it: it has no door yet, its door
     /// does not answer as this front's, its record rules it out (a price source not approved, a
-    /// tied listing, a SESSION listing whose two phases stand less than two seconds apart, a word
-    /// of it unread), or its pool is not one to quote it on (a code version not read here, a
-    /// compliance hook that screens swaps, a view of either that did not answer whole), or its
-    /// pool's doors were not read, on a poll that did not fail for it.
+    /// tied listing, a SESSION listing whose closed phase can begin less than two seconds after
+    /// its maximum print age, a word of it unread), or its pool is not one to quote it on (a code
+    /// version not read here, a compliance hook that screens swaps, a view of either that did not
+    /// answer whole), or its pool's doors were not read, on a poll that did not fail for it.
     NotOpened,
 }
 

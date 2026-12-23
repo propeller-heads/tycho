@@ -73,7 +73,7 @@ pub(super) enum Refusal {
     Empty,
     /// Below the smallest sampled size: the door's minimum is not known below it.
     BelowSmallest(U256),
-    /// Above the largest sampled size, which is the most the listing filled at the read. What
+    /// Above the largest sampled size, the largest the door quoted at the read. What
     /// it carries is the side's limit ([`Ladder::limit`]) and the path of its fill, zero on a side
     /// with none.
     AboveLargest { amount_in: U256, amount_out: U256, path: FillPath },
@@ -188,7 +188,7 @@ impl Ladder {
         self.points.first().copied()
     }
 
-    /// The largest sample: the most the side fills, and its output.
+    /// The largest sample: the largest size the door quoted, and its output.
     pub(super) fn last(&self) -> Option<(U256, U256)> {
         self.points.last().copied()
     }

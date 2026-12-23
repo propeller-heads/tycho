@@ -238,9 +238,9 @@ impl EfficientPropFeedBuilder {
     /// A listing's two tokens can do the same: their code runs inside the fill and can tell it
     /// from a quote in the same ways, and the feed does not screen them. It serves the listings
     /// between the tokens the book configuration names, whatever their code. Name only tokens whose
-    /// code cannot change and moves exactly the amounts asked. A tokenized stock takes trust in its
-    /// issuer, who can pause the token and change its multiplier: its asset module then refuses
-    /// every fill (see the module doc of `efficient_prop`).
+    /// code cannot change and moves exactly the amounts asked. A tokenized stock is an exception to
+    /// name only where you trust its issuer, who can pause it, change its multiplier and perhaps
+    /// change its code (see the module doc of `efficient_prop`).
     pub fn approved_price_sources(mut self, sources: impl IntoIterator<Item = u32>) -> Self {
         self.price_sources = sources.into_iter().collect();
         self
@@ -376,7 +376,10 @@ impl EfficientPropFeedBuilder {
     /// Tune the poll loop (poll cadence, request timeout, failure limit). On Base, Arbitrum and
     /// Robinhood `request_timeout`, `max_snapshot_age` and [`Self::landing_allowance`] together are
     /// how long a maker's word must still stand for its listing to be served, unless it reads a
-    /// print: a word stands 30 s at most, so the feed does not build where they come to that.
+    /// print: a word stands 30 s at most, so the feed does not build where they come to that. By
+    /// default they come to 8 s. A maker that posts every second is then quoted on every poll with
+    /// a word of 11 s: the 8 s, the second until the next post, the time a post takes to land, and
+    /// the small allowance the front takes off a word's life.
     pub fn feed_config(mut self, feed_config: HttpFeedConfig) -> Self {
         self.feed_config = feed_config;
         self
@@ -435,18 +438,18 @@ impl EfficientPropFeedBuilder {
     ///
     /// Where the listings are of several pools, each pool's doors are asked in requests of their
     /// own, 64 pools at a time: past the listings' read, the counts above are each pool's. A poll's
-    /// books wait for the slowest pool, but no longer than half the request timeout, nor than half
-    /// a block on BNB Chain: a pool that takes longer is left out of that poll, and from the second
+    /// books wait for the slowest pool. A pool is given half the request timeout, and on BNB Chain
+    /// half a block at most: one that takes longer is left out of that poll, and from the second
     /// time in a row for ten times as long, 10 s on Ethereum and 2.25 s on BNB Chain by default.
-    /// When nine tenths of the request timeout are over, a pool that has not answered, or not been
-    /// asked, is left out of that poll alone, and each poll begins with other pools. Where a poll
-    /// asked only part of the pools and each of those took longer twice in a row, all of those are
-    /// left out so. Makers whose books must not wait for one another's can each be
-    /// given a feed of their own, by a builder each with its own approved desks, added under a
-    /// label of its own: name the desks with [`Self::with_approved_desks`] and give these feeds no
-    /// list URL, since a list replaces that set and feeds that share one each serve every maker
-    /// on it. Desks that hold listings of one pool belong in one feed: only there does a
-    /// credit listing give up a route that moves what the pool's other listings fill.
+    /// Past 64 pools a pool is asked once an earlier one ends, so a poll's books can wait up to
+    /// nine tenths of the request timeout. A pool that has not answered by then, or not been asked,
+    /// is left out of that poll alone, and each poll begins with other pools. Where a poll asked
+    /// only part of the pools and each of those took longer twice in a row, all of those are left
+    /// out so. Makers whose books must not wait for one another's can each be given a feed of their
+    /// own, by a builder each with its own approved desks, added under a label of its own: name the
+    /// desks with [`Self::with_approved_desks`] and give these feeds no list URL, since a list
+    /// replaces that set and feeds that share one each serve every maker on it. Two feeds can then
+    /// hold books of one pool: each book names its pool in its `pool_address` static attribute.
     ///
     /// One listing reading no print makes 12 calls a poll, 8 `eth_getStorageAt` and 4 `eth_call`,
     /// which run 64 door quotes of about 70k to 110k gas each: at 250 ms, 48 calls and 256 quotes a

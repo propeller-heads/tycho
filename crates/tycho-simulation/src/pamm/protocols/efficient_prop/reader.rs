@@ -1085,8 +1085,9 @@ struct TakenListing {
 ///   the pools and their lenders, the tokens, the desk contracts' own words, the price contracts'
 ///   code, the doors), and its number, which pins each request;
 /// - the block the doors are asked at, its number and its second, the block override;
-/// - the state override, whole as it is sent: each listing's own slots of its desk contract and
-///   each price contract a listing reads, as the state answer wrote them;
+/// - the state override of every listing taken, of which each pool's doors are sent their own
+///   listings' part: each listing's own slots of its desk contract and each price contract a
+///   listing reads, as the state answer wrote them;
 /// - what decides which calls are made: each listing taken with its `doorView`, its record's words,
 ///   its desk word and its probes, the front's implementation, the tip cap floor and the sizes
 ///   sampled per side.
@@ -3569,7 +3570,8 @@ impl DoorsReader {
                         samples[last].1 = None;
                     }
                 }
-                // a listing reading no print prices the same over the life: its read's samples hold
+                // a listing reading no print prices the same over the life: its read's samples
+                // hold. A stock's module may begin to refuse within it, and such a fill reverts
                 let holds = !door.prints || (known && print_holds);
                 let side_until_ms = lives_to.map_or(until_ms, |at| at.ms.saturating_add(1));
                 (samples, route_from, holds, side_until_ms)
