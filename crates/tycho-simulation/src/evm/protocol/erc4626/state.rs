@@ -95,7 +95,8 @@ fn swap_gas(vault: &Bytes, direction: Direction) -> BigUint {
     BigUint::from(gas)
 }
 
-/// A zero deposit or redeem is never worth routing, and vaults such as stUSDS revert on one.
+/// Returns `InvalidInput` for a zero amount: such a swap moves nothing, and some vaults revert on
+/// it (stUSDS's `redeem` requires a non-zero amount of assets).
 fn refuse_zero(amount_in: U256) -> Result<(), SimulationError> {
     if amount_in.is_zero() {
         return Err(SimulationError::InvalidInput(
@@ -118,6 +119,9 @@ pub struct ERC4626State {
     /// Timestamp of the block a quote executes in, set by `apply_block`. The vault is read at
     /// it; `None` reads it at the indexed block.
     execution_timestamp: Option<u64>,
+    /// Why the last read of the vault failed, if it did. Until a read succeeds, both limits are
+    /// zero and swaps are refused; the spot price stays the last one read.
+    read_error: Option<String>,
 }
 
 impl ERC4626State {
@@ -139,31 +143,63 @@ impl ERC4626State {
             max_deposit,
             max_redeem,
             execution_timestamp: None,
+            read_error: None,
         }
     }
 
     /// Re-reads prices and limits from the vault in the shared database, at the execution
-    /// timestamp.
-    fn read_vault(&mut self) -> Result<(), SimulationError> {
+    /// timestamp. A failed read is recorded in `read_error` and logged.
+    fn refresh(&mut self) {
+        match self.read_vault() {
+            Ok(read) => {
+                trace!(pool = %self.pool_address, state = ?read, "Read ERC4626 vault");
+                self.asset_price = read.asset_price;
+                self.share_price = read.share_price;
+                self.max_deposit = read.max_deposit;
+                self.max_redeem = read.max_redeem;
+                self.read_error = None;
+            }
+            Err(err) => {
+                warn!(
+                    pool = %self.pool_address,
+                    timestamp = ?self.execution_timestamp,
+                    %err,
+                    "ERC4626 vault read failed; quoting no swaps until a read succeeds"
+                );
+                self.read_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn read_vault(&self) -> Result<ERC4626State, SimulationError> {
         let engine = create_engine(SHARED_TYCHO_DB.clone(), false)?;
-        let state = vm::decode_at(
+        vm::decode_at(
             &self.pool_address,
             &self.asset_token,
             &self.share_token,
             &engine,
             self.execution_timestamp,
-        )?;
-        trace!(?state, "Read vault {}", &self.pool_address);
-
-        self.asset_price = state.asset_price;
-        self.share_price = state.share_price;
-        self.max_deposit = state.max_deposit;
-        self.max_redeem = state.max_redeem;
-        Ok(())
+        )
     }
 
-    fn quote_inputs(&self) -> [U256; 4] {
-        [self.asset_price, self.share_price, self.max_deposit, self.max_redeem]
+    fn direction(&self, sell: &Bytes, buy: &Bytes) -> Result<Direction, SimulationError> {
+        if *sell == self.asset_token.address && *buy == self.share_token.address {
+            return Ok(Direction::Deposit);
+        }
+        if *sell == self.share_token.address && *buy == self.asset_token.address {
+            return Ok(Direction::Redeem);
+        }
+        Err(SimulationError::FatalError(format!("Invalid token pair: {sell}, {buy}")))
+    }
+
+    fn ensure_read(&self) -> Result<(), SimulationError> {
+        match &self.read_error {
+            None => Ok(()),
+            Some(err) => Err(SimulationError::RecoverableError(format!(
+                "ERC4626 vault {} could not be read at the execution block: {err}",
+                self.pool_address
+            ))),
+        }
     }
 }
 
@@ -198,62 +234,46 @@ impl ProtocolSim for ERC4626State {
         token_out: &Token,
     ) -> Result<GetAmountOutResult, SimulationError> {
         let amount_in = biguint_to_uint(&amount_in)?;
-        // A swap uses up its direction's limit; the opposite limit is left as decoded, since
+        let direction = self.direction(&token_in.address, &token_out.address)?;
+        self.ensure_read()?;
+        refuse_zero(amount_in)?;
+        // A swap uses up its direction's limit; the opposite limit is left as read, since
         // whether a deposit frees redeemable funds (or a redeem frees deposit cap) is
         // vault-specific.
         let mut new_state = self.clone();
-        if token_in.address == self.asset_token.address &&
-            token_out.address == self.share_token.address
-        {
-            // asset → share: this corresponds to an ERC4626.deposit operation.
-            // The user deposits underlying assets and receives vault shares.
-            refuse_zero(amount_in)?;
-            new_state.max_deposit = self
-                .max_deposit
-                .checked_sub(amount_in)
-                .ok_or_else(|| {
-                    SimulationError::RecoverableError(format!(
-                        "deposit of {amount_in} exceeds the vault's maxDeposit {}",
-                        self.max_deposit
-                    ))
-                })?;
-            Ok(GetAmountOutResult {
-                amount: u256_to_biguint(
-                    amount_in * self.asset_price /
-                        U256::from(10).pow(U256::from(self.asset_token.decimals)),
-                ),
-                gas: swap_gas(&self.pool_address, Direction::Deposit),
-                new_state: Box::new(new_state),
-            })
-        } else if token_in.address == self.share_token.address &&
-            token_out.address == self.asset_token.address
-        {
-            // share → asset: this corresponds to an ERC4626.redeem operation.
-            // The user burns vault shares and receives underlying assets.
-            refuse_zero(amount_in)?;
-            new_state.max_redeem = self
-                .max_redeem
-                .checked_sub(amount_in)
-                .ok_or_else(|| {
-                    SimulationError::RecoverableError(format!(
-                        "redeem of {amount_in} shares exceeds the vault's maxRedeem {}",
-                        self.max_redeem
-                    ))
-                })?;
-            Ok(GetAmountOutResult {
-                amount: u256_to_biguint(
-                    amount_in * self.share_price /
-                        U256::from(10).pow(U256::from(self.share_token.decimals)),
-                ),
-                gas: swap_gas(&self.pool_address, Direction::Redeem),
-                new_state: Box::new(new_state),
-            })
-        } else {
-            Err(SimulationError::FatalError(format!(
-                "Invalid token pair: {}, {}",
-                token_in.address, token_out.address
-            )))
-        }
+        let amount = match direction {
+            Direction::Deposit => {
+                new_state.max_deposit = self
+                    .max_deposit
+                    .checked_sub(amount_in)
+                    .ok_or_else(|| {
+                        SimulationError::RecoverableError(format!(
+                            "deposit of {amount_in} exceeds the vault's maxDeposit {}",
+                            self.max_deposit
+                        ))
+                    })?;
+                amount_in * self.asset_price /
+                    U256::from(10).pow(U256::from(self.asset_token.decimals))
+            }
+            Direction::Redeem => {
+                new_state.max_redeem = self
+                    .max_redeem
+                    .checked_sub(amount_in)
+                    .ok_or_else(|| {
+                        SimulationError::RecoverableError(format!(
+                            "redeem of {amount_in} shares exceeds the vault's maxRedeem {}",
+                            self.max_redeem
+                        ))
+                    })?;
+                amount_in * self.share_price /
+                    U256::from(10).pow(U256::from(self.share_token.decimals))
+            }
+        };
+        Ok(GetAmountOutResult {
+            amount: u256_to_biguint(amount),
+            gas: swap_gas(&self.pool_address, direction),
+            new_state: Box::new(new_state),
+        })
     }
 
     fn get_limits(
@@ -261,28 +281,28 @@ impl ProtocolSim for ERC4626State {
         sell_token: Bytes,
         buy_token: Bytes,
     ) -> Result<(BigUint, BigUint), SimulationError> {
-        let share_scale = BigUint::from(10u32).pow(self.share_token.decimals);
-        let asset_scale = BigUint::from(10u32).pow(self.asset_token.decimals);
-
-        if sell_token == self.share_token.address && buy_token == self.asset_token.address {
-            // asset_out_raw = shares_raw * share_price_raw / 10^share_decimals
-            let buy_raw = (&u256_to_biguint(self.max_redeem) * &u256_to_biguint(self.share_price)) /
-                &share_scale;
-            return Ok((u256_to_biguint(self.max_redeem), buy_raw));
+        let direction = self.direction(&sell_token, &buy_token)?;
+        if self.read_error.is_some() {
+            return Ok((BigUint::ZERO, BigUint::ZERO));
         }
-
-        if sell_token == self.asset_token.address && buy_token == self.share_token.address {
-            // share_out_raw = asset_raw * asset_price_raw / 10^asset_decimals
-            let buy_raw = (&u256_to_biguint(self.max_deposit) * &u256_to_biguint(self.asset_price)) /
-                &asset_scale;
-
-            return Ok((u256_to_biguint(self.max_deposit), buy_raw));
+        match direction {
+            Direction::Redeem => {
+                // asset_out_raw = shares_raw * share_price_raw / 10^share_decimals
+                let share_scale = BigUint::from(10u32).pow(self.share_token.decimals);
+                let buy_raw = (&u256_to_biguint(self.max_redeem) *
+                    &u256_to_biguint(self.share_price)) /
+                    &share_scale;
+                Ok((u256_to_biguint(self.max_redeem), buy_raw))
+            }
+            Direction::Deposit => {
+                // share_out_raw = asset_raw * asset_price_raw / 10^asset_decimals
+                let asset_scale = BigUint::from(10u32).pow(self.asset_token.decimals);
+                let buy_raw = (&u256_to_biguint(self.max_deposit) *
+                    &u256_to_biguint(self.asset_price)) /
+                    &asset_scale;
+                Ok((u256_to_biguint(self.max_deposit), buy_raw))
+            }
         }
-
-        Err(SimulationError::FatalError(format!(
-            "Invalid token pair: {}, {}",
-            sell_token, buy_token
-        )))
     }
 
     fn delta_transition(
@@ -291,7 +311,9 @@ impl ProtocolSim for ERC4626State {
         _tokens: &HashMap<Bytes, Token>,
         _balances: &Balances,
     ) -> Result<(), TransitionError> {
-        self.read_vault()?;
+        // A failed read is recorded on the state, as in `apply_block`, so a later read can
+        // recover the vault.
+        self.refresh();
         Ok(())
     }
 
@@ -299,25 +321,17 @@ impl ProtocolSim for ERC4626State {
     /// limits such as stUSDS's unused funds accrue per second, so values read at the vault's
     /// last storage change go stale on the blocks in between.
     ///
-    /// When the read fails, both limits drop to zero until a later block reads the vault again.
+    /// When the read fails, both limits are zero and swaps are refused until a later read, in
+    /// this method or in `delta_transition`, succeeds.
     fn apply_block(&mut self, block: &BlockContext) -> bool {
         let timestamp = Some(block.timestamp());
         if timestamp == self.execution_timestamp {
             return false;
         }
         self.execution_timestamp = timestamp;
-        let before = self.quote_inputs();
-        if let Err(err) = self.read_vault() {
-            warn!(
-                pool = %self.pool_address,
-                block = block.number(),
-                %err,
-                "ERC4626 vault read failed; quoting no swaps until it succeeds"
-            );
-            self.max_deposit = U256::ZERO;
-            self.max_redeem = U256::ZERO;
-        }
-        before != self.quote_inputs()
+        let before = self.clone();
+        self.refresh();
+        *self != before
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolSim> {
@@ -333,21 +347,10 @@ impl ProtocolSim for ERC4626State {
     }
 
     fn eq(&self, other: &dyn ProtocolSim) -> bool {
-        if let Some(other_state) = other
+        other
             .as_any()
             .downcast_ref::<ERC4626State>()
-        {
-            self.pool_address == other_state.pool_address &&
-                self.asset_token == other_state.asset_token &&
-                self.share_token == other_state.share_token &&
-                self.asset_price == other_state.asset_price &&
-                self.share_price == other_state.share_price &&
-                self.max_deposit == other_state.max_deposit &&
-                self.max_redeem == other_state.max_redeem &&
-                self.execution_timestamp == other_state.execution_timestamp
-        } else {
-            false
-        }
+            .is_some_and(|other| self == other)
     }
 
     fn query_pool_swap(
@@ -362,10 +365,14 @@ impl ProtocolSim for ERC4626State {
 mod test {
     use std::str::FromStr;
 
+    use alloy::primitives::Bytes as AlloyBytes;
+    use revm::{bytecode::Bytecode, state::AccountInfo};
     use rstest::rstest;
+    use tycho_client::feed::BlockHeader;
     use tycho_common::models::Chain;
 
     use super::*;
+    use crate::evm::engine_db::engine_db_interface::EngineDatabaseInterface;
 
     const MAX_DEPOSIT: u64 = 1_000;
     const MAX_REDEEM: u64 = 500;
@@ -457,21 +464,151 @@ mod test {
         assert!(matches!(result, Err(SimulationError::InvalidInput(..))), "{result:?}");
     }
 
+    /// Asserts that `state` quotes nothing in either direction because its vault read failed.
+    fn assert_unreadable(state: &ERC4626State) {
+        for (sell, buy) in [(weth(), speth()), (speth(), weth())] {
+            let limits = state
+                .get_limits(sell.address.clone(), buy.address.clone())
+                .expect("limits");
+            assert_eq!(limits, (BigUint::ZERO, BigUint::ZERO));
+
+            let result = state.get_amount_out(BigUint::from(1u8), &sell, &buy);
+            let Err(SimulationError::RecoverableError(err)) = result else {
+                panic!("an unreadable vault quoted a swap: {result:?}")
+            };
+            assert!(err.contains("could not be read at the execution block"), "{err}");
+        }
+    }
+
     /// Without the vault in the shared database the read fails, so the state quotes nothing
-    /// until a later block reads it; the same block again changes nothing.
+    /// until a later block reads it. Neither the same block again nor a later block that fails
+    /// the same way changes what it quotes.
     #[test]
-    fn test_apply_block_failed_read_zeroes_limits_once_per_block() {
+    fn test_apply_block_failed_read_refuses_swaps_once() {
         let mut state = state();
 
         assert!(state.apply_block(&BlockContext::new(2, 24)));
         assert!(!state.apply_block(&BlockContext::new(2, 24)));
+        assert!(!state.apply_block(&BlockContext::new(3, 36)));
 
-        for (sell, buy) in [(weth(), speth()), (speth(), weth())] {
-            let (max_in, max_out) = state
-                .get_limits(sell.address, buy.address)
-                .expect("limits");
-            assert_eq!((max_in, max_out), (BigUint::ZERO, BigUint::ZERO));
+        assert_unreadable(&state);
+    }
+
+    /// `delta_transition` treats a failed read as `apply_block` does: the state stays in the
+    /// stream, quoting nothing until a read succeeds.
+    #[test]
+    fn test_delta_transition_failed_read_refuses_swaps() {
+        let mut state = state();
+
+        state
+            .delta_transition(Default::default(), &HashMap::new(), &Balances::default())
+            .expect("a failed read is recorded, not returned");
+
+        assert_unreadable(&state);
+    }
+
+    const TIMESTAMP_VAULT: &str = "0x00000000000000000000000000000000000a4626";
+
+    /// Reverts when TIMESTAMP is 99; `balanceOf` reads the mapping at slot 2; every other call
+    /// returns TIMESTAMP.
+    const TIMESTAMP_VAULT_RUNTIME: &[u8] = &[
+        0x42, 0x60, 0x63, 0x14, 0x60, 0x39, 0x57, // if TIMESTAMP == 99 goto 0x39
+        0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, // selector
+        0x63, 0x70, 0xa0, 0x82, 0x31, 0x14, 0x60, 0x1f, 0x57, // balanceOf -> 0x1f
+        0x42, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3, // return TIMESTAMP
+        0x5b, 0x60, 0x04, 0x35, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60, 0x40, 0x60,
+        0x00, 0x20, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3, // balanceOf
+        0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd, // 0x39: revert
+    ];
+
+    /// A state for a vault whose every price and limit is the block timestamp, loaded in the
+    /// shared database at an indexed block with timestamp 7.
+    fn timestamp_vault() -> ERC4626State {
+        let bytecode = Bytecode::new_raw(AlloyBytes::from_static(TIMESTAMP_VAULT_RUNTIME));
+        SHARED_TYCHO_DB
+            .init_account(
+                AlloyAddress::from_str(TIMESTAMP_VAULT).unwrap(),
+                AccountInfo::new(U256::ZERO, 0, bytecode.hash_slow(), bytecode),
+                None,
+                true,
+            )
+            .unwrap();
+        SHARED_TYCHO_DB
+            .update(Vec::new(), Some(BlockHeader { number: 1, timestamp: 7, ..Default::default() }))
+            .unwrap();
+        let one = U256::from(1);
+        state_of(&token(TIMESTAMP_VAULT, "vault")).with_quote(one, one, one, one)
+    }
+
+    impl ERC4626State {
+        fn with_quote(
+            mut self,
+            asset_price: U256,
+            share_price: U256,
+            max_deposit: U256,
+            max_redeem: U256,
+        ) -> Self {
+            self.asset_price = asset_price;
+            self.share_price = share_price;
+            self.max_deposit = max_deposit;
+            self.max_redeem = max_redeem;
+            self
         }
+
+        fn quote(&self) -> [U256; 4] {
+            [self.asset_price, self.share_price, self.max_deposit, self.max_redeem]
+        }
+    }
+
+    fn read_at(timestamp: u64) -> [U256; 4] {
+        [U256::from(timestamp); 4]
+    }
+
+    #[test]
+    fn test_apply_block_reads_at_the_execution_timestamp() {
+        let mut state = timestamp_vault();
+
+        assert!(state.apply_block(&BlockContext::new(2, 24)));
+        assert_eq!(state.quote(), read_at(24));
+        assert!(state.apply_block(&BlockContext::new(3, 36)));
+        assert_eq!(state.quote(), read_at(36));
+    }
+
+    #[test]
+    fn test_apply_block_repeated_block_changes_nothing() {
+        let mut state = timestamp_vault();
+
+        assert!(state.apply_block(&BlockContext::new(2, 24)));
+        assert!(!state.apply_block(&BlockContext::new(2, 24)));
+        assert_eq!(state.quote(), read_at(24));
+    }
+
+    #[test]
+    fn test_apply_block_recovers_after_failed_read() {
+        let mut state = timestamp_vault();
+
+        assert!(state.apply_block(&BlockContext::new(2, 24)));
+        assert!(state.apply_block(&BlockContext::new(3, 99)));
+        assert!(state.read_error.is_some());
+        assert!(state.apply_block(&BlockContext::new(4, 111)));
+        assert_eq!(state.read_error, None);
+        assert_eq!(state.quote(), read_at(111));
+    }
+
+    #[test]
+    fn test_delta_transition_reads_at_the_execution_timestamp() {
+        let mut state = timestamp_vault();
+        let delta = |state: &mut ERC4626State| {
+            state
+                .delta_transition(Default::default(), &HashMap::new(), &Balances::default())
+                .unwrap()
+        };
+
+        delta(&mut state);
+        assert_eq!(state.quote(), read_at(7), "before any apply_block: the indexed block");
+        state.apply_block(&BlockContext::new(2, 24));
+        delta(&mut state);
+        assert_eq!(state.quote(), read_at(24));
     }
 
     fn stusds() -> Token {
