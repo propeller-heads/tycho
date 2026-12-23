@@ -527,10 +527,9 @@ impl BookStreamProcessor {
                     .entry(protocol_system.clone())
                     .or_insert_with(tokio::time::Instant::now);
                 let now = tokio::time::Instant::now();
-                if now < *next_stream_time {
+                if !samples_snapshot(books.len(), next_stream_time, now, skip_messages_duration) {
                     continue;
                 }
-                *next_stream_time = now + skip_messages_duration;
 
                 // Sample random books from the venue's complete snapshot
                 let books = Arc::new(
@@ -581,6 +580,23 @@ impl BookStreamProcessor {
         });
         Ok(Some(handle))
     }
+}
+
+/// Whether the harness samples a provider's snapshot of `books` books received at `now`. A
+/// sampled one starts the provider's next wait of `skip_messages_duration`, until
+/// `next_stream_time`. An empty one is not sampled and starts none: a feed's first snapshots can
+/// be empty.
+fn samples_snapshot(
+    books: usize,
+    next_stream_time: &mut tokio::time::Instant,
+    now: tokio::time::Instant,
+    skip_messages_duration: Duration,
+) -> bool {
+    let samples = books > 0 && now >= *next_stream_time;
+    if samples {
+        *next_stream_time = now + skip_messages_duration;
+    }
+    samples
 }
 
 /// Adds the feed a builder `built` under `venue`'s name: `Ok(false)` when that name is taken.
@@ -830,6 +846,18 @@ mod tests {
         assert_eq!(PammVenue::Hanji.to_string(), hanji::PROTOCOL_SYSTEM);
         assert_eq!(PammVenue::Liquidfi.cli_name(), "liquidfi");
         assert_eq!(PammVenue::Liquidfi.to_string(), liquidfi::PROTOCOL_SYSTEM);
+    }
+
+    #[test]
+    fn an_empty_snapshot_starts_no_wait() {
+        let start = tokio::time::Instant::now();
+        let skip = Duration::from_secs(600);
+        let mut next = start;
+
+        assert!(!samples_snapshot(0, &mut next, start, skip));
+        assert!(samples_snapshot(1, &mut next, start, skip));
+        assert!(!samples_snapshot(1, &mut next, start + skip / 2, skip));
+        assert!(samples_snapshot(1, &mut next, start + skip, skip));
     }
 
     #[tokio::test]
