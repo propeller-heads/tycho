@@ -2027,15 +2027,15 @@ mod tests {
     /// A listing that reads a price print fills while the print is young enough, and a SESSION
     /// listing fills again in its closed phase, once its print is stale for its closed-phase
     /// delay; between the two the door refuses every size. A print fresh at the read that the
-    /// door refuses later in the book's life is served only until its deadline, and a SESSION
-    /// listing with a closed phase not at all, though the door fills at the read and at the
-    /// life's end. Here the print lapses 3 s after the read, and the SESSION listing's closed phase
-    /// starts 5 s after it. A node that hides later blocks cannot show the print's life at all.
+    /// door refuses later in the book's life is served only until its deadline, though a SESSION
+    /// listing's door fills again at the life's end. Here the print lapses 3 s after the read, and
+    /// the SESSION listing's closed phase starts 5 s after it. A node that hides later blocks
+    /// cannot show the print's life at all.
     #[rstest]
     #[case::a_session_listing_refusing_until_its_closed_phase(FENCE_SESSION, Some(5_000))]
     #[case::a_print_listing_going_stale(FENCE_PRINT, None)]
     #[tokio::test]
-    async fn a_listing_whose_print_refuses_within_the_books_life_is_left_out(
+    async fn a_listing_whose_print_refuses_within_the_books_life_is_served_until_it_does(
         #[case] fence: u64,
         #[case] closed_after_ms: Option<u64>,
         #[values(FakeClock::counted(0), FakeClock::base_time_blocks(1, 200), FakeClock::seal())]
@@ -2054,9 +2054,8 @@ mod tests {
 
         let books = books(node).await;
 
-        // A PRINT listing is served for as long as its print lives, which the node shows only
-        // under its overrides; a SESSION listing with a closed phase never.
-        let served = fence == FENCE_PRINT && overrides == Overrides::Honoured;
+        // Served for as long as its print lives, which the node shows only under its overrides.
+        let served = overrides == Overrides::Honoured;
         assert_eq!(books.len(), usize::from(served));
         if served {
             assert_serves_its_print(&listing, state_of(&books, 1), &life, wall, true);
@@ -2086,28 +2085,22 @@ mod tests {
         assert_holds(&listing, state_of(&books, 1), &life);
     }
 
-    /// A SESSION listing with a closed phase (a nonzero `closedAfter` in its session word) is not
-    /// served, whichever phase the read and the book's life fall in: its open phase, the gap
-    /// between its print's lapse and its closed phase, its closed phase, or a switch from the open
-    /// phase straight to the closed one. In its closed phase the band eases as the print ages
-    /// while the word's levels tighten, so the door may quote less between two samples than at
-    /// either, and the gap may be shorter than a second. Here the print lapses and the closed
-    /// phase starts at the given offsets from the read, ms; in the open and closed phases and
-    /// across the switch the door fills at every block of the life.
+    /// A SESSION listing with a closed phase is served in whichever phase the book's life falls:
+    /// while its print is fresh, as a PRINT listing is, and once that print is `closedAfter` old,
+    /// when its door fills on it again. In the gap between the two the door refuses every size at
+    /// the read, and no book is served. Here the print lapses and the closed phase starts at the
+    /// given offsets from the read, ms.
     #[rstest]
     #[case::in_its_open_phase(60_000, 120_000, true)]
     #[case::in_its_gap(-1_000, 3_000, false)]
     #[case::in_its_closed_phase(-10_000, -5_000, true)]
-    #[case::switching_from_open_to_closed(3_000, 3_001, true)]
     #[tokio::test]
-    async fn a_session_listing_with_a_closed_phase_is_left_out(
+    async fn a_session_listing_is_served_in_either_phase(
         #[case] print_ends_ms: i64,
         #[case] closed_from_ms: i64,
-        #[case] fills_throughout: bool,
+        #[case] served: bool,
         #[values(FakeClock::counted(0), FakeClock::base_time_blocks(1, 200), FakeClock::seal())]
         clock: FakeClock,
-        // `closedAfter` is 16 bits: 256 s and 3,840 s are nonzero only past its low 8 bits.
-        #[values(60, 256, 3_840)] closed_after_s: u64,
     ) {
         let mut node = FakeNode::new(Vec::new());
         node.clock = clock;
@@ -2123,14 +2116,45 @@ mod tests {
         listing.fence = FENCE_SESSION;
         listing.print_ends_ms = Some(at(print_ends_ms));
         listing.closed_from_ms = Some(at(closed_from_ms));
-        listing.closed_after_s = closed_after_s;
+        listing.closed_after_s = 60;
         node.listings = vec![listing.clone()];
         let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
-        assert_eq!(!fills_over(&listing, &life).contains(&false), fills_throughout);
+        assert_eq!(!fills_over(&listing, &life).contains(&false), served);
 
         let books = books(node).await;
 
-        assert!(books.is_empty());
+        assert_eq!(books.len(), usize::from(served));
+        if served {
+            assert_holds(&listing, state_of(&books, 1), &life);
+        }
+    }
+
+    /// A print's life is asked once a second, so a SESSION listing whose two phases may stand less
+    /// than two seconds apart, its closed one `closedAfter` after the print and its open one up to
+    /// its maximum age, is left out: its door could refuse between two asks. The maximum age is 16
+    /// bits of the settings word, `closedAfter` 16 of the session word: the front takes an age of
+    /// 60 s at most, so 65,535 ms tests the field's width alone.
+    #[rstest]
+    #[case::two_seconds_apart(60, 58_000, true)]
+    #[case::a_millisecond_less(60, 58_001, false)]
+    #[case::the_longest_maximum_age(60, 65_535, false)]
+    #[case::a_closed_phase_past_it(257, 65_535, true)]
+    #[tokio::test]
+    async fn a_session_listing_is_served_only_with_two_seconds_between_its_phases(
+        #[case] closed_after_s: u64,
+        #[case] max_age_ms: u64,
+        #[case] served: bool,
+    ) {
+        let mut node = FakeNode::new(Vec::new());
+        node.clock = FakeClock::counted(0);
+        let listing = FakeListing {
+            closed_after_s,
+            max_age_ms,
+            ..print_listing_on(&mut node, FENCE_SESSION, 60_000, Some(120_000))
+        };
+        node.listings = vec![listing];
+
+        assert_eq!(books(node).await.len(), usize::from(served));
     }
 
     /// A SESSION listing whose session word the node does not answer may have a closed phase, so
@@ -2538,28 +2562,115 @@ mod tests {
         assert_eq!(least_charges(state_for(&books, &listing)), [91_000u64; 2].map(BigUint::from));
     }
 
-    /// A listing of an asset-module pair (a stock token) runs its module's rules inside every fill,
-    /// the token's own reads, which no figure holds: it is not served, whatever it reads, and the
-    /// node is asked nothing of it past the front's view.
+    /// A listing of a stock token's pair, whose fills ask the front's asset module for its verdict,
+    /// is served as any other, whatever it reads: its door's quote runs the same module, and no
+    /// quote is above it. It is charged the same figure, which its fills cost more than.
     #[rstest]
+    #[case::the_word_alone(FENCE_WORD, None)]
+    #[case::a_print(FENCE_PRINT, None)]
+    #[case::a_session(FENCE_SESSION, Some(120_000))]
     #[tokio::test]
-    async fn a_listing_of_an_asset_module_pair_is_not_served_and_costs_the_node_no_read(
-        #[values(FENCE_WORD, FENCE_PRINT)] fence: u64,
+    async fn a_listing_of_a_stock_pair_is_served_as_any_other(
+        #[case] fence: u64,
+        #[case] closed_after_ms: Option<u64>,
     ) {
-        let stock = FakeListing { asset_module: true, fence, ..FakeListing::weth_usdc(2) };
-        let mut reads = Vec::new();
-        for listings in
-            [vec![FakeListing::weth_usdc(1)], vec![FakeListing::weth_usdc(1), stock.clone()]]
-        {
-            let node = FakeNode::new(listings);
-            let storage_reads = Arc::clone(&node.storage_reads);
+        let mut node = FakeNode::new(Vec::new());
+        node.clock = FakeClock::counted(0);
+        let stock = FakeListing {
+            asset_module: true,
+            ..print_listing_on(&mut node, fence, 60_000, closed_after_ms)
+        };
+        node.listings = vec![stock.clone(), FakeListing::weth_usdc(2)];
+        let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
 
-            assert_eq!(ids_of(&books(node).await), ids([1]));
+        let books = books(node).await;
 
-            reads.push(storage_reads.load(Ordering::SeqCst));
+        assert_eq!(ids_of(&books), ids([1, 2]));
+        let state = state_of(&books, 1);
+        assert_holds(&stock, state, &life);
+        assert_eq!(least_charges(state), [91_000u64; 2].map(BigUint::from));
+    }
+
+    /// A stock is quoted no longer than its asset module lets its door fill: not at all where it is
+    /// halted at the read, until the refusal where the listing reads a print, and not at all on the
+    /// word alone, whose life has no cut. The other listing is served throughout.
+    #[rstest]
+    #[case::halted_on_the_word_alone(FENCE_WORD, 0, None)]
+    #[case::halted_on_a_print(FENCE_PRINT, 0, None)]
+    #[case::a_switch_nearing_on_the_word_alone(FENCE_WORD, 3_100, None)]
+    #[case::a_switch_nearing_on_a_print(FENCE_PRINT, 3_100, Some(3_001 - LANDING_MS))]
+    #[tokio::test]
+    async fn a_stock_is_quoted_no_longer_than_its_module_lets_it_fill(
+        #[case] fence: u64,
+        #[case] refuses_after_ms: u64,
+        #[case] quoted_for_ms: Option<u64>,
+        #[values(0, 2)] credit_mode: u8,
+    ) {
+        let mut node = FakeNode::new(Vec::new());
+        node.clock = FakeClock::counted(0);
+        let now = node.timestamp * 1000;
+        let stock = FakeListing {
+            asset_module: true,
+            module_refuses_from_ms: Some(now + refuses_after_ms),
+            credit_mode,
+            ..print_listing_on(&mut node, fence, 60_000, None)
+        };
+        node.listings = vec![stock, FakeListing::weth_usdc(2)];
+
+        let books = books(node).await;
+
+        let Some(quoted_for_ms) = quoted_for_ms else {
+            assert_eq!(ids_of(&books), ids([2]));
+            return;
+        };
+        assert_eq!(ids_of(&books), ids([1, 2]));
+        for direction in [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase] {
+            let until = state_of(&books, 1).side_until(direction);
+            assert_eq!(until.map(|until| until.unix_ms), Some(now + quoted_for_ms));
         }
+    }
 
-        assert_eq!(reads[1], reads[0]);
+    /// Each poll reads its doors anew: a listing whose closed phase a new print has ended is quoted
+    /// on that print, until it lapses, and once its stock is halted it is not quoted.
+    #[tokio::test]
+    async fn a_new_print_or_a_halt_between_two_polls_is_in_the_next_book() {
+        let mut node = FakeNode::new(Vec::new());
+        node.clock = FakeClock::counted(0);
+        let now = node.timestamp * 1000;
+        let listing = FakeListing {
+            asset_module: true,
+            print_ends_ms: Some(now - 10_000),
+            closed_from_ms: Some(now - 8_000),
+            ..print_listing_on(&mut node, FENCE_SESSION, 0, Some(0))
+        };
+        node.listings = vec![listing];
+        let node = Arc::new(Mutex::new(node));
+        let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+        let source = source(&server.url(), book_config(), now);
+        let bid_until = |books: &HashMap<String, Book>| {
+            state_of(books, 1)
+                .side_until(SwapDirection::BaseToQuote)
+                .map(|until| until.unix_ms)
+        };
+
+        let in_closed_phase = source.fetch().await.unwrap();
+        assert_eq!(bid_until(&in_closed_phase.books), None);
+
+        {
+            let mut node = node.lock().unwrap();
+            node.listings[0].print_ends_ms = Some(now + 3_100);
+            node.listings[0].closed_from_ms = Some(now + 5_100);
+        }
+        let on_the_new_print = source.fetch().await.unwrap();
+        assert_eq!(bid_until(&on_the_new_print.books), Some(now + 3_001 - LANDING_MS));
+
+        node.lock().unwrap().listings[0].module_refuses_from_ms = Some(now);
+        assert!(source
+            .fetch()
+            .await
+            .unwrap()
+            .books
+            .is_empty());
     }
 
     /// Holds that `builder` does not build, for `reason`.
@@ -2703,26 +2814,6 @@ mod tests {
         let books = books(node).await;
 
         assert_holds(&listing, state_of(&books, 1), &life);
-    }
-
-    /// A gap between a print's lapse and a SESSION listing's closed phase within the read's own
-    /// second is asked at that second's last block: the print lapses 500 ms after the read and the
-    /// closed phase starts 900 ms after it, the door refusing the blocks between.
-    #[rstest]
-    #[tokio::test]
-    async fn a_session_listing_refusing_within_the_reads_second_is_left_out(
-        #[values(FakeClock::counted(0), FakeClock::base_time_blocks(1, 200))] clock: FakeClock,
-    ) {
-        let mut node = FakeNode::new(Vec::new());
-        node.clock = clock;
-        let listing = print_listing_on(&mut node, FENCE_SESSION, 500, Some(900));
-        let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
-        let fills = fills_over(&listing, &life);
-        assert!(fills[0] && fills[fills.len() - 1] && fills.contains(&false));
-
-        let books = books(node).await;
-
-        assert!(books.is_empty());
     }
 
     /// The front refuses every size while it refuses a print, so a side is left out only where
@@ -3146,21 +3237,17 @@ mod tests {
         assert!(charged(state_for(&books, &listing), SwapDirection::BaseToQuote, above).is_err());
     }
 
-    /// A credit listing sharing its pool with a door trading the token its route may leave owed
-    /// is served on Base its custody sizes alone, as on Ethereum.
+    /// A credit listing on Base keeps the sizes its route fills beside a listing of no credit mode
+    /// on its pool, though its door reports its pool's custody alone as fillable.
     #[tokio::test]
-    async fn a_credit_listing_sharing_what_its_route_owes_is_served_custody_alone_on_base() {
-        let listing = FakeListing {
-            credit_mode: 2,
-            bid: FakeSide::credit_weth_bid(),
-            ..FakeListing::weth_usdc(1)
-        };
+    async fn a_credit_listing_keeps_its_route_beside_a_plain_listing_of_its_pool_on_base() {
+        let listing = credit_on(1, vec![FakeLender::of(0)]);
         let other = FakeListing { pool: listing.pool, ..FakeListing::weth_usdc(2) };
 
         let books = books(FakeNode::new(vec![listing.clone(), other])).await;
 
         assert_eq!(ids_of(&books), ids([1, 2]));
-        assert!(!routes(&books, &listing));
+        assert!(routes(&books, &listing));
     }
 
     /// A book names the one figure its swaps are charged, and what to add to a gas limit. A credit
@@ -3943,12 +4030,11 @@ mod tests {
         answer(&words)
     }
 
-    /// Two credit listings of one pool are quoted what its custody pays alone, for the route of
-    /// either may leave the pool owing what the other pays out. On a pool each, both are quoted
-    /// their route.
+    /// Two credit listings are each quoted their route, on a pool each or both on one: a book
+    /// counts what its pool holds and can borrow as if no other book drew on it.
     #[rstest]
     #[tokio::test]
-    async fn two_credit_listings_of_one_pool_are_quoted_its_custody_alone(
+    async fn two_credit_listings_are_quoted_their_route_on_one_pool_too(
         #[values(false, true)] sharing: bool,
     ) {
         let mut listings = [1, 2].map(|id| credit_on(id, vec![FakeLender::of(0)]));
@@ -3959,7 +4045,26 @@ mod tests {
         let books = books(FakeNode::new(listings.to_vec())).await;
 
         for listing in &listings {
-            assert_eq!(routes(&books, listing), !sharing);
+            assert!(routes(&books, listing));
+        }
+    }
+
+    /// Each book names its listing's pool, by which a caller tells the books that share what one
+    /// pool holds and can borrow.
+    #[tokio::test]
+    async fn a_book_names_its_listings_pool() {
+        let mut listings = [1, 2, 3].map(FakeListing::weth_usdc);
+        listings[1].pool = listings[0].pool;
+
+        let books = books(FakeNode::new(listings.to_vec())).await;
+
+        for listing in &listings {
+            assert_eq!(
+                books[&id(listing.id).to_string()]
+                    .component
+                    .static_attributes["pool_address"],
+                bytes(listing.pool)
+            );
         }
     }
 
@@ -6438,28 +6543,25 @@ mod tests {
             assert_eq!(bid, door_quotes(&weth_cbbtc, &bid, true, ETHEREUM_NEXT_TIME));
         }
 
-        /// A credit listing is served its custody alone beside a listing of its pool that its route
-        /// can move: one trading either of its tokens, the pool's first among them, which a route
-        /// borrows or pays out as it does the other, or one with a credit mode of its own. The same
-        /// listing on another pool leaves the route served.
+        /// A credit listing keeps the sizes its route fills beside another listing of its pool,
+        /// whatever that one trades: the same pair, the pool's first token, the token its bids
+        /// borrow, or with a credit mode of its own.
         #[rstest]
-        #[case::trading_the_pools_first_token(cbbtc_address(), None, Some(2), 0, true)]
+        #[case::trading_its_own_pair(usdc_address(), None, None, 0)]
+        #[case::trading_the_pools_first_token(cbbtc_address(), None, Some(2), 0)]
         #[case::trading_the_token_its_bids_borrow(
             usdc_address(),
             Some(cbbtc_address()),
             Some(1),
-            0,
-            true
+            0
         )]
-        #[case::a_second_credit_listing(cbbtc_address(), None, Some(2), 2, true)]
-        #[case::on_another_pool(cbbtc_address(), None, Some(2), 0, false)]
+        #[case::a_second_credit_listing(cbbtc_address(), None, Some(2), 2)]
         #[tokio::test]
-        async fn a_credit_listing_is_served_no_route_beside_a_listing_it_can_move(
+        async fn a_credit_listing_keeps_its_route_beside_another_listing_of_its_pool(
             #[case] quote: Address,
             #[case] base: Option<Address>,
             #[case] quote_index: Option<u8>,
             #[case] credit_mode: u8,
-            #[case] same_pool: bool,
         ) {
             let credit = FakeListing::ethereum_credit(1);
             let template = if credit_mode == 0 {
@@ -6468,7 +6570,7 @@ mod tests {
                 FakeListing::ethereum_credit(2)
             };
             let sibling = FakeListing {
-                pool: if same_pool { credit.pool } else { template.pool },
+                pool: credit.pool,
                 base: base.unwrap_or(template.base),
                 base_index: if base.is_some() { 2 } else { 0 },
                 quote,
@@ -6483,34 +6585,23 @@ mod tests {
             .await;
 
             assert_eq!(books.len(), 2);
+            assert!(routes(&books, &credit));
             let bid = samples(state_for(&books, &credit), SwapDirection::BaseToQuote);
-            assert!(!bid.is_empty());
-            assert_eq!(
-                bid.iter()
-                    .any(|&(amount, _)| amount > credit_prefix()),
-                !same_pool,
-                "{bid:?}"
-            );
             assert_eq!(bid, door_quotes(&credit, &bid, true, ETHEREUM_NEXT_TIME));
         }
 
-        /// A credit listing sharing its pool with another listing of the same pair is served only
-        /// the sizes its pool's custody fills, at the custody's gas: its route borrows the pair's
-        /// quote, which the other listing pays out, so that listing's fill reverts behind it in
-        /// the same transaction. Its book still names no gas figure: where custody falls short at
-        /// the fill, the front sends it through the route all the same.
+        /// A credit listing whose pool's lenders let no route be quoted is served only the sizes
+        /// its pool's custody fills, at the custody's gas. Its book still names no gas figure:
+        /// where custody falls short at the fill, the front sends it through the route all the
+        /// same.
         #[tokio::test]
-        async fn a_credit_listing_sharing_its_pool_is_served_its_custody_alone() {
-            let credit = FakeListing::ethereum_credit(1);
-            let sibling = FakeListing { pool: credit.pool, ..FakeListing::ethereum(2) };
+        async fn a_credit_listing_served_its_custody_alone_names_no_gas_figure() {
+            let credit =
+                FakeListing { lenders: vec![FakeLender::of(3)], ..FakeListing::ethereum_credit(1) };
 
-            let books = ethereum_books(
-                vec![credit.clone(), sibling],
-                vec![next_map(&[(1, false), (2, false)])],
-            )
-            .await;
+            let books = ethereum_books(vec![credit.clone()], vec![next_map(&[(1, false)])]).await;
 
-            assert_eq!(books.len(), 2);
+            assert_eq!(books.len(), 1);
             assert!(!routes(&books, &credit));
             assert_names_gas(&books[&id(1).to_string()], None);
             let state = state_for(&books, &credit);
@@ -7149,6 +7240,45 @@ mod tests {
             let books = ethereum_books(vec![listing.clone()], vec![map]).await;
 
             assert_eq!(books.len(), usize::from(priced));
+        }
+
+        /// A stock's SESSION listing is served in its closed phase as in its open one where the
+        /// answer carrying its maker's update writes its price contract too, and in neither without
+        /// it. Its book quotes the door's own answers and names the listing's pool.
+        #[rstest]
+        #[tokio::test]
+        async fn a_stocks_session_listing_is_served_in_either_phase_on_ethereum(
+            #[values(false, true)] closed: bool,
+            #[values(false, true)] priced: bool,
+        ) {
+            let next_ms = ETHEREUM_NEXT_TIME * 1000;
+            let ends_ms = if closed { next_ms - 60_000 } else { next_ms + 4_000 };
+            let listing = FakeListing {
+                asset_module: true,
+                fence: FENCE_SESSION,
+                max_age_ms: 58_000,
+                closed_after_s: 60,
+                print_ends_ms: Some(ends_ms),
+                closed_from_ms: Some(ends_ms + 2_000),
+                ..FakeListing::ethereum(1)
+            };
+            let mut map = next_map(&[(1, false)]);
+            if priced {
+                map = with_account(map, "desk-1", price_contract(APPROVED_SOURCE));
+            }
+
+            let books = ethereum_books(vec![listing.clone()], vec![map]).await;
+
+            assert_eq!(books.len(), usize::from(priced));
+            if priced {
+                let bid = samples(state_for(&books, &listing), SwapDirection::BaseToQuote);
+                assert!(!bid.is_empty());
+                assert_eq!(bid, door_quotes(&listing, &bid, true, ETHEREUM_NEXT_TIME));
+                let attributes = &books[&id(1).to_string()]
+                    .component
+                    .static_attributes;
+                assert_eq!(attributes["pool_address"], bytes(listing.pool));
+            }
         }
 
         /// A listing bound to a guarded source is not quoted on Ethereum, where sources are price
@@ -8012,11 +8142,11 @@ mod tests {
             assert_eq!(counter(HASH_FORM_SET_ASIDE, None), 0);
         }
 
-        /// The feed counts by its own reason each listing no figure covers: one whose `doorView`
-        /// names a credit mode but 1 and 2, here one above the front's three, and one of an
-        /// asset-module pair. Neither is dropped from both counts.
+        /// The feed counts by its own reason a listing it does not serve, here one whose `doorView`
+        /// names a credit mode above the front's three, and as covered the others, a stock pair's
+        /// among them. None is dropped from both counts.
         #[test]
-        fn the_feed_counts_a_listing_no_figure_covers_by_its_reason() {
+        fn the_feed_counts_a_listing_it_does_not_serve_by_its_reason() {
             use crate::pamm::protocols::efficient_prop::telemetry::{
                 LISTINGS_COVERED, LISTINGS_NOT_COVERED,
             };
@@ -8029,13 +8159,11 @@ mod tests {
                     vec![next_map(&[(1, false), (2, false), (3, false)])],
                 )
                 .await;
-                assert_eq!(books.len(), 1);
+                assert_eq!(books.len(), 2);
             });
 
-            for reason in ["credit_mode", "asset_module"] {
-                assert_eq!(counter(LISTINGS_NOT_COVERED, Some(("reason", reason))), 1, "{reason}");
-            }
-            assert_eq!(counter(LISTINGS_COVERED, None), 1);
+            assert_eq!(counter(LISTINGS_NOT_COVERED, Some(("reason", "credit_mode"))), 1);
+            assert_eq!(counter(LISTINGS_COVERED, None), 2);
         }
 
         /// What a node leaves unanswered of one read of the doors, which fails no poll.

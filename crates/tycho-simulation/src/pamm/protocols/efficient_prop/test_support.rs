@@ -725,6 +725,9 @@ pub(super) struct FakeListing {
     /// The session word's `closedAfter`, s, as the front stores it in record word 13: nonzero for
     /// a SESSION listing with a closed phase. The fake prices that phase from `closed_from_ms`.
     pub closed_after_s: u64,
+    /// Its settings word's maximum age of a print, ms (`maxAgeMs`, 16 bits). The fake ends a print
+    /// by `print_ends_ms`.
+    pub max_age_ms: u64,
     /// The price sources it is bound to, record word 10 (`sourceIds`): the primary and the backup,
     /// 0 for none.
     pub sources: (u32, u32),
@@ -751,6 +754,9 @@ pub(super) struct FakeListing {
     /// Whether its pair is an asset-module pair, `doorView`'s pair word bit 15: its fills ask the
     /// module for its verdict.
     pub asset_module: bool,
+    /// From this moment on the front's clock, ms, its asset module refuses every size; `None` for
+    /// a module that never refuses.
+    pub module_refuses_from_ms: Option<u64>,
     /// Whether the source it reads is guarded, the live source's `E_GUARD` (bit 247) in record
     /// word 2: a fill reading it asks its lane for the side's worst price over the prints it
     /// still holds.
@@ -832,6 +838,7 @@ impl FakeListing {
             print_ends_ms: None,
             closed_from_ms: None,
             closed_after_s: 0,
+            max_age_ms: 0,
             sources: (APPROVED_SOURCE, 0),
             unread_words: Vec::new(),
             bid_refused: None,
@@ -840,6 +847,7 @@ impl FakeListing {
             bid_out_cap: None,
             ask_out_cap: None,
             asset_module: false,
+            module_refuses_from_ms: None,
             guarded: false,
             lane_hold_ms: Some(400),
             held: None,
@@ -958,11 +966,23 @@ impl FakeListing {
         }
     }
 
-    /// The listing's settings word as the front stores it: only its least fill and its scopes
-    /// (its fence kind, and whether it is tied) are read.
+    /// The listing's settings word as the front stores it: its scopes (its fence kind, and whether
+    /// it is tied), its least fill and its maximum age are read. The fields on both sides of the
+    /// maximum age are all ones.
     fn settings(&self) -> U256 {
         let scopes = if self.tied { 8 } else { self.fence | (u64::from(self.carry) << 2) };
-        (U256::from(scopes) << 228) | (U256::from(self.min_fill) << 160)
+        let rates = (U256::from(1u8) << 96usize) - U256::from(1u8);
+        (U256::from(scopes) << 228) |
+            (U256::from(self.min_fill) << 160) |
+            (rates << 64usize) |
+            (U256::from(self.max_age_ms) << 48) |
+            (U256::from(u16::MAX) << 32usize)
+    }
+
+    /// The listing's session word as the front stores it: its `closedAfter`, and ones in every
+    /// field above it, which are not read.
+    fn session(&self) -> U256 {
+        U256::from(self.closed_after_s) | (U256::from(u128::MAX >> 16) << 16usize)
     }
 
     /// The door's quote for `amount_in` of `token_in` at the front's clock `now_ms`: the side's
@@ -983,6 +1003,9 @@ impl FakeListing {
             self.print_lapsed(now_ms) ||
             self.print_fed_ms
                 .is_some_and(|fed| fed > now_ms) ||
+            (self.asset_module &&
+                self.module_refuses_from_ms
+                    .is_some_and(|from| now_ms >= from)) ||
             (bid && self
                 .bid_refused
                 .is_some_and(|(from, to, least, most)| {
@@ -1881,7 +1904,7 @@ impl FakeNode {
                     if slot == record_word_slot(listing.id, 1) {
                         Some(listing.settings())
                     } else if slot == record_word_slot(listing.id, 13) {
-                        Some(U256::from(listing.closed_after_s))
+                        Some(listing.session())
                     } else if let Some(side) = [8, 9]
                         .iter()
                         .position(|&word| slot == record_word_slot(listing.id, word))
@@ -2708,7 +2731,8 @@ fn base_time_override(state: &Value) -> u64 {
 /// bits 228-229) from no primary source, or from a primary or a backup source (the sources word's
 /// bits 0-31 and 32-63) not among `approved` where that names any, or a tied listing (the settings
 /// word's bits 228-231 equal to 8). `None` where the poll must serve it once one answer writes
-/// what its fill reads and both its tokens are configured.
+/// what its fill reads and both its tokens are configured, unless it is a SESSION listing whose
+/// phases may meet, which its session word tells.
 pub(super) fn left_out_of_a_poll(
     credit_mode: u8,
     settings: U256,
