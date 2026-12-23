@@ -1,0 +1,295 @@
+// Call sites: for every CALL, STATICCALL, DELEGATECALL and CALLCODE reached
+// under a listed entry key, the address it calls, the selector of its input
+// and the storage reads its input words come from, where the code fixes them.
+//
+// A call in an internal function gets its target and its input from the
+// function's arguments, so what it calls differs per place the function is
+// called from. Such a call is described once per calling block (a context);
+// values the calling block received as arguments itself are followed through
+// every caller and count as fixed only when all of them agree.
+
+#pragma once
+#include "../clientlib/guards.dl"
+#include "storage.dl"
+
+.decl ExternalCall(s: Statement, op: symbol, target: Variable, start: Variable, length: Variable)
+ExternalCall(s, "CALL", target, start, length) :- CALL(s, _, target, _, start, length, _, _, _).
+ExternalCall(s, "CALLCODE", target, start, length) :-
+  CALLCODE(s, _, target, _, start, length, _, _, _).
+ExternalCall(s, "STATICCALL", target, start, length) :-
+  STATICCALL(s, _, target, start, length, _, _, _).
+ExternalCall(s, "DELEGATECALL", target, start, length) :-
+  DELEGATECALL(s, _, target, start, length, _, _, _).
+
+.decl ListedCall(s: Statement)
+ListedCall(s) :- ExternalCall(s, _, _, _, _), ListedStatement(s, _).
+
+// ------------------------------------------------------- words of the input
+// The input of a call lies in memory. Gigahorse's memory model gives a memory
+// address as an allocation (a read of the free memory pointer) and a byte
+// offset, and tells which allocations are the same memory. A word of the
+// input is a variable an MSTORE writes at a known distance from the input's
+// start, directly or into memory that a copy moves there, in a block from
+// which the call can be reached.
+
+// Memory copied word by word: the word at `to` + i comes from `from` + shift + i.
+.decl WordCopy(from: Variable, to: Variable, shift: number)
+// A loop with one counter that is added to both addresses. The source is an
+// array when the loop skips its length word.
+WordCopy(from, to, shift) :-
+  InductionVariableIncreasesByConst(_, [before, inLoop], 32), PHIStmtTwoUses(_, before, inLoop, i),
+  ADDFix(_, i, from, source), ADDFix(_, i, to, destination), MSTORE(_, destination, written),
+  ( (MLOAD(_, source, loaded), shift = 0) ;
+    (VarPlusThirtyTwo(source, data), MLOAD(_, data, loaded), shift = 32) ),
+  VarsEqualOrMasked(loaded, written).
+// A loop that advances a source and a destination pointer.
+WordCopy(from, to, 0) :-
+  InductionVariableIncreasesByConst(loop, [from, fromInLoop], 32),
+  PHIStmtTwoUses(_, from, fromInLoop, source), MLOAD(_, source, loaded),
+  InductionVariableIncreasesByConst(loop, [to, toInLoop], 32),
+  PHIStmtTwoUses(_, to, toInLoop, destination), MSTORE(_, destination, written),
+  VarsEqualOrMasked(loaded, written).
+WordCopy(from, to, 0) :- MCOPY(_, to, from, _).
+
+.decl WriteBefore(call: Statement, at: Variable, v: Variable)
+WriteBefore(call, at, v) :-
+  ListedCall(call), Statement_Block(call, callBlock), LocalBlockCanReach(writeBlock, callBlock),
+  Statement_Block(write, writeBlock), MSTORE(write, at, v).
+
+.decl InputWrite(call: Statement, offset: number, v: Variable)
+InputWrite(call, offset, v) :-
+  ListedCall(call), ExternalCall(call, _, _, start, _), Variable_SymbolicValue(start, startAddress),
+  FreePointerBasedValuesNumDiffNoMemReuse(address, startAddress, offset), offset >= 0,
+  Variable_SymbolicValue(at, address), WriteBefore(call, at, v).
+InputWrite(call, distance - shift - skipped, v) :-
+  ListedCall(call), ExternalCall(call, _, _, start, _), Variable_SymbolicValue(start, startAddress),
+  WordCopy(from, to, shift), Variable_SymbolicValue(to, toAddress),
+  FreePointerBasedValuesNumDiffNoMemReuse(startAddress, toAddress, skipped), skipped >= 0,
+  Variable_SymbolicValue(from, fromAddress),
+  FreePointerBasedValuesNumDiffNoMemReuse(address, fromAddress, distance),
+  distance >= shift + skipped,
+  Variable_SymbolicValue(at, address), WriteBefore(call, at, v).
+
+// A write past the end of the input is not part of it: memory after the
+// input holds what the code put there for another purpose.
+.decl InputLength(call: Statement, length: number)
+InputLength(call, n) :- ExternalCall(call, _, _, _, length), Variable_NumericValue(length, n).
+
+.decl PastInput(call: Statement, offset: number)
+PastInput(call, offset) :- InputWrite(call, offset, _), InputLength(call, n), offset + 32 > n, offset > 0.
+PastInput(call, 0) :- InputWrite(call, 0, _), InputLength(call, n), n < 4.
+
+.decl InputWord(call: Statement, offset: number, v: Variable)
+InputWord(call, offset, v) :- InputWrite(call, offset, v), !PastInput(call, offset).
+
+// The variable that sets the four highest bytes of the first input word.
+// Code that builds the input as a byte array first writes the selector over
+// an argument already in place: OR(selector word, AND(low 28 bytes, word in memory)).
+.decl MergedSelector(w: Variable, part: Variable)
+MergedSelector(w, part) :-
+  (OR(_, part, kept, w) ; OR(_, kept, part, w)), (AND(_, mask, _, kept) ; AND(_, _, mask, kept)),
+  Const1(mask, "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffff").
+
+.decl SelectorWord(call: Statement, w: Variable)
+SelectorWord(call, part) :- InputWord(call, 0, w), MergedSelector(w, part).
+SelectorWord(call, w) :- InputWord(call, 0, w), !MergedSelector(w, _).
+
+// A selector word that is a 4-byte value shifted to the top of the word.
+.decl ShiftedSelector(w: Variable, selector: Variable)
+ShiftedSelector(w, selector) :- SHL(_, shift, selector, w), Const1(shift, "0xe0"), !Const1(w, _).
+
+// ------------------------------------------------------------- operands
+// The variables whose value a call record gives. `selector word` holds the
+// selector in its four highest bytes, `selector value` is the selector as a
+// number; `argument` n is the word n words after the selector.
+
+.decl Operand(call: Statement, role: symbol, index: number, v: Variable)
+Operand(call, "target", 0, v) :- ListedCall(call), ExternalCall(call, _, v, _, _).
+Operand(call, "selector value", 0, selector) :- SelectorWord(call, w), ShiftedSelector(w, selector).
+Operand(call, "selector word", 0, w) :- SelectorWord(call, w), !ShiftedSelector(w, _).
+Operand(call, "argument", (offset - 4) / 32, v) :-
+  InputWord(call, offset, v), offset >= 4, (offset - 4) % 32 = 0.
+
+// ------------------------------------------------- where a value comes from
+// A value is traced back to its sources: constants (the source is the
+// value), storage reads (the id of the read item) and "other" for everything
+// else. The trace passes address casts, the inputs of a PHI, the results of
+// internal functions and, from an argument of a function, the values every
+// caller passes.
+
+.decl LocalStep(v: Variable, from: Variable)
+LocalStep(v, from) :-
+  (AND(_, from, mask, v) ; AND(_, mask, from, v)),
+  Const1(mask, "0xffffffffffffffffffffffffffffffffffffffff").
+LocalStep(v, from) :- Def(_, s, v, "PHI"), Statement_Uses(s, from, _).
+
+.decl ResultStep(v: Variable, from: Variable)
+ResultStep(v, from) :-
+  ActualReturnArgs(caller, v, n), CallGraphEdge(caller, fn), FormalReturnArgs(fn, from, n).
+
+.decl ArgumentStep(v: Variable, caller: Block, from: Variable)
+ArgumentStep(v, caller, from) :-
+  FormalArgs(fn, v, n), CallGraphEdge(caller, fn), ActualArgs(caller, from, n).
+
+.decl ReadValue(v: Variable, id: symbol)
+ReadValue(v, id) :- StatementRead(s, id, _), Statement_Defines(s, v, _), ReadSite(id, _, _, _, _).
+// The variable a packed storage variable is cut into.
+ReadValue(v, id) :-
+  StorageLoadWithLoc(_, loc, cons, v), ConstructName(loc, cons, name, _), id = cat("read:", name),
+  ReadSite(id, _, _, _, _).
+
+// A variable that is a source itself; the trace ends there.
+.decl Settled(v: Variable)
+Settled(v) :- Const1(v, _) ; ReadValue(v, _).
+
+// The arguments of such a function are not only what its callers pass: it is
+// entered by a jump the decompiler did not see as a call, or a call through a
+// function pointer reaches it.
+.decl OpenFunction(fn: Function)
+OpenFunction(fn) :- EnteredMidway(fn).
+OpenFunction(fn) :- ConstantTargetEdge(_, entry), FnEntry(fn, entry).
+OpenFunction(fn) :-
+  Listed(k), ReachDynCall(k, _), FnEntry(fn, _), !IsPublicFunction(fn), !DispatcherFn(fn).
+
+.decl Traced(v: Variable)
+Traced(v) :- Operand(_, _, _, v).
+Traced(from) :-
+  Traced(v), !Settled(v), (LocalStep(v, from) ; ResultStep(v, from) ; ArgumentStep(v, _, from)).
+
+.decl SourceAt(v: Variable, source: symbol)
+SourceAt(v, val) :- Traced(v), Const1(v, val).
+SourceAt(v, id) :- Traced(v), !Const1(v, _), ReadValue(v, id).
+SourceAt(v, "other") :-
+  Traced(v), !Settled(v), !LocalStep(v, _), !ResultStep(v, _), !ArgumentStep(v, _, _).
+SourceAt(v, "other") :- Traced(v), FormalArgs(fn, v, _), OpenFunction(fn).
+SourceAt(v, "other") :- Traced(v), UndominatedUse(_, _, v).
+
+.decl Source(v: Variable, source: symbol)
+Source(v, source) :- SourceAt(v, source).
+Source(v, source) :-
+  Traced(v), !Settled(v), (LocalStep(v, from) ; ResultStep(v, from) ; ArgumentStep(v, _, from)),
+  Source(from, source).
+
+// -------------------------------------------------------------- contexts
+// Within the function of the call an operand is traced to the variables it
+// is a cast or a merge of. Where one of them is an argument of the function,
+// the call has one context per calling block that a listed key reaches, and
+// the context "" for every other way into the function.
+
+.decl LocalOrigin(v: Variable, origin: Variable)
+LocalOrigin(v, v) :- Operand(_, _, _, v).
+LocalOrigin(v, from) :- LocalOrigin(v, origin), !Settled(origin), LocalStep(origin, from).
+
+.decl TakesArguments(call: Statement)
+TakesArguments(call) :- Operand(call, _, _, v), LocalOrigin(v, origin), FormalArgs(_, origin, _).
+
+.decl CallingContext(call: Statement, caller: symbol)
+CallingContext(call, caller) :-
+  TakesArguments(call), Statement_Function(call, fn), CallGraphEdge(caller, fn),
+  ListedStatement(call, k), Reach(k, caller).
+
+.decl Context(call: Statement, caller: symbol)
+Context(call, caller) :- CallingContext(call, caller).
+Context(call, "") :- ListedCall(call), !CallingContext(call, _).
+Context(call, "") :- CallingContext(call, _), Statement_Function(call, fn), OpenFunction(fn).
+
+.decl ContextSource(call: Statement, caller: symbol, role: symbol, index: number, source: symbol)
+ContextSource(call, caller, role, index, source) :-
+  Context(call, caller), Operand(call, role, index, v), LocalOrigin(v, origin),
+  !FormalArgs(_, origin, _), SourceAt(origin, source).
+ContextSource(call, caller, role, index, source) :-
+  Context(call, caller), Operand(call, role, index, v), LocalOrigin(v, origin),
+  !Settled(origin), ResultStep(origin, from), Source(from, source).
+ContextSource(call, caller, role, index, source) :-
+  Context(call, caller), caller != "", Operand(call, role, index, v), LocalOrigin(v, origin),
+  FormalArgs(_, origin, n), ActualArgs(as(caller, Block), from, n), Source(from, source).
+ContextSource(call, "", role, index, source) :-
+  Context(call, ""), Operand(call, role, index, v), LocalOrigin(v, origin),
+  FormalArgs(_, origin, _), Source(origin, source).
+
+// What the list file says about a source: an address for the target, a
+// padded selector, the id of a read for an argument, "other" for a source
+// that is none of that.
+#define HEX_DIGITS(source) (strlen(source) - 2)
+#define IS_HEX(source) substr(source, 0, 2) = "0x"
+#define NOT_HEX(source) substr(source, 0, 2) != "0x"
+
+.decl ContextValue(call: Statement, caller: symbol, what: symbol, index: number, value: symbol)
+ContextValue(call, caller, "target", 0, value) :-
+  ContextSource(call, caller, "target", 0, source), IS_HEX(source), HEX_DIGITS(source) <= 40,
+  value = cat("0x", cat(substr("0000000000000000000000000000000000000000", 0, 40 - HEX_DIGITS(source)),
+                        substr(source, 2, 40))).
+// The EVM calls the address in the low 20 bytes of the operand.
+ContextValue(call, caller, "target", 0, cat("0x", substr(source, strlen(source) - 40, 40))) :-
+  ContextSource(call, caller, "target", 0, source), IS_HEX(source), HEX_DIGITS(source) > 40.
+ContextValue(call, caller, "target", 0, "other") :-
+  ContextSource(call, caller, "target", 0, source), NOT_HEX(source).
+
+// A constant first word with four zero bytes on top is taken for data, as in
+// the input of a precompile, and gives no selector.
+ContextValue(call, caller, "selector", 0, value) :-
+  ContextSource(call, caller, "selector word", 0, source), IS_HEX(source), HEX_DIGITS(source) > 56,
+  value = cat("0x", cat(substr("00000000", 0, 64 - HEX_DIGITS(source)),
+                        substr(source, 2, HEX_DIGITS(source) - 56))).
+ContextValue(call, caller, "selector", 0, "other") :-
+  ContextSource(call, caller, "selector word", 0, source),
+  ( NOT_HEX(source) ; (IS_HEX(source), HEX_DIGITS(source) <= 56) ).
+ContextValue(call, caller, "selector", 0, PAD_SELECTOR(source)) :-
+  ContextSource(call, caller, "selector value", 0, source), IS_HEX(source), HEX_DIGITS(source) <= 8.
+ContextValue(call, caller, "selector", 0, "other") :-
+  ContextSource(call, caller, "selector value", 0, source),
+  ( NOT_HEX(source) ; (IS_HEX(source), HEX_DIGITS(source) > 8) ).
+
+ContextValue(call, caller, "argument", index, source) :-
+  ContextSource(call, caller, "argument", index, source), substr(source, 0, 5) = "read:".
+ContextValue(call, caller, "argument", index, "other") :-
+  ContextSource(call, caller, "argument", index, source), substr(source, 0, 5) != "read:".
+
+// Fixed in a context: the operand has exactly one source there.
+.decl ContextFixed(call: Statement, caller: symbol, what: symbol, index: number, value: symbol)
+ContextFixed(call, caller, what, index, value) :-
+  ContextValue(call, caller, what, index, value), value != "other",
+  1 = count : { ContextValue(call, caller, what, index, _) }.
+
+// ------------------------------------------------------- per pc and site
+// The decompiler holds one copy of a call per place it inlined the code
+// into, and a calling block is a copy as well. A site is the pc of the jump
+// that enters the function of the call, "none" for the context "" and for a
+// calling block the decompiler inserted. What the list file says about a
+// site, and about the call as a whole, is what all contexts behind it share.
+
+.decl SiteOf(caller: symbol, site: symbol)
+SiteOf(caller, to_string(@hex_to_number(pc))) :-
+  CallingContext(_, caller), Block_Tail(as(caller, Block), jump),
+  Statement_OriginalStatement(jump, pc), RawOpcode(pc, "JUMP").
+
+.decl ListedContext(pc: symbol, site: symbol, call: Statement, caller: symbol)
+ListedContext(pc, site, call, caller) :- Context(call, caller), StmtPc(call, pc), SiteOf(caller, site).
+ListedContext(pc, "none", call, caller) :- Context(call, caller), StmtPc(call, pc), !SiteOf(caller, _).
+
+.decl SiteFixed(pc: symbol, site: symbol, what: symbol, index: number, value: symbol)
+SiteFixed(pc, site, what, index, value) :-
+  ListedContext(pc, site, call, caller), ContextFixed(call, caller, what, index, value),
+  0 = count : { ListedContext(pc, site, other, otherCaller),
+                !ContextFixed(other, otherCaller, what, index, value) }.
+
+.decl CallFixed(pc: symbol, what: symbol, index: number, value: symbol)
+CallFixed(pc, what, index, value) :-
+  ListedContext(pc, _, call, caller), ContextFixed(call, caller, what, index, value),
+  0 = count : { ListedContext(pc, _, other, otherCaller),
+                !ContextFixed(other, otherCaller, what, index, value) }.
+
+.decl HasVariants(pc: symbol)
+HasVariants(pc) :- ListedContext(pc, site, _, _), ListedContext(pc, otherSite, _, _), site != otherSite.
+
+// The listed keys that reach the call through a site.
+.decl SiteKey(pc: symbol, site: symbol, key: symbol)
+SiteKey(pc, site, k) :-
+  ListedContext(pc, site, call, caller), caller != "", ListedStatement(call, k),
+  Reach(k, as(caller, Block)).
+SiteKey(pc, site, k) :- ListedContext(pc, site, call, ""), ListedStatement(call, k).
+
+// Names from the decompiler's signature database for the selectors found.
+.decl SelectorSignature(selector: symbol, signature: symbol)
+SelectorSignature(selector, signature) :-
+  ContextFixed(_, _, "selector", 0, selector), ConstantPossibleSigHash(_, selector, signature).

@@ -1,0 +1,228 @@
+// Storage reads and their writers: which storage constructs the listed entry
+// keys read (SLOAD and TLOAD), under which entry keys the contract writes
+// them, and the caller checks every path to such a write passes.
+//
+// The constructs come from Gigahorse's storage model. A construct is a
+// variable of the contract's storage layout: a slot or a byte range of one,
+// or the elements of a mapping or array, whatever their key or index.
+
+#pragma once
+#include "../clientlib/guards.dl"
+#include "branches.dl"
+
+// ---------------------------------------------------------- construct names
+// slot(0x1)             the variable that fills slot 1
+// slot(0x1)[0:19]       bytes 0 to 19 of slot 1, byte 0 the least significant
+// mapping(0x3)          the values of the mapping at slot 3
+// mapping(mapping(0x3)) the values of the inner mappings of the mapping at slot 3
+// array(0x5)            the elements of the dynamic array at slot 5
+// array(0x5, 4)         the elements of the array of 4 elements at slot 5
+// mapping(0x3)+1        the member one slot into the struct that is the mapping's value
+// A byte range follows any of them; `transient.` precedes a construct of
+// transient storage.
+
+.decl NamedConstruct(cons: StorageConstruct)
+NamedConstruct(cons) :-
+  StorageStmtToIndexAndConstruct(_, _, _, _, cons) ;
+  InitialStorageStmtToIndexAndConstruct(_, _, _, _, cons).
+NamedConstruct(parent) :-
+  NamedConstruct(cons),
+  ( cons = $Variable(parent) ; cons = $TightlyPackedVariable(parent, _, _) ;
+    cons = $Mapping(parent) ; cons = $Array(parent) ; cons = $StaticArray(parent, _) ;
+    cons = $Offset(parent, _) ).
+
+.decl SlotNumber(cons: StorageConstruct, slot: symbol)
+SlotNumber(cons, slot) :- NamedConstruct(cons), cons = $Constant(slot).
+
+.decl ArrayStructure(cons: StorageConstruct)
+ArrayStructure(cons) :- NamedConstruct(cons), NamedConstruct(parent), cons = $Array(parent).
+ArrayStructure(cons) :-
+  NamedConstruct(cons), NamedConstruct(parent), cons = $StaticArray(parent, size), size = size.
+
+// The data structure a construct is in: `inner` is its text inside a parent's
+// brackets, `kind` is the list file's kind of a variable in it.
+.decl StructureName(cons: StorageConstruct, inner: symbol, kind: symbol)
+StructureName(cons, slot, "slot") :- SlotNumber(cons, slot).
+StructureName(cons, cat("mapping(", cat(inner, ")")), "mapping") :-
+  NamedConstruct(cons), cons = $Mapping(parent), StructureName(parent, inner, _).
+StructureName(cons, cat("array(", cat(inner, ")")), "array") :-
+  NamedConstruct(cons), cons = $Array(parent), StructureName(parent, inner, _).
+StructureName(cons, cat("array(", cat(inner, cat(", ", cat(to_string(size), ")")))), "array") :-
+  NamedConstruct(cons), cons = $StaticArray(parent, size), StructureName(parent, inner, _).
+StructureName(cons, cat(name, cat("+", to_string(offset))), kind) :-
+  NamedConstruct(cons), cons = $Offset(parent, offset), VariableName(parent, name, kind).
+
+// A structure as a variable: a bare slot number is the variable `slot(<number>)`.
+.decl VariableName(cons: StorageConstruct, name: symbol, kind: symbol)
+VariableName(cons, cat("slot(", cat(slot, ")")), "slot") :- SlotNumber(cons, slot).
+VariableName(cons, name, kind) :- StructureName(cons, name, kind), !SlotNumber(cons, _).
+
+// The slot-sized unit a construct lies in and its bytes there.
+.decl ConstructBytes(cons: StorageConstruct, unit: StorageConstruct, low: number, high: number)
+ConstructBytes(cons, unit, 0, 31) :- NamedConstruct(cons), cons = $Variable(unit).
+ConstructBytes(cons, unit, low, high) :-
+  NamedConstruct(cons), cons = $TightlyPackedVariable(unit, low, high).
+// The length slot of an array, which a statement on the array itself touches.
+ConstructBytes(cons, cons, 0, 31) :- ArrayStructure(cons).
+
+.decl ConstructName(loc: StorageLocation, cons: StorageConstruct, name: symbol, kind: symbol)
+ConstructName($Storage(), cons, name, kind) :-
+  ConstructBytes(cons, unit, 0, 31), cons = $Variable(unit), VariableName(unit, name, kind).
+ConstructName($Storage(), cons, cat(name, bytes), kind) :-
+  cons = $TightlyPackedVariable(unit, low, high), ConstructBytes(cons, unit, low, high),
+  VariableName(unit, name, kind),
+  bytes = cat("[", cat(to_string(low), cat(":", cat(to_string(high), "]")))).
+ConstructName($Storage(), cons, cat(name, ".length"), "array") :-
+  ConstructBytes(cons, cons, 0, 31), StructureName(cons, name, _).
+ConstructName($TransientStorage(), cons, cat("transient.", name), kind) :-
+  ConstructName($Storage(), cons, name, kind).
+
+// ------------------------------------------------- constructs of statements
+
+.decl StorageRead(s: Statement, op: symbol)
+StorageRead(s, "SLOAD") :- SLOAD(s, _, _).
+StorageRead(s, "TLOAD") :- TLOAD(s, _, _).
+
+.decl StorageWrite(s: Statement)
+StorageWrite(s) :- SSTORE(s, _, _) ; TSTORE(s, _, _).
+
+// What the model says about a read or a write. A read of a slot that packs
+// several variables is modelled at the statements that cut the variables out
+// of the loaded word.
+.decl ModelledAccess(s: Statement, loc: StorageLocation, cons: StorageConstruct)
+ModelledAccess(load, loc, $TightlyPackedVariable(unit, low, high)) :-
+  StorageLoadWithLoc(cut, loc, $TightlyPackedVariable(unit, low, high), var),
+  Statement_Defines(cut, var, _),
+  VarHoldsBytesOfStorVar(var, load, loc, $Variable(unit), low, high).
+ModelledAccess(s, loc, cons) :-
+  (StorageRead(s, _) ; StorageWrite(s)), StorageStmtToIndexAndConstruct(s, _, loc, _, cons).
+ModelledAccess(s, loc, cons) :- StorageWrite(s), StorageStoreWithLoc(s, loc, cons, _).
+
+// Where the model names the slot but not the variables in it, the access is
+// to the whole slot.
+.decl AccessConstruct(s: Statement, loc: StorageLocation, cons: StorageConstruct)
+AccessConstruct(s, loc, cons) :- ModelledAccess(s, loc, cons).
+AccessConstruct(s, loc, cons) :-
+  (StorageRead(s, _) ; StorageWrite(s)), !ModelledAccess(s, _, _),
+  InitialStorageStmtToIndexAndConstruct(s, _, loc, _, cons).
+
+.decl UnmodelledAccess(s: Statement)
+UnmodelledAccess(s) :- (StorageRead(s, _) ; StorageWrite(s)), !AccessConstruct(s, _, _).
+
+// -------------------------------------------------------------------- reads
+
+.decl ListedStatement(s: Statement, key: symbol)
+ListedStatement(s, k) :- Listed(k), Reach(k, b), Statement_Block(s, b).
+
+// The read item a reading statement belongs to: the construct it reads, or
+// the statement's own item when the model has no name for what it reads.
+.decl StatementRead(s: Statement, id: symbol, kind: symbol)
+StatementRead(s, cat("read:", name), kind) :-
+  StorageRead(s, _), AccessConstruct(s, loc, cons), ConstructName(loc, cons, name, kind).
+StatementRead(s, cat("read:unmodelled@", to_string(@hex_to_number(pc))), "unmodelled") :-
+  StorageRead(s, _), StmtPc(s, pc), (UnmodelledAccess(s) ; UnnamedAccess(s)).
+
+// A read item: a construct read under a listed key, or one unmodelled read.
+.decl ReadSite(id: symbol, kind: symbol, pc: symbol, op: symbol, key: symbol)
+ReadSite(id, kind, pc, op, k) :-
+  StatementRead(s, id, kind), StorageRead(s, op), ListedStatement(s, k), StmtPc(s, pc).
+
+.decl ListedReadConstruct(id: symbol, loc: StorageLocation, cons: StorageConstruct)
+ListedReadConstruct(cat("read:", name), loc, cons) :-
+  StorageRead(s, _), ListedStatement(s, _), AccessConstruct(s, loc, cons),
+  ConstructName(loc, cons, name, _).
+
+// A storage access the model has a construct for that this file cannot name.
+.decl UnnamedAccess(s: Statement)
+UnnamedAccess(s) :- AccessConstruct(s, loc, cons), !ConstructName(loc, cons, _, _).
+
+// What a mapping key or array index is, per nesting level, when every access
+// of the construct in the contract agrees. A key is an address when it is the
+// caller or was cut or checked to 160 bits.
+.decl AddressLike(v: Variable)
+AddressLike(v) :- CALLER(_, v) ; ORIGIN(_, v) ; ADDRESS(_, v).
+AddressLike(v) :-
+  (AND(_, _, mask, v) ; AND(_, mask, _, v)),
+  Const1(mask, "0xffffffffffffffffffffffffffffffffffffffff").
+AddressLike(v) :-
+  (AND(_, v, mask, cut) ; AND(_, mask, v, cut)),
+  Const1(mask, "0xffffffffffffffffffffffffffffffffffffffff"),
+  (EQ(_, v, cut, _) ; EQ(_, cut, v, _)).
+
+.decl ConstructKey(loc: StorageLocation, cons: StorageConstruct, level: number, v: Variable)
+ConstructKey(loc, cons, level, v) :-
+  StorageStmtToIndexAndConstruct(s, _, loc, _, cons), StorageStmt_HighLevelUses(s, v, _, level, _).
+
+.decl ReadKeyKind(id: symbol, level: number, kind: symbol)
+ReadKeyKind(id, level, "address") :-
+  ListedReadConstruct(id, loc, cons), ConstructKey(loc, cons, level, _),
+  0 = count : { ConstructKey(loc, cons, level, v), !AddressLike(v) }.
+ReadKeyKind(id, level, "unknown") :-
+  ListedReadConstruct(id, loc, cons), ConstructKey(loc, cons, level, v), !AddressLike(v).
+
+// ------------------------------------------------------------------ writers
+// Looked for under every entry key of the contract, not only the listed ones.
+
+.decl ReachedWrite(s: Statement, key: symbol, pc: symbol)
+ReachedWrite(s, k, pc) :- StorageWrite(s), Reach(k, b), Statement_Block(s, b), StmtPc(s, pc).
+
+// A write the model has no name for can be a write of any construct.
+.decl UnmodelledWrite(s: Statement)
+UnmodelledWrite(s) :- StorageWrite(s), (UnmodelledAccess(s) ; UnnamedAccess(s)).
+
+.decl WriterStore(id: symbol, key: symbol, pc: symbol)
+WriterStore(id, k, pc) :-
+  ListedReadConstruct(id, loc, read), ConstructBytes(read, unit, readLow, readHigh),
+  ConstructBytes(written, unit, writeLow, writeHigh), writeLow <= readHigh, readLow <= writeHigh,
+  AccessConstruct(s, loc, written), ReachedWrite(s, k, pc).
+WriterStore(id, k, pc) :- ReadSite(id, _, _, _, _), UnmodelledWrite(s), ReachedWrite(s, k, pc).
+// An unmodelled read can be a read of anything the contract writes.
+WriterStore(id, k, pc) :- ReadSite(id, "unmodelled", _, _, _), ReachedWrite(_, k, pc).
+
+// ------------------------------------------------------------ caller checks
+// A guard that survives only when the caller (or the origin) equals a value,
+// found by Gigahorse's guard analysis and narrowed to checks whose operands
+// are computed in the function of the JUMPI: an operand that arrives as an
+// argument differs per call site, and the check is a caller check only for
+// some of them.
+
+// `v` is the result `eq` of a comparison (sense 1) or its negation (sense 0).
+.decl EqualitySense(eq: Variable, v: Variable, sense: number)
+EqualitySense(eq, eq, 1) :- EQ(_, _, _, eq).
+EqualitySense(eq, negated, 1 - sense) :- EqualitySense(eq, v, sense), ISZERO(_, v, negated).
+
+.decl CallerOperand(v: Variable, op: symbol)
+CallerOperand(v, "CALLER") :- CALLER(_, from), LocalFlows(from, v).
+CallerOperand(v, "ORIGIN") :- ORIGIN(_, from), LocalFlows(from, v).
+
+.decl ComparedWith(v: Variable, text: symbol)
+ComparedWith(v, val) :- Const1(v, val).
+ComparedWith(v, "ADDRESS") :- ADDRESS(_, from), LocalFlows(from, v).
+ComparedWith(v, name) :-
+  StorageLoadWithLoc(_, loc, cons, from), LocalFlows(from, v), ConstructName(loc, cons, name, _).
+
+.decl CallerCheckStmt(s: Statement, pc: symbol, text: symbol)
+CallerCheckStmt(s, pc, cat(op, cat(" == ", text))) :-
+  BranchStmt(s, _, pc), Guard(pc, revertsOn), JUMPI(s, _, cond), EqualitySense(eq, cond, sense),
+  ((sense = 1, revertsOn = "fallthrough") ; (sense = 0, revertsOn = "taken")),
+  SenderGuard(_, eq),
+  (EQ(_, caller, other, eq) ; EQ(_, other, caller, eq)),
+  CallerOperand(caller, op), ComparedWith(other, text).
+
+// Every copy of the guard has to be a caller check: its dominance is that of
+// all copies together.
+.decl CallerCheck(pc: symbol, text: symbol)
+CallerCheck(pc, text) :-
+  CallerCheckStmt(_, pc, text),
+  0 = count : { BranchStmt(s, _, pc), !CallerCheckStmt(s, pc, _) }.
+
+ScopeGuard(k, pc) :- Key(k), CallerCheck(pc, _), SurvivingEdge(pc, b, _), Reach(k, b).
+
+.decl WriteAvoidsCheck(key: symbol, check: symbol, pc: symbol)
+WriteAvoidsCheck(k, check, pc) :-
+  Avoids(k, check, b), StorageWrite(s), Statement_Block(s, b), StmtPc(s, pc).
+
+// The caller checks every path to a writing statement passes under the key.
+.decl WriterStoreCheck(id: symbol, key: symbol, pc: symbol, check: symbol)
+WriterStoreCheck(id, k, pc, check) :-
+  WriterStore(id, k, pc), ScopeGuard(k, check), CallerCheck(check, _), !WriteAvoidsCheck(k, check, pc).

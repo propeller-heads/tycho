@@ -1,0 +1,237 @@
+// Branch records: for every JUMPI reached under a listed entry key its
+// feasible edges, whether one edge always reverts (a guard) and why, and the
+// guards every path to it has to pass.
+//
+// A pc can have several statements, because the decompiler clones blocks into
+// the contexts it inlines them into. A fact about a pc holds for all of its
+// statements unless it says otherwise.
+
+#pragma once
+#include "reach.dl"
+
+.decl BranchStmt(s: Statement, b: Block, pc: symbol)
+BranchStmt(s, b, pc) :- JumpiBlock(b, s, _), StmtPc(s, pc).
+
+// ----------------------------------------------------- feasible edges
+
+.decl BranchEdge(pc: symbol, key: symbol, edge: symbol)
+BranchEdge(pc, k, "taken") :- Listed(k), CondMayBeNonZero(k, b), BranchStmt(_, b, pc).
+BranchEdge(pc, k, "fallthrough") :- Listed(k), CondMayBeZero(k, b), BranchStmt(_, b, pc).
+
+// ------------------------------------------------ edges that always revert
+// Key-independent: an edge always reverts when no path from its target block
+// can halt successfully or return to the caller of the function it is in.
+
+.decl RevertBlock(b: Block)
+RevertBlock(b) :-
+  Statement_Block(s, b), Statement_Opcode(s, op), (op = "REVERT" ; op = "THROW" ; op = "INVALID").
+
+.decl HaltBlock(b: Block)
+HaltBlock(b) :-
+  Statement_Block(s, b), Statement_Opcode(s, op),
+  (op = "RETURN" ; op = "STOP" ; op = "SELFDESTRUCT").
+
+// Can reach a return to the caller of its function.
+.decl MayReturn(b: Block)
+MayReturn(b) :- ReturnBlock(b, _).
+MayReturn(b) :- ConstantTargetEdge(b, n), MayReturn(n).
+MayReturn(b) :- LocalBlockEdge(b, n), !FunctionCallReturn(b, _, n), MayReturn(n).
+MayReturn(b) :- FunctionCallReturn(b, fn, n), FnEntry(fn, en), MayReturn(en), MayReturn(n).
+
+// Can reach a successful halt of the transaction frame.
+.decl MayHalt(b: Block)
+MayHalt(b) :- HaltBlock(b).
+MayHalt(b) :- LocalBlockEdge(b, n), !FunctionCallReturn(b, _, n), MayHalt(n).
+MayHalt(b) :- CallGraphEdge(b, fn), FnEntry(fn, en), MayHalt(en).
+MayHalt(b) :- FunctionCallReturn(b, fn, n), FnEntry(fn, en), MayReturn(en), MayHalt(n).
+MayHalt(b) :- ConstantTargetEdge(b, n), MayHalt(n).
+// The callee of a call through a function pointer is unknown.
+MayHalt(b) :- DynamicPrivateCall(b, _).
+
+.decl MayEndWell(b: Block)
+MayEndWell(b) :- MayReturn(b) ; MayHalt(b).
+
+// An edge the decompiler's graph lacks counts as one that may end well.
+.decl TakenMayEndWell(b: Block)
+TakenMayEndWell(b) :- StrictTakenEdge(b, n), MayEndWell(n).
+TakenMayEndWell(b) :- JumpiBlock(b, _, _), ConstantTargetEdge(b, n), MayEndWell(n).
+TakenMayEndWell(b) :- JumpiBlock(b, _, _), !StrictTakenEdge(b, _), !ConstantTargetEdge(b, _).
+
+.decl FallMayEndWell(b: Block)
+FallMayEndWell(b) :- StrictFallEdge(b, n), MayEndWell(n).
+FallMayEndWell(b) :- JumpiBlock(b, _, _), !StrictFallEdge(b, _).
+
+.decl PcTakenMayEndWell(pc: symbol)
+PcTakenMayEndWell(pc) :- BranchStmt(_, b, pc), TakenMayEndWell(b).
+
+.decl PcFallMayEndWell(pc: symbol)
+PcFallMayEndWell(pc) :- BranchStmt(_, b, pc), FallMayEndWell(b).
+
+// A guard: exactly one edge always reverts, in every statement of the pc.
+.decl Guard(pc: symbol, revertsOn: symbol)
+Guard(pc, "taken") :- BranchStmt(_, _, pc), !PcTakenMayEndWell(pc), PcFallMayEndWell(pc).
+Guard(pc, "fallthrough") :- BranchStmt(_, _, pc), PcTakenMayEndWell(pc), !PcFallMayEndWell(pc).
+
+// ------------------------------------------------------ why a guard reverts
+
+// The target block of the reverting edge of a guard statement, and the
+// blocks reachable from it.
+.decl RevertTarget(pc: symbol, n: Block)
+RevertTarget(pc, n) :- Guard(pc, "taken"), BranchStmt(_, b, pc), StrictTakenEdge(b, n).
+RevertTarget(pc, n) :- Guard(pc, "taken"), BranchStmt(_, b, pc), ConstantTargetEdge(b, n).
+RevertTarget(pc, n) :- Guard(pc, "fallthrough"), BranchStmt(_, b, pc), StrictFallEdge(b, n).
+
+.decl RevertRegion(n0: Block, b: Block)
+RevertRegion(n, n) :- RevertTarget(_, n).
+RevertRegion(n0, m) :- RevertRegion(n0, b), LocalBlockEdge(b, m).
+RevertRegion(n0, m) :- RevertRegion(n0, b), ConstantTargetEdge(b, m).
+RevertRegion(n0, en) :- RevertRegion(n0, b), CallGraphEdge(b, fn), FnEntry(fn, en).
+
+// A block that reverts with Panic(uint256): it stores the selector 0x4e487b71
+// left-aligned and reverts.
+.decl PanicBlock(b: Block)
+PanicBlock(b) :-
+  RevertBlock(b), MSTORE(s, _, v), Statement_Block(s, b),
+  Const1(v, "0x4e487b7100000000000000000000000000000000000000000000000000000000").
+
+.decl RegionPanics(n0: Block)
+RegionPanics(n0) :- RevertRegion(n0, b), PanicBlock(b).
+
+.decl RegionRevertsOtherwise(n0: Block)
+RegionRevertsOtherwise(n0) :- RevertRegion(n0, b), RevertBlock(b), !PanicBlock(b).
+
+// A panic guard: every revert behind the reverting edge is a Panic(uint256).
+.decl NotPanicGuard(pc: symbol)
+NotPanicGuard(pc) :- RevertTarget(pc, n0), (RegionRevertsOtherwise(n0) ; !RegionPanics(n0)).
+
+.decl PanicGuard(pc: symbol)
+PanicGuard(pc) :- Guard(pc, _), RevertTarget(pc, _), !NotPanicGuard(pc).
+
+// Error(string) with a constant string: the selector 0x08c379a0 is stored
+// left-aligned at a base address, and constants at base + offset. The words
+// at offsets 0x24 (length) and 0x44 onwards (characters) spell the string.
+.decl ErrorStringBase(b: Block, base: Variable)
+ErrorStringBase(b, base) :-
+  MSTORE(s, base, v), Statement_Block(s, b),
+  Const1(v, "0x8c379a000000000000000000000000000000000000000000000000000000000").
+
+// Addresses computed from the base by adding constants, also inside a
+// function the address is passed to. The bound keeps an address that is
+// advanced in a loop from being followed forever.
+.decl ErrorStringAddress(base: Variable, addr: Variable, offset: number)
+ErrorStringAddress(base, base, 0) :- ErrorStringBase(_, base).
+ErrorStringAddress(base, addr, offset + @hex_to_number(cv)) :-
+  ErrorStringAddress(base, from, offset), (ADD(_, from, c, addr) ; ADD(_, c, from, addr)),
+  Const1(c, cv), strlen(cv) <= 5, offset < 1024.
+ErrorStringAddress(base, formal, offset) :-
+  ErrorStringAddress(base, actual, offset), ActualArgs(cb, actual, n),
+  CallGraphEdge(cb, fn), FormalArgs(fn, formal, n).
+
+.decl ErrorStringWord(base: Variable, offset: number, val: symbol)
+ErrorStringWord(base, offset, val) :-
+  ErrorStringAddress(base, addr, offset), offset > 0, MSTORE(_, addr, v), Const1(v, val).
+
+// A reverting edge whose only way to end is one REVERT: the string stored
+// before it is the revert reason of the edge.
+.decl RegionRevertsOnce(n0: Block)
+RegionRevertsOnce(n0) :-
+  RevertTarget(_, n0), 1 = count : { RevertRegion(n0, b), RevertBlock(b) }.
+
+// One row per constant word of the Error(string) behind a reverting edge of a
+// guard. A pc has one reverting edge per statement; `target` tells them apart.
+.decl GuardReasonWord(pc: symbol, target: Block, offset: number, val: symbol)
+GuardReasonWord(pc, n0, offset, val) :-
+  RevertTarget(pc, n0), RegionRevertsOnce(n0), RevertRegion(n0, b), ErrorStringBase(b, base),
+  ErrorStringWord(base, offset, val).
+
+// ---------------------------------------------------------- dominating guards
+// A guard dominates a block when no path from the first block reaches the
+// block without crossing the surviving edge of the guard. Paths are those of
+// a scope: one entry key, or all listed keys together ("listed"). The scope
+// of all listed keys has every path each of them has, so a guard that
+// dominates there lies on every path of every listed key; a guard that
+// dominates only on the per-key graphs is not found.
+
+.decl ScopeKey(scope: symbol, key: symbol)
+ScopeKey("listed", k) :- Listed(k).
+ScopeKey(k, k) :- Key(k).
+
+.decl ScopeReach(scope: symbol, b: Block)
+ScopeReach(sc, b) :- ScopeKey(sc, k), Reach(k, b).
+
+.decl ScopeDynCall(scope: symbol, b: Block)
+ScopeDynCall(sc, b) :- ScopeKey(sc, k), ReachDynCall(k, b).
+
+// Successors inside the function, by the kind of edge.
+.decl ScopeEdge(scope: symbol, b: Block, n: Block, edge: symbol)
+ScopeEdge(sc, b, n, "plain") :- ScopeReach(sc, b), PlainEdge(b, n).
+ScopeEdge(sc, b, n, "plain") :- ScopeDynCall(sc, b), LocalBlockEdge(b, n).
+ScopeEdge(sc, b, n, "taken") :- ScopeKey(sc, k), CondMayBeNonZero(k, b), TakenEdge(b, n).
+ScopeEdge(sc, b, n, "taken") :-
+  ScopeKey(sc, k), CondMayBeNonZero(k, b), JumpiBlock(b, _, _), ConstantTargetEdge(b, n).
+ScopeEdge(sc, b, n, "plain") :- ScopeReach(sc, b), !JumpiBlock(b, _, _), ConstantTargetEdge(b, n).
+ScopeEdge(sc, b, n, "fallthrough") :- ScopeKey(sc, k), CondMayBeZero(k, b), FallEdge(b, n).
+
+.decl ScopeCall(scope: symbol, b: Block, en: Block)
+ScopeCall(sc, b, en) :- ScopeReach(sc, b), CallGraphEdge(b, fn), FnEntry(fn, en).
+ScopeCall(sc, b, en) :-
+  ScopeDynCall(sc, b), FnEntry(fn, en), !IsPublicFunction(fn), !DispatcherFn(fn).
+
+.decl ScopeCallReturn(scope: symbol, b: Block, fn: Function, n: Block)
+ScopeCallReturn(sc, b, fn, n) :-
+  ScopeReach(sc, b), FunctionCallReturn(b, fn, n), ScopeKey(sc, k), FnMayReturn(k, fn).
+
+// The edge of a guard statement that does not revert.
+.decl SurvivingEdge(guard: symbol, b: Block, edge: symbol)
+SurvivingEdge(pc, b, "fallthrough") :- Guard(pc, "taken"), BranchStmt(_, b, pc).
+SurvivingEdge(pc, b, "taken") :- Guard(pc, "fallthrough"), BranchStmt(_, b, pc).
+
+// The guards whose dominance is computed in a scope.
+.decl ScopeGuard(scope: symbol, guard: symbol)
+ScopeGuard("listed", pc) :- SurvivingEdge(pc, b, _), ScopeReach("listed", b).
+
+// Functions whose passage can depend on the guard: they hold a statement of
+// it or call such a function.
+.decl GuardInside(guard: symbol, fn: Function)
+GuardInside(g, fn) :- ScopeGuard(_, g), SurvivingEdge(g, b, _), InFunction(b, fn).
+GuardInside(g, fn) :- GuardInside(g, callee), CallGraphEdge(b, callee), InFunction(b, fn).
+GuardInside(g, fn) :-
+  GuardInside(g, other), ConstantTargetEdge(b, n), InFunction(n, other), InFunction(b, fn).
+
+// From the entry of fn, block b is reached without crossing a surviving edge
+// of the guard.
+.decl AvoidsInside(scope: symbol, guard: symbol, fn: Function, b: Block)
+.decl ReturnsAvoiding(scope: symbol, guard: symbol, fn: Function)
+
+AvoidsInside(sc, g, fn, en) :- ScopeGuard(sc, g), GuardInside(g, fn), FnEntry(fn, en).
+AvoidsInside(sc, g, fn, n) :-
+  AvoidsInside(sc, g, fn, b), ScopeEdge(sc, b, n, edge), InFunction(n, fn),
+  !SurvivingEdge(g, b, edge).
+AvoidsInside(sc, g, fn, n) :-
+  AvoidsInside(sc, g, fn, b), ScopeCallReturn(sc, b, callee, n), ReturnsAvoiding(sc, g, callee).
+
+ReturnsAvoiding(sc, g, fn) :- ScopeGuard(sc, g), IsFunction(fn), !GuardInside(g, fn).
+ReturnsAvoiding(sc, g, fn) :- AvoidsInside(sc, g, fn, x), ReturnBlock(x, fn).
+ReturnsAvoiding(sc, g, fn) :- ScopeGuard(sc, g), GuardInside(g, fn), !HasReturnBlock(fn).
+// A function left by a jump into another one returns from there; what that
+// path crosses is not followed, so it counts as avoiding the guard.
+ReturnsAvoiding(sc, g, fn) :-
+  ScopeGuard(sc, g), GuardInside(g, fn), ConstantTargetEdge(b, n), InFunction(b, fn),
+  InFunction(n, other), fn != other.
+
+// From the first block, block b is reached without crossing a surviving edge
+// of the guard.
+.decl Avoids(scope: symbol, guard: symbol, b: Block)
+Avoids(sc, g, b) :- ScopeGuard(sc, g), GlobalEntryBlock(b).
+Avoids(sc, g, n) :- Avoids(sc, g, b), ScopeEdge(sc, b, n, edge), !SurvivingEdge(g, b, edge).
+Avoids(sc, g, en) :- Avoids(sc, g, b), ScopeCall(sc, b, en).
+Avoids(sc, g, n) :- Avoids(sc, g, b), ScopeCallReturn(sc, b, fn, n), ReturnsAvoiding(sc, g, fn).
+
+.decl ReachedAvoiding(guard: symbol, pc: symbol)
+ReachedAvoiding(g, pc) :- Avoids("listed", g, b), BranchStmt(_, b, pc).
+
+.decl ListedBranch(pc: symbol)
+ListedBranch(pc) :- BranchEdge(pc, _, _).
+
+.decl DominatedBy(pc: symbol, guard: symbol)
+DominatedBy(pc, g) :- ListedBranch(pc), ScopeGuard("listed", g), pc != g, !ReachedAvoiding(g, pc).

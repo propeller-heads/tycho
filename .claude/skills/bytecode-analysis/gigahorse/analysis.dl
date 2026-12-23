@@ -1,0 +1,221 @@
+// The Gigahorse client behind scripts/analyse.py. It runs on the decompiler's
+// output for one contract and writes the relations analyse.py joins into a
+// list file. Relations named List_* hold what the list file says, Partial_*
+// the reasons it may be incomplete, and Fatal one row per finding that makes
+// the result unusable: analyse.py refuses to write a list when Fatal has rows.
+//
+// Program counters leave this client as decimal numbers.
+
+#include "../clientlib/decompiler_imports.dl"
+#include "reach.dl"
+#include "branches.dl"
+#include "storage.dl"
+#include "calls.dl"
+#include "env.dl"
+
+#define PC_NUMBER(pc) @hex_to_number(pc)
+
+// ------------------------------------------------------------- entry keys
+
+.decl List_Key(key: symbol)
+.output List_Key
+List_Key(key) :- Listed(key).
+
+// Names from the decompiler's signature database, for the keys it knows.
+.decl List_KeySignature(key: symbol, signature: symbol)
+.output List_KeySignature
+List_KeySignature(key, signature) :-
+  Listed(key), ConstantPossibleSigHash(_, key, signature), key != "0x00000000".
+
+// ---------------------------------------------------------------- branches
+
+.decl List_BranchEdge(pc: number, key: symbol, edge: symbol)
+.output List_BranchEdge
+List_BranchEdge(PC_NUMBER(pc), key, edge) :- BranchEdge(pc, key, edge).
+
+// The edges of the JUMPIs reached under a key whose condition is a constant under that key.
+.decl RuledOut(key: symbol, pc: symbol, edge: symbol)
+RuledOut(key, pc, edge) :-
+  BranchEdge(pc, key, _), (edge = "taken" ; edge = "fallthrough"), !BranchEdge(pc, key, edge).
+
+.decl List_RuledOut(key: symbol, edges: number)
+.output List_RuledOut
+List_RuledOut(key, edges) :- Listed(key), edges = count : { RuledOut(key, _, _) }.
+
+.decl List_Guard(pc: number, revertsOn: symbol)
+.output List_Guard
+List_Guard(PC_NUMBER(pc), revertsOn) :- ListedBranch(pc), Guard(pc, revertsOn).
+
+.decl List_PanicGuard(pc: number)
+.output List_PanicGuard
+List_PanicGuard(PC_NUMBER(pc)) :- ListedBranch(pc), PanicGuard(pc).
+
+.decl List_GuardRevertTarget(pc: number, target: Block)
+.output List_GuardRevertTarget
+List_GuardRevertTarget(PC_NUMBER(pc), target) :- ListedBranch(pc), RevertTarget(pc, target).
+
+.decl List_GuardReasonWord(pc: number, target: Block, offset: number, val: symbol)
+.output List_GuardReasonWord
+List_GuardReasonWord(PC_NUMBER(pc), target, offset, val) :-
+  ListedBranch(pc), GuardReasonWord(pc, target, offset, val).
+
+.decl List_DominatedBy(pc: number, guard: number)
+.output List_DominatedBy
+List_DominatedBy(PC_NUMBER(pc), PC_NUMBER(guard)) :- DominatedBy(pc, guard).
+
+// ---------------------------------------------------------- storage reads
+
+.decl List_ReadSite(id: symbol, kind: symbol, pc: number, op: symbol, key: symbol)
+.output List_ReadSite
+List_ReadSite(id, kind, PC_NUMBER(pc), op, key) :- ReadSite(id, kind, pc, op, key).
+
+.decl List_ReadKeyKind(id: symbol, level: number, kind: symbol)
+.output List_ReadKeyKind
+List_ReadKeyKind(id, level, kind) :- ReadKeyKind(id, level, kind).
+
+.decl List_WriterStore(id: symbol, key: symbol, pc: number)
+.output List_WriterStore
+List_WriterStore(id, key, PC_NUMBER(pc)) :- WriterStore(id, key, pc).
+
+.decl List_WriterStoreCheck(id: symbol, key: symbol, pc: number, check: number)
+.output List_WriterStoreCheck
+List_WriterStoreCheck(id, key, PC_NUMBER(pc), PC_NUMBER(check)) :- WriterStoreCheck(id, key, pc, check).
+
+.decl List_CallerCheck(pc: number, text: symbol)
+.output List_CallerCheck
+List_CallerCheck(PC_NUMBER(pc), text) :- CallerCheck(pc, text).
+
+// ------------------------------------------------------------------ calls
+
+.decl List_Call(pc: number, op: symbol, key: symbol)
+.output List_Call
+List_Call(PC_NUMBER(pc), op, key) :-
+  ExternalCall(s, op, _, _, _), ListedStatement(s, key), StmtPc(s, pc).
+
+// `what` is target, selector or argument; `index` is the argument's position.
+.decl List_CallValue(pc: number, what: symbol, index: number, value: symbol)
+.output List_CallValue
+List_CallValue(PC_NUMBER(pc), what, index, value) :- CallFixed(pc, what, index, value).
+
+// A call with variants has one per site: a decimal pc, or `none`.
+.decl List_CallVariant(pc: number, site: symbol, key: symbol)
+.output List_CallVariant
+List_CallVariant(PC_NUMBER(pc), site, key) :- HasVariants(pc), SiteKey(pc, site, key).
+
+.decl List_CallVariantValue(pc: number, site: symbol, what: symbol, index: number, value: symbol)
+.output List_CallVariantValue
+List_CallVariantValue(PC_NUMBER(pc), site, what, index, value) :-
+  HasVariants(pc), SiteFixed(pc, site, what, index, value).
+
+.decl List_SelectorSignature(selector: symbol, signature: symbol)
+.output List_SelectorSignature
+List_SelectorSignature(selector, signature) :- SelectorSignature(selector, signature).
+
+// ------------------------------------------------------- environment reads
+
+.decl List_Env(pc: number, op: symbol, key: symbol)
+.output List_Env
+List_Env(PC_NUMBER(pc), op, key) :- EnvKey(pc, op, key).
+
+.decl List_EnvFlow(pc: number, op: symbol, to: symbol)
+.output List_EnvFlow
+List_EnvFlow(PC_NUMBER(pc), op, to) :- EnvFlow(pc, op, to).
+
+// ------------------------------------------------- reasons for a partial list
+
+.decl Partial_NoPublicFunctions()
+.output Partial_NoPublicFunctions
+Partial_NoPublicFunctions() :- GlobalEntryBlock(_), !ContractSelector(_).
+
+// Blocks of the bytecode the decompiler found no path to, and blocks it
+// removed from its output as dead (named by their block id, which starts
+// with the address of the block).
+.decl DecompilerUnreachableBlock(address: symbol)
+.input DecompilerUnreachableBlock(IO="file", filename="Analytics_UnreachableBlock.csv", delimiter="\t")
+
+.decl DecompilerDeadBlock(block: symbol)
+.input DecompilerDeadBlock(IO="file", filename="Analytics_DeadBlocks.csv", delimiter="\t")
+
+.decl UnreachableAddress(address: symbol)
+UnreachableAddress(address) :- DecompilerUnreachableBlock(address).
+UnreachableAddress(address) :- DecompilerDeadBlock(address), RawOpcode(address, _).
+UnreachableAddress(address) :-
+  DecompilerDeadBlock(block), RawOpcode(address, "JUMPDEST"),
+  strlen(block) > strlen(address), substr(block, 0, strlen(address)) = address,
+  substr(block, strlen(address), 1) = "B".
+
+// Referenced: a block reached under a listed key pushes the address, so a
+// jump to the block may exist that the decompiler lost. An unreachable block
+// that only unreached code refers to is dead code.
+.decl ReferencedUnreachable(address: symbol)
+ReferencedUnreachable(address) :-
+  UnreachableAddress(address), RawPushValue(push, address), OriginalStatement_Block(push, b),
+  Listed(k), Reach(k, b).
+
+.decl Partial_ReferencedUnreachableBlock(pc: number)
+.output Partial_ReferencedUnreachableBlock
+Partial_ReferencedUnreachableBlock(PC_NUMBER(address)) :- ReferencedUnreachable(address).
+
+.decl List_UnreferencedUnreachableBlock(pc: number)
+.output List_UnreferencedUnreachableBlock
+List_UnreferencedUnreachableBlock(PC_NUMBER(address)) :-
+  UnreachableAddress(address), !ReferencedUnreachable(address).
+
+// The blocks the decompiler reports as lacking a successor, by the block ids
+// it had before inlining. A block of its output comes from one of them when
+// it has that id, or that id followed by the marker of a copy.
+.decl DecompilerMissingEdge(block: symbol)
+.input DecompilerMissingEdge(IO="file", filename="Analytics_MissingEdgeInTAC.csv", delimiter="\t")
+
+.decl OutputBlockOf(block: symbol, b: Block)
+OutputBlockOf(block, b) :- DecompilerMissingEdge(block), InFunction(b, _), b = as(block, Block).
+OutputBlockOf(block, b) :-
+  DecompilerMissingEdge(block), InFunction(b, _), strlen(b) > strlen(block),
+  substr(b, 0, strlen(block) + 1) = cat(block, "B").
+
+// A block that lacks a successor after the constant-target edges of reach.dl:
+// the decompiler lists it, or its output has it. The pc is that of the jump;
+// a block the decompiler inserted has no pc and is named by its id.
+.decl Partial_LostEdge(where: symbol)
+.output Partial_LostEdge
+Partial_LostEdge(to_string(PC_NUMBER(pc))) :- LostEdge(_, s), StmtPc(s, pc).
+Partial_LostEdge(cat("block ", b)) :- LostEdge(b, s), !StmtPc(s, _).
+Partial_LostEdge(cat("block ", block)) :- DecompilerMissingEdge(block), !OutputBlockOf(block, _).
+
+// -------------------------------------------------------------- diagnostics
+// Over-approximations the reader should know about. Each row becomes one
+// entry of `contract.diagnostics`.
+
+.decl List_Diagnostic(name: symbol, detail: symbol)
+.output List_Diagnostic
+List_Diagnostic("no selector variable", "") :- DiagNoSelVar(_).
+List_Diagnostic("selector comparison unresolved", to_string(PC_NUMBER(pc))) :-
+  DiagSelUnresolved(_, s), Statement_OriginalStatement(s, pc).
+List_Diagnostic("dynamic internal call", to_string(PC_NUMBER(pc))) :-
+  DiagDynCall(_, s), Statement_OriginalStatement(s, pc).
+List_Diagnostic("value lost by the decompiler", to_string(PC_NUMBER(pc))) :-
+  DiagUndominatedUse(_, s), Statement_OriginalStatement(s, pc).
+List_Diagnostic("unmodelled storage write", to_string(PC_NUMBER(pc))) :-
+  UnmodelledWrite(s), ReachedWrite(s, _, pc).
+List_Diagnostic("edge missing in the decompiler's graph",
+                cat(to_string(PC_NUMBER(pc)), cat(" -> ", to_string(PC_NUMBER(address))))) :-
+  DiagConstantTargetEdge(_, s, address), StmtPc(s, pc).
+List_Diagnostic("arguments unknown at jump into a function", to_string(PC_NUMBER(pc))) :-
+  DiagJumpIntoFunctionWithArguments(_, s), StmtPc(s, pc).
+List_Diagnostic("public function not entered from the dispatcher", key) :-
+  DiagPublicNotEntered(key), !Listed(key).
+
+// ------------------------------------------------------------------- fatal
+
+.decl Fatal(what: symbol, detail: symbol)
+.output Fatal
+Fatal("variable used without a value", cat(cat(k, " "), cat(s, cat(" ", v)))) :-
+  DiagUseNoValue(k, s, v).
+Fatal("reached JUMPI with no feasible edge", cat(cat(k, " "), s)) :- DiagDeadJumpi(k, s).
+Fatal("non-canonical value", val) :- DiagNonCanonicalValue(val).
+Fatal("reached JUMPI without a pc", s) :- DiagUnmappedJumpi(s).
+Fatal("reached call without a pc", s) :- ListedCall(s), !StmtPc(s, _).
+Fatal("reached environment read without a pc", s) :-
+  EnvStatement(s, _), !ForwardedGas(s), !StmtPc(s, _).
+Fatal("listed public function not entered from the dispatcher", key) :-
+  DiagPublicNotEntered(key), Listed(key).
