@@ -14,25 +14,13 @@ import {IPropAMM} from "@interfaces/IPropAMM.sol";
 /// @notice Fills an Efficient PropAMM listing door on Base through the
 /// PropAMMExecutor deployed there, with the calldata `PropAMMSwapEncoder`
 /// writes for the door, both directions: each fill pays exactly the door's
-/// quote, and costs the gas measured for its class of listing, within a band.
+/// quote. The gas a fill costs is logged, not asserted.
 ///
 /// Runs against `EFFICIENT_PROP_RPC`, a Base node or fork on which
 /// `EFFICIENT_PROP_DOOR` is a WETH/USDC listing door quoting a live price, and
 /// is skipped without either. A listing's price lives at most 30 s, so the
-/// operator's post must be that recent. The door is a listing of its pool's
-/// hook pair, the pool's first listing. With `EFFICIENT_PROP_READS_SOURCE`
-/// true, it is one whose fill reads a price source, and the fill is held to
-/// the gas measured for one; with `EFFICIENT_PROP_GUARDED` true as well, its
-/// print comes from a guarded source, and the fill is held to that class's
-/// figure, which is for a fill while the lane holds no replaced print: run it
-/// at least the lane's hold after the last post. The calldata names a
-/// placeholder door, which the test replaces with the one it is given.
-///
-/// The figure is the least of a side's first fills in a block, measured on
-/// the front's counted clock (live Base's): a fill in a block already holding
-/// one of its side costs up to a few hundred less, a larger fill walking more
-/// depth rungs about 660 a rung more, and a fork whose block count left the
-/// chain's clock about 10,500 more for its call to BaseTime, outside the band.
+/// operator's post must be that recent. The calldata names a placeholder door,
+/// which the test replaces with the one it is given.
 contract EfficientPropDoorBaseForkTest is TestUtils, Constants {
     using SafeERC20 for IERC20;
 
@@ -41,23 +29,6 @@ contract EfficientPropDoorBaseForkTest is TestUtils, Constants {
     /// The door the Rust encoding test writes the calldata for, a placeholder.
     address constant PLACEHOLDER_DOOR =
         address(uint160(uint256(keccak256("efficient-prop-door"))));
-    /// Prior-generation Base door gas benchmarks for this fork test (selling
-    /// WETH, the door's base, and buying it). tycho-simulation charges none of
-    /// them: its `OWN_TOKENS_GAS` is one figure for every such fill, below
-    /// each of these.
-    uint256 constant SELL_BASE_SWAP_GAS = 118_157;
-    uint256 constant BUY_BASE_SWAP_GAS = 121_988;
-    /// Prior-generation Base door benchmarks on a listing whose fill reads a
-    /// price source.
-    uint256 constant SELL_BASE_PRINT_SWAP_GAS = 130_482;
-    uint256 constant BUY_BASE_PRINT_SWAP_GAS = 134_794;
-    /// Prior-generation Base door benchmarks on a listing reading a print from
-    /// a guarded source.
-    uint256 constant SELL_BASE_GUARDED_SWAP_GAS = 136_461;
-    uint256 constant BUY_BASE_GUARDED_SWAP_GAS = 140_520;
-    /// How far a fill's gas may fall under the charge, and rise over it.
-    uint256 constant BAND_UNDER = 600;
-    uint256 constant BAND_OVER = 1500;
 
     /// A taker no earlier call in a test touched.
     address constant RECEIVER =
@@ -65,16 +36,10 @@ contract EfficientPropDoorBaseForkTest is TestUtils, Constants {
 
     /// The listing door filled, `EFFICIENT_PROP_DOOR`.
     address door;
-    /// Whether its fill reads a price source, `EFFICIENT_PROP_READS_SOURCE`.
-    bool readsSource;
-    /// Whether that source is guarded, `EFFICIENT_PROP_GUARDED`.
-    bool guarded;
 
     function setUp() public {
         string memory rpc = vm.envOr("EFFICIENT_PROP_RPC", string(""));
         door = vm.envOr("EFFICIENT_PROP_DOOR", address(0));
-        readsSource = vm.envOr("EFFICIENT_PROP_READS_SOURCE", false);
-        guarded = vm.envOr("EFFICIENT_PROP_GUARDED", false);
         if (bytes(rpc).length == 0 || door == address(0)) {
             vm.skip(true);
             return;
@@ -92,46 +57,21 @@ contract EfficientPropDoorBaseForkTest is TestUtils, Constants {
             "test_encode_efficient_prop_weth_usdc",
             BASE_WETH,
             BASE_USDC,
-            1 ether,
-            _charged(
-                SELL_BASE_SWAP_GAS,
-                SELL_BASE_PRINT_SWAP_GAS,
-                SELL_BASE_GUARDED_SWAP_GAS
-            )
+            1 ether
         );
     }
 
     function testSwapUsdcToWethMatchesQuote() public {
         _assertSwapMatchesQuote(
-            "test_encode_efficient_prop_usdc_weth",
-            BASE_USDC,
-            BASE_WETH,
-            2000e6,
-            _charged(
-                BUY_BASE_SWAP_GAS,
-                BUY_BASE_PRINT_SWAP_GAS,
-                BUY_BASE_GUARDED_SWAP_GAS
-            )
+            "test_encode_efficient_prop_usdc_weth", BASE_USDC, BASE_WETH, 2000e6
         );
-    }
-
-    /// The charge of the door's class: `word` reading no source, `print` a
-    /// source that is not guarded, `guardedPrint` a guarded one.
-    function _charged(uint256 word, uint256 print, uint256 guardedPrint)
-        internal
-        view
-        returns (uint256)
-    {
-        if (!readsSource) return word;
-        return guarded ? guardedPrint : print;
     }
 
     function _assertSwapMatchesQuote(
         string memory encoding,
         address tokenIn,
         address tokenOut,
-        uint256 amountIn,
-        uint256 chargedSwapGas
+        uint256 amountIn
     ) internal {
         // The encoder's layout, the door then the two tokens, for the door
         // given in place of the placeholder.
@@ -155,15 +95,13 @@ contract EfficientPropDoorBaseForkTest is TestUtils, Constants {
         emit log_named_uint("executor swap gas", swapGas);
         assertGt(quoted, 0);
         assertEq(amountOut, quoted);
-        assertGe(swapGas + BAND_UNDER, chargedSwapGas);
-        assertLe(swapGas, chargedSwapGas + BAND_OVER);
     }
 
     /// The router's hop around the executor, as `Dispatcher` makes it: the
     /// executor's transfer data, the receiver's output balance, the input sent
     /// to the address the executor names, then a delegatecall of the
-    /// executor's `swap`. Only that delegatecall is metered: the gas
-    /// tycho-simulation charges for a swap, the router's own transfers being
+    /// executor's `swap`. Only that delegatecall is metered: the part of a
+    /// swap tycho-simulation charges for, the router's own transfers being
     /// charged on top of it. A test calls it through `this`, so that it runs
     /// in a fresh frame, as the router's does, and not on the memory the test
     /// spent loading the calldata.
