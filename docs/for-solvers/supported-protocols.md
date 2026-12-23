@@ -25,7 +25,7 @@ Tycho supports these protocols:
 <tr><td><code>lunarbase</code></td><td>Native (<code>LunarBaseState</code>)</td><td>-</td><td>Base, BSC</td><td>The venue's maker sets the pool price. While the maker does not refresh it, the pool reports a stale price and quotes fail.</td></tr>
 <tr><td><code>vm:maverick_v2</code></td><td>VM (<code>EVMPoolState</code>)</td><td>-</td><td>Ethereum</td><td></td></tr>
 <tr><td><code>pancakeswap_infinity_cl</code></td><td>Native (<code>UniswapV4State</code>)</td><td>-</td><td>Base, BSC, Robinhood</td><td>Pools whose hook takes part in swaps are not in this system. On BSC, they are in <code>pancakeswap_infinity_cl_hooks</code>.</td></tr>
-<tr><td><code>pancakeswap_infinity_cl_hooks</code></td><td>Native (<code>UniswapV4State</code>)</td><td>-</td><td>BSC</td><td>Supports only pools with the CLAlphaHook. Pools with other hooks fail to decode and stop the stream. Set <code>.skip_state_decode_failures(true)</code> on the stream builder to skip them.</td></tr>
+<tr><td><code>pancakeswap_infinity_cl_hooks</code></td><td>Native (<code>UniswapV4State</code>)</td><td>-</td><td>BSC</td><td>Supports only pools with the CLAlphaHook or the DualYieldHook. Pools with other hooks fail to decode and stop the stream. Set <code>.skip_state_decode_failures(true)</code> on the stream builder to skip them.</td></tr>
 <tr><td><code>pancakeswap_v2</code></td><td>Native (<code>PancakeswapV2State</code>)</td><td>1 μs</td><td>Ethereum, BSC</td><td></td></tr>
 <tr><td><code>pancakeswap_v3</code></td><td>Native (<code>UniswapV3State</code>)</td><td>20 μs</td><td>Ethereum, Base, Arbitrum, BSC</td><td></td></tr>
 <tr><td><code>quickswap_v2</code></td><td>Native (<code>UniswapV2State</code>)</td><td>3 μs</td><td>Polygon</td><td></td></tr>
