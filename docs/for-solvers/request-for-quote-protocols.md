@@ -5,7 +5,7 @@ Some venues price off the chain. Instead of pool state Tycho reads from the chai
 Two kinds share that shape, and the difference shows at execution:
 
 * **RFQ market makers** — Aqua0, Bebop, Euclid, Hashflow, Liquorice and Native. The streamed book prices **indicatively**, for simulation; at encoding time the maker signs a **binding** quote, firm for a few seconds (longer for Aqua0, see below), and may decline the trade.
-* **Off-chain-priced pAMMs** — Metric, ElFomoFi, Hanji, BaiBai, LiquidFi and Efficient PropAMM. The book prices a pool you execute against directly: there is no quote to request and nothing to sign. The ElFomoFi, Hanji, BaiBai, LiquidFi and Efficient PropAMM feeds read their books from the chain over JSON-RPC rather than from a venue API, so they need an RPC node of the chain and no credentials.
+* **Off-chain-priced pAMMs** — Metric, ElFomoFi, Hanji, BaiBai, LiquidFi and Efficient PropAMM. The book prices a pool you execute against directly: there is no quote to request and nothing to sign. The ElFomoFi, Hanji, BaiBai, LiquidFi and Efficient PropAMM feeds read their books from the chain over JSON-RPC rather than from a venue API, so they need an RPC node of the chain and no credentials. On Ethereum and BNB Chain the Efficient PropAMM feed also needs a builder's state URL.
 
 | Protocol    | Kind | Simulation Time | Credentials | Chains                                            | Protocol system  |
 |-------------|------|-----------------|-------------|---------------------------------------------------|------------------|
@@ -377,8 +377,9 @@ Anyone can reserve a listing and post quotes to it. The feed serves a listing on
 
 Approving a desk means trusting the pools it binds to. A pool's operator can change its hook or price source after a delay. A fill may then revert, at the cost of its gas, or pay less than quoted, never less than the taker's minimum.
 
-A new pool, pair, lender, price source or safety hook, and an upgrade of a front that keeps its storage layout and views, need no change on your side. Two things do:
+A new pool, pair, lender, price source or safety hook, and an upgrade of a front that keeps its storage layout and views, need no change on your side. Three things do:
 
+* **A new token:** add it to the tokens of the feed's `BookFeedConfig`. The feed skips a listing of a token it was not given.
 * **A new maker:** approve its desk contract, on each chain by itself: the same address can be another party's desk on another chain. If you also run the [price level stream](price-level-stream.md) with `auto_detect`, pass the desk contract to `deny_pamm` there: it takes no swap. Pass it every door over these listings that the stream carries too, or it offers the same liquidity a second time. `with_known_pamms` denies one desk contract (`0x7b5e145257ecb84aa35c748b9941df564750a1d0`) and one door (`0xbb19377f3481b3c47ac946f9ecb339a60895d2c6`) by itself: on a stream built without it, deny those two as well.
 * **A later version of the pool contract:** the feed serves pools of version 5. Name a later version with `pool_versions_read_as_5` where it keeps version 5's views and swap interface; otherwise it needs a new release of the crate.
 

@@ -247,8 +247,8 @@ impl EfficientPropFeedBuilder {
     /// The pool code versions beside 5 whose pools are read as version 5's are, replacing any given
     /// before: none by default, so a pool of any other version is left out. For a later build of
     /// the pool: name one only after checking that it keeps the swap interface and the views every
-    /// poll asks (`poolCodeVersion`, `complianceConfig`, `venueCount` and `venueInfo`). The feed
-    /// does not build with 0 to 3, 5, or a version named twice.
+    /// poll asks (`poolCodeVersion`, `complianceConfig`, `venueCount`, `venueInfo` and
+    /// `laneStateOf`). The feed does not build with 0 to 3, 5, or a version named twice.
     pub fn pool_versions_read_as_5(mut self, versions: impl IntoIterator<Item = u32>) -> Self {
         self.versions_read_as_5 = versions.into_iter().collect();
         self
@@ -344,7 +344,8 @@ impl EfficientPropFeedBuilder {
     /// one serves each book for less of its slot. On BNB Chain the same, 100 ms by default, before
     /// the next block's milliseconds (the head's and 450 ms), or the block after's where the
     /// listing carries: a route must reach the BAP-710 block door's builder before it seals the
-    /// block. A host clock running behind the chain's by as much as this serves a side past its
+    /// block. One of 400 ms or more serves no listing there that does not carry. A host clock
+    /// running behind the chain's by as much as this serves a side past its
     /// block's seal (see the module doc of `efficient_prop`, "On BNB Chain").
     pub fn landing_allowance(mut self, landing_allowance: Duration) -> Self {
         self.landing_allowance = Some(landing_allowance);
@@ -6608,7 +6609,6 @@ mod tests {
             );
         }
 
-        /// The fallback router's gas figures were measured on an earlier build of the front,
         /// A state URL that goes on answering a map for another block than the next leaves the feed
         /// serving nothing, on polls that succeed: that is warned of once it has lasted a minute.
         #[tokio::test]
@@ -6638,6 +6638,7 @@ mod tests {
             }
         }
 
+        /// The fallback router's gas figures were measured on an earlier build of the front,
         /// through an executor and a router config has since replaced. A feed through the router
         /// builds only where its deployment names its front's implementations and the figures were
         /// measured on each: one the proxy may be upgraded to is as much a build as the one it

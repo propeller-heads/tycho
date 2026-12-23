@@ -8,8 +8,9 @@
 //! On every chain a listing is served only where its maker's desk contract is approved
 //! ([`EfficientPropFeedBuilder::with_approved_desks`]), and each swap sent direct is charged one of
 //! three fixed gas figures (see [Gas](#gas)). A new pool, pair, lender, price source or safety
-//! hook, and an upgrade of the front, change none of a feed's settings (see [What this integration
-//! depends on](#what-this-integration-depends-on)).
+//! hook, and an upgrade of the front, change none of a feed's settings, as long as the feed was
+//! given both tokens of the pair (see [What this integration depends
+//! on](#what-this-integration-depends-on)).
 //!
 //! The front prices every listing on chain from what its operator last posted, so the feed does not
 //! model the front: it reads each door's own `quote` over JSON-RPC every poll, at a ladder of input
@@ -147,10 +148,10 @@
 //! route; a size whose path differs between two moments of its life is not quoted, and the state
 //! quotes nothing between the largest custody size and the least routed one, each charged its own
 //! path's gas. On Base a routed size's output is the pool's preview of the front's own planned
-//! price, which ages with the word as a custody fill's does; the route adds refusals (a pause, a
-//! debt cap, a rate ceiling the lender's accrual nears), which the later moments show where the
-//! clock alone brings them. More is under [On Ethereum](#on-ethereum). A listing of mode 3, which
-//! also routes what its pool's custody holds, is not served.
+//! price; the route adds refusals (a pause, a debt cap, a rate ceiling the lender's accrual nears),
+//! which the later moments show where the clock alone brings them. More is under [On
+//! Ethereum](#on-ethereum). A listing of mode 3, which also routes what its pool's custody holds,
+//! is not served.
 //!
 //! A SESSION listing with a closed phase is not served: one whose session word (record word 13 of
 //! the front's storage, read with its settings at the read's block) holds a nonzero `closedAfter`,
@@ -572,8 +573,8 @@
 //!
 //! Two cases the samples do not cover, both bounded by the route's minimum output:
 //! - the map's time is its slot's start. Where that slot is missed after the poll and the update
-//!   lands in a later block, the door reads the later block's time, and a word that ages pays less
-//!   there than the book;
+//!   lands at a later one, the door reads that slot's time: it refuses a word or a print that has
+//!   run out by then, and an update signed again pays its own price;
 //! - a carried side is sampled at the block after under the next block's state. A fresh update of
 //!   the maker landing in the block after replaces the carried word, and the door then pays that
 //!   update's price.
@@ -655,7 +656,10 @@
 //! host clock reads earlier than the head's milliseconds when it ends serves nothing. A host
 //! clock behind by less than the head's age at the poll's end goes unseen, so keep the host's
 //! clock synchronised. Each condition is warned of once a minute at most, and its polls count under
-//! the outcomes `off_cadence` and `clock_behind` of `efficient_prop_polls_total`.
+//! the outcomes `off_cadence` and `clock_behind` of `efficient_prop_polls_total`. A host clock
+//! ahead of the chain's takes its lead off the 300 ms a poll has: by 0.1 to 0.3 s, no side good for
+//! one block is served, no warning says so, and `efficient_prop_sides_ending_too_soon_total` rises
+//! on every poll.
 //!
 //! tycho-execution runs no deployed `PropAMMExecutor` on BNB Chain, Arbitrum or Robinhood yet
 //! (pending deployment and `executor_addresses.json` entries), so books there are simulated and
@@ -687,9 +691,11 @@
 //! and the next block's walk is read from the quote word the state map writes. An upgrade that
 //! moved one of these would need a change of this code.
 //!
-//! What asks for a change of a feed's settings later: a new maker (its desk), another front, and a
-//! pool version past 5. A new pool, pair, lender, price source or safety hook, and an upgrade of
-//! the front, ask for none. A change of BNB Chain's block time needs a release of the crate.
+//! What asks for a change of a feed's settings later: a new maker (its desk), a token its
+//! `BookFeedConfig` does not hold (a listing of one is skipped, at debug level), another front, and
+//! a pool version past 5. A new pool, lender, price source or safety hook, a new pair of tokens it
+//! holds, and an upgrade of the front, ask for none. A change of BNB Chain's block time needs a
+//! release of the crate.
 
 use alloy::primitives::{address, Address};
 use tycho_common::Bytes;
@@ -732,8 +738,8 @@ pub const TIP_CAP_WEI_ATTRIBUTE: &str = "tip_cap_wei";
 
 /// Static attribute holding the first block the book's quotes fill in, big-endian, on a chain
 /// whose makers' updates land in a builder's block (Ethereum and BNB Chain): the block after the
-/// one the book was read at. A swap landing in an earlier block, or after the side's
-/// `*_valid_until_ms`, reverts or fills at another price.
+/// one the book was read at. A swap landing in an earlier block, or sent after the side's
+/// `*_valid_until_ms`, can revert or fill at another price.
 pub const VALID_FROM_BLOCK_ATTRIBUTE: &str = "valid_from_block";
 
 /// Static attribute holding the Unix time in milliseconds, big-endian, from which the state
