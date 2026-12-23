@@ -1,3 +1,11 @@
+## [0.577.0](https://github.com/propeller-heads/tycho/compare/0.576.0...0.577.0) (2026-12-23)
+
+
+### Features
+
+* **execution:** switch to new executor on Polygon ([3d02b6e](https://github.com/propeller-heads/tycho/commit/3d02b6e302b43220bfeb78ef15d228e2595db0b1))
+* **execution:** switch to new executors ([7160383](https://github.com/propeller-heads/tycho/commit/7160383686cf633db7b8059f7228d2bc7c1077bb))
+
 ## [0.576.0](https://github.com/propeller-heads/tycho/compare/0.575.2...0.576.0) (2026-12-23)
 
 
