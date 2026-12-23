@@ -806,6 +806,37 @@ impl UniswapV4State {
             .calculate_swap_fees_pips(zero_for_one, lp_fee_override)
     }
 
+    /// The swap of the hook's [`HookHandler::max_amount_in`] in the direction given by
+    /// `zero_for_one`, when a price query's `amount_in` exceeds it: a hook that bounds what
+    /// settles (a price range it reverts outside) refuses the larger swap on chain, so the query
+    /// stops at the bound. `None` when there is no hook, the hook states no bound, or `amount_in`
+    /// is within it.
+    ///
+    /// Fails with `InvalidInput` when the bound is zero: the hook lets nothing through in that
+    /// direction.
+    fn hook_input_bound(
+        &self,
+        zero_for_one: bool,
+        amount_in: &U256,
+    ) -> Result<Option<(U256, SwapResults)>, SimulationError> {
+        let Some(hook) = &self.hook else { return Ok(None) };
+        let Some(bound) = hook.max_amount_in(self, zero_for_one)? else { return Ok(None) };
+        if *amount_in <= bound {
+            return Ok(None);
+        }
+        if bound.is_zero() {
+            return Err(SimulationError::InvalidInput(
+                format!("hook {} lets no input through in this direction", hook.address()),
+                None,
+            ));
+        }
+        let amount_specified = I256::try_from(bound).map_err(|e| {
+            SimulationError::FatalError(format!("hook bound {bound} does not fit an int256: {e}"))
+        })?;
+        let result = self.swap(zero_for_one, -amount_specified, None, None, None)?;
+        Ok(Some((bound, result)))
+    }
+
     /// The exact input that moves the pool's price from where it is to `sqrt_price_target` in
     /// the direction given by `zero_for_one`, at the LP fee `lp_fee_override` (`None`: the pool's
     /// own), the output of that input before any hook fee, and the active liquidity once the
@@ -1708,7 +1739,8 @@ impl ProtocolSim for UniswapV4State {
     /// the hook two things, and returns `InvalidInput` when swaps are not enabled, and when the
     /// hook answers [`HookHandler::spot_fees`] for the direction: such a hook sets the swap's LP
     /// fee and charges its own, which the query would leave out. It also fails as `spot_fees`
-    /// fails.
+    /// fails. A hook that bounds what settles ([`HookHandler::max_amount_in`]) caps the query at
+    /// that input, as [`ProtocolSim::get_limits`] does.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         let zero_for_one = params.token_in().address < params.token_out().address;
         if let Some(hook) = &self.hook {
@@ -1771,6 +1803,16 @@ impl ProtocolSim for UniswapV4State {
                     },
                 )?;
 
+                let (amount_in, amount_out, swap_result) =
+                    match self.hook_input_bound(zero_for_one, &biguint_to_uint(&amount_in)?)? {
+                        Some((bound, result)) => (
+                            u256_to_biguint(bound),
+                            u256_to_biguint(result.amount_calculated.unsigned_abs()),
+                            result,
+                        ),
+                        None => (amount_in, amount_out, swap_result),
+                    };
+
                 let new_state = self.clone_post_swap(
                     swap_result.sqrt_price,
                     swap_result.tick,
@@ -1813,7 +1855,12 @@ impl ProtocolSim for UniswapV4State {
                 self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit), None, None)
             },
         )?;
-        Ok(res.map(|(ai, ao)| (*ai.as_limbs(), *ao.as_limbs())))
+        let Some((amount_in, amount_out)) = res else { return Ok(None) };
+        let (amount_in, amount_out) = match self.hook_input_bound(zero_for_one, &amount_in)? {
+            Some((bound, result)) => (bound, result.amount_calculated.unsigned_abs()),
+            None => (amount_in, amount_out),
+        };
+        Ok(Some((*amount_in.as_limbs(), *amount_out.as_limbs())))
     }
 
     /// Forwards the execution block to the pool's hook, the only part of a V4 pool whose quoting
