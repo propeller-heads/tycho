@@ -75,7 +75,7 @@ pub fn map_protocol_components(
                 tx_pc
                     .components
                     .push(ProtocolComponent {
-                        id: format!("0x{}", pool.address),
+                        id: pool.component_id(),
                         tokens: vec![
                             hex::decode(&pool.asset).expect("invalid asset hex"), // asset
                             hex::decode(&pool.address).expect("invalid address hex"), // share
@@ -278,7 +278,7 @@ pub fn map_protocol_changes(
         let pool_params_by_vault: HashMap<String, PoolParams> =
             PoolParams::parse_params(params.as_str())?
                 .into_iter()
-                .map(|pool| (format!("0x{}", pool.address), pool))
+                .map(|pool| (pool.component_id(), pool))
                 .collect();
         for tx in block.transactions() {
             for (log, _call) in tx.logs_with_calls().filter(|(log, _)| {

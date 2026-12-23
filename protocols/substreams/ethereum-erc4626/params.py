@@ -45,18 +45,16 @@ def encode_erc4626_params(params: list[dict[str, Any]]) -> str:
                 ]
             )
 
-            extra_entrypoints = param.get("extra_entrypoints", [])
-            for j, entrypoint in enumerate(extra_entrypoints):
+            encoded_entrypoints = []
+            for j, entrypoint in enumerate(param.get("extra_entrypoints", [])):
                 reject_unknown_keys(
                     entrypoint, ENTRYPOINT_KEYS, f"vault `{i}` extra entrypoint `{j}`"
                 )
-            encoded_extra_entrypoints = "&".join(
-                [
+                encoded_entrypoints.append(
                     f"extra_entrypoints[{j}][signature]={entrypoint['signature']}"
                     f"&extra_entrypoints[{j}][calldata]={entrypoint['calldata']}"
-                    for j, entrypoint in enumerate(extra_entrypoints)
-                ]
-            )
+                )
+            encoded_extra_entrypoints = "&".join(encoded_entrypoints)
 
             encoded_param = (
                 f"{encoded_address}&"

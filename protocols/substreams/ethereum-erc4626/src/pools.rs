@@ -4,6 +4,7 @@ use serde::Deserialize;
 const PARAMS_SEPERATOR: &str = "#";
 
 #[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PoolParams {
     pub address: String,
     pub block: u64,
@@ -18,13 +19,20 @@ pub struct PoolParams {
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
-pub struct ExtraEntrypoint {
-    pub signature: String,
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExtraEntrypoint {
+    /// Names the entrypoint; the tracer calls `calldata`, whose selector it must match.
+    pub(crate) signature: String,
     #[serde(with = "hex")]
-    pub calldata: Vec<u8>,
+    pub(crate) calldata: Vec<u8>,
 }
 
 impl PoolParams {
+    /// The id of the vault's component: its address.
+    pub fn component_id(&self) -> String {
+        format!("0x{}", self.address)
+    }
+
     pub fn parse_params(params: &str) -> Result<Vec<PoolParams>> {
         let mut result = Vec::new();
         for param in params.split(PARAMS_SEPERATOR) {
@@ -67,6 +75,31 @@ mod test {
                 calldata: hex::decode("c15bae84").unwrap()
             }]
         );
+        for entrypoint in pools
+            .iter()
+            .flat_map(|pool| &pool.extra_entrypoints)
+        {
+            assert_eq!(
+                entrypoint.calldata[..4],
+                selector(&entrypoint.signature),
+                "calldata of {} starts with another selector",
+                entrypoint.signature
+            );
+        }
+    }
+
+    /// The 4-byte selector of a signature such as `balanceOf(address)`.
+    fn selector(signature: &str) -> [u8; 4] {
+        let (name, args) = signature
+            .strip_suffix(')')
+            .and_then(|rest| rest.split_once('('))
+            .expect("a signature of the form name(args)");
+        let params: Vec<ethabi::ParamType> = args
+            .split(',')
+            .filter(|arg| !arg.is_empty())
+            .map(|arg| ethabi::param_type::Reader::read(arg).expect("a Solidity type"))
+            .collect();
+        ethabi::short_signature(name, &params)
     }
 
     #[test]
@@ -91,7 +124,7 @@ mod test {
     }
 
     #[test]
-    fn test_extra_entrypoints_default_to_none() {
+    fn test_extra_entrypoints_default_to_empty() {
         let pools =
             PoolParams::parse_params("address=a393&tx_hash=e1be&asset=dc03&block=2").unwrap();
 
@@ -99,21 +132,27 @@ mod test {
     }
 
     #[test]
-    fn test_extra_entrypoints_reject_entry_without_calldata() {
-        let params =
-            "address=99cd&tx_hash=719e&asset=dc03&block=1&extra_entrypoints[0][signature]=str()";
+    fn test_parse_rejects_malformed_params() {
+        let vault = "address=99cd&tx_hash=719e&asset=dc03&block=1";
+        let cases = [
+            ("&extra_entrypoints[0][signature]=str()", "calldata"),
+            (
+                "&extra_entrypoints[0][signature]=str()&extra_entrypoints[0][calldata]=0xc15bae84",
+                "Invalid character",
+            ),
+            (
+                "&extra_entrypoint[0][signature]=str()&extra_entrypoint[0][calldata]=c15bae84",
+                "unknown field",
+            ),
+            (
+                "&extra_entrypoints[0][sig]=str()&extra_entrypoints[0][calldata]=c15bae84",
+                "unknown field",
+            ),
+        ];
+        for (extra, expected) in cases {
+            let err = PoolParams::parse_params(&format!("{vault}{extra}")).unwrap_err();
 
-        let err = PoolParams::parse_params(params).unwrap_err();
-
-        assert!(format!("{err:#}").contains("calldata"), "{err:#}");
-    }
-
-    #[test]
-    fn test_extra_entrypoints_reject_invalid_calldata() {
-        let params = "address=99cd&tx_hash=719e&asset=dc03&block=1&extra_entrypoints[0][signature]=str()&extra_entrypoints[0][calldata]=0xc15bae84";
-
-        let err = PoolParams::parse_params(params).unwrap_err();
-
-        assert!(format!("{err:#}").contains("Invalid character"), "{err:#}");
+            assert!(format!("{err:#}").contains(expected), "{extra}: {err:#}");
+        }
     }
 }

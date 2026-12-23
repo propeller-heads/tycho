@@ -13,6 +13,11 @@
   `map_protocol_changes` now takes the vault params as well, through the same `&vaults` string
   as `map_protocol_components`.
 
+### Changed
+
+- The vault params reject unknown keys. A misspelled key such as `extra_entrypoint` used to parse
+  as an empty list and silently drop the vault's extra entrypoints.
+
 ### Migration
 
 Requires a full resync of the erc4626 extractor (from `initialBlock` 16428133): components are
