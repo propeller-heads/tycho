@@ -30,6 +30,7 @@ use super::{
 };
 use crate::{
     evm::protocol::{
+        test_utils::SplitMix64,
         u256_num::u256_to_biguint,
         uniswap_v4::{
             hooks::{
@@ -1218,18 +1219,16 @@ fn assert_limit_is_exact(pool: &UniswapV4State, token_is_currency0: bool, quote_
     assert!(check_limit(pool, token_is_currency0, quote_in, "the pool"), "a zero limit");
 }
 
-/// A deterministic generator (splitmix64), so that a failing case replays from its number.
-struct Rng(u64);
+/// The cases' random draws.
+struct Rng(SplitMix64);
 
 impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(SplitMix64(seed))
+    }
+
     fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        self.0.next()
     }
 
     fn below(&mut self, n: u64) -> u64 {
@@ -1304,7 +1303,7 @@ fn random_pool(rng: &mut Rng) -> (UniswapV4State, bool) {
 /// exactly the boundary of `get_amount_out`.
 #[test]
 fn test_limits_of_random_states_settle_and_one_more_unit_is_refused() {
-    let mut rng = Rng(0x00a5_ce2d);
+    let mut rng = Rng::new(0x00a5_ce2d);
     let mut checked = 0;
     for case in 0..500 {
         let (pool, token_is_currency0) = random_pool(&mut rng);
@@ -1617,7 +1616,7 @@ fn test_amount0_delta_down_floors_the_product_as_v4_does() {
             u256_to_biguint(upper);
         product / u256_to_biguint(lower)
     };
-    let mut rng = Rng(0xde17a);
+    let mut rng = Rng::new(0xde17a);
     for _ in 0..200 {
         let a = u("17000000000000000000000000") + U256::from(rng.next()) * U256::from(rng.next());
         let b = a + U256::from(rng.next()) * U256::from(1u64 << 40);

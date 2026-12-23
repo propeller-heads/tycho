@@ -94,6 +94,9 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for SparkPsm3State {
 ///
 /// The package seeds every balance at creation, so a missing one means a corrupt or stale
 /// snapshot, not a zero balance.
+///
+/// # Errors
+/// `ValueError` for a token `all_tokens` does not hold, or a missing or over-wide balance.
 fn token_and_balance(
     snapshot: &ComponentWithState,
     all_tokens: &HashMap<Bytes, Token>,
@@ -123,14 +126,31 @@ mod tests {
 
     use num_bigint::BigUint;
     use rstest::rstest;
+    use tycho_client::feed::{
+        synchronizer::{Snapshot, StateSyncMessage},
+        FeedMessage, SynchronizerState,
+    };
     use tycho_common::{
-        models::protocol::{ProtocolComponent, ProtocolComponentState},
+        models::{
+            blockchain::BlockAggregatedChanges,
+            protocol::{
+                ComponentBalance, ProtocolComponent, ProtocolComponentState,
+                ProtocolComponentStateDelta,
+            },
+            Chain,
+        },
         simulation::protocol_sim::ProtocolSim,
     };
 
     use super::*;
-    use crate::evm::protocol::spark_psm3::test_fixtures::{
-        tokens, Deployment, BASE_PSM, BASE_SUSDS, BASE_USDC, BASE_USDS, EXTERNAL_POCKET,
+    use crate::{
+        evm::{
+            decoder::TychoStreamDecoder,
+            protocol::spark_psm3::test_fixtures::{
+                tokens, Deployment, BASE_PSM, BASE_SUSDS, BASE_USDC, BASE_USDS, EXTERNAL_POCKET,
+            },
+        },
+        protocol::models::Update,
     };
 
     /// The timestamp of Base block 28017950.
@@ -233,59 +253,50 @@ mod tests {
         assert_eq!(max_usds, BigUint::from(43_774_875_900_653_464_259_333_335u128));
     }
 
-    /// The shape of the block the stream decoder receives after the snapshot.
-    #[derive(Clone, Copy, Debug)]
-    enum UpdateShape {
-        /// Only the allowance attribute changes.
-        AttributeOnly,
-        /// Only the pocket's USDC balance changes, as in an ordinary swap block.
-        BalanceOnly,
-        /// Both change in one confirmed block.
-        Both,
-        /// Both change in a partial (pending) block.
-        PendingBoth,
-    }
-
-    /// With the pocket moved off the PSM, each shape of update reaches the state through the
-    /// stream decoder: USDS -> USDC pays at most min(pocket USDC, allowance), which the update
-    /// lowers from 14723682269834 USDC-wei (the balance; the allowance is 20000000000000) to
-    /// `max_out_after`. A third block raises the allowance back to 20000000000000, so the bound is
-    /// the balance the update left, `max_out_after_raise`: each part of the update shows in one of
-    /// the two.
-    #[rstest]
-    #[case::attribute_only(UpdateShape::AttributeOnly, 5_000_000_000_000, 14_723_682_269_834)]
-    #[case::balance_only(UpdateShape::BalanceOnly, 14_723_682_000_000, 14_723_682_000_000)]
-    #[case::both(UpdateShape::Both, 5_000_000_000_000, 14_723_682_000_000)]
-    #[case::pending_both(UpdateShape::PendingBoth, 5_000_000_000_000, 14_723_682_000_000)]
-    #[tokio::test]
-    async fn test_the_stream_decoder_applies_each_update_shape(
-        #[case] shape: UpdateShape,
-        #[case] max_out_after: u64,
-        #[case] max_out_after_raise: u64,
-    ) {
-        use tycho_client::feed::{
-            synchronizer::{Snapshot, StateSyncMessage},
-            FeedMessage,
-        };
-        use tycho_common::models::{
-            blockchain::BlockAggregatedChanges,
-            protocol::{ComponentBalance, ProtocolComponentStateDelta},
-            Chain,
-        };
-
-        use crate::evm::decoder::TychoStreamDecoder;
-
-        let mut decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Base);
-        decoder.register_decoder::<SparkPsm3State>("spark_psm3");
-        decoder.set_tokens(all_tokens()).await;
-        let message = |header: BlockHeader, snapshots, deltas| FeedMessage {
+    /// The stream decoder's message of one round in which `spark_psm3` is Ready at `header`.
+    fn round(
+        header: BlockHeader,
+        snapshots: Snapshot,
+        deltas: Option<BlockAggregatedChanges>,
+    ) -> FeedMessage {
+        FeedMessage {
+            sync_states: HashMap::from([(
+                "spark_psm3".to_string(),
+                SynchronizerState::Ready(header.clone()),
+            )]),
             state_msgs: HashMap::from([(
                 "spark_psm3".to_string(),
                 StateSyncMessage { header, snapshots, deltas, removed_components: HashMap::new() },
             )]),
-            sync_states: HashMap::new(),
-        };
-        let usds_to_usdc_max_out = |update: &crate::protocol::models::Update| {
+        }
+    }
+
+    /// With the pocket moved off the PSM, each update the indexer sends reaches the state through
+    /// the stream decoder: USDS -> USDC pays at most the USDC balance the indexer reports,
+    /// min(pocket balance, allowance), and at most the allowance. The snapshot holds 14723682269834
+    /// USDC-wei and an allowance of 20000000000000.
+    #[rstest]
+    // An approval lowers the allowance below the pocket's balance, so both change.
+    #[case::allowance_and_balance(Some("5000000000000"), "5000000000000", None, 5_000_000_000_000)]
+    #[case::allowance_and_balance_in_a_partial_block(
+        Some("5000000000000"),
+        "5000000000000",
+        Some(0),
+        5_000_000_000_000
+    )]
+    // A transfer out of the pocket leaves the allowance.
+    #[case::balance_only(None, "14723682000000", None, 14_723_682_000_000)]
+    #[tokio::test]
+    async fn test_the_stream_decoder_applies_each_external_pocket_update(
+        #[case] allowance: Option<&str>,
+        #[case] usdc_balance: &str,
+        #[case] partial_block_index: Option<u32>,
+        #[case] max_out_after: u64,
+    ) {
+        let mut decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Base);
+        decoder.register_decoder::<SparkPsm3State>("spark_psm3");
+        decoder.set_tokens(all_tokens()).await;
+        let usds_to_usdc_max_out = |update: &Update| {
             update.states[BASE_PSM]
                 .get_limits(
                     Bytes::from_str(BASE_USDS).unwrap(),
@@ -301,24 +312,19 @@ mod tests {
         attributes.insert(USDC_POCKET_ALLOWANCE_ATTRIBUTE.to_string(), uint("20000000000000"));
         let snapshot_block =
             BlockHeader { number: 28_017_950, timestamp: TIMESTAMP, ..Default::default() };
+        let snapshots = Snapshot {
+            states: HashMap::from([(BASE_PSM.to_string(), external)]),
+            vm_storage: HashMap::new(),
+        };
         let first = decoder
-            .decode(&message(
-                snapshot_block,
-                Snapshot {
-                    states: HashMap::from([(BASE_PSM.to_string(), external)]),
-                    vm_storage: HashMap::new(),
-                },
-                None,
-            ))
+            .decode(&round(snapshot_block, snapshots, None))
             .await
             .unwrap();
         assert_eq!(usds_to_usdc_max_out(&first), BigUint::from(14_723_682_269_834u64));
 
-        let usdc = Bytes::from_str(BASE_USDC).unwrap();
-        let allowance_delta = |allowance: &str| {
-            HashMap::from([(
-                BASE_PSM.to_string(),
-                ProtocolComponentStateDelta {
+        let state_deltas = allowance
+            .map(|allowance| {
+                let delta = ProtocolComponentStateDelta {
                     component_id: BASE_PSM.to_string(),
                     updated_attributes: HashMap::from([(
                         USDC_POCKET_ALLOWANCE_ATTRIBUTE.to_string(),
@@ -326,27 +332,28 @@ mod tests {
                     )]),
                     deleted_attributes: HashSet::new(),
                     created_attributes: HashSet::new(),
-                },
-            )])
-        };
-        let balance_delta = HashMap::from([(
-            BASE_PSM.to_string(),
-            HashMap::from([(
-                usdc.clone(),
-                ComponentBalance::new(
-                    usdc,
-                    uint("14723682000000"),
-                    14_723_682.0,
-                    Bytes::default(),
-                    BASE_PSM,
-                ),
+                };
+                (BASE_PSM.to_string(), delta)
+            })
+            .into_iter()
+            .collect();
+        let usdc = Bytes::from_str(BASE_USDC).unwrap();
+        // The state reads the raw balance, not its f64.
+        let balance = ComponentBalance::new(
+            usdc.clone(),
+            uint(usdc_balance),
+            0.0,
+            Bytes::default(),
+            BASE_PSM,
+        );
+        let changes = BlockAggregatedChanges {
+            state_deltas,
+            component_balances: HashMap::from([(
+                BASE_PSM.to_string(),
+                HashMap::from([(usdc, balance)]),
             )]),
-        )]);
-        let (state_deltas, component_balances, partial_block_index) = match shape {
-            UpdateShape::AttributeOnly => (allowance_delta("5000000000000"), HashMap::new(), None),
-            UpdateShape::BalanceOnly => (HashMap::new(), balance_delta, None),
-            UpdateShape::Both => (allowance_delta("5000000000000"), balance_delta, None),
-            UpdateShape::PendingBoth => (allowance_delta("5000000000000"), balance_delta, Some(0)),
+            partial_block_index,
+            ..Default::default()
         };
         let next_block = BlockHeader {
             number: 28_017_951,
@@ -354,29 +361,11 @@ mod tests {
             partial_block_index,
             ..Default::default()
         };
-        let changes = BlockAggregatedChanges {
-            state_deltas,
-            component_balances,
-            partial_block_index,
-            ..Default::default()
-        };
         let second = decoder
-            .decode(&message(next_block, Snapshot::default(), Some(changes)))
+            .decode(&round(next_block, Snapshot::default(), Some(changes)))
             .await
             .unwrap();
         assert_eq!(usds_to_usdc_max_out(&second), BigUint::from(max_out_after));
-
-        let raise = BlockAggregatedChanges {
-            state_deltas: allowance_delta("20000000000000"),
-            ..Default::default()
-        };
-        let third_block =
-            BlockHeader { number: 28_017_952, timestamp: TIMESTAMP + 4, ..Default::default() };
-        let third = decoder
-            .decode(&message(third_block, Snapshot::default(), Some(raise)))
-            .await
-            .unwrap();
-        assert_eq!(usds_to_usdc_max_out(&third), BigUint::from(max_out_after_raise));
     }
 
     #[rstest]

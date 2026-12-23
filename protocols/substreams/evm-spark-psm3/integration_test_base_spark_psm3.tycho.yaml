@@ -8,20 +8,23 @@ module_name: "map_protocol_changes"
 # The PSM holds USDS and sUSDS, and its pocket holds USDC. The pocket is the PSM itself in this
 # range (`pocket()` at blocks 28017699 and 28017950).
 balance_lens: ComponentIdBalances
-# Every direction is bounded by the holder's balance of the token out. Settlement reverts
-# with SafeERC20/transfer-failed one wei past it. The into-sUSDS limits are the exact bound one
-# second before the projected timestamp: the observed block's second, where the harness executes.
-execution_tolerance:
-  bps: 0.01
-  reason: "spark_psm3 prices sUSDS legs at the decoder's projected timestamp (header + 1 s), while the harness executes at the observed block; the gap is ssr - 1 per second, about 1.2e-9 to 2e-9 relative (2.0e-9 and 1.4e-9 here), far below 0.01 bps, the harness minimum; USDC <-> USDS is exact. At most 0.00002 bps (2.0e-9, USDC -> sUSDS before the update; 1.4e-5 bps, sUSDS -> USDC, after it), blocks 28017700-28017950 (range --report)"
+# USDC <-> USDS is bounded by the holder's balance of the token out: settlement reverts with
+# SafeERC20/transfer-failed one wei past it. The decoder projects the observed block's own second
+# from the one header it sees here, and the harness executes at that block, so quotes are exact.
 limits:
   default: {kind: hard}
+  "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913->0x5875eee11cf8398102fdad704c9e96607675467a":
+    kind: under_cap
+    reason: &a_second_off "the second a swap lands in is unknown, and the decoder's projection of it can be one off either way, so get_limits reports the exact bound at the neighbouring second whose rate pays the most: one second before the projected timestamp into sUSDS, one after it out of sUSDS (SparkPsm3State::get_limits). It gives up one second of rate growth, ssr - 1 (2.0e-9 before the oracle update at 28017850, 1.4e-9 after it), of the input"
+  "0x820c137fa70c8691f0e44dc420a5e53c168921dc->0x5875eee11cf8398102fdad704c9e96607675467a":
+    kind: under_cap
+    reason: *a_second_off
   "0x5875eee11cf8398102fdad704c9e96607675467a->0x833589fcd6edb6e08f4c7c32d4f71b54bda02913":
     kind: under_cap
-    reason: &one_second_after_projected "get_limits reports the exact bound one second after the projected timestamp (header + 1 s), so the swap still settles if it lands up to two seconds after the observed block, as the rate only rises between oracle updates (SparkPsm3State::get_limits); at the observed block, where the harness executes, it gives up two seconds of rate growth, 2 * (ssr - 1) (4.0e-9 before the oracle update at 28017850, 2.8e-9 after it), of the input"
+    reason: *a_second_off
   "0x5875eee11cf8398102fdad704c9e96607675467a->0x820c137fa70c8691f0e44dc420a5e53c168921dc":
     kind: under_cap
-    reason: *one_second_after_projected
+    reason: *a_second_off
 tests:
   # All six directions trade in this range, including USDS <-> sUSDS, and the oracle's
   # SetSUSDSData at block 28017850 (tx 0x551fdd26...d689d) changes ssr.

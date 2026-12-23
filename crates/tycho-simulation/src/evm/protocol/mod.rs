@@ -43,6 +43,21 @@ mod test_utils {
 
     use crate::protocol::models::TryFromWithBlock;
 
+    /// A deterministic generator (splitmix64), so that a failing case replays from its seed.
+    pub(super) struct SplitMix64(pub(super) u64);
+
+    impl SplitMix64 {
+        pub(super) fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+    }
+
     pub(super) async fn try_decode_snapshot_with_defaults<
         T: TryFromWithBlock<ComponentWithState, BlockHeader>,
     >(
