@@ -6572,6 +6572,42 @@ mod tests {
             );
         }
 
+        /// A carried credit listing whose pool pays the whole bid out of its own tokens in the next
+        /// block and nothing of it in the block after, where every size routes at the same price,
+        /// has no size that keeps its path through both. Its bid is served for the next block
+        /// alone, at the gas of the pool's own tokens.
+        #[tokio::test]
+        async fn a_side_whose_every_path_changes_in_the_block_after_lives_for_the_next_alone() {
+            let bid = FakeSide::weth_bid();
+            let listing = FakeListing {
+                carry: true,
+                bid: FakeSide { credit_route: Some((bid.max_in, bid.price)), ..bid },
+                bid_prefix_from: Some(((ETHEREUM_NEXT_TIME + SLOT_SECS) * 1000, U256::from(1u8))),
+                ..FakeListing::ethereum_credit(1)
+            };
+
+            let books = ethereum_books(vec![listing.clone()], vec![next_map(&[(1, true)])]).await;
+
+            let state = state_for(&books, &listing);
+            let bid = samples(state, SwapDirection::BaseToQuote);
+            assert!(!bid.is_empty());
+            assert_eq!(bid, door_quotes(&listing, &bid, true, ETHEREUM_NEXT_TIME));
+            for &(amount, _) in &bid {
+                assert_eq!(
+                    charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
+                    BigUint::from(91_000u64),
+                    "{amount}"
+                );
+            }
+            assert_eq!(
+                state
+                    .side_until(SwapDirection::BaseToQuote)
+                    .unwrap()
+                    .unix_ms,
+                ETHEREUM_NEXT_TIME * 1000 + 1 - 1000
+            );
+        }
+
         /// The fallback router's gas figures were measured on an earlier build of the front,
         /// through an executor and a router config has since replaced. A feed through the router
         /// builds only where its deployment names its front's implementations and the figures were
