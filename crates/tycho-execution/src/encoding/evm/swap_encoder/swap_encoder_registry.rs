@@ -25,7 +25,7 @@ use crate::encoding::{
             baibai::BaibaiSwapEncoder, baibai_fallback::BaibaiFallbackSwapEncoder,
             balancer_v2::BalancerV2SwapEncoder, balancer_v3::BalancerV3SwapEncoder,
             bebop::BebopSwapEncoder, bebop_fallback::BebopFallbackSwapEncoder,
-            bopamm::BopAMMSwapEncoder, curve::CurveSwapEncoder, dodo_amm_v2::DodoAmmV2SwapEncoder,
+            curve::CurveSwapEncoder, dodo_amm_v2::DodoAmmV2SwapEncoder,
             dollarstore::DollarStoreSwapEncoder, ekubo::EkuboSwapEncoder,
             ekubo_v3::EkuboV3SwapEncoder, elfomofi::ElfomofiSwapEncoder,
             elfomofi_fallback::ElfomofiFallbackSwapEncoder, erc_4626::ERC4626SwapEncoder,
@@ -329,7 +329,6 @@ impl SwapEncoderRegistry {
             }
             "ekubo_v2" => Box::new(EkuboSwapEncoder::new(executor_address, self.chain, config)?),
             "ekubo_v3" => Box::new(EkuboV3SwapEncoder::new(executor_address, self.chain, config)?),
-            "vm:bopamm" => Box::new(BopAMMSwapEncoder::new(executor_address, self.chain, config)?),
             "dollarstore" => {
                 Box::new(DollarStoreSwapEncoder::new(executor_address, self.chain, config)?)
             }
@@ -430,6 +429,10 @@ impl SwapEncoderRegistry {
             // Hosted Fynd registers this encoder: the swap data carries a signature Kipseli's API
             // issues per swap, for an API key Fynd holds.
             "pamm:kipseli" => return Ok(None),
+            // The executor stays in the published deployment registry, but it swaps through a
+            // Bebop settlement contract the venue has moved off, so nothing encodes for it. Bebop's
+            // current router is served as `pricelevelstream:bebop`.
+            "vm:bopamm" => return Ok(None),
             _ => {
                 return Err(EncodingError::FatalError(format!(
                     "Unknown protocol system: {protocol_system}"
@@ -475,6 +478,19 @@ mod tests {
         // The fallback is scoped to the price-level-stream prefix.
         assert!(registry
             .get_encoder("unknown_protocol")
+            .is_none());
+    }
+
+    /// The published registry still lists the BopAMM executor, so the default addresses must load
+    /// without an encoder for it.
+    #[test]
+    fn test_listed_bopamm_executor_has_no_encoder() {
+        assert!(DEFAULT_EXECUTORS_JSON.contains("\"vm:bopamm\""));
+
+        let registry = SwapEncoderRegistry::new_with_defaults(Chain::Ethereum).unwrap();
+
+        assert!(registry
+            .get_encoder("vm:bopamm")
             .is_none());
     }
 
