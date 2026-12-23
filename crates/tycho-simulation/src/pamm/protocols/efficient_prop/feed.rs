@@ -276,14 +276,14 @@ impl EfficientPropFeedBuilder {
     /// A URL answering a GET with the approved desk contracts,
     /// `{"chainId": 1, "updatedAt": <Unix seconds>, "desks": ["0x…"]}` (`updatedAt` when the list
     /// last changed; other fields are ignored). The list is read every 15 s at most, each read
-    /// given half the request timeout and, after the first, beside the poll that finds it due,
-    /// which does not wait for it. The last one taken replaces
-    /// [`Self::with_approved_desks`]'s set, an empty list approving nobody, until its read is ten
-    /// minutes old ([`Self::with_approved_desks_max_age`]): whoever serves the list decides whose
-    /// listings are quoted, also of desks that set does not name. Past that age that set rules less
-    /// every desk the list left out. Before this process has read a list that set rules alone,
-    /// after a restart too, so take a desk the list drops out of that set as well. Where it then
-    /// leaves nobody, every poll fails until a list is read.
+    /// given 5 s beside the polls: only the first poll waits for it, for half the request timeout
+    /// at most. The last one taken replaces [`Self::with_approved_desks`]'s set, an empty list
+    /// approving nobody, until its read is ten minutes old
+    /// ([`Self::with_approved_desks_max_age`]): whoever serves the list decides whose listings are
+    /// quoted, also of desks that set does not name. Past that age that set rules less every desk
+    /// the list left out. Before this process has read a list that set rules alone, after a restart
+    /// too, so take a desk the list drops out of that set as well. Where it then leaves nobody,
+    /// every poll fails until a list is read.
     ///
     /// An answer is refused whole where its status is not 200, it is for another chain, over 64 KiB
     /// or 1,024 desks, names the zero address, or is stamped zero, before the one held or more than

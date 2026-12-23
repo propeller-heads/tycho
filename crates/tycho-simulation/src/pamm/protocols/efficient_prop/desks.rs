@@ -41,6 +41,9 @@ const MAX_AHEAD_SECS: u64 = 60;
 /// the desk too.
 pub(super) const READ_EVERY: Duration = Duration::from_secs(15);
 
+/// How long one read of the list may take. It runs beside the polls, so it need not end within one.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The URL's answer.
 #[derive(Debug, Deserialize)]
 struct DeskList {
@@ -80,6 +83,8 @@ struct Remote {
     url: Url,
     chain_id: u64,
     max_age_secs: u64,
+    /// How long the first poll waits for its read.
+    first_wait: Duration,
     held: Mutex<Held>,
 }
 
@@ -95,14 +100,15 @@ pub(super) struct ApprovedDesks {
 
 impl ApprovedDesks {
     /// The desks `fixed` and, where `url` is given, the list it answers for chain `chain_id`,
-    /// each read given `timeout` and ruling until it is `max_age` old. Refuses a `max_age` under
-    /// twice [`READ_EVERY`], with which a list that answers could stop ruling between two reads.
+    /// ruling until its read is `max_age` old. The first poll waits up to `first_wait` for it.
+    /// Refuses a `max_age` under twice [`READ_EVERY`], with which a list that answers could stop
+    /// ruling between two reads.
     pub(super) fn new(
         fixed: BTreeSet<Address>,
         url: Option<Url>,
         chain_id: u64,
         max_age: Duration,
-        timeout: Duration,
+        first_wait: Duration,
     ) -> Result<Self, FeedError> {
         let remote = url
             .map(|url| {
@@ -115,7 +121,7 @@ impl ApprovedDesks {
                 }
                 // A redirect is not followed: the URL answers for itself, or the read fails.
                 let client = Client::builder()
-                    .timeout(timeout)
+                    .timeout(READ_TIMEOUT)
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .map_err(|e| {
@@ -126,6 +132,7 @@ impl ApprovedDesks {
                     url,
                     chain_id,
                     max_age_secs: max_age.as_secs(),
+                    first_wait,
                     held: Mutex::default(),
                 }))
             })
@@ -144,9 +151,9 @@ impl ApprovedDesks {
     /// The desks approved now: the URL's list while its read is fresh, the builder's own set less
     /// the desks that list left out once a poll finds it too old, until a later read is taken, and
     /// the builder's set before any list. Reads the URL where it is due, in a task of its own, so a
-    /// poll that ends early loses no read: the first poll waits for the answer, and a later one
-    /// goes by what it holds, so a URL that hangs holds up no poll after the first. Never fails: a
-    /// read that fails or is refused is logged, and leaves what ruled before it.
+    /// poll that ends early loses no read: the first poll waits a while for the answer, and a later
+    /// one goes by what it holds, so a URL that hangs holds up no poll after the first. Never
+    /// fails: a read that fails or is refused is logged, and leaves what ruled before it.
     pub(super) async fn current(&self) -> Arc<BTreeSet<Address>> {
         let Some(remote) = &self.remote else {
             return Arc::clone(&self.fixed);
@@ -170,7 +177,7 @@ impl ApprovedDesks {
             let read = Arc::clone(remote).refresh(Arc::clone(&self.fixed), now);
             let read = tokio::spawn(read.in_current_span());
             if first {
-                if let Err(error) = read.await {
+                if let Ok(Err(error)) = tokio::time::timeout(remote.first_wait, read).await {
                     warn!(%error, "Efficient PropAMM desk list read ended early");
                 }
             }
@@ -321,16 +328,20 @@ mod tests {
         serde_json::json!({ "chainId": chain, "updatedAt": updated_at, "desks": desks }).to_string()
     }
 
-    /// The desks approved through `url` beside the builder's own `[A]`, the clock reading `now`. A
-    /// read is given ten seconds: a machine that runs every test at once answers slower than a host
-    /// does.
+    /// The desks approved through `url` beside the builder's own `[A]`, the clock reading `now`. The
+    /// first poll waits for as long as the read may take.
     fn approved(url: &str, now: &Arc<AtomicU64>) -> ApprovedDesks {
+        approved_waiting(url, now, 2 * READ_TIMEOUT)
+    }
+
+    /// The same, the first poll waiting `first_wait` for the read.
+    fn approved_waiting(url: &str, now: &Arc<AtomicU64>, first_wait: Duration) -> ApprovedDesks {
         let mut desks = ApprovedDesks::new(
             BTreeSet::from([A]),
             Some(Url::parse(url).unwrap()),
             1,
             DEFAULT_MAX_AGE,
-            Duration::from_secs(10),
+            first_wait,
         )
         .unwrap();
         let now = Arc::clone(now);
@@ -381,6 +392,27 @@ mod tests {
         let desks = approved(&server.url(), &Arc::new(AtomicU64::new(NOW)));
 
         assert!(futures::poll!(std::pin::pin!(desks.current())).is_pending());
+
+        assert_eq!(settled(&desks).await, BTreeSet::from([B]));
+        assert_eq!(server.request_count(), 1);
+    }
+
+    /// A list slower than the first poll waits for is taken when it comes: that poll goes by the
+    /// builder's set, and a later one by the list.
+    #[tokio::test]
+    async fn a_list_slower_than_the_first_poll_waits_is_taken() {
+        let server = spawn_http_server(|_| {
+            Some(MockResponse {
+                status: "200 OK",
+                body: list(1, NOW, &[B]),
+                delay: Duration::from_millis(500),
+            })
+        })
+        .await;
+        let now = Arc::new(AtomicU64::new(NOW));
+        let desks = approved_waiting(&server.url(), &now, Duration::from_millis(50));
+
+        assert_eq!(*desks.current().await, BTreeSet::from([A]));
 
         assert_eq!(settled(&desks).await, BTreeSet::from([B]));
         assert_eq!(server.request_count(), 1);
