@@ -65,6 +65,9 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
     /// listing that reads a price print and has no credit mode.
     uint256 constant SELL_BASE_PRINT_SWAP_GAS = 109_596;
     uint256 constant BUY_BASE_PRINT_SWAP_GAS = 107_457;
+    /// `OWN_TOKENS_GAS` in tycho-simulation's `efficient_prop/state.rs`: the
+    /// least a book charges a fill sent direct, so no fill may cost less.
+    uint256 constant OWN_TOKENS_GAS = 91_000;
     /// How far a fill's gas may fall under the charge and its refund. Each
     /// charge is the
     /// least first fill seen across runs in real transactions, where
@@ -219,6 +222,7 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
         assertEq(amountOut, quoted);
         // The charge is what the fill costs its transaction: this frame's
         // gas less the refund the fill earns there.
+        assertGe(swapGas + BAND_UNDER, OWN_TOKENS_GAS + refund);
         assertGe(swapGas + BAND_UNDER, chargedSwapGas + refund);
         assertLe(swapGas, chargedSwapGas + refund + over);
     }
