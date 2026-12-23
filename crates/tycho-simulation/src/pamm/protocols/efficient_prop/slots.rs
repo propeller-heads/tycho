@@ -15,9 +15,9 @@
 //! `i` is the listing's word index, from the front's `doorView`. A state map's answer covers a
 //! listing only where it writes the listing's quote word with a stamp the front fills at the map's
 //! block ([`fills_at`]), under the desk epoch the chain's head holds, on a desk the
-//! head has not stopped, and writes no desk-level slot ([`ListingSlots::is_foreign`]). The desk
-//! word is read from the chain's head, never from an answer: a pair's word shows neither a stop
-//! nor the epoch of a later revive. Only the listing's own slots are taken from the answer
+//! head has not stopped, and writes no slot but the pairs' ([`is_pair_slot`]). The desk word is
+//! read from the chain's head, never from an answer: a pair's word shows neither a stop nor the
+//! epoch of a later revive. Only the listing's own slots are taken from the answer
 //! ([`super::overrides::NextBlock::take`]); several listings may share one desk contract, each
 //! with its own pair of slots.
 

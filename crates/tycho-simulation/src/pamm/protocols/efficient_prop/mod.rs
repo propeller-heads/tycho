@@ -424,7 +424,8 @@
 //! - none of the answer's entries disagree on a slot the listing owns or on a price contract it
 //!   reads: an answer that writes one slot with different values in two entries does not cover it.
 //!   Writes in different answers do not conflict: the first URL's answer that covers the listing is
-//!   served. An answer that arrives after the poll's merge window is seen at the next poll;
+//!   served. An answer that arrives after the poll's merge window is not used, and the next poll
+//!   asks every URL again;
 //! - no entry of the answer was left out as unreadable: an answer with any entry the parser cannot
 //!   read whole (a balance, nonce, slot key or value that is no hex number, a stateOverride that is
 //!   not an object, an address that does not parse) covers no listing for that block, since the
@@ -450,8 +451,8 @@
 //! of slots, are each served from the answer that covers them. No other account or slot of any
 //! map is overridden: a map cannot move a door's quote through the front, its pool, its tokens,
 //! the desk word or another listing's slots. A listing no map covers has no update in the next
-//! block, and its door refuses every size there: it is not served. A listing bound to no desk
-//! reads desk 0, which no maker updates, and is not served.
+//! block: it is not served, though its door may still fill there on a word that carries. A listing
+//! bound to no desk reads desk 0, which no maker updates, and is not served.
 //!
 //! Each side is sampled at the next block and, where its listing carries, at the block after under
 //! the same state, a slot later. A side lives through the block after only where the door fills

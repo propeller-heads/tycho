@@ -523,7 +523,7 @@ impl NextBlock {
     /// head block's, a word carried into the next block) equal to the head's own word, writes
     /// every price contract the listing needs, and writes no slot of these with two values. Each
     /// answer is judged alone: what is wrong with one rules out that one. An answer after the
-    /// poll's merge window, [`Cadence::merge_window`], is not seen until the next poll. None
+    /// poll's merge window, [`Cadence::merge_window`], is not used, by this poll or the next. None
     /// covers a listing of a desk the head has stopped. The head's desk word is
     /// the reader's, read from the chain; a word's own bits never stand for it.
     fn covering(&self, wanted: &Wanted) -> Result<(usize, B256), NotTaken> {
@@ -658,8 +658,9 @@ impl NextBlockReader {
     /// Asks every URL for its map at once, and keeps each map in the configured order of its URL.
     /// Once one URL has answered with a map carrying an entry, every entry of it readable, the
     /// others have the cadence's merge window ([`Cadence::merge_window`]) more to answer: a map
-    /// that covers no listing does not start the window, so it does not cut off a slower one
-    /// carrying the updates, which has until its request times out. An answer that is not a map
+    /// with no entry, or with one that cannot be read, does not start the window, so it does not
+    /// cut off a slower one carrying the updates, which has until its request times out. What
+    /// answers after the window is not used. An answer that is not a map
     /// with a block number and a slot on the beacon grid is left out; the read fails where no URL
     /// answers with a map, and where every map that answers is malformed.
     pub(super) async fn read(&self) -> Result<StateMaps, FeedError> {
