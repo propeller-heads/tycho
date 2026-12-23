@@ -12,7 +12,7 @@ use std::{
 use alloy::primitives::{address, Address, U256};
 use reqwest::Url;
 use tracing::{debug, warn};
-use tycho_common::{models::Chain, simulation::protocol_sim::ProtocolSim as _, Bytes};
+use tycho_common::{models::Chain, Bytes};
 
 use crate::{
     book::{
@@ -160,8 +160,8 @@ impl EfficientPropFeedBuilder {
     /// # }
     /// ```
     ///
-    /// Books are valued in the chain's curated stablecoins, and on BNB Chain in USD1 beside them
-    /// ([`Self::usd_quote_tokens`]).
+    /// The floor holds for listings quoted in the chain's curated stablecoins, and on BNB Chain in
+    /// USD1 beside them ([`Self::usd_quote_tokens`]).
     pub fn new(book_config: BookFeedConfig, rpc_url: String) -> Self {
         let chain = book_config.chain;
         let mut usd_quote_tokens = usd_stablecoins_for_chain(chain).unwrap_or_default();
@@ -324,11 +324,10 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// The USD stablecoins a book's liquidity is valued in, replacing the default set (the chain's
-    /// curated ones, and USD1 on BNB Chain): a listing quoted in one is valued at its notional, one
-    /// quoted in another token through a listing that trades that token, or its own base, for one.
-    /// A listing none of them values is of no known worth and served whatever `min_tvl_usd` is: it
-    /// is an approved desk's, as every listing served is.
+    /// The USD stablecoins `min_tvl_usd` holds for, replacing the default set (the chain's curated
+    /// ones, and USD1 on BNB Chain): a listing quoted in one is served where its notional reaches
+    /// the floor. One quoted in any other token is served whatever the floor is: it is an approved
+    /// desk's, as every listing served is.
     pub fn usd_quote_tokens(mut self, usd_quote_tokens: HashSet<Bytes>) -> Self {
         self.usd_quote_tokens = usd_quote_tokens;
         self
@@ -912,43 +911,29 @@ impl EfficientPropBookAssembler {
     /// The books of `read`, each side judged against the life its samples were read for, the wall
     /// clock reading `now_ms`.
     pub(super) fn books(&self, read: &DoorsRead, now_ms: u64) -> Books {
-        let states: Vec<_> = read
-            .doors
-            .iter()
-            .filter_map(|door| self.state(door, read, now_ms))
-            .collect();
         let mut books = Books::new();
-        for state in &states {
-            let (base, quote) = (&state.base_token.address, &state.quote_token.address);
-            let system = protocol_system(state);
-            let component_id = component_id(system, base, quote, &state.door);
-            let usd_per_quote = self
-                .usd_per_token(quote, &states)
-                .or_else(|| self.usd_per_quote_through_base(state, &states));
-            let clears_min_tvl = match usd_per_quote {
-                Some(usd_per_quote) => {
-                    let notional =
-                        sim::to_human(&state.notional_in_quote(), state.quote_token.decimals);
-                    self.book_config
-                        .clears_min_tvl(notional * usd_per_quote, &component_id)
-                }
-                // Of no known worth, and an approved desk's: no floor is held against it.
-                None => true,
-            };
-            if !clears_min_tvl {
+        for door in &read.doors {
+            let Some(state) = self.state(door, read, now_ms) else {
                 continue;
+            };
+            let (base, quote) = (&state.base_token.address, &state.quote_token.address);
+            let system = protocol_system(&state);
+            let component_id = component_id(system, base, quote, &state.door);
+            // The floor counts in USD. A listing quoted in any other token is served whatever it
+            // is: it is an approved desk's.
+            if self.usd_quote_tokens.contains(quote) {
+                let tvl_usd = sim::to_human(&state.notional_in_quote(), state.quote_token.decimals);
+                if !self
+                    .book_config
+                    .clears_min_tvl(tvl_usd, &component_id)
+                {
+                    continue;
+                }
             }
-            let door = state.door.clone();
-            let door_read = read
-                .doors
-                .iter()
-                .find(|read| read.door.as_slice() == door.as_ref());
-            let tip_cap_wei = door_read.and_then(|read| read.tip_cap_wei);
             // By the listing's credit mode, not by the sizes this book serves: a credit listing cut
             // to its custody sizes still fills through the route where custody falls short at the
             // fill.
-            let expected_gas =
-                state.expected_gas(door_read.is_some_and(|read| read.credit.is_some()));
+            let expected_gas = state.expected_gas(door.credit.is_some());
             let mut book = pair_book(
                 system,
                 PROTOCOL_TYPE,
@@ -959,8 +944,8 @@ impl EfficientPropBookAssembler {
             );
             book.component
                 .static_attributes
-                .insert(PAMM_ADDRESS_ATTRIBUTE.to_string(), door);
-            if let Some(cap) = tip_cap_wei {
+                .insert(PAMM_ADDRESS_ATTRIBUTE.to_string(), state.door.clone());
+            if let Some(cap) = door.tip_cap_wei {
                 book.component.static_attributes.insert(
                     TIP_CAP_WEI_ATTRIBUTE.to_string(),
                     Bytes::from(cap.to_be_bytes_trimmed_vec()),
@@ -1141,53 +1126,6 @@ impl EfficientPropBookAssembler {
             .with_priced_block(read.priced.clone()),
         )
     }
-
-    /// What one whole `token` is worth in USD: one when it is a USD quote token, else the best
-    /// rate at which a listing among `states` trades it for one ([`quote_per_base`]).
-    fn usd_per_token(&self, token: &Bytes, states: &[EfficientPropState]) -> Option<f64> {
-        if self.usd_quote_tokens.contains(token) {
-            return Some(1.0);
-        }
-        states
-            .iter()
-            .filter(|state| {
-                state.base_token.address == *token &&
-                    self.usd_quote_tokens
-                        .contains(&state.quote_token.address)
-            })
-            .filter_map(quote_per_base)
-            .reduce(f64::max)
-    }
-
-    /// What one whole quote token of `state` is worth in USD where no listing prices it: its
-    /// base's worth ([`Self::usd_per_token`]) over the rate `state` itself trades the two at
-    /// ([`quote_per_base`]). A listing quoted in a token no listing trades for a USD quote token
-    /// (wstETH/WETH beside wstETH/USDC) is priced so.
-    fn usd_per_quote_through_base(
-        &self,
-        state: &EfficientPropState,
-        states: &[EfficientPropState],
-    ) -> Option<f64> {
-        let usd_per_base = self.usd_per_token(&state.base_token.address, states)?;
-        Some(usd_per_base / quote_per_base(state)?)
-    }
-}
-
-/// How many whole quote tokens `state` trades a whole base token for: its bid's rate where it
-/// quotes, else its ask's; `None` where neither gives a rate above zero.
-fn quote_per_base(state: &EfficientPropState) -> Option<f64> {
-    // The bid sells the quote token, so its spot price is that of buying it, in base per quote;
-    // the ask's is that of buying the base, in quote per base already.
-    state
-        .spot_price(&state.quote_token, &state.base_token)
-        .ok()
-        .map(|base_per_quote| 1.0 / base_per_quote)
-        .or_else(|| {
-            state
-                .spot_price(&state.base_token, &state.quote_token)
-                .ok()
-        })
-        .filter(|rate| *rate > 0.0 && rate.is_finite())
 }
 
 /// The protocol system a listing's book is published under: the fallback router's where its
@@ -1220,7 +1158,7 @@ mod tests {
     use alloy::primitives::B256;
     use num_bigint::BigUint;
     use rstest::rstest;
-    use tycho_common::simulation::errors::SimulationError;
+    use tycho_common::simulation::{errors::SimulationError, protocol_sim::ProtocolSim as _};
 
     use super::*;
     use crate::{
@@ -4056,84 +3994,6 @@ mod tests {
         assert!(books.is_empty());
     }
 
-    /// The books one poll publishes at a floor of `min_tvl_usd` of a WETH/cbBTC listing and of
-    /// those `beside` it.
-    async fn books_at_a_floor(
-        min_tvl_usd: f64,
-        beside: impl IntoIterator<Item = FakeListing>,
-    ) -> BTreeSet<String> {
-        let mut listings =
-            vec![FakeListing { quote: cbbtc_address(), ..FakeListing::weth_usdc(1) }];
-        listings.extend(beside);
-        let config = BookFeedConfig { min_tvl_usd, ..book_config() };
-        let books = fetch(FakeNode::new(listings), config)
-            .await
-            .unwrap();
-        ids_of(&books)
-    }
-
-    /// A book is valued in USD through its quote token, USDC at par and cbBTC through a listing
-    /// that sells it for USDC, and one worth less than the floor is left out. One with no such
-    /// listing beside it is of no known worth, and served whatever the floor.
-    #[tokio::test]
-    async fn a_book_of_known_worth_must_clear_the_floor() {
-        let cbbtc_usdc = FakeListing { base: cbbtc_address(), ..FakeListing::weth_usdc(2) };
-        // The test cbBTC, sold at WETH's raw price, is worth millionths of a cent.
-        for (min_tvl_usd, alone, priced) in [(0.0, 1, 2), (1e-9, 1, 2), (1e12, 1, 0)] {
-            assert_eq!(
-                books_at_a_floor(min_tvl_usd, None)
-                    .await
-                    .len(),
-                alone,
-                "alone at a floor of {min_tvl_usd}"
-            );
-            assert_eq!(
-                books_at_a_floor(min_tvl_usd, Some(cbbtc_usdc.clone()))
-                    .await
-                    .len(),
-                priced,
-                "priced at a floor of {min_tvl_usd}"
-            );
-        }
-    }
-
-    /// A listing that sells cbBTC for USDC values it with its ask where its bid fills nothing: at a
-    /// floor over the worth of both, a WETH/cbBTC book beside it is left out with it.
-    #[tokio::test]
-    async fn a_book_is_valued_through_a_listing_that_quotes_one_side_only() {
-        let ask_only = FakeListing {
-            base: cbbtc_address(),
-            bid: FakeSide::closed(),
-            ..FakeListing::weth_usdc(2)
-        };
-
-        assert_eq!(
-            books_at_a_floor(1e-9, Some(ask_only.clone()))
-                .await
-                .len(),
-            2
-        );
-        assert_eq!(
-            books_at_a_floor(1e12, Some(ask_only))
-                .await
-                .len(),
-            0
-        );
-    }
-
-    /// A token is worth the best rate a listing trades it at: one that bids a hundredth of the
-    /// other's price for cbBTC does not put a WETH/cbBTC book under the floor.
-    #[tokio::test]
-    async fn a_token_is_valued_at_the_best_rate_a_listing_trades_it_at() {
-        let cbbtc_usdc = |id| FakeListing { base: cbbtc_address(), ..FakeListing::weth_usdc(id) };
-        let mut low = cbbtc_usdc(2);
-        low.bid.price /= U256::from(100u8);
-
-        let books = books_at_a_floor(1e-6, [low, cbbtc_usdc(3)]).await;
-
-        assert_eq!(books.len(), 3);
-    }
-
     /// Anyone can reserve listing ids on the front. An approved desk's listing behind two hundred
     /// ids of strangers' is served by a source's third poll whatever was reserved before it, and
     /// by the third again of a source started after it.
@@ -6447,18 +6307,25 @@ mod tests {
             assert!(!samples(state, SwapDirection::QuoteToBase).is_empty());
         }
 
-        /// A listing quoted in a token no listing sells for a USD quote token is priced through
-        /// its own base where another listing sells that for one, and held to the floor: each of
-        /// the two here is worth about 6,000 USD. With no listing pricing its base either, it is of
-        /// no known worth and served whatever the floor.
+        /// The floor counts in USD and holds for a listing quoted in a USD stablecoin alone, here a
+        /// WETH/USDC one worth about 6,000 USD. A WETH/cbBTC listing is served whatever the floor
+        /// is, whatever the listing beside it pays for WETH.
         #[rstest]
-        #[case::its_base_priced_beside_it(true, 1.0, 2)]
-        #[case::its_base_priced_beside_it_under_the_floor(true, 10_000.0, 0)]
-        #[case::alone(false, 1.0, 1)]
-        #[case::alone_at_that_floor(false, 10_000.0, 1)]
+        #[case::alone(None, 10_000.0, 1)]
+        #[case::beside_one_over_the_floor(Some(FakeListing::ethereum(2)), 1.0, 2)]
+        #[case::beside_one_under_the_floor(Some(FakeListing::ethereum(2)), 10_000.0, 1)]
+        #[case::beside_a_bid_at_a_hundredth_of_the_price(
+            Some(FakeListing {
+                bid: FakeSide { price: U256::from(29_900_000), ..FakeSide::weth_bid() },
+                ask: FakeSide::closed(),
+                ..FakeListing::ethereum(2)
+            }),
+            100.0,
+            1
+        )]
         #[tokio::test]
-        async fn a_listing_quoted_in_an_unpriced_token_is_priced_through_its_base(
-            #[case] beside: bool,
+        async fn the_floor_holds_for_a_listing_quoted_in_a_usd_stablecoin_alone(
+            #[case] beside: Option<FakeListing>,
             #[case] min_tvl_usd: f64,
             #[case] served: usize,
         ) {
@@ -6470,7 +6337,7 @@ mod tests {
                 max_in: U256::from(max_in),
                 ..FakeSide::weth_bid()
             };
-            let unpriced = FakeListing {
+            let weth_cbbtc = FakeListing {
                 quote: cbbtc_address(),
                 bid: side(
                     3_000_000,
@@ -6482,10 +6349,10 @@ mod tests {
                 min_fill: 3_000,
                 ..FakeListing::ethereum(1)
             };
-            let mut listings = vec![unpriced.clone()];
+            let mut listings = vec![weth_cbbtc.clone()];
             let mut desks = vec![(1, false)];
-            if beside {
-                listings.push(FakeListing::ethereum(2));
+            if let Some(weth_usdc) = beside {
+                listings.push(weth_usdc);
                 desks.push((2, false));
             }
 
@@ -6499,10 +6366,8 @@ mod tests {
             let books = source.fetch().await.unwrap().books;
 
             assert_eq!(books.len(), served);
-            if served > 0 {
-                let bid = samples(state_for(&books, &unpriced), SwapDirection::BaseToQuote);
-                assert_eq!(bid, door_quotes(&unpriced, &bid, true, ETHEREUM_NEXT_TIME));
-            }
+            let bid = samples(state_for(&books, &weth_cbbtc), SwapDirection::BaseToQuote);
+            assert_eq!(bid, door_quotes(&weth_cbbtc, &bid, true, ETHEREUM_NEXT_TIME));
         }
 
         /// A credit listing is served its custody alone beside a listing of its pool that its route
