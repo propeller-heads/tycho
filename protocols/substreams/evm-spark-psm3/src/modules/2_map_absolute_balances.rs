@@ -78,7 +78,7 @@ pub(crate) fn absolute_values(
         }
     }
     // The last `PocketSet` moves the pocket to `pocket`.
-    if let Some(view) = &scope.last_pocket_set {
+    if let Some(view) = scope.last_pocket_set() {
         entries.push(scope.entry(
             view.log.ordinal,
             view.receipt.transaction,
@@ -146,8 +146,8 @@ mod tests {
     use crate::testing::*;
 
     fn fake_usdc_of(config: &Config, owner: Address) -> BigInt {
-        assert_eq!(owner, Address::from(NEW_POCKET), "usdc_of reads the new pocket");
-        assert_eq!(config.usdc, Address::from(USDC));
+        assert_eq!(owner, NEW_POCKET, "usdc_of reads the new pocket");
+        assert_eq!(config.usdc, USDC);
         BigInt::from(123_456)
     }
 
@@ -158,19 +158,19 @@ mod tests {
     /// An allowance read that returns 777 for `NEW_POCKET` and counts its calls.
     fn counted_allowance(calls: &Cell<u32>) -> impl Fn(&Config, Address) -> BigInt + '_ {
         move |config, owner| {
-            assert_eq!(owner, Address::from(NEW_POCKET), "the allowance of the pocket");
-            assert_eq!(config.usdc, Address::from(USDC));
+            assert_eq!(owner, NEW_POCKET, "the allowance of the pocket");
+            assert_eq!(config.usdc, USDC);
             calls.set(calls.get() + 1);
             BigInt::from(777)
         }
     }
 
     fn psm() -> Option<Address> {
-        Some(Address::from(PSM))
+        Some(PSM)
     }
 
     fn new_pocket() -> Option<Address> {
-        Some(Address::from(NEW_POCKET))
+        Some(NEW_POCKET)
     }
 
     /// Each entry as `(ord, token, amount, tx index)`, after checking it is the Base PSM's.
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn test_anchor_with_an_external_pocket_reads_its_allowance() {
         let mut config = base_config();
-        config.pocket = NEW_POCKET.into();
+        config.pocket = NEW_POCKET;
         let creation = block(
             21452622,
             vec![
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn test_last_pocket_set_sets_the_new_pockets_usdc_and_allowance() {
         let config = base_config();
-        let middle = [0x33; 20];
+        let middle = Address::repeat_byte(0x33);
         let later = block(
             30_000_000,
             vec![
@@ -303,7 +303,7 @@ mod tests {
             vec![tx(hash(5), 2, 10, 19, vec![pocket_set_log(NEW_POCKET, PSM, 900, 12)])],
         );
         let usdc_of_psm = |_: &Config, owner: Address| {
-            assert_eq!(owner, Address::from(PSM));
+            assert_eq!(owner, PSM);
             BigInt::from(900)
         };
         let entries =
@@ -389,28 +389,11 @@ mod tests {
             .is_empty());
     }
 
-    #[test]
-    fn test_missing_pocket_after_the_anchor_is_an_error() {
-        let err = absolute_values(
-            &base_config(),
-            &block(21452700, vec![]),
-            None,
-            fake_usdc_of,
-            no_allowance_call,
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "no pocket recorded at block 21452700: the modules' initialBlock must be the anchor \
-             block 21452622"
-        );
-    }
-
     /// The eth_call asks USDC's `allowance(owner, spender)` (selector 0xdd62ed3e) with the pocket
     /// as owner and the PSM as spender.
     #[test]
     fn test_the_allowance_call_names_the_pocket_then_the_psm() {
-        let encoded = allowance_to_psm(&base_config(), Address::from(NEW_POCKET)).encode();
+        let encoded = allowance_to_psm(&base_config(), NEW_POCKET).encode();
         let mut expected = hex!("dd62ed3e").to_vec();
         expected.extend([0u8; 12]);
         expected.extend(NEW_POCKET);

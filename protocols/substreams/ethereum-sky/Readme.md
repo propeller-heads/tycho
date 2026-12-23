@@ -35,10 +35,9 @@ subDAO) share one ecosystem, and their venues are split across Tycho protocols b
     NOT yet added: it has a deposit cap and utilization-gated withdrawals, so the
     generic simulation's `max_redeem = totalSupply()` shortcut must first be replaced
     with a real `maxRedeem` read.
-- **Future Spark L2 integrations** (e.g. DXI-11, Arbitrum) — Spark runs PSM3 contracts
-  (USDS/sUSDS/USDC no-slippage) on L2s via its Liquidity Layer; on Ethereum that role
-  is played by Sky's LitePSM indexed here. A PSM3 package would be structurally close
-  to this one.
+- **`spark_psm3` (`evm-spark-psm3`)** — Spark's PSM3 contracts on Base and Arbitrum
+  (USDC/USDS/sUSDS, no slippage), supplied via its Liquidity Layer; on Ethereum that role
+  is played by Sky's LitePSM indexed here.
 
 ## Attributes
 

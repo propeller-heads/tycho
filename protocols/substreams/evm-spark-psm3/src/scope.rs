@@ -21,16 +21,18 @@ pub(crate) struct BlockScope<'a> {
     pub(crate) tracking: Tracking<'a>,
     /// The pocket after the block.
     pub(crate) pocket: Address,
-    /// The block's last tracked `PocketSet`, which moves the pocket to `pocket`.
-    pub(crate) last_pocket_set: Option<LogView<'a>>,
+    /// The block's tracked `PocketSet`s, in log order.
+    pub(crate) pocket_sets: Vec<(LogView<'a>, PocketSet)>,
     pub(crate) allowance: AllowanceBlock<'a>,
-    component_id: String,
+    pub(crate) component_id: String,
 }
 
 impl<'a> BlockScope<'a> {
     /// The scope of `block`, whose pocket after it is `pocket`; `None` before the anchor block.
     /// Fails when the anchor block lacks the anchor transaction, or when `block` is at or after
-    /// the anchor block but `pocket` is `None` (see [`require_pocket`]).
+    /// the anchor block but `pocket` is `None`: the modules' `initialBlock` is then past the anchor
+    /// block (for example, overridden by a test's `start_block`), so `store_pocket` never saw the
+    /// anchor.
     pub(crate) fn of(
         config: &'a Config,
         block: &'a Block,
@@ -40,18 +42,31 @@ impl<'a> BlockScope<'a> {
         if let Tracking::BeforeAnchor = tracking {
             return Ok(None);
         }
-        let pocket = require_pocket(config, block, pocket)?;
-        let last_pocket_set = tracked_events::<PocketSet>(block, &config.psm, tracking)
-            .last()
-            .map(|(view, _)| view);
-        let allowance = AllowanceBlock::of(config, tracking, pocket, last_pocket_set.as_ref());
+        let pocket = pocket.ok_or_else(|| {
+            anyhow!(
+                "no pocket recorded at block {}: the modules' initialBlock must be the anchor \
+                 block {}",
+                block.number,
+                config.creation_block
+            )
+        })?;
+        let pocket_sets: Vec<_> = tracked_events(block, &config.psm, tracking).collect();
+        let allowance =
+            AllowanceBlock::of(config, tracking, pocket, pocket_sets.last().map(|(view, _)| view));
         Ok(Some(Self {
             tracking,
             pocket,
-            last_pocket_set,
+            pocket_sets,
             allowance,
             component_id: config.component_id(),
         }))
+    }
+
+    /// The block's last tracked `PocketSet`, which moves the pocket to `pocket`.
+    pub(crate) fn last_pocket_set(&self) -> Option<&LogView<'a>> {
+        self.pocket_sets
+            .last()
+            .map(|(view, _)| view)
     }
 
     /// A `BalanceDelta` of the component: `amount` of `token` at `ord` in `tx`.
@@ -72,15 +87,22 @@ impl<'a> BlockScope<'a> {
     }
 }
 
-/// `pocket`, the stored pocket after a block at or after the anchor block. Fails when it is
-/// `None`: the modules' `initialBlock` is then past the anchor block (for example, overridden by a
-/// test's `start_block`), so `store_pocket` never saw the anchor.
-fn require_pocket(config: &Config, block: &Block, pocket: Option<Address>) -> Result<Address> {
-    pocket.ok_or_else(|| {
-        anyhow!(
-            "no pocket recorded at block {}: the modules' initialBlock must be the anchor block {}",
-            block.number,
-            config.creation_block
-        )
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::*;
+
+    #[test]
+    fn test_missing_pocket_after_the_anchor_is_an_error() {
+        let config = base_config();
+        let later = block(21452700, vec![]);
+        let Err(err) = BlockScope::of(&config, &later, None) else {
+            panic!("expected an error without a pocket");
+        };
+        assert_eq!(
+            err.to_string(),
+            "no pocket recorded at block 21452700: the modules' initialBlock must be the anchor \
+             block 21452622"
+        );
+    }
 }

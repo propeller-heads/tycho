@@ -62,14 +62,14 @@ mod tests {
     fn test_parse_reads_every_base_param() {
         let config = Config::parse(BASE_PARAMS).expect("valid params");
         assert_eq!(config.component_id(), "0x1601843c5e9bc251a3272907010afa41fa18347e");
-        assert_eq!(config.psm, Address::from(PSM));
-        assert_eq!(config.oracle, Address::from(ORACLE));
-        assert_eq!(config.usdc, Address::from(USDC));
-        assert_eq!(config.usds, Address::from(USDS));
-        assert_eq!(config.susds, Address::from(SUSDS));
+        assert_eq!(config.psm, PSM);
+        assert_eq!(config.oracle, ORACLE);
+        assert_eq!(config.usdc, USDC);
+        assert_eq!(config.usds, USDS);
+        assert_eq!(config.susds, SUSDS);
         assert_eq!(config.creation_block, 21452622);
-        assert_eq!(config.creation_tx, B256::from(CREATION_TX));
-        assert_eq!(config.pocket, Address::from(PSM));
+        assert_eq!(config.creation_tx, CREATION_TX);
+        assert_eq!(config.pocket, PSM);
         // Decimal ray values wider than u64 parse exactly.
         assert_eq!(config.ssr.to_string(), "1000000001996917783620820123");
         assert_eq!(config.chi.to_string(), "1005758693910085918655622446");
@@ -110,20 +110,15 @@ mod tests {
         (params, initial_block)
     }
 
-    const MANIFESTS: [(&str, &str); 4] = [
-        ("base-spark-psm3.yaml", include_str!("../base-spark-psm3.yaml")),
-        ("arbitrum-spark-psm3.yaml", include_str!("../arbitrum-spark-psm3.yaml")),
-        ("test-base-spark-psm3.yaml", include_str!("../test-base-spark-psm3.yaml")),
-        ("test-arbitrum-spark-psm3.yaml", include_str!("../test-arbitrum-spark-psm3.yaml")),
-    ];
-
-    #[test]
-    fn test_every_manifest_starts_at_its_anchor_block() {
-        for (name, manifest) in MANIFESTS {
-            let (params, initial_block) = manifest_params_and_initial_block(manifest);
-            let config = Config::parse(params).unwrap_or_else(|err| panic!("{name}: {err:#}"));
-            assert_eq!(initial_block, config.creation_block, "{name}");
-        }
+    #[rstest]
+    #[case::base(include_str!("../base-spark-psm3.yaml"))]
+    #[case::arbitrum(include_str!("../arbitrum-spark-psm3.yaml"))]
+    #[case::test_base(include_str!("../test-base-spark-psm3.yaml"))]
+    #[case::test_arbitrum(include_str!("../test-arbitrum-spark-psm3.yaml"))]
+    fn test_every_manifest_starts_at_its_anchor_block(#[case] manifest: &str) {
+        let (params, initial_block) = manifest_params_and_initial_block(manifest);
+        let config = Config::parse(params).expect("valid params");
+        assert_eq!(initial_block, config.creation_block);
     }
 
     #[rstest]

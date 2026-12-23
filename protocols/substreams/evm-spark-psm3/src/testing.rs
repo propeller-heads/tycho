@@ -2,7 +2,7 @@
 //! transactions carrying raw logs, encoded as the chain emits them. The unprefixed address and
 //! transaction constants are Base's, matching `BASE_PARAMS`.
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{address, b256, Address, B256, U256};
 use substreams::hex;
 use substreams_ethereum::pb::eth::v2::{Block, Log, TransactionReceipt, TransactionTrace};
 
@@ -44,20 +44,18 @@ pub(crate) fn arbitrum_config() -> Config {
     Config::parse(ARBITRUM_PARAMS).expect("valid params")
 }
 
-pub(crate) const PSM: [u8; 20] = hex!("1601843c5e9bc251a3272907010afa41fa18347e");
-pub(crate) const ORACLE: [u8; 20] = hex!("65d946e533748a998b1f0e430803e39a6388f7a1");
-pub(crate) const USDC: [u8; 20] = hex!("833589fcd6edb6e08f4c7c32d4f71b54bda02913");
-pub(crate) const USDS: [u8; 20] = hex!("820c137fa70c8691f0e44dc420a5e53c168921dc");
-pub(crate) const SUSDS: [u8; 20] = hex!("5875eee11cf8398102fdad704c9e96607675467a");
-pub(crate) const CREATION_TX: [u8; 32] =
-    hex!("8c26f8f3e655ee78ed291b5ddccc5ec5e3634d98dded06c63a536042da319c3a");
-pub(crate) const USER: [u8; 20] = [0x07; 20];
-pub(crate) const NEW_POCKET: [u8; 20] = [0x9a; 20];
+pub(crate) const PSM: Address = address!("1601843c5e9bc251a3272907010afa41fa18347e");
+pub(crate) const ORACLE: Address = address!("65d946e533748a998b1f0e430803e39a6388f7a1");
+pub(crate) const USDC: Address = address!("833589fcd6edb6e08f4c7c32d4f71b54bda02913");
+pub(crate) const USDS: Address = address!("820c137fa70c8691f0e44dc420a5e53c168921dc");
+pub(crate) const SUSDS: Address = address!("5875eee11cf8398102fdad704c9e96607675467a");
+pub(crate) const CREATION_TX: B256 =
+    b256!("8c26f8f3e655ee78ed291b5ddccc5ec5e3634d98dded06c63a536042da319c3a");
+pub(crate) const USER: Address = Address::repeat_byte(0x07);
+pub(crate) const NEW_POCKET: Address = Address::repeat_byte(0x9a);
 
-fn address_topic(address: [u8; 20]) -> Vec<u8> {
-    Address::from(address)
-        .into_word()
-        .to_vec()
+fn address_topic(address: Address) -> Vec<u8> {
+    address.into_word().to_vec()
 }
 
 fn uint_word(value: u128) -> Vec<u8> {
@@ -67,13 +65,12 @@ fn uint_word(value: u128) -> Vec<u8> {
 }
 
 /// A log of an event `(address indexed, address indexed, uint256)`, the shape of ERC-20
-/// `Transfer` and `Approval` and of PSM3 `PocketSet`. The encoders of every event the package
-/// decodes live here together, so their topics and word layouts sit next to each other.
+/// `Transfer` and `Approval` and of PSM3 `PocketSet`.
 fn two_address_log(
-    emitter: [u8; 20],
+    emitter: Address,
     topic0: [u8; 32],
-    first: [u8; 20],
-    second: [u8; 20],
+    first: Address,
+    second: Address,
     value: u128,
     ordinal: u64,
 ) -> Log {
@@ -89,9 +86,9 @@ fn two_address_log(
 /// ERC-20 `Approval(address indexed owner, address indexed spender, uint256 value)`. The topic
 /// is `cast keccak "Approval(address,address,uint256)"`.
 pub(crate) fn approval_log(
-    token: [u8; 20],
-    owner: [u8; 20],
-    spender: [u8; 20],
+    token: Address,
+    owner: Address,
+    spender: Address,
     value: u128,
     ordinal: u64,
 ) -> Log {
@@ -102,9 +99,9 @@ pub(crate) fn approval_log(
 /// ERC-20 `Transfer(address indexed from, address indexed to, uint256 value)`. The topic is
 /// `cast keccak "Transfer(address,address,uint256)"`.
 pub(crate) fn transfer_log(
-    token: [u8; 20],
-    from: [u8; 20],
-    to: [u8; 20],
+    token: Address,
+    from: Address,
+    to: Address,
     value: u128,
     ordinal: u64,
 ) -> Log {
@@ -116,9 +113,9 @@ pub(crate) fn transfer_log(
 /// amountTransferred)` logged by `emitter`. The topic is
 /// `cast keccak "PocketSet(address,address,uint256)"`.
 pub(crate) fn pocket_set_log_from(
-    emitter: [u8; 20],
-    old: [u8; 20],
-    new: [u8; 20],
+    emitter: Address,
+    old: Address,
+    new: Address,
     amount: u128,
     ordinal: u64,
 ) -> Log {
@@ -127,13 +124,13 @@ pub(crate) fn pocket_set_log_from(
 }
 
 /// A `PocketSet` logged by the Base PSM.
-pub(crate) fn pocket_set_log(old: [u8; 20], new: [u8; 20], amount: u128, ordinal: u64) -> Log {
+pub(crate) fn pocket_set_log(old: Address, new: Address, amount: u128, ordinal: u64) -> Log {
     pocket_set_log_from(PSM, old, new, amount, ordinal)
 }
 
 /// A PSM3 event logged by the Base PSM with three indexed addresses, as `Swap`, `Deposit` and
 /// `Withdraw` have, and `data` as its unindexed words.
-fn psm_log(topic0: [u8; 32], indexed: [[u8; 20]; 3], data: Vec<Vec<u8>>, ordinal: u64) -> Log {
+fn psm_log(topic0: [u8; 32], indexed: [Address; 3], data: Vec<Vec<u8>>, ordinal: u64) -> Log {
     let mut topics = vec![topic0.to_vec()];
     topics.extend(indexed.map(address_topic));
     Log { address: PSM.to_vec(), topics, data: data.concat(), ordinal, ..Default::default() }
@@ -144,10 +141,10 @@ fn psm_log(topic0: [u8; 32], indexed: [[u8; 20]; 3], data: Vec<Vec<u8>>, ordinal
 /// with referral code 0. The topic is
 /// `cast keccak "Swap(address,address,address,address,uint256,uint256,uint256)"`.
 pub(crate) fn swap_log(
-    asset_in: [u8; 20],
-    asset_out: [u8; 20],
-    sender: [u8; 20],
-    receiver: [u8; 20],
+    asset_in: Address,
+    asset_out: Address,
+    sender: Address,
+    receiver: Address,
     amount_in: u128,
     amount_out: u128,
     ordinal: u64,
@@ -162,9 +159,9 @@ pub(crate) fn swap_log(
 /// assetsDeposited, uint256 sharesMinted)` logged by the Base PSM, minting as many shares as it
 /// deposits. The topic is `cast keccak "Deposit(address,address,address,uint256,uint256)"`.
 pub(crate) fn deposit_log(
-    asset: [u8; 20],
-    user: [u8; 20],
-    receiver: [u8; 20],
+    asset: Address,
+    user: Address,
+    receiver: Address,
     assets: u128,
     ordinal: u64,
 ) -> Log {
@@ -176,9 +173,9 @@ pub(crate) fn deposit_log(
 /// assetsWithdrawn, uint256 sharesBurned)` logged by the Base PSM, burning as many shares as it
 /// withdraws. The topic is `cast keccak "Withdraw(address,address,address,uint256,uint256)"`.
 pub(crate) fn withdraw_log(
-    asset: [u8; 20],
-    user: [u8; 20],
-    receiver: [u8; 20],
+    asset: Address,
+    user: Address,
+    receiver: Address,
     assets: u128,
     ordinal: u64,
 ) -> Log {
@@ -190,7 +187,7 @@ pub(crate) fn withdraw_log(
 /// inline as three words. The topic is `cast keccak "SetSUSDSData((uint96,uint120,uint40))"`,
 /// the topic of the oracle's logs on chain (for example in Base tx 0x551fdd26…d689d).
 pub(crate) fn set_susds_data_log(
-    emitter: [u8; 20],
+    emitter: Address,
     ssr: u128,
     chi: u128,
     rho: u128,
@@ -208,13 +205,7 @@ pub(crate) fn set_susds_data_log(
 }
 
 /// A successful transaction whose ordinals span `begin..=end`.
-pub(crate) fn tx(
-    hash: [u8; 32],
-    index: u32,
-    begin: u64,
-    end: u64,
-    logs: Vec<Log>,
-) -> TransactionTrace {
+pub(crate) fn tx(hash: B256, index: u32, begin: u64, end: u64, logs: Vec<Log>) -> TransactionTrace {
     TransactionTrace {
         hash: hash.to_vec(),
         index,
@@ -230,6 +221,6 @@ pub(crate) fn block(number: u64, txs: Vec<TransactionTrace>) -> Block {
     Block { number, transaction_traces: txs, ..Default::default() }
 }
 
-pub(crate) fn hash(byte: u8) -> [u8; 32] {
-    B256::repeat_byte(byte).0
+pub(crate) fn hash(byte: u8) -> B256 {
+    B256::repeat_byte(byte)
 }

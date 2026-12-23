@@ -81,7 +81,7 @@ mod tests {
     #[test]
     fn test_each_pocket_set_writes_its_new_pocket() {
         let config = base_config();
-        let middle = [0x33; 20];
+        let middle = Address::repeat_byte(0x33);
         let forged = pocket_set_log_from(USER, PSM, USER, 1, 5);
         let later = block(
             30_000_000,
@@ -107,7 +107,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::twenty_bytes(NEW_POCKET.to_vec(), Ok(Address::from(NEW_POCKET)))]
+    #[case::twenty_bytes(NEW_POCKET.to_vec(), Ok(NEW_POCKET))]
     #[case::too_short(vec![0x9a; 19], Err("stored pocket of 0xid has 19 bytes, not 20"))]
     #[case::a_padded_word(vec![0; 32], Err("stored pocket of 0xid has 32 bytes, not 20"))]
     fn test_pocket_address(#[case] bytes: Vec<u8>, #[case] expected: Result<Address, &str>) {

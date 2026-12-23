@@ -35,8 +35,8 @@ pub(crate) enum AllowanceBlock<'a> {
     /// `ordinal` in `tx`. The block's allowance events are ignored, since the read includes them.
     Reset { ordinal: u64, tx: &'a TransactionTrace },
     /// Any other block while the pocket is not the PSM: an `Approval` the pocket gives the PSM
-    /// sets the allowance (see [`approval_amount`]), and each PSM payout from the pocket spends it
-    /// (see [`spent_amount`]), in log order.
+    /// sets the allowance (see [`approval_amount`]), and each USDC `transferFrom` the PSM makes
+    /// from the pocket spends it (see [`spent_amount`]), in log order.
     Events,
     /// Any other block while the pocket is the PSM: the allowance stays zero.
     Unchanged,
@@ -124,7 +124,7 @@ mod tests {
     #[case::another_token(approval_log(USDS, NEW_POCKET, PSM, 500, 1), None)]
     #[case::a_transfer(transfer_log(USDC, NEW_POCKET, PSM, 500, 1), None)]
     fn test_approval_amount(#[case] log: Log, #[case] expected: Option<u64>) {
-        let got = approval_amount(&base_config(), NEW_POCKET.into(), &log);
+        let got = approval_amount(&base_config(), NEW_POCKET, &log);
         assert_eq!(got, expected.map(BigInt::from));
     }
 
@@ -132,7 +132,7 @@ mod tests {
     fn test_approval_with_too_few_topics_sets_nothing() {
         let mut log = approval_log(USDC, NEW_POCKET, PSM, 500, 1);
         log.topics.truncate(1);
-        assert_eq!(approval_amount(&base_config(), NEW_POCKET.into(), &log), None);
+        assert_eq!(approval_amount(&base_config(), NEW_POCKET, &log), None);
     }
 
     #[rstest]
@@ -150,7 +150,7 @@ mod tests {
     #[case::deposit_usds_by_the_pocket(deposit_log(USDS, NEW_POCKET, USER, 4, 1), None)]
     #[case::pocket_set(pocket_set_log(PSM, NEW_POCKET, 4, 1), None)]
     fn test_spent_amount(#[case] log: Log, #[case] expected: Option<u64>) {
-        let got = spent_amount(&base_config(), NEW_POCKET.into(), &log);
+        let got = spent_amount(&base_config(), NEW_POCKET, &log);
         assert_eq!(got, expected.map(BigInt::from));
     }
 
@@ -169,11 +169,11 @@ mod tests {
     #[rstest]
     #[case::pocket_is_the_psm(PSM, "Unchanged")]
     #[case::external_pocket(NEW_POCKET, "Events")]
-    fn test_later_block_without_pocket_set(#[case] pocket: [u8; 20], #[case] expected: &str) {
+    fn test_later_block_without_pocket_set(#[case] pocket: Address, #[case] expected: &str) {
         let config = base_config();
         let later = block(30_000_000, vec![]);
         let tracking = Tracking::of(&config, &later).unwrap();
-        let got = AllowanceBlock::of(&config, tracking, pocket.into(), None);
+        let got = AllowanceBlock::of(&config, tracking, pocket, None);
         assert_eq!(format!("{got:?}"), expected);
     }
 }
