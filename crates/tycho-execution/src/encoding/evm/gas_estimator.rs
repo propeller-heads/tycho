@@ -6,7 +6,7 @@ use super::{
         BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM, EFFICIENT_PROP_PROTOCOL_SYSTEM,
         ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM, FALLBACK_PREFIX,
         HANJI_FALLBACK_PROTOCOL_SYSTEM, HANJI_PROTOCOL_SYSTEM, LIQUIDFI_PROTOCOL_SYSTEM,
-        METRIC_FALLBACK_PROTOCOL_SYSTEM, PRICE_LEVEL_STREAM_PREFIX,
+        METRIC_FALLBACK_PROTOCOL_SYSTEM, NATIVE_WRAPPER_PROTOCOL_SYSTEM, PRICE_LEVEL_STREAM_PREFIX,
         SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS, UNISWAP_V3_FORKS,
     },
     group_swaps::group_swaps,
@@ -24,6 +24,13 @@ pub const TOKEN_APPROVAL_GAS: u64 = 25_000;
 
 /// Gas usage for a permit2 transfer from the user
 pub const USER_PERMIT2_TRANSFER: u64 = 80_000;
+
+/// Gas for the router's `sendValue` of native ETH to an address without code:
+/// 2,600 + 9,000 - 2,300 = 9,300. The call costs 2,600 for the first access to the address in the
+/// transaction and 9,000 because it sends value. It also forwards 2,300 extra gas for the
+/// receiver's code, which an address without code does not use, and unused gas returns to the
+/// caller.
+const NATIVE_TRANSFER_GAS: u64 = 9_300;
 
 /// Exact-name callback-based protocols: the input `transferFrom` happens inside the callback,
 /// which is inside `swap()`. The gas is thus already included in `get_amount_out`.
@@ -214,8 +221,9 @@ const BAIBAI_QUOTE_FOR_GAS: u64 = 22_000;
 /// Extra gas of a subsidized swap.
 pub const SUBSIDY_GAS: u64 = 65_000;
 
-/// `outputToRouter = true`: the pool sends output to the router, which then does an extra
-/// `_transferOut` to the receiver.
+/// `outputToRouter = true`: the pool sends its output to the router. The router forwards it to the
+/// next pool when that pool needs the input before its swap starts (see
+/// `estimate_transfer_overhead`), and to the receiver at settlement (see `estimate_gas_usage`).
 pub const PROTOCOLS_OUTPUT_TO_ROUTER: &[&str] = &[
     "vm:curve",
     "rocketpool",
@@ -232,23 +240,13 @@ pub const PROTOCOLS_OUTPUT_TO_ROUTER: &[&str] = &[
 const LIDO_STETH_ADDRESS: [u8; 20] =
     alloy::primitives::hex!("ae7ab96520DE3A18E5e111B5EaAb095312D7fE84");
 
-/// Only the stETH -> wstETH leg approves the wrapper to debit stETH.
-/// Submit legs send native ETH; unwrap burns wstETH held by the router.
-fn lido_leg_needs_approval(
-    protocol_system: &str,
-    token_in: &tycho_common::models::token::Token,
-) -> bool {
-    protocol_system == "lido_v4" && token_in.address.as_ref() == LIDO_STETH_ADDRESS
-}
-
-/// Hanji's orderbook debits an ERC20 input, which the router approves, and takes native ETH as
-/// `msg.value`, which needs no approval.
-fn hanji_leg_needs_approval(
-    protocol_system: &str,
-    token_in: &tycho_common::models::token::Token,
-) -> bool {
-    protocol_system == HANJI_PROTOCOL_SYSTEM &&
-        token_in.address != token_in.chain.native_token().address
+/// Whether `token` is its chain's native token. The router moves native ETH as call value or with
+/// `sendValue`, never with a token transfer or an approval, at any point in a route.
+fn is_native_token(token: &tycho_common::models::token::Token) -> bool {
+    token
+        .chain
+        .try_native_token()
+        .is_ok_and(|native| native.address == token.address)
 }
 
 pub const ROUTER_FEES_ACTIVE: bool = true;
@@ -261,15 +259,17 @@ pub const ROUTER_FEES_ACTIVE: bool = true;
 ///
 /// - **Pool gas** (`group.estimated_gas`): the simulation-reported cost with intermediate transfer
 ///   savings already subtracted for multi-swap groups (see `compute_group_gas`).
-/// - **Transfer overhead**: the input transfer, approval, and output transfer gas that is NOT
-///   captured by `get_amount_out`, computed via `estimate_transfer_overhead` once per group.
-/// - **Router overhead**: the user input transfer and — when `ROUTER_FEES_ACTIVE` — the extra
-///   output transfer from the fee path. For non-split swaps, callback protocols already include a
-///   regular `transferFrom` in their pool gas, so only the Permit2 delta (`USER_PERMIT2_TRANSFER -
-///   DEFAULT_TOKEN_TRANSFER_GAS`) is added for Permit2 users; regular transferFrom and vault users
-///   pay nothing extra. Non-callback protocols add the full user transfer cost. For split swaps,
-///   funds always go through the router first, so the full user input transfer is always added
-///   regardless of protocol type.
+/// - **Transfer overhead**: the input transfer, including the router's forward of the previous
+///   group's output, and the approval gas that is NOT captured by `get_amount_out`, computed via
+///   `estimate_transfer_overhead` once per group.
+/// - **Router overhead**: the user input transfer and the settlement transfer of the output to the
+///   receiver, once per solution. For non-split swaps, callback protocols already include a regular
+///   `transferFrom` in their pool gas, so only the Permit2 delta (`USER_PERMIT2_TRANSFER
+///   - DEFAULT_TOKEN_TRANSFER_GAS`) is added for Permit2 users; regular transferFrom and vault
+///   users pay nothing extra. Non-callback protocols add the full user transfer cost. For split
+///   swaps, funds always go through the router first, so the full user input transfer is always
+///   added regardless of protocol type. A native input adds nothing, because it arrives as
+/// `msg.value`.
 /// - **Fallback quotes**: the fallback quote of every fallback router that quotes before it picks a
 ///   side, budgeted by fallback protocol and by the chain of the swap's input token (Uniswap V3
 ///   quotes cheaply only where the router has a static quoter), plus Metric's and BaiBai's primary
@@ -281,6 +281,7 @@ pub const ROUTER_FEES_ACTIVE: bool = true;
 pub fn estimate_gas_usage(solution: &Solution, strategy: Strategy) -> BigUint {
     let mut total_gas = BigUint::ZERO;
     let swap_groups = group_swaps(solution.swaps());
+    let mut previous_protocol_system: Option<&str> = None;
     for group in &swap_groups {
         let first_swap = &group.swaps[0];
         let last_swap = &group.swaps[group.swaps.len() - 1];
@@ -288,8 +289,10 @@ pub fn estimate_gas_usage(solution: &Solution, strategy: Strategy) -> BigUint {
             &group.protocol_system,
             first_swap.token_in(),
             last_swap.token_out(),
+            previous_protocol_system,
             &strategy,
         );
+        previous_protocol_system = Some(group.protocol_system.as_str());
         total_gas += group_transfer_overhead + &group.estimated_gas;
         if quotes_fallback(&group.protocol_system) {
             total_gas += BigUint::from(fallback_quote_gas(first_swap));
@@ -313,19 +316,20 @@ pub fn estimate_gas_usage(solution: &Solution, strategy: Strategy) -> BigUint {
     if let Some(first_group) = swap_groups.first() {
         total_gas += estimate_user_transfer_gas(
             &first_group.protocol_system,
+            first_group.swaps[0].token_in(),
             solution.user_transfer_type(),
             &strategy,
         );
     }
 
-    // Add fees overhead: when fees are active and the last swap's protocol does not
-    // already route output through the router, the fee path adds an extra transfer.
+    // The router sends the output to the receiver itself, once, when router fees are active, in a
+    // split, or when the last protocol sends its output to the router.
     if let Some(last_group) = swap_groups.last() {
         let last_swap = &last_group.swaps[last_group.swaps.len() - 1];
-        let protocol: &str = &last_swap.component().protocol_system;
-        let final_swap_output_to_router = (ROUTER_FEES_ACTIVE || strategy == Strategy::Split) &&
-            !PROTOCOLS_OUTPUT_TO_ROUTER.contains(&protocol);
-        if final_swap_output_to_router {
+        let output_in_router = ROUTER_FEES_ACTIVE ||
+            strategy == Strategy::Split ||
+            PROTOCOLS_OUTPUT_TO_ROUTER.contains(&last_group.protocol_system.as_str());
+        if output_in_router {
             total_gas += transfer_token_gas(last_swap.token_out());
         }
     }
@@ -339,14 +343,19 @@ pub fn estimate_gas_usage(solution: &Solution, strategy: Strategy) -> BigUint {
 /// `transferFrom` inside `swap()`, so only the Permit2 delta (`USER_PERMIT2_TRANSFER -
 /// DEFAULT_TOKEN_TRANSFER_GAS`) is added for Permit2 users. Any other first protocol adds the full
 /// user transfer. A split solution always adds the full user transfer, because its funds go
-/// through the router first.
+/// through the router first. A native `token_in` adds nothing for any transfer type or strategy,
+/// because the user sends it as the `msg.value` of the call to the router.
 ///
 /// Public so a solver can rank a route's first leg on the gas this estimator will charge for it.
 pub fn estimate_user_transfer_gas(
     first_protocol_system: &str,
+    token_in: &tycho_common::models::token::Token,
     user_transfer_type: &UserTransferType,
     strategy: &Strategy,
 ) -> BigUint {
+    if is_native_token(token_in) {
+        return BigUint::ZERO;
+    }
     let full_transfer = match user_transfer_type {
         UserTransferType::TransferFromPermit2 => USER_PERMIT2_TRANSFER,
         // TransferFrom and UseVaultsFunds have similar overheads.
@@ -363,7 +372,12 @@ pub fn estimate_user_transfer_gas(
     }
 }
 
+/// Gas to send `token` from the router: [`NATIVE_TRANSFER_GAS`] for the native token, else the
+/// token's measured transfer gas, or [`DEFAULT_TOKEN_TRANSFER_GAS`] when it has none.
 fn transfer_token_gas(token: &tycho_common::models::token::Token) -> BigUint {
+    if is_native_token(token) {
+        return BigUint::from(NATIVE_TRANSFER_GAS);
+    }
     let measured = token.gas_usage();
     if measured == BigUint::ZERO {
         BigUint::from(DEFAULT_TOKEN_TRANSFER_GAS)
@@ -372,7 +386,7 @@ fn transfer_token_gas(token: &tycho_common::models::token::Token) -> BigUint {
     }
 }
 
-/// Gas overhead for token transfers NOT captured by `get_amount_out`.
+/// Gas overhead for token transfers NOT captured by `get_amount_out`, for one leg of a route.
 ///
 /// `get_amount_out` includes pool computation gas plus any transfers the pool performs during
 /// `swap()`. The input transfer is included in `get_amount_out` for:
@@ -380,52 +394,81 @@ fn transfer_token_gas(token: &tycho_common::models::token::Token) -> BigUint {
 /// - **Callback protocols**: the user pays the pool directly inside the callback.
 /// - **ProtocolWillDebit** (`PROTOCOLS_NEEDING_APPROVAL`): the vault pulls from the router via
 ///   `transferFrom` inside `swap()`.
-/// - **Optimizable-transfer-in protocols** (`PROTOCOLS_OPTIMIZABLE_TRANSFER_IN`): the
-///   router-to-pool hop is skipped so there is no extra transfer to account for.
+/// - **Optimizable-transfer-in protocols** (`PROTOCOLS_OPTIMIZABLE_TRANSFER_IN`): the user or the
+///   previous pool sends the input directly to the pool, so there is no extra transfer to account
+///   for. If the previous protocol sends its output to the router (`PROTOCOLS_OUTPUT_TO_ROUTER`),
+///   the router forwards it to this pool, and this leg is charged for that transfer, unless this
+///   pool debits the router.
 /// - **Split strategy**: funds always flow through the router first; the caller accounts for the
 ///   user input transfer separately.
 ///
 /// For all other protocols (e.g. UniswapV2), the Dispatcher transfers tokens to the pool
 /// *before* calling `executor.swap()`, so the cost is NOT included in `get_amount_out`.
 ///
-/// The output transfer (pool → receiver/router) is always included in `get_amount_out`.
+/// No token moves before the swap, in any strategy and at any position in the route, for:
+///
+/// - **A native input**: the executor sends it as `msg.value`, and the router approves nothing.
+/// - **A burn of the router's own balance**: the native wrapper's unwrap, Lido's wstETH unwrap and
+///   Rocket Pool's rETH burn.
+///
+/// The output transfer (pool → receiver/router) is always included in `get_amount_out`. A leg is
+/// never charged here for its own output. The next leg is charged for the router's forward of it,
+/// and `estimate_gas_usage` charges the final transfer to the receiver once per route.
 ///
 /// This function adds what's missing:
 ///
 /// - **Input**: for non-callback, non-optimizable, non-split protocols, the `transfer` that happens
-///   before `executor.swap()`.
+///   before `executor.swap()`, and for an optimizable protocol, the router's forward of the
+///   previous leg's output.
 /// - **Approval**: the router's `approve(vault)` for ProtocolWillDebit protocols (Balancer V2,
-///   Curve, etc.), regardless of other exclusions.
-/// - **Output**: the extra `_transferOut(router, receiver)` for protocols with `outputToRouter =
-///   true`, or any protocol when the strategy is Split (output always routes through the router).
+///   Curve, etc.), even when no input transfer is charged. A native input needs no approval.
 ///
 /// `estimate_gas_usage` charges this once per swap group. It is public so a solver can rank each
-/// leg of a route on the gas this estimator will charge for it.
+/// leg of a route on the gas this estimator will charge for it. `previous_protocol_system` is the
+/// protocol of the leg before, or `None` for the first leg.
 pub fn estimate_transfer_overhead(
     protocol_system: &str,
     token_in: &tycho_common::models::token::Token,
     token_out: &tycho_common::models::token::Token,
+    previous_protocol_system: Option<&str>,
     strategy: &Strategy,
 ) -> BigUint {
     let mut overhead = BigUint::ZERO;
 
-    // Input transfer: only needed when it happens outside swap().
-    // - Callback protocols handle it inside the callback (part of swap gas).
-    // - Protocols that can have an optimizable transfer in should not be included here either
-    //   because the extra transfer is skipped but only if the strategy is not Split
-    // - Hanji's orderbook pulls an ERC20 input inside the call its simulated gas was measured on,
-    //   and a native input travels as `msg.value`, with no transfer.
-    if !is_callback_protocol(protocol_system) &&
-        protocol_system != HANJI_PROTOCOL_SYSTEM &&
-        (!optimizable_transfer_in(protocol_system) || *strategy == Strategy::Split)
-    {
+    // Input transfer: only needed when the router moves the input before swap().
+    // - Callback protocols pull it inside the callback (part of swap gas).
+    // - Hanji's orderbook pulls an ERC20 input inside the call its simulated gas was measured on.
+    // - A native input travels as `msg.value`, with no transfer.
+    // - The native wrapper, Lido's wstETH unwrap and Rocket Pool's rETH burn use the router's own
+    //   balance. Of Lido's legs, only the stETH wrap moves a token in.
+    // - An optimizable-transfer-in protocol receives its input directly from the user or the
+    //   previous pool, unless the previous protocol sent its output to the router, which forwards
+    //   it here. A pool that debits the router pulls that output itself, inside swap(). A split
+    //   sends every leg's input from the router.
+    let lido_wraps_steth =
+        protocol_system == "lido_v4" && token_in.address.as_ref() == LIDO_STETH_ADDRESS;
+    let input_moves_without_transfer = is_callback_protocol(protocol_system) ||
+        protocol_system == HANJI_PROTOCOL_SYSTEM ||
+        protocol_system == NATIVE_WRAPPER_PROTOCOL_SYSTEM ||
+        protocol_system == "rocketpool" ||
+        (protocol_system == "lido_v4" && !lido_wraps_steth) ||
+        is_native_token(token_in);
+    let router_forwards_previous_output = !needs_approval(protocol_system) &&
+        previous_protocol_system
+            .is_some_and(|previous| PROTOCOLS_OUTPUT_TO_ROUTER.contains(&previous));
+    let router_sends_input = *strategy == Strategy::Split ||
+        !optimizable_transfer_in(protocol_system) ||
+        router_forwards_previous_output;
+    if router_sends_input && !input_moves_without_transfer {
         overhead += transfer_token_gas(token_in);
     }
 
-    if needs_approval(protocol_system) ||
-        lido_leg_needs_approval(protocol_system, token_in) ||
-        hanji_leg_needs_approval(protocol_system, token_in)
-    {
+    // Lido's stETH wrap and Hanji's orderbook debit an ERC20 input, which the router approves. No
+    // protocol needs an approval for a native input, which travels as `msg.value`.
+    let debits_input = needs_approval(protocol_system) ||
+        lido_wraps_steth ||
+        protocol_system == HANJI_PROTOCOL_SYSTEM;
+    if debits_input && !is_native_token(token_in) {
         overhead += BigUint::from(TOKEN_APPROVAL_GAS);
     }
 
@@ -448,11 +491,6 @@ pub fn estimate_transfer_overhead(
     // The signed-quote routers approve the venue themselves and forward the output.
     if SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS.contains(&protocol_system) {
         overhead += BigUint::from(TOKEN_APPROVAL_GAS);
-        overhead += transfer_token_gas(token_out);
-    }
-
-    // Output transfer: router -> receiver/next pool (only when outputToRouter).
-    if PROTOCOLS_OUTPUT_TO_ROUTER.contains(&protocol_system) {
         overhead += transfer_token_gas(token_out);
     }
 
@@ -486,11 +524,13 @@ mod tests {
         )
     }
 
-    /// Every Lido direction has `outputToRouter = true`, so each one pays an output transfer;
-    /// only the wrap leg debits stETH from the router and needs the approval on top.
+    /// Only the wrap leg moves a token out of the router: the router approves the wstETH contract,
+    /// which pulls stETH. The submit legs send native ETH as `msg.value`, and the unwrap burns the
+    /// router's own wstETH. Every Lido direction sends its output to the router, and the next leg
+    /// and the settlement are charged for moving it, not this leg.
     #[test]
-    fn lido_overhead_charges_the_output_transfer_and_only_the_wrap_approval() {
-        let eth = Bytes::from(vec![0u8; 20]);
+    fn lido_overhead_charges_only_the_wrap_leg() {
+        let eth = native();
         let steth = Bytes::from(LIDO_STETH_ADDRESS.to_vec());
         let wsteth = Bytes::from(vec![0x77u8; 20]);
 
@@ -500,24 +540,118 @@ mod tests {
                 "lido_v4",
                 swap.token_in(),
                 swap.token_out(),
+                None,
                 &Strategy::Single,
             )
         };
 
-        // One transfer in, one transfer out, each priced from the token's own measured gas.
-        let one_transfer = transfer_token_gas(&default_token(Bytes::from(vec![0u8; 20])));
-        let input_and_output = &one_transfer + &one_transfer;
+        // One transfer in, priced from the token's own measured gas.
+        let input = transfer_token_gas(&default_token(steth.clone()));
 
-        assert_eq!(overhead(eth.clone(), steth.clone()), input_and_output);
-        assert_eq!(overhead(eth, wsteth.clone()), input_and_output);
-        assert_eq!(overhead(wsteth.clone(), steth.clone()), input_and_output);
-        assert_eq!(overhead(steth, wsteth), input_and_output + BigUint::from(TOKEN_APPROVAL_GAS));
+        assert_eq!(overhead(eth.clone(), steth.clone()), BigUint::ZERO);
+        assert_eq!(overhead(eth, wsteth.clone()), BigUint::ZERO);
+        assert_eq!(overhead(wsteth.clone(), steth.clone()), BigUint::ZERO);
+        assert_eq!(overhead(steth, wsteth), input + BigUint::from(TOKEN_APPROVAL_GAS));
+    }
+
+    /// The chain's native token. `default_token` sets its transfer gas to 60k, as for an ERC20, so
+    /// a test that uses it shows the estimator ignores that figure for native ETH.
+    fn native() -> Bytes {
+        Chain::Ethereum.native_token().address
+    }
+
+    /// A native input travels as `msg.value`, so no protocol is charged an input transfer or an
+    /// approval for it, in any strategy and after any leg.
+    #[rstest]
+    fn test_native_input_overhead(
+        #[values(NATIVE_WRAPPER_PROTOCOL_SYSTEM, "vm:curve", "rocketpool")] protocol_system: &str,
+        #[values(None, Some("uniswap_v4"), Some(NATIVE_WRAPPER_PROTOCOL_SYSTEM))]
+        previous_protocol_system: Option<&str>,
+        #[values(Strategy::Single, Strategy::Sequential, Strategy::Split)] strategy: Strategy,
+    ) {
+        let overhead = estimate_transfer_overhead(
+            protocol_system,
+            &default_token(native()),
+            &default_token(token_b()),
+            previous_protocol_system,
+            &strategy,
+        );
+
+        // input transfer                            0  ← native, sent as msg.value
+        // approval                                  0  ← native; vm:curve approves a token input
+        assert_eq!(overhead, BigUint::ZERO);
+    }
+
+    /// The native wrapper's unwrap and Rocket Pool's rETH burn use the router's own balance, so no
+    /// token moves in, after any leg and in any strategy.
+    #[rstest]
+    fn test_burn_of_router_balance_overhead(
+        #[values(NATIVE_WRAPPER_PROTOCOL_SYSTEM, "rocketpool")] protocol_system: &str,
+        #[values(None, Some("uniswap_v3"), Some("vm:curve"))] previous_protocol_system: Option<
+            &str,
+        >,
+        #[values(Strategy::Single, Strategy::Sequential, Strategy::Split)] strategy: Strategy,
+    ) {
+        let overhead = estimate_transfer_overhead(
+            protocol_system,
+            &default_token(token_a()),
+            &default_token(native()),
+            previous_protocol_system,
+            &strategy,
+        );
+
+        assert_eq!(overhead, BigUint::ZERO);
+    }
+
+    /// A push-payment pool receives its input directly from the user or the previous pool, unless
+    /// the previous protocol sent its output to the router, which then forwards it to the pool.
+    #[rstest]
+    #[case::first_leg(None, 0)]
+    #[case::after_a_pool_that_pays_it(Some("uniswap_v3"), 0)]
+    #[case::after_the_native_wrapper(Some(NATIVE_WRAPPER_PROTOCOL_SYSTEM), 60_000)]
+    #[case::after_curve(Some("vm:curve"), 60_000)]
+    fn test_push_payment_input_after_previous_leg(
+        #[case] previous_protocol_system: Option<&str>,
+        #[case] expected: u64,
+    ) {
+        let overhead = estimate_transfer_overhead(
+            "uniswap_v2",
+            &default_token(token_a()),
+            &default_token(token_b()),
+            previous_protocol_system,
+            &Strategy::Sequential,
+        );
+
+        // the router's forward of the previous leg's output, at token_a's measured gas
+        assert_eq!(overhead, BigUint::from(expected));
+    }
+
+    /// An ERC-4626 vault is push-payment when it comes first, but it debits the router, so it
+    /// pulls the previous leg's output from the router itself, inside swap().
+    #[rstest]
+    #[case::first_leg(None)]
+    #[case::after_the_native_wrapper(Some(NATIVE_WRAPPER_PROTOCOL_SYSTEM))]
+    #[case::after_curve(Some("vm:curve"))]
+    fn test_debiting_push_payment_input_after_previous_leg(
+        #[case] previous_protocol_system: Option<&str>,
+    ) {
+        let overhead = estimate_transfer_overhead(
+            "erc4626",
+            &default_token(token_a()),
+            &default_token(token_b()),
+            previous_protocol_system,
+            &Strategy::Sequential,
+        );
+
+        // input transfer                            0  ← the vault pulls it inside swap()
+        // approval                             25_000
+        assert_eq!(overhead, BigUint::from(TOKEN_APPROVAL_GAS));
     }
 
     /// Hanji's overhead on Base: no input transfer, since the orderbook pulls an ERC20 input
-    /// inside the call its gas was measured on and takes native ETH as `msg.value`; the router's
-    /// approval of an ERC20 input; and the output transfer, as every direction has
-    /// `outputToRouter = true`, priced from the token's own measured gas.
+    /// inside the call its gas was measured on and takes native ETH as `msg.value`, and the
+    /// router's approval of an ERC20 input. Its output goes to the router, and the next leg and the
+    /// settlement are charged for moving it.
     #[rstest]
     #[case::erc20_input(Chain::Base.wrapped_native_token().unwrap().address, true)]
     #[case::native_input(Chain::Base.native_token().address, false)]
@@ -531,10 +665,15 @@ mod tests {
         let token_out = default_token(Bytes::from(vec![0x83; 20]));
         let approval = if approved { TOKEN_APPROVAL_GAS } else { 0 };
 
-        let overhead =
-            estimate_transfer_overhead(HANJI_PROTOCOL_SYSTEM, &token_in, &token_out, &strategy);
+        let overhead = estimate_transfer_overhead(
+            HANJI_PROTOCOL_SYSTEM,
+            &token_in,
+            &token_out,
+            None,
+            &strategy,
+        );
 
-        assert_eq!(overhead, transfer_token_gas(&token_out) + BigUint::from(approval));
+        assert_eq!(overhead, BigUint::from(approval));
     }
 
     fn make_swap(protocol: &str) -> Swap {
@@ -593,15 +732,14 @@ mod tests {
     #[case::dodo_amm_v2("dodo_amm_v2")]
     fn test_single_optimizable_transfer_in(#[case] protocol_system: &str) {
         // Both are in PROTOCOLS_OPTIMIZABLE_TRANSFER_IN: the router-to-pool input transfer is
-        // skipped (tokens are sent directly). Only the user transfer and the fee path transfer
-        // remain.
+        // skipped (tokens are sent directly). Only the user transfer and the settlement remain.
         let solution = make_solution(vec![make_swap(protocol_system)]);
         let gas = estimate_gas_usage(&solution, Strategy::Single);
 
         // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
         // input transfer                            0  ← optimizable, skip router→pool hop
         // pool gas                            100_000
-        // fee output transfer                  60_000  ← not in OUTPUT_TO_ROUTER, fee path adds it
+        // settlement (router → receiver)       60_000
         assert_eq!(gas, BigUint::from(200_000u64));
     }
 
@@ -616,7 +754,7 @@ mod tests {
         // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
         // input transfer                            0  ← push-payment, funds sent directly
         // pool gas                            100_000
-        // fee output transfer                  60_000  ← not in OUTPUT_TO_ROUTER
+        // settlement (router → receiver)       60_000
         assert_eq!(gas, BigUint::from(200_000u64));
     }
 
@@ -630,7 +768,7 @@ mod tests {
         // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
         // input transfer                            0  ← push-payment, funds sent directly
         // pool gas                            100_000
-        // fee output transfer                  60_000  ← not in OUTPUT_TO_ROUTER
+        // settlement (router → receiver)       60_000
         assert_eq!(gas, BigUint::from(200_000u64));
     }
 
@@ -647,7 +785,7 @@ mod tests {
         // fallback router overhead             40_000  ← FALLBACK_ROUTER_OVERHEAD_GAS
         // fallback quote (Uniswap V3)          30_000  ← fallback_quote_gas
         // pool gas                            100_000
-        // fee output transfer                  60_000  ← not in OUTPUT_TO_ROUTER
+        // settlement (router → receiver)       60_000
         assert_eq!(gas, BigUint::from(270_000u64));
     }
 
@@ -664,7 +802,7 @@ mod tests {
         // fallback quote (Uniswap V3)          30_000  ← fallback_quote_gas
         // pool gas                            100_000
         // simulated quote                     100_000  ← the pool gas again
-        // fee output transfer                  60_000
+        // settlement (router → receiver)       60_000
         assert_eq!(gas, BigUint::from(370_000u64));
     }
 
@@ -751,7 +889,7 @@ mod tests {
         // quoteFor                             22_000  ← BAIBAI_QUOTE_FOR_GAS
         // fallback quote (Uniswap V3)          30_000  ← fallback_quote_gas
         // pool gas                            100_000
-        // fee output transfer                  60_000
+        // settlement (router → receiver)       60_000
         assert_eq!(gas, BigUint::from(317_000u64));
     }
 
@@ -768,7 +906,7 @@ mod tests {
         // fallback router overhead             40_000  ← FALLBACK_ROUTER_OVERHEAD_GAS
         // fitted residual                      58_000  ← HANJI_FALLBACK_ROUTER_GAS
         // pool gas                            100_000
-        // fee output transfer                  60_000
+        // settlement (router → receiver)       60_000
         assert_eq!(gas, BigUint::from(298_000u64));
     }
 
@@ -786,7 +924,7 @@ mod tests {
         // ElFomoFi quote                       50_000  ← ELFOMOFI_QUOTE_GAS_PERCENT of the pool gas
         // fallback quote (Uniswap V3)          30_000  ← fallback_quote_gas
         // pool gas                            100_000
-        // fee output transfer                  60_000
+        // settlement (router → receiver)       60_000
         assert_eq!(gas, BigUint::from(320_000u64));
     }
 
@@ -800,7 +938,7 @@ mod tests {
         // settlement approval                  25_000  ← TOKEN_APPROVAL_GAS
         // output forward                       60_000  ← TOKEN_GAS
         // pool gas                            100_000
-        // fee output transfer                  60_000
+        // settlement (router → receiver)       60_000
         assert_eq!(gas, BigUint::from(325_000u64));
     }
 
@@ -833,7 +971,7 @@ mod tests {
         // leg1 pool gas                       100_000
         // leg2 input transfer                  60_000  ← Split reintroduces the router hop
         // leg2 pool gas                       100_000
-        // extra output transfer (→ router)     60_000  ← TOKEN_GAS
+        // settlement (router → receiver)       60_000  ← a split settles through the router
         assert_eq!(gas, BigUint::from(490_000u64));
     }
 
@@ -846,7 +984,7 @@ mod tests {
         // input transfer (router → wrapper)    60_000  ← measured token gas
         // approval (ProtocolWillDebit)         25_000  ← TOKEN_APPROVAL_GAS
         // pool gas                            100_000
-        // fee output transfer                  60_000  ← measured token gas
+        // settlement (router → receiver)       60_000
         assert_eq!(gas, BigUint::from(285_000u64));
     }
 
@@ -887,9 +1025,180 @@ mod tests {
         #[case] strategy: Strategy,
         #[case] expected: u64,
     ) {
-        let gas = estimate_user_transfer_gas(first_protocol_system, &user_transfer_type, &strategy);
+        let gas = estimate_user_transfer_gas(
+            first_protocol_system,
+            &default_token(token_a()),
+            &user_transfer_type,
+            &strategy,
+        );
 
         assert_eq!(gas, BigUint::from(expected));
+    }
+
+    /// The user sends a native input as the `msg.value` of the call to the router, so it adds no
+    /// gas for any first protocol, transfer type or strategy.
+    #[rstest]
+    fn test_user_transfer_gas_native_input(
+        #[values(NATIVE_WRAPPER_PROTOCOL_SYSTEM, "vm:curve", "uniswap_v4")]
+        first_protocol_system: &str,
+        #[values(
+            UserTransferType::TransferFrom,
+            UserTransferType::TransferFromPermit2,
+            UserTransferType::UseVaultsFunds
+        )]
+        user_transfer_type: UserTransferType,
+        #[values(Strategy::Single, Strategy::Sequential, Strategy::Split)] strategy: Strategy,
+    ) {
+        let gas = estimate_user_transfer_gas(
+            first_protocol_system,
+            &default_token(native()),
+            &user_transfer_type,
+            &strategy,
+        );
+
+        assert_eq!(gas, BigUint::ZERO);
+    }
+
+    #[test]
+    fn test_single_native_input_wrap() {
+        let solution = make_solution(vec![make_swap_with_tokens(
+            NATIVE_WRAPPER_PROTOCOL_SYSTEM,
+            native(),
+            token_b(),
+            7_000,
+        )]);
+        let gas = estimate_gas_usage(&solution, Strategy::Single);
+
+        // user transfer                             0  ← native, sent as msg.value
+        // input transfer                            0  ← native, sent as msg.value
+        // pool gas                              7_000
+        // settlement (router → receiver)       60_000  ← token_b's measured gas
+        assert_eq!(gas, BigUint::from(67_000u64));
+    }
+
+    #[test]
+    fn test_single_native_output_unwrap() {
+        let solution = make_solution(vec![make_swap_with_tokens(
+            NATIVE_WRAPPER_PROTOCOL_SYSTEM,
+            token_a(),
+            native(),
+            14_000,
+        )]);
+        let gas = estimate_gas_usage(&solution, Strategy::Single);
+
+        // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
+        // input transfer                            0  ← withdraw burns the router's balance
+        // pool gas                             14_000
+        // settlement (router → receiver)        9_300  ← NATIVE_TRANSFER_GAS, sent with sendValue
+        assert_eq!(gas, BigUint::from(63_300u64));
+    }
+
+    #[test]
+    fn test_single_callback_protocol_native_output() {
+        let solution =
+            make_solution(vec![make_swap_with_tokens("uniswap_v4", token_a(), native(), 100_000)]);
+        let gas = estimate_gas_usage(&solution, Strategy::Single);
+
+        // user transfer                             0  ← callback + TransferFrom, nothing extra
+        // input transfer                            0  ← callback, in pool gas
+        // pool gas                            100_000
+        // settlement (router → receiver)        9_300  ← NATIVE_TRANSFER_GAS, sent with sendValue
+        assert_eq!(gas, BigUint::from(109_300u64));
+    }
+
+    #[test]
+    fn test_sequential_native_input_through_the_wrapper() {
+        // ETH -> WETH on the native wrapper, then WETH -> C on uniswap_v2. The router forwards the
+        // wrapped output to the pair.
+        let solution = make_solution(vec![
+            make_swap_with_tokens(NATIVE_WRAPPER_PROTOCOL_SYSTEM, native(), token_b(), 7_000),
+            make_swap_with_tokens("uniswap_v2", token_b(), token_c(), 100_000),
+        ]);
+        let gas = estimate_gas_usage(&solution, Strategy::Sequential);
+
+        // user transfer                             0  ← native, sent as msg.value
+        // hop1 input transfer                       0  ← native, sent as msg.value
+        // hop1 pool gas                         7_000
+        // hop2 input (router → pair)           60_000  ← the router forwards the wrapped output
+        // hop2 pool gas                       100_000
+        // settlement (router → receiver)       60_000
+        assert_eq!(gas, BigUint::from(227_000u64));
+    }
+
+    #[test]
+    fn test_sequential_native_input_wrap_then_callback_pool() {
+        // ETH -> WETH on the native wrapper, then WETH -> C on uniswap_v3, which pulls the wrapped
+        // output from the router inside its callback.
+        let solution = make_solution(vec![
+            make_swap_with_tokens(NATIVE_WRAPPER_PROTOCOL_SYSTEM, native(), token_b(), 7_000),
+            make_swap_with_tokens("uniswap_v3", token_b(), token_c(), 100_000),
+        ]);
+        let gas = estimate_gas_usage(&solution, Strategy::Sequential);
+
+        // user transfer                             0  ← native, sent as msg.value
+        // hop1 input transfer                       0  ← native, sent as msg.value
+        // hop1 pool gas                         7_000
+        // hop2 input transfer                       0  ← callback, in pool gas
+        // hop2 pool gas                       100_000
+        // settlement (router → receiver)       60_000
+        assert_eq!(gas, BigUint::from(167_000u64));
+    }
+
+    #[test]
+    fn test_sequential_native_output_callback_pool_then_unwrap() {
+        // A -> WETH on uniswap_v3, which sends its output to the router, then WETH -> ETH on the
+        // native wrapper.
+        let solution = make_solution(vec![
+            make_swap_with_tokens("uniswap_v3", token_a(), token_b(), 100_000),
+            make_swap_with_tokens(NATIVE_WRAPPER_PROTOCOL_SYSTEM, token_b(), native(), 14_000),
+        ]);
+        let gas = estimate_gas_usage(&solution, Strategy::Sequential);
+
+        // user transfer                             0  ← callback + TransferFrom, nothing extra
+        // hop1 pool gas                       100_000
+        // hop2 input transfer                       0  ← withdraw burns the router's balance
+        // hop2 pool gas                        14_000
+        // settlement (router → receiver)        9_300  ← NATIVE_TRANSFER_GAS, sent with sendValue
+        assert_eq!(gas, BigUint::from(123_300u64));
+    }
+
+    #[test]
+    fn test_sequential_unwrap_then_native_input_callback_pool() {
+        // WETH -> ETH on the native wrapper, then ETH -> C on uniswap_v4, which receives the ETH
+        // from the router.
+        let solution = make_solution(vec![
+            make_swap_with_tokens(NATIVE_WRAPPER_PROTOCOL_SYSTEM, token_a(), native(), 14_000),
+            make_swap_with_tokens("uniswap_v4", native(), token_c(), 100_000),
+        ]);
+        let gas = estimate_gas_usage(&solution, Strategy::Sequential);
+
+        // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
+        // hop1 input transfer                       0  ← withdraw burns the router's balance
+        // hop1 pool gas                        14_000
+        // hop2 input transfer                       0  ← native, from the router's balance
+        // hop2 pool gas                       100_000
+        // settlement (router → receiver)       60_000
+        assert_eq!(gas, BigUint::from(214_000u64));
+    }
+
+    #[test]
+    fn test_split_native_input_wrap_leg() {
+        // ETH -> WETH split between the native wrapper and uniswap_v4. Both legs leave their
+        // output in the router, which settles it once.
+        let solution = make_solution(vec![
+            make_swap_with_tokens(NATIVE_WRAPPER_PROTOCOL_SYSTEM, native(), token_b(), 7_000)
+                .with_split(0.5),
+            make_swap_with_tokens("uniswap_v4", native(), token_b(), 100_000),
+        ]);
+        let gas = estimate_gas_usage(&solution, Strategy::Split);
+
+        // user transfer                             0  ← native, sent as msg.value
+        // leg1 input transfer                       0  ← native, sent as msg.value
+        // leg1 pool gas                         7_000
+        // leg2 input transfer                       0  ← native and callback
+        // leg2 pool gas                       100_000
+        // settlement (router → receiver)       60_000  ← a split settles through the router
+        assert_eq!(gas, BigUint::from(167_000u64));
     }
 
     #[test]
@@ -902,7 +1211,7 @@ mod tests {
         // user transfer                             0  ← callback + TransferFrom, nothing extra
         // input transfer                            0  ← callback, in pool gas
         // pool gas                            100_000
-        // fee output transfer                  60_000  ← TOKEN_GAS, fee path adds _transferOut
+        // settlement (router → receiver)       60_000
         assert_eq!(gas, BigUint::from(160_000u64));
     }
 
@@ -933,7 +1242,7 @@ mod tests {
         // approval (ProtocolWillDebit)         25_000  ← TOKEN_APPROVAL_GAS
         // input transfer (router → pool)       60_000  ← TOKEN_GAS
         // pool gas                            100_000
-        // fee output transfer                  60_000  ← TOKEN_GAS
+        // settlement (router → receiver)       60_000
         assert_eq!(gas, BigUint::from(325_000u64));
     }
 
@@ -941,8 +1250,7 @@ mod tests {
     fn test_sequential_two_hops() {
         // Sequential uniswap_v2 → uniswap_v3: uniswap_v2 is in PROTOCOLS_OPTIMIZABLE_TRANSFER_IN
         // so its input transfer is skipped; uniswap_v3 is callback so its input is also
-        // skipped. User transfer once (first hop, non-callback). Fee transfer once (last
-        // hop, uniswap_v3).
+        // skipped. User transfer once (first hop, non-callback). Settlement once.
         let solution = make_solution(vec![make_swap("uniswap_v2"), make_swap("uniswap_v3")]);
         let gas = estimate_gas_usage(&solution, Strategy::Sequential);
 
@@ -951,15 +1259,14 @@ mod tests {
         // hop1 pool gas                        100_000
         // hop2 input transfer                       0  ← callback
         // hop2 pool gas                        100_000
-        // fee output transfer (last hop)        60_000  ← not in OUTPUT_TO_ROUTER
+        // settlement (router → receiver)       60_000
         assert_eq!(gas, BigUint::from(300_000u64));
     }
 
     #[test]
     fn test_sequential_two_hops_output_to_router() {
         // Sequential curve → uniswap_v2:
-        // vm:curve outputs to router so a new transfer needs to be accounted for at the end of the
-        // first hop
+        // vm:curve sends its output to the router, which forwards it to the uniswap_v2 pair
         let solution = make_solution(vec![make_swap("vm:curve"), make_swap("uniswap_v2")]);
         let gas = estimate_gas_usage(&solution, Strategy::Sequential);
 
@@ -967,10 +1274,9 @@ mod tests {
         // hop1 pool gas                        100_000
         // hop1 input transfer (router → pool)   60_000  ← vm:curve is not optimizable/callback
         // hop1 approval (ProtocolWillDebit)     25_000  ← TOKEN_APPROVAL_GAS
-        // hop1 output to router                 60_000  ← vm:curve in OUTPUT_TO_ROUTER
         // hop2 pool gas                        100_000
-        // hop2 input transfer                       0  ← uniswap_v2 is optimizable
-        // fee output transfer (last hop)        60_000  ← uniswap_v2 not in OUTPUT_TO_ROUTER
+        // hop2 input (router → pair)            60_000  ← the router forwards vm:curve's output
+        // settlement (router → receiver)        60_000
         assert_eq!(gas, BigUint::from(445_000u64));
     }
 
@@ -985,10 +1291,9 @@ mod tests {
         // hop1 pool gas                        100_000
         // hop1 input transfer (router → pool)   60_000  ← rfq:euclid is not optimizable/callback
         // hop1 approval (ProtocolWillDebit)     25_000  ← TOKEN_APPROVAL_GAS
-        // hop1 output to router                 60_000  ← rfq:euclid in OUTPUT_TO_ROUTER
         // hop2 pool gas                        100_000
-        // hop2 input transfer                       0  ← uniswap_v2 is optimizable
-        // fee output transfer (last hop)        60_000  ← uniswap_v2 not in OUTPUT_TO_ROUTER
+        // hop2 input (router → pair)            60_000  ← the router forwards rfq:euclid's output
+        // settlement (router → receiver)        60_000
         assert_eq!(gas, BigUint::from(445_000u64));
     }
 
@@ -1006,7 +1311,7 @@ mod tests {
         //   (first.token_out=60k + last.token_in=60k subtracted by compute_group_gas)
         // transfer overhead: 0 (callback protocol)
         // user transfer: 0 (callback + TransferFrom)
-        // fee output transfer: 60_000 (not in OUTPUT_TO_ROUTER)
+        // settlement: 60_000 (router → receiver)
         assert_eq!(gas, BigUint::from(140_000u64));
     }
 
@@ -1026,7 +1331,7 @@ mod tests {
         // group2 (usv2): 100_000
         // group2 transfer overhead: 0 (optimizable transfer in)
         // user transfer: 0 (first group is callback + TransferFrom)
-        // fee output transfer: 60_000 (last swap is uniswap_v2, not in OUTPUT_TO_ROUTER)
+        // settlement: 60_000 (router → receiver)
         assert_eq!(gas, BigUint::from(240_000u64));
     }
 
@@ -1044,7 +1349,7 @@ mod tests {
         // transfer for leg1 (not optimized)     60_000  ← TOKEN_GAS
         // leg1 pool gas                        100_000
         // leg2 pool gas                        100_000
-        // extra output transfer (→ router)       60_000  ← TOKEN_GAS
+        // settlement (router → receiver)       60_000  ← a split settles through the router
         assert_eq!(gas, BigUint::from(360_000u64));
     }
 }

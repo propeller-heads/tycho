@@ -33,7 +33,8 @@ infer_chain() {
     local protocol="$1"
     case "$protocol" in
         arc-*)      echo "arc" ;;
-        base-*)     echo "base" ;;
+        # Named for no chain; their integration tests cover the Base deployments.
+        base-*|evm-aero-basic|evm-aero-cl) echo "base" ;;
         arbitrum-*) echo "arbitrum" ;;
         unichain-*) echo "unichain" ;;
         bsc-*)      echo "bsc" ;;
@@ -55,7 +56,7 @@ get_rpc_url() {
     local protocol="$1"
     case "$protocol" in
         arc-*)      echo "${ARC_RPC_URL:?ARC_RPC_URL must be set to an archive RPC to test an arc-* package}" ;;
-        base-*)     echo "${BASE_RPC_URL:-$GENERIC_RPC_URL}" ;;
+        base-*|evm-aero-basic|evm-aero-cl) echo "${BASE_RPC_URL:-$GENERIC_RPC_URL}" ;;
         arbitrum-*) echo "${ARBITRUM_RPC_URL:-$GENERIC_RPC_URL}" ;;
         unichain-*) echo "${UNICHAIN_RPC_URL:-$GENERIC_RPC_URL}" ;;
         bsc-*)      echo "${BSC_RPC_URL:-$GENERIC_RPC_URL}" ;;

@@ -1,3 +1,74 @@
+## [0.577.0](https://github.com/propeller-heads/tycho/compare/0.576.0...0.577.0) (2026-12-23)
+
+
+### Features
+
+* **execution:** switch to new executor on Polygon ([3d02b6e](https://github.com/propeller-heads/tycho/commit/3d02b6e302b43220bfeb78ef15d228e2595db0b1))
+* **execution:** switch to new executors ([7160383](https://github.com/propeller-heads/tycho/commit/7160383686cf633db7b8059f7228d2bc7c1077bb))
+
+## [0.576.0](https://github.com/propeller-heads/tycho/compare/0.575.2...0.576.0) (2026-12-23)
+
+
+### Features
+
+* **execution:** charge gas only for transfers the router makes ([6c0c6da](https://github.com/propeller-heads/tycho/commit/6c0c6da85683f9fb768ca73bcdcbfb41f648976f))
+
+
+### Bug Fixes
+
+* **simulation:** measure the native wrapper's gas on each chain ([bb16695](https://github.com/propeller-heads/tycho/commit/bb166951bce535a4e76fa7503422e221ce59717a))
+* **simulation:** name the chains without a measured wrap ([1b82292](https://github.com/propeller-heads/tycho/commit/1b8229266b7b6c03964318e5d1f44ed225bd5e93))
+* **simulation:** price the native wrapper's gas from measured swaps ([e3ab6e1](https://github.com/propeller-heads/tycho/commit/e3ab6e1b626024caa385e934c033995f561232ba))
+
+## [0.575.2](https://github.com/propeller-heads/tycho/compare/0.575.1...0.575.2) (2026-12-23)
+
+
+### Performance Improvements
+
+* **indexer:** stop copying tracked slots on every DCI block ([354a1c7](https://github.com/propeller-heads/tycho/commit/354a1c7418199b27990d4c30a843fd81426ca6ae))
+
+## [0.575.1](https://github.com/propeller-heads/tycho/compare/0.575.0...0.575.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **ramses-v3:** follow pool balances through token transfers ([81e49b1](https://github.com/propeller-heads/tycho/commit/81e49b199643967add7034c1c7d62bac2175de07))
+
+## [0.575.0](https://github.com/propeller-heads/tycho/compare/0.574.3...0.575.0) (2026-12-23)
+
+
+### Features
+
+* **simulation:** remove Balancer V3 ([d18f8ff](https://github.com/propeller-heads/tycho/commit/d18f8ffa0d2dc89b6f20663a72f00449e406bb35))
+
+## [0.574.3](https://github.com/propeller-heads/tycho/compare/0.574.2...0.574.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **indexer:** check finalized slots before refetching a DCI token account ([cf154e2](https://github.com/propeller-heads/tycho/commit/cf154e2066ec1c45c8e0694bd43905da9410f211))
+* **indexer:** count tracked slots across all DCI cache layers ([141bab4](https://github.com/propeller-heads/tycho/commit/141bab4bd222b829a5ab72eef12efe71876ac72a))
+* **indexer:** give new DCI params to every component of an entrypoint ([e161457](https://github.com/propeller-heads/tycho/commit/e161457e22561d00ab11627dfcf49718c0a55414))
+
+## [0.574.2](https://github.com/propeller-heads/tycho/compare/0.574.1...0.574.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **indexer:** stop measuring DCI cache size on the block path ([e210ee9](https://github.com/propeller-heads/tycho/commit/e210ee961d2111b9a53deab29108b490b364c4c9)), closes [#1813](https://github.com/propeller-heads/tycho/issues/1813)
+
+
+### Performance Improvements
+
+* **indexer:** count DCI cache keys without hashing the finalized ones ([8928c54](https://github.com/propeller-heads/tycho/commit/8928c541d29e6b848de031a09b0347b2f103a6bd))
+
+## [0.574.1](https://github.com/propeller-heads/tycho/compare/0.574.0...0.574.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **tycho-simulation:** unblock the Fluid ETH/USDC pool ([73c4b5c](https://github.com/propeller-heads/tycho/commit/73c4b5c1b14efc6c6a56390e017611ece6aadfe6))
+
 ## [0.574.0](https://github.com/propeller-heads/tycho/compare/0.573.0...0.574.0) (2026-12-22)
 
 

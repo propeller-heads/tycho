@@ -9,6 +9,9 @@ use tycho_common::{models::Chain, Bytes};
 use crate::encoding::errors::EncodingError;
 
 pub const DEFAULT_EXECUTORS_JSON: &str = include_str!("../../../config/executor_addresses.json");
+/// Executors that replace the ones in `executor_addresses.json` from their chain's `active_from`
+/// on. `active_from` must be later than the executors' activation timestamp on the router.
+pub const NEW_EXECUTORS_JSON: &str = include_str!("../../../config/new_executors.json");
 pub const DEFAULT_ROUTERS_JSON: &str = include_str!("../../../config/router_addresses.json");
 pub const PROTOCOL_SPECIFIC_CONFIG: &str =
     include_str!("../../../config/protocol_specific_addresses.json");

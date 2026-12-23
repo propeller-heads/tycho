@@ -14,7 +14,6 @@ pub static MAX_BALANCE: LazyLock<U256> = LazyLock::new(|| U256::MAX / U256::from
 pub const ERC20_BYTECODE: &[u8] = include_bytes!("assets/ERC20.bin");
 pub const ERC20_PROXY_BYTECODE: &[u8] = include_bytes!("assets/TokenProxy.bin");
 pub const BALANCER_V2: &[u8] = include_bytes!("assets/BalancerV2SwapAdapter.evm.runtime");
-pub const BALANCER_V3: &[u8] = include_bytes!("assets/BalancerV3SwapAdapter.evm.runtime");
 pub const CURVE: &[u8] = include_bytes!("assets/CurveSwapAdapter.evm.runtime");
 pub const FERMISWAP: &[u8] = include_bytes!("assets/FermiSwapAdapter.evm.runtime");
 pub const MAVERICK_V2: &[u8] = include_bytes!("assets/MaverickV2SwapAdapter.evm.runtime");
@@ -23,7 +22,6 @@ pub const BOPAMM: &[u8] = include_bytes!("assets/BopAMMSwapAdapter.evm.runtime")
 pub fn get_adapter_file(protocol: &str) -> Result<&'static [u8], SimulationError> {
     match protocol {
         "balancer_v2" => Ok(BALANCER_V2),
-        "balancer_v3" => Ok(BALANCER_V3),
         "curve" => Ok(CURVE),
         "fermiswap" => Ok(FERMISWAP),
         "maverick_v2" => Ok(MAVERICK_V2),

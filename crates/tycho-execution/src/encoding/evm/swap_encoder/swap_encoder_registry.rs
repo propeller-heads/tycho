@@ -1,5 +1,7 @@
 use std::{collections::HashMap, str::FromStr};
 
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
 use tycho_common::{models::Chain, Bytes};
 
 use crate::encoding::{
@@ -12,7 +14,7 @@ use crate::encoding::{
             FALLBACK_PREFIX, HANJI_FALLBACK_PROTOCOL_SYSTEM, HANJI_PROTOCOL_SYSTEM,
             HASHFLOW_FALLBACK_PROTOCOL_SYSTEM, LIQUIDFI_PROTOCOL_SYSTEM,
             LIQUORICE_FALLBACK_PROTOCOL_SYSTEM, METRIC_FALLBACK_PROTOCOL_SYSTEM,
-            NATIVE_FALLBACK_PROTOCOL_SYSTEM, NATIVE_WRAPPER_PROTOCOL_SYSTEM,
+            NATIVE_FALLBACK_PROTOCOL_SYSTEM, NATIVE_WRAPPER_PROTOCOL_SYSTEM, NEW_EXECUTORS_JSON,
             PRICE_LEVEL_STREAM_KEY, PRICE_LEVEL_STREAM_PREFIX, PROTOCOL_SPECIFIC_CONFIG,
             SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS, SUBSIDY_KEY,
             UNISWAP_V2_FORKS, UNISWAP_V3_FORKS,
@@ -60,18 +62,38 @@ const PANCAKESWAP_INFINITY_BIN: &str = "pancakeswap_infinity_bin";
 const PANCAKESWAP_INFINITY_CL: &str = "pancakeswap_infinity_cl";
 const PANCAKESWAP_INFINITY_CL_HOOKS: &str = "pancakeswap_infinity_cl_hooks";
 
+/// A chain's entry in `new_executors.json`.
+#[derive(Deserialize)]
+struct NewExecutors {
+    active_from: DateTime<Utc>,
+    executors: HashMap<String, String>,
+}
+
+/// An encoder that replaces the registered one for its protocol from `active_from` on.
+#[derive(Clone)]
+struct NewEncoder {
+    active_from: DateTime<Utc>,
+    encoder: Box<dyn SwapEncoder>,
+}
+
 /// Registry containing all supported `SwapEncoders`.
 #[derive(Clone)]
 pub struct SwapEncoderRegistry {
     chain: Chain,
     /// A hashmap containing the protocol system as a key and the `SwapEncoder` as a value.
     encoders: HashMap<String, Box<dyn SwapEncoder>>,
+    new_encoders: HashMap<String, NewEncoder>,
     subsidy_encoder: Option<SubsidyEncoder>,
 }
 
 impl SwapEncoderRegistry {
     pub fn new(chain: Chain) -> Self {
-        Self { chain, encoders: HashMap::new(), subsidy_encoder: None }
+        Self {
+            chain,
+            encoders: HashMap::new(),
+            new_encoders: HashMap::new(),
+            subsidy_encoder: None,
+        }
     }
 
     /// Creates a new registry pre-populated with all default encoders for the given chain.
@@ -81,14 +103,16 @@ impl SwapEncoderRegistry {
 
     /// Populates the registry with the default `SwapEncoders` for the given blockchain by
     /// parsing the executors' addresses in the file at the given path.
+    ///
+    /// Without `executors_addresses`, the executors in `new_executors.json` replace the default
+    /// ones from their `active_from` on. Given addresses are used as they are.
     pub fn add_default_encoders(
         mut self,
         executors_addresses: Option<String>,
     ) -> Result<Self, EncodingError> {
-        let config_str = if let Some(addresses) = executors_addresses {
-            addresses
-        } else {
-            DEFAULT_EXECUTORS_JSON.to_string()
+        let (config_str, new_executors_str) = match executors_addresses {
+            Some(addresses) => (addresses, "{}"),
+            None => (DEFAULT_EXECUTORS_JSON.to_string(), NEW_EXECUTORS_JSON),
         };
         let config: HashMap<Chain, HashMap<String, String>> = serde_json::from_str(&config_str)?;
         let executors = config
@@ -103,12 +127,7 @@ impl SwapEncoderRegistry {
                 EncodingError::FatalError("No protocol specific config found for chain".to_string())
             })?;
         for (protocol, executor_address) in executors {
-            let executor_address = Bytes::from_str(executor_address).map_err(|e| {
-                EncodingError::FatalError(format!(
-                    "Invalid executor address for protocol {}: {e}",
-                    protocol
-                ))
-            })?;
+            let executor_address = parse_executor_address(protocol, executor_address)?;
             let config = protocol_specific_config.get(protocol);
             if protocol == SUBSIDY_KEY {
                 self.subsidy_encoder =
@@ -118,8 +137,31 @@ impl SwapEncoderRegistry {
             if let Some(encoder) =
                 self.create_encoder(protocol, executor_address, config.cloned())?
             {
-                self.encoders
-                    .insert(protocol.to_string(), encoder);
+                self = self.register_encoder(protocol, encoder);
+            }
+        }
+        self.add_new_encoders(new_executors_str, protocol_specific_config)
+    }
+
+    /// Adds the encoders for the chain's entry in `new_executors`, if it has one.
+    fn add_new_encoders(
+        mut self,
+        new_executors: &str,
+        protocol_specific_config: &HashMap<String, HashMap<String, String>>,
+    ) -> Result<Self, EncodingError> {
+        let mut new_executors: HashMap<Chain, NewExecutors> = serde_json::from_str(new_executors)?;
+        let Some(NewExecutors { active_from, executors }) = new_executors.remove(&self.chain)
+        else {
+            return Ok(self);
+        };
+        for (protocol, executor_address) in executors {
+            let executor_address = parse_executor_address(&protocol, &executor_address)?;
+            let config = protocol_specific_config
+                .get(&protocol)
+                .cloned();
+            if let Some(encoder) = self.create_encoder(&protocol, executor_address, config)? {
+                self.new_encoders
+                    .insert(protocol, NewEncoder { active_from, encoder });
             }
         }
         Ok(self)
@@ -149,6 +191,7 @@ impl SwapEncoderRegistry {
 
     /// Adds an encoder to the registry, replacing any existing encoder for the same protocol.
     pub fn register_encoder(mut self, protocol: &str, encoder: Box<dyn SwapEncoder>) -> Self {
+        self.new_encoders.remove(protocol);
         self.encoders
             .insert(protocol.to_string(), encoder);
         self
@@ -172,12 +215,24 @@ impl SwapEncoderRegistry {
     /// revert `PancakeswapInfinityRobinhoodExecutor__UnknownPoolType(1)`. A configured
     /// `pancakeswap_infinity_bin` entry is refused at build on those chains, so an exact entry
     /// never bypasses the check.
+    ///
+    /// A protocol with a new executor resolves to it once its `active_from` has passed. The clock
+    /// is read on every call, so a long-running process switches without a restart.
     #[expect(
         clippy::borrowed_box,
         reason = "public API; returning Option<&dyn SwapEncoder> is a breaking change"
     )]
     pub fn get_encoder(&self, protocol_system: &str) -> Option<&Box<dyn SwapEncoder>> {
-        if let Some(encoder) = self.encoders.get(protocol_system) {
+        self.get_encoder_at(protocol_system, Utc::now())
+    }
+
+    #[expect(clippy::borrowed_box, reason = "same return type as `get_encoder`")]
+    fn get_encoder_at(
+        &self,
+        protocol_system: &str,
+        now: DateTime<Utc>,
+    ) -> Option<&Box<dyn SwapEncoder>> {
+        if let Some(encoder) = self.get_exact_encoder_at(protocol_system, now) {
             return Some(encoder);
         }
         let family = match protocol_system {
@@ -193,7 +248,20 @@ impl SwapEncoderRegistry {
             }
             _ => return None,
         };
-        self.encoders.get(family)
+        self.get_exact_encoder_at(family, now)
+    }
+
+    #[expect(clippy::borrowed_box, reason = "same return type as `get_encoder`")]
+    fn get_exact_encoder_at(
+        &self,
+        protocol_system: &str,
+        now: DateTime<Utc>,
+    ) -> Option<&Box<dyn SwapEncoder>> {
+        self.new_encoders
+            .get(protocol_system)
+            .filter(|new| new.active_from <= now)
+            .map(|new| &new.encoder)
+            .or_else(|| self.encoders.get(protocol_system))
     }
 
     /// Whether the chain's Infinity executor holds a BinPoolManager. Hardcoded: the registry sees
@@ -202,14 +270,18 @@ impl SwapEncoderRegistry {
         matches!(self.chain, Chain::Base | Chain::Bsc)
     }
 
-    /// The executor address of every encoder in this registry, keyed by protocol system.
+    /// The executor address `get_encoder` resolves to now, keyed by protocol system.
     ///
     /// Several protocol systems may share one executor address, so the returned addresses are not
     /// necessarily distinct.
     pub fn executor_addresses(&self) -> HashMap<String, Bytes> {
+        let now = Utc::now();
         self.encoders
-            .iter()
-            .map(|(protocol, encoder)| (protocol.clone(), encoder.executor_address().clone()))
+            .keys()
+            .filter_map(|protocol| {
+                let encoder = self.get_exact_encoder_at(protocol, now)?;
+                Some((protocol.clone(), encoder.executor_address().clone()))
+            })
             .collect()
     }
 
@@ -373,8 +445,15 @@ impl SwapEncoderRegistry {
     }
 }
 
+fn parse_executor_address(protocol: &str, address: &str) -> Result<Bytes, EncodingError> {
+    Bytes::from_str(address).map_err(|e| {
+        EncodingError::FatalError(format!("Invalid executor address for protocol {protocol}: {e}"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use chrono::TimeDelta;
     use rstest::rstest;
 
     use super::*;
@@ -843,5 +922,102 @@ mod tests {
                 .unwrap_or_else(|| panic!("no encoder registered for {protocol}"));
             assert_eq!(encoder.executor_address(), &executor_address);
         }
+    }
+
+    fn executor_at(
+        registry: &SwapEncoderRegistry,
+        protocol: &str,
+        now: DateTime<Utc>,
+    ) -> Option<Bytes> {
+        registry
+            .get_encoder_at(protocol, now)
+            .map(|encoder| encoder.executor_address().clone())
+    }
+
+    /// Every configured chain, for each protocol whose executor changes, before and at
+    /// `active_from`.
+    #[test]
+    fn test_new_executors_around_active_from() {
+        let current: HashMap<Chain, HashMap<String, Bytes>> =
+            serde_json::from_str(DEFAULT_EXECUTORS_JSON).unwrap();
+        let new: HashMap<Chain, NewExecutors> = serde_json::from_str(NEW_EXECUTORS_JSON).unwrap();
+
+        for (chain, NewExecutors { active_from, executors }) in new {
+            let registry = SwapEncoderRegistry::new_with_defaults(chain).unwrap();
+            for (protocol, new_address) in executors {
+                assert_eq!(
+                    executor_at(&registry, &protocol, active_from - TimeDelta::seconds(1)),
+                    Some(current[&chain][&protocol].clone()),
+                    "{chain} {protocol} before active_from"
+                );
+                assert_eq!(
+                    executor_at(&registry, &protocol, active_from),
+                    Some(Bytes::from_str(&new_address).unwrap()),
+                    "{chain} {protocol} at active_from"
+                );
+            }
+        }
+    }
+
+    /// Protocols that share an executor today, such as `uniswap_v4` and `rfq:aqua0`, change
+    /// together.
+    #[test]
+    fn test_new_executors_for_protocols_sharing_an_executor() {
+        let current: HashMap<Chain, HashMap<String, Bytes>> =
+            serde_json::from_str(DEFAULT_EXECUTORS_JSON).unwrap();
+        let new: HashMap<Chain, NewExecutors> = serde_json::from_str(NEW_EXECUTORS_JSON).unwrap();
+
+        for (chain, NewExecutors { executors, .. }) in new {
+            for (protocol, new_address) in &executors {
+                let replaced = &current[&chain][protocol];
+                for (sharing, _) in current[&chain]
+                    .iter()
+                    .filter(|(_, address)| *address == replaced)
+                {
+                    assert_eq!(executors.get(sharing), Some(new_address), "{chain} {sharing}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_new_executor_for_hooked_uniswap_v4_pools() {
+        let registry = SwapEncoderRegistry::new_with_defaults(Chain::Ethereum).unwrap();
+        let active_from = registry.new_encoders["uniswap_v4"].active_from;
+
+        assert_eq!(
+            executor_at(&registry, UNISWAP_V4_HOOKS, active_from),
+            executor_at(&registry, "uniswap_v4", active_from)
+        );
+    }
+
+    #[test]
+    fn test_custom_executors_after_active_from() {
+        let custom = "0x0000000000000000000000000000000000000001";
+        let executors = format!(r#"{{"ethereum": {{"uniswap_v4": "{custom}"}}}}"#);
+        let registry = SwapEncoderRegistry::new(Chain::Ethereum)
+            .add_default_encoders(Some(executors))
+            .unwrap();
+
+        assert_eq!(
+            executor_at(&registry, "uniswap_v4", DateTime::<Utc>::MAX_UTC),
+            Some(Bytes::from_str(custom).unwrap())
+        );
+    }
+
+    #[test]
+    fn test_registered_encoder_after_active_from() {
+        let registry = SwapEncoderRegistry::new_with_defaults(Chain::Ethereum).unwrap();
+        let uniswap_v2 = registry
+            .get_encoder("uniswap_v2")
+            .unwrap()
+            .clone();
+        let registered = uniswap_v2.executor_address().clone();
+        let registry = registry.register_encoder("uniswap_v4", uniswap_v2);
+
+        assert_eq!(
+            executor_at(&registry, "uniswap_v4", DateTime::<Utc>::MAX_UTC),
+            Some(registered)
+        );
     }
 }

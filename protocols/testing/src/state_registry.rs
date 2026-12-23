@@ -4,12 +4,14 @@ use tycho_simulation::{
         protocol::{
             aero_basic::state::AeroBasicState,
             aerodrome_slipstreams::state::AerodromeSlipstreamsState,
+            aerodrome_v1::state::AerodromeV1State,
             biconomy::BiconomyState,
             curve::CurveState,
             dodo_amm_v2::state::DodoAmmV2State,
             dollarstore::state::DollarStoreState,
             ekubo::state::EkuboState,
             ekubo_v3::state::EkuboV3State,
+            erc4626::state::ERC4626State,
             etherfi::state::EtherfiState,
             filters::{curve_filter, ekubo_v3_extension_filter},
             fluid::FluidV1,
@@ -116,6 +118,12 @@ pub fn register_protocol(
             None,
             decoder_context,
         ),
+        "erc4626" => stream_builder.exchange_with_decoder_context::<ERC4626State>(
+            protocol_system,
+            tvl_filter,
+            None,
+            decoder_context,
+        ),
         "etherfi" => stream_builder.exchange_with_decoder_context::<EtherfiState>(
             protocol_system,
             tvl_filter,
@@ -165,6 +173,12 @@ pub fn register_protocol(
                 None,
                 decoder_context,
             ),
+        "aerodrome_v1" => stream_builder.exchange_with_decoder_context::<AerodromeV1State>(
+            protocol_system,
+            tvl_filter,
+            None,
+            decoder_context,
+        ),
         "aero_basic" => stream_builder.exchange_with_decoder_context::<AeroBasicState>(
             protocol_system,
             tvl_filter,

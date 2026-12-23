@@ -51,7 +51,7 @@ applies.
 3. **The math can be ported, but the state it reads is impractical to decode into attributes**
    (many contracts, nested mappings, layouts that change with upgrades): **hybrid**. Indexing is
    VM-shaped (full contract storage); the quote is native Rust reading that storage through
-   `SimulationDB` (Fluid V1, Balancer V3, Curve). A new hybrid takes a `protocol_system` without
+   `SimulationDB` (Fluid V1, Curve). A new hybrid takes a `protocol_system` without
    the `vm:` prefix.
 4. **The core math can be ported, but pools call pluggable hooks or plugins:** quote natively,
    with a native handler per known hook registered per `(Chain, hook address)`, and send unknown
@@ -160,6 +160,12 @@ Why: Attributes are matched by exact string and byte layout; a name mismatch fre
 Spot: New `Attribute { name: "..." }` strings: grep the simulation crate for each; differing case styles (camelCase vs snake_case) between emit and `.get("...")` sites; changed byte encodings of existing attributes.
 Applies: substreams, rust, rust-test · look first at lines matching `attribute|attr|get\(|name|static`
 Checked by: repo-script `attribute-has-consumer`
+
+### contract-paired-attributes-travel-together
+When the simulation needs one attribute whenever another changes (a custodian and its allowance, a pool and its fee tier), the indexing package emits both in every transaction that changes either, and a filter that skips values equal to the stored one never applies to a reset, a seed or a re-read.
+Why: The simulation rejects the half update as a missing attribute, which the stream decoder turns into a fatal error, and the unchanged case (zero stays zero) is exactly the one no range run reaches.
+Spot: A `before == after` skip in map_protocol_changes over values that can be re-read or reset; a delta_transition arm returning `MissingAttribute` when one attribute arrives without its partner; tests that only cover a changing value.
+Applies: substreams, rust, rust-test · look first at lines matching `before|after|unchanged|skip|MissingAttribute|reset|seed`
 
 ### contract-emit-decomposed-values
 The indexer emits decomposed, semantically named values rather than raw packed storage words, so the storage layout stays inside the indexing package.

@@ -3,6 +3,7 @@ syntax = "proto3";
 package ramses.v3;
 
 import "tycho/evm/v1/common.proto";
+import "tycho/evm/v1/utils.proto";
 
 message Pool {
   bytes token0 = 1;
@@ -53,6 +54,8 @@ enum LiquidityChangeType {
 // All numeric amounts below are BigInt values encoded as signed big-endian bytes.
 message Events {
   repeated PoolEvent pool_events = 1;
+  // What the pools' token balances moved by, from the tokens' own events, by increasing ordinal.
+  repeated tycho.evm.v1.BalanceDelta balance_deltas = 2;
 
   message PoolEvent {
     oneof typ {
