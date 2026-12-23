@@ -52,7 +52,10 @@ contract EfficientPropDoorFallbackEthereumForkTest is TestUtils, Constants {
     /// what the book charges every swap on this path, and what
     /// tycho-execution's gas estimator adds to it: `FALLBACK_ROUTER_OVERHEAD_GAS`
     /// and `fallback_quote_gas`, the router's quote of a Uniswap V2 pair or of
-    /// a V3 pool on Ethereum.
+    /// a V3 pool on Ethereum. The first figure and the two refunds were
+    /// measured on 24 November 2026 on an earlier build of the front, through
+    /// another executor and router than `EXECUTOR` and its own (see
+    /// `FALLBACK_MEASURED_ON` in `state.rs`).
     uint256 constant FALLBACK_SWAP_GAS = 35_181;
     uint256 constant FALLBACK_ROUTER_OVERHEAD_GAS = 40_000;
     uint256 constant FALLBACK_V2_QUOTE_GAS = 8000;

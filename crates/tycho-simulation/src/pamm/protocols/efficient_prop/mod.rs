@@ -38,11 +38,11 @@
 //! Every read of one poll is pinned to one block: the block of the first request, which reads the
 //! listings and the chain. For each door and side the feed asks `quoteFillable` for the most the
 //! listing fills now, then `quote` at that size and at halvings of it
-//! ([`EfficientPropFeedBuilder::rungs`] sizes in all), and below those at quarterings down to the
-//! listing's least fill, read from its settings in the front's storage (of the quote token: the
-//! ask's input, and for the bid the input that pays it at the full fill's average price), and at
-//! one part in 10,000 over that least fill, so that a split leg arriving a little under its planned
-//! size still fills. Each side is also asked at the end of every level of its ladder its
+//! ([`EfficientPropFeedBuilder::rungs`] sizes in all), and below those at quarterings down to one
+//! ten-thousandth over the listing's least fill, and at that size itself: a split leg planned there
+//! and rounded down still fills. The least fill is read from the listing's settings in the front's
+//! storage (of the quote token: the ask's input, and for the bid the input that pays it at the full
+//! fill's average price). Each side is also asked at the end of every level of its ladder its
 //! walk reaches (`walk.rs`): a quote states each side's total, a first tier at the side's offset
 //! and up to 16 equal rungs, each a step further (the step's unit the listing's step base,
 //! `doorView`'s last word), net of what the side paid since the reference its maker signed (the
@@ -130,12 +130,14 @@
 //! the first that reads the hook gone. A route sent in between may revert.
 //!
 //! A pool's safety hooks ask for no setting. The pool asks each for its limit inside the view the
-//! door's quote rests on, so a door whose pool has a tripped hook quotes nothing, and a size over a
-//! hook's limit is no sample. A fill may still revert after a good quote where a hook tripped, or
-//! its limit was used up, after the read, and where a hook refuses in the fill what its view
-//! allows: a loss past its own hard limit, a floor it holds under the pool's own tokens, a drawdown
-//! stop set to revert. Such a hook's door goes on quoting what it refuses. Each such fill costs the
-//! taker a reverted transaction, never funds.
+//! door's quote rests on, so a door whose pool has a tripped hook, or is paused, quotes nothing,
+//! and a size over a hook's limit is no sample. One exception: where the pool owes a token at its
+//! lender, a listing of credit mode 1 or 2 still quotes the fills that repay it. A fill may still
+//! revert after a good quote where a hook tripped, or its limit was used up, after the read, and
+//! where a hook refuses in the fill what its view allows: a loss past its own hard limit, a floor
+//! it holds under the pool's own tokens, a drawdown stop set to revert. Such a hook's door goes on
+//! quoting what it refuses. So may the door of a stopped pool, which can refuse a repayment priced
+//! too far from the print. Each such fill costs the taker a reverted transaction, never funds.
 //!
 //! A listing of credit mode 1 or 2 fills an input past its pool's custody whole through the pool's
 //! credit route, at the pool's own preview, which may pay less than a smaller input, so a chord
@@ -192,14 +194,16 @@
 //! Arbitrum and Robinhood). A
 //! book's life is all of that, from the later of the wall clock at the poll's start and the read
 //! block's time on the front's clock (on Base the block's own milliseconds): eight seconds by
-//! default. A listing fills while its operator's standing word stands: for its life from its maker
-//! time, capped by the front (read from the front's `doorView` at the poll's block). Whether its
-//! maker's controls still stand is the front's own answer, read at every poll. On a listing reading
-//! no print, a side whose word runs out within the book's life is left out. On one reading a print,
-//! the door refuses every size from that block, as from a print's lapse, so the side is served up
-//! to that block, as a side whose print lapses is (below). A poll that ends too late for its books
-//! to be served and land within their life fails. The life can still end sooner when the operator
-//! replaces the word; the next poll finds that.
+//! default. A word stands 30 s at most, so the builder refuses, on those three chains, a request
+//! timeout, an age limit and a landing allowance that come to 30 s or more. A listing fills while
+//! its operator's standing word stands: for its life from its maker time, capped by the front (read
+//! from the front's `doorView` at the poll's block). Whether its maker's controls still stand is
+//! the front's own answer, read at every poll. On a listing reading no print, a side whose word
+//! runs out within the book's life is left out. On one reading a print, the door refuses every size
+//! from that block, as from a print's lapse, so the side is served up to that block, as a side
+//! whose print lapses is (below). A poll that ends too late for its books to be served and land
+//! within their life fails. The life can still end sooner when the operator replaces the word; the
+//! next poll finds that.
 //!
 //! A listing that reads a price print (its fence kind PRINT or SESSION, read from its settings
 //! word) fills only while the front takes that print: past the print's source window or the
@@ -522,10 +526,13 @@
 //!
 //! Anyone can reserve a listing and post quotes to it, so a listing is served only where its
 //! maker's desk contract is approved: one of [`EfficientPropFeedBuilder::with_approved_desks`]'s,
-//! or of the list read from [`EfficientPropFeedBuilder::with_approved_desks_url`] while that
-//! read is fresh (ten minutes; past it the builder's desks rule less those the list left out, so
-//! a URL that fails brings no desk in). With neither, nothing is served. Without a list URL, the
-//! desks given to the builder are the whole set, and they rule. An approved desk's listings are
+//! or of the list at [`EfficientPropFeedBuilder::with_approved_desks_url`], read every 15 s:
+//! whoever serves that list decides whose listings are quoted. The last list read rules until no
+//! read has succeeded for ten minutes ([`EfficientPropFeedBuilder::with_approved_desks_max_age`],
+//! 30 s at the least); then the builder's desks rule, less those that list left out. Before this
+//! process has read a list, after a restart too, the builder's desks rule alone, one the list had
+//! dropped included. With neither, nothing is served. Without a list URL, the desks given to the
+//! builder are the whole set, and they rule. An approved desk's listings are
 //! found from the front's slot map, whatever ids others reserve: a feed serves from its third poll
 //! after a start, and from the second poll after a listing is bound or a desk approved later. A
 //! poll reads the words of eight desks at most, in turn, so with more approved a new listing waits
@@ -547,11 +554,12 @@
 //!
 //! The door fills an input whole or refuses it, so what the state hands a solver, a side's limit
 //! or the most it fills of a larger amount, is 100 parts per million under the largest size the
-//! door quoted: a split leg sized to it is still filled once the shares are rounded, where the leg
-//! is at least 0.03% of the route for each other leg of the split. The last leg takes what the
-//! others leave, so it collects the rounding of each. No margin covers a later hop. It is sent
-//! whatever the hop before it paid, and where that takes it past the largest size the door refuses
-//! it and the whole route reverts. A side quoted at one size alone is left out.
+//! door quoted, and the least size it quotes is as much over the listing's least fill: a split leg
+//! sized to either is still filled once the shares are rounded, where the leg is at least 0.03% of
+//! the route for each other leg of the split. The last leg takes what the others leave, so it
+//! collects the rounding of each. No margin covers a later hop. It is sent whatever the hop before
+//! it paid, and where that takes it past the largest size, or under the least fill, the door
+//! refuses it and the whole route reverts. A side quoted at one size alone is left out.
 //!
 //! Two cases the samples do not cover, both bounded by the route's minimum output:
 //! - the map's time is its slot's start. Where that slot is missed after the poll and the update
