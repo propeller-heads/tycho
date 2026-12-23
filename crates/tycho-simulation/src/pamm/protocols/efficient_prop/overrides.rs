@@ -23,7 +23,7 @@ use futures::{stream::FuturesUnordered, StreamExt};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::{debug, warn, Instrument};
 
 use crate::{
     pamm::protocols::efficient_prop::slots::{fills_at, is_pair_slot, ListingSlots},
@@ -627,14 +627,24 @@ impl NextBlockReader {
     /// with a block number and a slot on the beacon grid is left out, and so is an entry that does
     /// not parse; the read fails only where no URL answers with a map.
     pub(super) async fn read(&self) -> Result<StateMaps, FeedError> {
-        let mut pending: FuturesUnordered<_> = self
-            .urls
-            .iter()
-            .enumerate()
-            .map(|(i, url)| async move { (i, self.read_one(url).await) })
+        // Each request runs in a task of its own: one the window cuts off still ends, so that its
+        // connection is kept for the next read's.
+        let mut pending: FuturesUnordered<_> = (0..self.urls.len())
+            .map(|i| {
+                let reader = self.clone();
+                let read = async move {
+                    let answer = reader.read_one(&reader.urls[i]).await;
+                    if let Err(error) = &answer {
+                        debug!(url = i + 1, %error, "state map not read");
+                    }
+                    answer
+                };
+                let answer = tokio::spawn(read.in_current_span());
+                async move { (i, answer.await) }
+            })
             .collect();
-        let mut maps: Vec<Option<Map>> = vec![None; self.urls.len()];
-        let mut failures = Vec::new();
+        // By URL, so in the configured order.
+        let mut answers = BTreeMap::new();
         let mut window = None;
         loop {
             let next = match window {
@@ -646,28 +656,32 @@ impl NextBlockReader {
             let Some((i, answer)) = next else {
                 break;
             };
+            let answer = answer.unwrap_or_else(|e| {
+                Err(FeedError::Connection(format!("Efficient PropAMM state map: {e}")))
+            });
+            if matches!(&answer, Ok(map) if !map.malformed && !map.accounts.is_empty()) {
+                window.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + self.cadence.merge_window()
+                });
+            }
+            answers.insert(i, answer);
+        }
+        for i in (0..self.urls.len()).filter(|i| !answers.contains_key(i)) {
+            debug!(url = i + 1, "state map not waited for past the merge window");
+        }
+        let (mut maps, mut failure) = (Vec::new(), None);
+        for answer in answers.into_values() {
             match answer {
-                Ok(map) => {
-                    if !map.malformed && !map.accounts.is_empty() {
-                        window.get_or_insert_with(|| {
-                            tokio::time::Instant::now() + self.cadence.merge_window()
-                        });
-                    }
-                    maps[i] = Some(map);
-                }
+                Ok(map) => maps.push(map),
                 Err(error) => {
-                    debug!(url = i, %error, "state map not read");
-                    failures.push(error);
+                    failure.get_or_insert(error);
                 }
             }
         }
-        let maps: Vec<Map> = maps.into_iter().flatten().collect();
         if maps.is_empty() {
             return Err(FeedError::Connection(format!(
                 "Efficient PropAMM: no state URL answered with a map: {}",
-                failures
-                    .first()
-                    .map_or_else(|| "none answered in time".to_string(), ToString::to_string)
+                failure.map_or_else(|| "none is given".to_string(), |error| error.to_string())
             )));
         }
         Ok(StateMaps(maps))
@@ -853,13 +867,26 @@ fn given(value: Option<&str>) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    use tokio::{
+        io::{AsyncWriteExt, BufReader},
+        net::TcpListener,
+        sync::Notify,
+    };
+
     use super::*;
     use crate::{
         pamm::protocols::efficient_prop::{
             slots::DeskHead,
             test_support::{quote_word, FIRM_BASE, QUOTE_BASE, VECTOR_WORDS},
         },
-        snapshot_feed::http::test_support::{spawn_http_server, MockHttpServer, MockResponse},
+        snapshot_feed::http::test_support::{
+            read_body, spawn_http_server, MockHttpServer, MockResponse,
+        },
     };
 
     /// The head the tests' maps are for the block after, and its time, a slot before slot 1,000's.
@@ -1347,6 +1374,77 @@ mod tests {
             .unwrap();
 
         assert_eq!(maps.0.len(), 2);
+    }
+
+    /// A `/state` server that keeps its first connection open, and holds the first answer there
+    /// until `release` is notified; every other connection it closes after one answer. Its URL, and
+    /// how many requests its first connection brought.
+    async fn kept_alive_state_server(map: &Value, release: Arc<Notify>) -> (Url, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let body = result(map);
+        let answer = move |connection: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: {connection}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let on_first = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::clone(&on_first);
+        tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            let kept = answer("keep-alive");
+            tokio::spawn(async move {
+                let mut first = BufReader::new(first);
+                while !read_body(&mut first).await.is_empty() {
+                    if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                        release.notified().await;
+                    }
+                    if first
+                        .write_all(kept.as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            while let Ok((other, _)) = listener.accept().await {
+                let mut other = BufReader::new(other);
+                read_body(&mut other).await;
+                other
+                    .write_all(answer("close").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        (url, on_first)
+    }
+
+    /// A URL the merge window cuts off keeps its connection: once it has answered, a later read's
+    /// request goes out on it, without the handshakes that would make it late again.
+    #[tokio::test]
+    async fn a_url_the_window_cuts_off_keeps_its_connection() {
+        let next = map(NEXT, &[("desk", DESK, 1)]);
+        let fast = state_server(&next, Duration::ZERO).await;
+        let release = Arc::new(Notify::new());
+        let (late, on_first) = kept_alive_state_server(&next, Arc::clone(&release)).await;
+        let urls = vec![Url::parse(&fast.url()).unwrap(), late];
+        let reader = NextBlockReader::new(urls, LONG).unwrap();
+
+        let cut_off = reader.read().await.unwrap();
+        release.notify_one();
+        let kept = tokio::time::timeout(LONG / 2, async {
+            while on_first.load(Ordering::SeqCst) < 2 {
+                reader.read().await.unwrap();
+            }
+        })
+        .await;
+
+        assert_eq!(cut_off.0.len(), 1);
+        assert!(kept.is_ok(), "no later request came on the late URL's first connection");
     }
 
     /// A `/state` URL that answers only after the tests are over.
