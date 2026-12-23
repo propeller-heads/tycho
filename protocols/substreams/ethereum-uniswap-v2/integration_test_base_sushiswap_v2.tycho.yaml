@@ -6,18 +6,15 @@ module_name: "map_pool_events"
 skip_balance_check: false
 initialized_accounts:
 tests:
-  # TYBG / WETH, the most traded SushiSwap V2 pool on Base. The pool is created and funded in the
-  # same transaction, then traded in the blocks that follow, so the range covers both the
-  # PairCreated and the Sync path.
-  - name: test_tybg_weth_pool
-    start_block: 8167705
-    stop_block: 8167950
+  # Past the Ecotone upgrade (block 11188936), which brought the Cancun opcodes the router needs.
+  - name: test_weth_nigiri_pool
+    start_block: 12301031
+    stop_block: 12301041
     expected_components:
-      - id: "0xf65bb528ced09008603509c3fda43e1ccfddf935"
+      - id: "0x443f4c4e7de6e8424de5b055b1069e8bdea52854"
         tokens:
-          - "0x0d97F261b1e88845184f678e2d1e7a98D9FD38dE"
           - "0x4200000000000000000000000000000000000006"
+          - "0x64fbfac2d59224f6af601be197fae7ccd42f5062"
         static_attributes:
           fee: "0x1e"
-        creation_tx: "0x50322b74939b74f9b0ca202c11cff76747f6f95421c3413af0bf22e8267148b4"
-        skip_simulation: false
+        creation_tx: "0xdbe95d78489b414c718b47f45790c686b4f6fa0f8bb5bb09f478d4fca8ca1a06"
