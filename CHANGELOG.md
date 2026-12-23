@@ -1,3 +1,10 @@
+## [0.575.2](https://github.com/propeller-heads/tycho/compare/0.575.1...0.575.2) (2026-12-23)
+
+
+### Performance Improvements
+
+* **indexer:** stop copying tracked slots on every DCI block ([354a1c7](https://github.com/propeller-heads/tycho/commit/354a1c7418199b27990d4c30a843fd81426ca6ae))
+
 ## [0.575.1](https://github.com/propeller-heads/tycho/compare/0.575.0...0.575.1) (2026-12-23)
 
 
