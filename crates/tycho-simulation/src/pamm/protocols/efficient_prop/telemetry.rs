@@ -125,8 +125,6 @@ pub(super) enum NotCovered {
     TipCapUnderFloor,
     /// The feed was not given one of its tokens.
     UnknownToken,
-    /// The listing is bound to no quote contract.
-    NoQuoteContract,
     /// The node did not answer where its quote sits, or a word of its record.
     Unread,
     /// See [`NotTaken::NoEntry`].
@@ -184,7 +182,6 @@ impl NotCovered {
             Self::CreditMode => "its credit mode is not served",
             Self::TipCapUnderFloor => "it caps the tip under the floor",
             Self::UnknownToken => "one of its tokens is not in the feed's",
-            Self::NoQuoteContract => "it has no quote contract",
             Self::Unread => "its quote's place or its record is unread",
             Self::NoEntry => "its maker has no update in the next block's state map",
             Self::Stale => {

@@ -2274,9 +2274,9 @@ impl DoorsReader {
     /// slot of its desk contract but the pairs' words. A listing whose fill reads a print needs the
     /// price contract of its live source (the CREATE3 child of the front at the source's id, from
     /// the live-source word) written by that same answer, with no two entries disagreeing on one
-    /// of its slots. A listing with no desk id, whose quote place or words the node does not
-    /// answer, or whose slots no single answer covers, is left out (see [`NextBlock::take`]). Only
-    /// these slots and accounts are overridden.
+    /// of its slots. A listing whose quote place or words the node does not answer, or whose slots
+    /// no single answer covers, is left out (see [`NextBlock::take`]). Only these slots and
+    /// accounts are overridden.
     async fn take_next_block(
         &self,
         listings: Vec<(Listing, (U256, U256))>,
@@ -2284,16 +2284,6 @@ impl DoorsReader {
         pinned: Option<LatestHead>,
         next: &NextBlock,
     ) -> Result<NextTaken, FeedError> {
-        let listings: Vec<_> = listings
-            .into_iter()
-            .filter(|(listing, _)| {
-                if listing.desk == 0 {
-                    debug!(listing = listing.id, "skipping listing with no quote contract");
-                    telemetry::record_listing_not_covered(NotCovered::NoQuoteContract);
-                }
-                listing.desk != 0
-            })
-            .collect();
         let calls: Vec<_> = listings
             .iter()
             .map(|(listing, _)| SLOT_RULE.place_call(self.front, listing.desk))
@@ -2713,9 +2703,10 @@ impl DoorsReader {
                 continue;
             }
             // Anyone can reserve a listing and post quotes to it, so a listing is served only
-            // where its maker's desk contract is approved, on every chain.
+            // where its maker's desk contract is approved, on every chain. One bound to no desk
+            // names id 0, at whose address the front puts no contract: no maker's to approve.
             let desk_contract = SLOT_RULE.account(self.front, cell_codehash, view.desk);
-            if view.desk == 0 || !approved_desks.contains(&desk_contract) {
+            if !approved_desks.contains(&desk_contract) {
                 debug!(
                     listing = id,
                     desk = %desk_contract,
