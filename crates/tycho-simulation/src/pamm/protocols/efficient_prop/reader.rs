@@ -5051,7 +5051,9 @@ const REACH_PROBES: usize = 17;
 /// The even steps a credit listing's side is refined in, up to the most it reports fillable, and
 /// from its reach up to the first size its door refused: see [`DoorsReader::side_sizes`]. The
 /// reach is a size the door answered and the true most lies under the next size refused, so a side
-/// is quoted at most 3/11 less than that most: the door names no exact most for a route.
+/// is quoted at most 3/11 less than that most: the door names no exact most for a route. A side
+/// whose door fills the largest first ask is quoted to that ask, and one whose door refuses them
+/// all is quoted no route.
 const REACH_STEPS: u64 = 8;
 
 /// `step` of [`REACH_STEPS`] even steps across `gap`: `gap * step / REACH_STEPS`, rounded down,
