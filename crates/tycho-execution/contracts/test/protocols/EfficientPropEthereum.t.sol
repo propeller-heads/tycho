@@ -43,8 +43,9 @@ interface IEfficientPropDoor {
 /// figures, or, where they are not set, `SELL_BASE_PRINT_SWAP_GAS` and
 /// `BUY_BASE_PRINT_SWAP_GAS` below. tycho-simulation charges no listing its
 /// own: every fill is charged its kind's figure, under the least measured
-/// (`OWN_TOKENS_GAS` and `ROUTE_GAS` in its `efficient_prop/state.rs`). What
-/// a routed fill spends follows its pool's state:
+/// (`OWN_TOKENS_GAS`, `ROUTE_GAS` and `CTOKEN_ROUTE_GAS` in its
+/// `efficient_prop/state.rs`). What a routed fill spends follows its pool's
+/// state:
 /// `EFFICIENT_PROP_ETH_SELL_OVER` and
 /// `EFFICIENT_PROP_ETH_BUY_OVER` widen the band above the figure for it. With
 /// `EFFICIENT_PROP_ETH_NO_UPDATE` true, the latest block carries no update of

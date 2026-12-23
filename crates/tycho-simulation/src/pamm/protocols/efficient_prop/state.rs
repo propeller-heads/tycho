@@ -40,17 +40,21 @@ use crate::{
 pub(super) const OWN_TOKENS_GAS: u64 = 91_000;
 
 /// What a swap sent direct is charged where its fill takes the pool's credit route, the same on
-/// every pool, lender, chain and side. The least is 422,673, measured at the same block as
-/// [`OWN_TOKENS_GAS`]'s: a fill that takes back all the pool's collateral at Morpho Blue, where it
-/// owes nothing any more. A route there was measured up to about 213,000 above the figure. One
-/// through Venus costs 1,328,500 at the least, the same kind of fill on BNB Chain at block
-/// 140,838,285, and was measured up to about 1,799,000 above the figure. A route after its lender's
-/// market was already touched in the same block can cost less, 392,805 measured at Morpho Blue and
-/// 1,257,258 at Venus: no figure counts on it. The front tags every fill that goes through the
-/// pool's own swap as routed: where the pool's operator or guardian has shut its direct lane, that
-/// is every size of a credit listing, and one its own tokens cover, which costs 255,788, is then
-/// charged this too.
+/// every pool, chain, side and lender but a cToken market ([`CTOKEN_ROUTE_GAS`]). The least is
+/// 422,673, measured at the same block as [`OWN_TOKENS_GAS`]'s: a fill that takes back all the
+/// pool's collateral at Morpho Blue, where it owes nothing any more. A route there was measured up
+/// to about 213,000 above the figure. A route after its lender's market was already touched in the
+/// same block can cost less, 392,805 measured at Morpho Blue and 1,257,258 at Venus: no figure
+/// counts on it. The front tags every fill that goes through the pool's own swap as routed: where
+/// the pool's operator or guardian has shut its direct lane, that is every size of a credit
+/// listing, and one its own tokens cover, which costs 255,788, is then charged its lender's figure
+/// too.
 pub(super) const ROUTE_GAS: u64 = 420_000;
+
+/// The same where the lender is a cToken market, such as Venus's. The least measured there is
+/// 1,328,500, the same kind of fill on BNB Chain at block 140,838,285, and the most 2,219,235. The
+/// figure is under every Venus fill measured, with room for a cheaper build of the pool.
+pub(super) const CTOKEN_ROUTE_GAS: u64 = 1_100_000;
 
 /// What one swap's call adds to a transaction's gas limit, named by every book
 /// (`gas_limit_addition`): the dearest call measured on any route, 2,305,335 before refunds for a
@@ -171,6 +175,11 @@ fn lapsed() -> Option<Deadline> {
     Some(Deadline { at: Instant::now(), unix_ms: 0 })
 }
 
+/// The figure a state read back from a payload without one is given.
+fn default_route_gas() -> u64 {
+    ROUTE_GAS
+}
+
 /// A side's deadline on the wire: its Unix milliseconds, or null where it has none. The monotonic
 /// `Instant` is rebuilt from the wall clock at the read, so it stays this process's own.
 mod until_ms {
@@ -233,8 +242,8 @@ pub struct PricedBlock {
 /// most the listing filled. A fill is the door's all or nothing, so the state after a swap quotes
 /// nothing: the listing's next quote depends on how the fill moved the front, which was not
 /// sampled. On a credit listing it quotes nothing between the largest size its pool's custody
-/// fills and the smallest its credit route was sampled at. A fill is charged one of two fixed gas
-/// figures, by the path it takes.
+/// fills and the smallest its credit route was sampled at. A fill is charged one of three fixed gas
+/// figures, by the path it takes and the lender that path draws on.
 #[derive(Clone, derive_more::Debug, PartialEq, Serialize, Deserialize)]
 pub struct EfficientPropState {
     pub(super) base_token: Token,
@@ -251,6 +260,10 @@ pub struct EfficientPropState {
     /// is charged [`FALLBACK_SWAP_GAS`]. Absent from the serialized state where it does not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) through_fallback: bool,
+    /// What a fill through the pool's credit route is charged, by the lenders it may draw on:
+    /// [`ROUTE_GAS`] or [`CTOKEN_ROUTE_GAS`]. A payload without the field reads as the first.
+    #[serde(default = "default_route_gas")]
+    pub(super) route_gas: u64,
     /// From when the bid refuses every quote: the last moment a route priced from it can be sent
     /// and still land while the price print it read lives, where that is sooner than the book's
     /// life. `None` where the side quotes for as long as the book is served. Serialized as its
@@ -285,6 +298,7 @@ impl EfficientPropState {
             bid,
             ask,
             through_fallback: false,
+            route_gas: ROUTE_GAS,
             bid_until: None,
             ask_until: None,
             priced_block: None,
@@ -309,6 +323,12 @@ impl EfficientPropState {
     /// `through_fallback`.
     pub(super) fn with_fallback_router(mut self, through_fallback: bool) -> Self {
         self.through_fallback = through_fallback;
+        self
+    }
+
+    /// This state, a fill through its pool's credit route charged `route_gas`.
+    pub(super) fn with_route_gas(mut self, route_gas: u64) -> Self {
+        self.route_gas = route_gas;
         self
     }
 
@@ -372,12 +392,12 @@ impl EfficientPropState {
     }
 
     /// The gas charged for a swap whose fill takes `path`: through the fallback router
-    /// [`FALLBACK_SWAP_GAS`], else the path's fixed figure.
+    /// [`FALLBACK_SWAP_GAS`], else [`OWN_TOKENS_GAS`] or [`Self::route_gas`].
     fn gas(&self, path: FillPath) -> BigUint {
         BigUint::from(match path {
             _ if self.through_fallback => FALLBACK_SWAP_GAS,
             FillPath::Custody => OWN_TOKENS_GAS,
-            FillPath::Route => ROUTE_GAS,
+            FillPath::Route => self.route_gas,
         })
     }
 
@@ -863,9 +883,9 @@ mod tests {
     #[case::of_some_collateral_at_morpho_blue_paid_to_the_taker(ROUTE_GAS, 432_171)]
     #[case::repaying_all_at_morpho_blue(ROUTE_GAS, 477_872)]
     #[case::through_morpho_blue_with_three_safety_hooks(ROUTE_GAS, 587_899)]
-    #[case::of_all_collateral_at_venus(ROUTE_GAS, 1_328_500)]
-    #[case::repaying_at_venus(ROUTE_GAS, 1_384_647)]
-    #[case::borrowing_at_venus(ROUTE_GAS, 1_765_284)]
+    #[case::of_all_collateral_at_venus(CTOKEN_ROUTE_GAS, 1_328_500)]
+    #[case::repaying_at_venus(CTOKEN_ROUTE_GAS, 1_384_647)]
+    #[case::borrowing_at_venus(CTOKEN_ROUTE_GAS, 1_765_284)]
     fn no_first_fill_measured_is_charged_more_than_it_costs(
         #[case] class: u64,
         #[case] least: u64,
@@ -873,7 +893,8 @@ mod tests {
         assert!(class <= least);
     }
 
-    /// Each of the two figures is at most 2 % under the least fill measured of its class.
+    /// The figures of own tokens and of the default lender are at most 2 % under the least fill
+    /// measured of their class.
     #[test]
     fn two_figures_are_within_2_percent_of_the_least_fill_of_their_class() {
         for (class, least) in [(OWN_TOKENS_GAS, 91_944), (ROUTE_GAS, 422_673)] {
@@ -1012,13 +1033,14 @@ mod tests {
     }
 
     /// A payload without the deadline fields, as an older writer made it, refuses both sides
-    /// rather than quoting for ever.
+    /// rather than quoting for ever. Without its lender's figure it has the default one.
     #[test]
     fn a_payload_without_deadlines_refuses() {
         let mut json = serde_json::to_value(weth_usdc_state()).unwrap();
         let object = json.as_object_mut().unwrap();
         object.remove("bid_until");
         object.remove("ask_until");
+        object.remove("route_gas");
 
         let back: EfficientPropState = serde_json::from_value(json).unwrap();
 
@@ -1026,6 +1048,7 @@ mod tests {
         let buy = back.get_amount_out(amount(3_010_000_000), &usdc(), &weth());
         assert!(matches!(sell, Err(SimulationError::RecoverableError(_))), "{sell:?}");
         assert!(matches!(buy, Err(SimulationError::RecoverableError(_))), "{buy:?}");
+        assert_eq!(back.route_gas, ROUTE_GAS);
     }
 
     /// The door refuses a size it cannot fill whole: the state hands back its limit, a margin

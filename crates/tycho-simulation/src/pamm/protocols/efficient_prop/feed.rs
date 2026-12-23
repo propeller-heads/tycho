@@ -32,7 +32,9 @@ use crate::{
                 lagging, DoorRead, DoorsRead, DoorsReader, Hold, Samples, MAX_TOKEN_DECIMALS,
                 POOL_VERSION,
             },
-            state::{fallback_measured_on, Deadline, EfficientPropState, GAS_LIMIT_ADDITION},
+            state::{
+                fallback_measured_on, Deadline, EfficientPropState, GAS_LIMIT_ADDITION, ROUTE_GAS,
+            },
             telemetry::{self, PollOutcome},
             walk::SideWalk,
             EfficientPropDeployment, ASK_VALID_UNTIL_MS_ATTRIBUTE, BID_VALID_UNTIL_MS_ATTRIBUTE,
@@ -1095,6 +1097,11 @@ impl EfficientPropBookAssembler {
             // A listing with a credit mode is sent direct: the router's quote of its door would run
             // its route once more, which no figure counts.
             .with_fallback_router(self.through_fallback && credit.is_none())
+            .with_route_gas(
+                credit
+                    .and_then(|credit| credit.route_gas)
+                    .unwrap_or(ROUTE_GAS),
+            )
             .with_deadlines(bid_until, ask_until)
             .with_priced_block(read.priced.clone()),
         )
@@ -2917,16 +2924,21 @@ mod tests {
 
     /// Whether `books` quote the credit listing `listing` through its route, past the 0.1 WETH its
     /// pool's custody pays. Its bid is held to the door's own answer at every size, and every size
-    /// to its path's charge.
+    /// to its path's charge: a routed one to that of its pool's lenders.
     fn routes(books: &HashMap<String, Book>, listing: &FakeListing) -> bool {
         let custody_most = U256::from(100_000_000_000_000_000u64);
+        let at_venus = listing
+            .lenders
+            .iter()
+            .all(|lender| lender.kind == 2);
+        let route_gas = if at_venus { 1_100_000u64 } else { 420_000 };
         let state = state_for(books, listing);
         let bid = state
             .side(SwapDirection::BaseToQuote)
             .points();
         for &(amount, output) in bid {
             assert_eq!(Some(output), listing.bid.quote(amount), "the door's own answer");
-            let gas = if amount > custody_most { 420_000u64 } else { 91_000 };
+            let gas = if amount > custody_most { route_gas } else { 91_000 };
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
                 BigUint::from(gas),
@@ -3716,7 +3728,7 @@ mod tests {
     #[rstest]
     #[case::one_lender(vec![FakeLender::of(0)], true)]
     #[case::one_lending_the_base(vec![FakeLender { tokens: (1, 0), ..FakeLender::of(0) }], true)]
-    #[case::one_of_another_kind(vec![FakeLender::of(2)], true)]
+    #[case::one_at_venus(vec![FakeLender::of(2)], true)]
     #[case::two_lenders(vec![FakeLender::of(0), FakeLender::of(2)], true)]
     #[case::one_beside_moolahs_of_another_pair(
         vec![FakeLender { tokens: (0, 2), ..FakeLender::of(3) }, FakeLender::of(0)],

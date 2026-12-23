@@ -75,7 +75,7 @@ use crate::{
             ladder::FillPath,
             overrides::{Cadence, NextBlock, NextBlockReader, Wanted, SLOT_SECS},
             slots::{HeadWords, ListingSlots, SLOT_RULE},
-            state::PricedBlock,
+            state::{PricedBlock, CTOKEN_ROUTE_GAS, ROUTE_GAS},
             telemetry::{self, NotCovered, NotKept, PollOutcome},
             walk::{Quote, SideWalk},
         },
@@ -325,7 +325,7 @@ pub(super) type Samples = Vec<(U256, Option<U256>)>;
 /// were of.
 type CallsOutOfGas = BTreeSet<(Address, Option<u32>)>;
 
-/// A credit listing's read: the least size of each side its credit route fills.
+/// A credit listing's read: the least size of each side its credit route fills, and its charge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CreditRead {
     /// The least bid size whose sample the credit route fills: every sample kept at or above it
@@ -334,6 +334,8 @@ pub(super) struct CreditRead {
     pub bid_route_from: Option<U256>,
     /// The same for the ask.
     pub ask_route_from: Option<U256>,
+    /// What a fill through it is charged ([`routable`]). `None` where none is quoted.
+    pub route_gas: Option<u64>,
 }
 
 /// One door's answers.
@@ -3508,13 +3510,13 @@ impl DoorsReader {
                 (samples, route_from, holds, side_until_ms)
             };
             let views = pools.next().unwrap_or_default();
-            let Some(custody_only) = self.pool_to_quote(door, views, doors) else {
+            let Ok(route_gas) = self.pool_to_quote(door, views, doors) else {
                 continue;
             };
             let (bid, bid_route_from, bid_holds, bid_until_ms) = take(2 * d);
             let (ask, ask_route_from, ask_holds, ask_until_ms) = take(2 * d + 1);
-            let (bid, bid_route_from) = custody_run(bid, bid_route_from, custody_only);
-            let (ask, ask_route_from) = custody_run(ask, ask_route_from, custody_only);
+            let (bid, bid_route_from) = custody_run(bid, bid_route_from, route_gas.is_none());
+            let (ask, ask_route_from) = custody_run(ask, ask_route_from, route_gas.is_none());
             reads.push(DoorRead {
                 listing: door.listing,
                 door: door.door,
@@ -3528,9 +3530,11 @@ impl DoorsReader {
                 ask_until_ms,
                 runs_out_ms: door.runs_out_ms,
                 tip_cap_wei: door.tip_cap_wei,
-                credit: door
-                    .credit
-                    .then_some(CreditRead { bid_route_from, ask_route_from }),
+                credit: door.credit.then_some(CreditRead {
+                    bid_route_from,
+                    ask_route_from,
+                    route_gas,
+                }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
             });
@@ -3725,11 +3729,11 @@ impl DoorsReader {
             else {
                 break;
             };
-            let Some(custody_only) = self.pool_to_quote(door, views, doors) else {
+            let Ok(route_gas) = self.pool_to_quote(door, views, doors) else {
                 continue;
             };
-            let (bid, bid_route_from) = custody_run(bid, bid_route_from, custody_only);
-            let (ask, ask_route_from) = custody_run(ask, ask_route_from, custody_only);
+            let (bid, bid_route_from) = custody_run(bid, bid_route_from, route_gas.is_none());
+            let (ask, ask_route_from) = custody_run(ask, ask_route_from, route_gas.is_none());
             reads.push(DoorRead {
                 listing: door.listing,
                 door: door.door,
@@ -3745,9 +3749,11 @@ impl DoorsReader {
                 // that runs out within it shows there as a refusal.
                 runs_out_ms: u64::MAX,
                 tip_cap_wei: door.tip_cap_wei,
-                credit: door
-                    .credit
-                    .then_some(CreditRead { bid_route_from, ask_route_from }),
+                credit: door.credit.then_some(CreditRead {
+                    bid_route_from,
+                    ask_route_from,
+                    route_gas,
+                }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
             });
@@ -3755,23 +3761,22 @@ impl DoorsReader {
         Ok((reads, answered))
     }
 
-    /// Whether `door`, whose listing is quoted, is served the sizes its pool's custody fills and no
-    /// other, from `views`, the pool's answers beside the door's samples ([`pool_views`]): on a
-    /// credit listing whose route the pool's lenders do not let be quoted ([`routable`]), or could
-    /// move another of `doors` ([`its_route_moves_another`]). `None`, with the reason logged,
-    /// where the listing is not quoted on that pool ([`quotable_pool`]): it is left out of this
-    /// read, and no other is.
+    /// What a routed size of `door`, whose listing is quoted, is charged, from `views`, the pool's
+    /// answers beside the door's samples ([`pool_views`]). `None` where it is served the sizes its
+    /// pool's custody fills and no other: on a credit listing whose route the pool's lenders do not
+    /// let be quoted ([`routable`]), or could move another of `doors`
+    /// ([`its_route_moves_another`]). Fails, with the reason logged, where the listing is not
+    /// quoted on that pool ([`quotable_pool`]): it is left out of this read, and no other is.
     fn pool_to_quote(
         &self,
         door: &OpenDoor,
         views: &[Call3Result],
         doors: &[OpenDoor],
-    ) -> Option<bool> {
-        if let Err(reason) = quotable_pool(views, &self.pool_versions) {
+    ) -> Result<Option<u64>, &'static str> {
+        quotable_pool(views, &self.pool_versions).inspect_err(|reason| {
             debug!(listing = door.listing, pool = %door.pool, reason, "skipping listing");
-            return None;
-        }
-        Some(!routable(views, door.indices) || its_route_moves_another(door, doors))
+        })?;
+        Ok(routable(views, door.indices).filter(|_| !its_route_moves_another(door, doors)))
     }
 
     /// The front's plan for each of `sizes` on one side of a credit listing's `door`, the bid
@@ -4788,16 +4793,20 @@ const LENDER_LENDS: u8 = 1 << 2;
 /// borrow less reverts after a good quote.
 const LENDER_MOOLAH: u8 = 3;
 
-/// Whether a credit listing's routed sizes are quoted, from its pool's answers to its views
-/// ([`pool_views`]): the pool has a lender a route of the listing's pair may draw on, one that
-/// takes either of the tokens at `indices` and lends the other, none of those is Moolah's, and no
-/// two of them lend to one of the pool's credit pairs: the pool then borrows from one of the two by
-/// the size, and the door may refuse a size between two it fills. Not where which they are is not
-/// known: the pool has more than [`MAX_LENDERS`], or its count or a lender it counts did not answer
-/// whole. An id past the count reverts, so its answer is not read.
-fn routable(views: &[Call3Result], (base, quote): (u8, u8)) -> bool {
-    let Some([count, lenders @ ..]) = views.get(POOL_VIEWS..) else {
-        return false;
+/// The kind of a cToken market, such as Venus's, whose routes cost more: see [`CTOKEN_ROUTE_GAS`].
+const LENDER_CTOKEN: u8 = 2;
+
+/// What a credit listing's routed sizes are charged, from its pool's answers to its views
+/// ([`pool_views`]): the least figure of the lenders a route of the listing's pair may draw on,
+/// those that take either of the tokens at `indices` and lend the other, since the fill picks
+/// between them. `None`, and those sizes are not quoted, where the pool has no such lender, where
+/// one of them is Moolah's, where two of them lend to one of the pool's credit pairs (it then
+/// borrows from one of the two by the size, and the door may refuse a size between two it fills),
+/// and where they are not known: the pool has more than [`MAX_LENDERS`], or its count or a lender
+/// it counts did not answer whole. An id past the count reverts, so its answer is not read.
+fn routable(views: &[Call3Result], (base, quote): (u8, u8)) -> Option<u64> {
+    let [count, lenders @ ..] = views.get(POOL_VIEWS..)? else {
+        return None;
     };
     let lenders: Option<Vec<_>> = whole::<venueCountCall>(count)
         .and_then(|count| lenders.get(..count.saturating_to::<usize>()))
@@ -4817,11 +4826,15 @@ fn routable(views: &[Call3Result], (base, quote): (u8, u8)) -> bool {
         })
         .collect();
     let mut pairs = BTreeSet::new();
-    !open.is_empty() &&
-        open.iter().all(|lender| {
-            lender.kind != LENDER_MOOLAH &&
-                (lender.flags & LENDER_LENDS == 0 || pairs.insert(lender.pairId))
-        })
+    if !open.iter().all(|lender| {
+        lender.kind != LENDER_MOOLAH &&
+            (lender.flags & LENDER_LENDS == 0 || pairs.insert(lender.pairId))
+    }) {
+        return None;
+    }
+    open.iter()
+        .map(|lender| if lender.kind == LENDER_CTOKEN { CTOKEN_ROUTE_GAS } else { ROUTE_GAS })
+        .min()
 }
 
 /// Why a listing on a pool is not quoted, from the pool's answers to its views ([`pool_views`]) at
@@ -5989,11 +6002,11 @@ mod tests {
 
     /// The lenders two pools of version 5 answered with on forks, byte for byte: one of Morpho Blue
     /// (kind 0) that lends token 1 against token 0, and two of Venus (kind 2), each lending one of
-    /// the tokens against the other. A route of their pair is quoted, either way round: not where
-    /// a lender it may draw on is Moolah's, nor where the pool's lenders are not known. An id past
-    /// the count reverts.
+    /// the tokens against the other. A route of their pair is quoted, either way round, at the
+    /// least figure of the lenders it may draw on: not where one of them is Moolah's, where two
+    /// lend to one pair, nor where the pool's lenders are not known. An id past the count reverts.
     #[test]
-    fn a_route_is_quoted_on_known_lenders_none_of_them_moolahs() {
+    fn a_route_is_quoted_on_known_lenders_at_the_least_of_their_figures() {
         let views = |count: u8, lenders: Vec<AlloyBytes>| {
             let answer = |success, data| Call3Result { success, returnData: data };
             let mut views = vec![answer(true, AlloyBytes::new()); POOL_VIEWS];
@@ -6056,24 +6069,31 @@ mod tests {
             AlloyBytes::from(lender)
         };
         let moolah = changed(&morpho, 4, LENDER_MOOLAH);
-        let fenced = changed(&moolah, 5, LENDER_LIVE | LENDER_FENCED);
+        let unknown = changed(&morpho, 4, 40);
+        let fenced = |lender: &AlloyBytes| changed(lender, 5, LENDER_LIVE | LENDER_FENCED);
         let one = |lender: &AlloyBytes| views(1, vec![lender.clone()]);
         let two = |a: &AlloyBytes, b: &AlloyBytes| views(2, vec![a.clone(), b.clone()]);
 
-        for (case, views, pair, quoted) in [
-            ("Morpho Blue's pair", one(&morpho), (0, 1), true),
-            ("that pair the other way round", one(&morpho), (1, 0), true),
-            ("another pair", one(&morpho), (0, 2), false),
-            ("Venus, either token", two(&venus_on_usdc, &venus_on_usdt), (0, 1), true),
-            ("one of Moolah's too", two(&morpho, &moolah), (0, 1), false),
-            ("one of Moolah's too, fenced off", two(&morpho, &fenced), (0, 1), true),
-            ("one of Moolah's alone, fenced off", one(&fenced), (0, 1), false),
-            ("no lender", views(0, Vec::new()), (0, 1), false),
-            ("one that did not answer", views(2, vec![morpho.clone()]), (0, 1), false),
-            ("one a word short", one(&morpho.slice(..9 * 32)), (0, 1), false),
-            ("more than are read", views(MAX_LENDERS + 1, vec![morpho; 8]), (0, 1), false),
+        let (default, venus) = (Some(420_000), Some(1_100_000));
+        for (case, views, pair, gas) in [
+            ("Morpho Blue's pair", one(&morpho), (0, 1), default),
+            ("that pair the other way round", one(&morpho), (1, 0), default),
+            ("another pair", one(&morpho), (0, 2), None),
+            ("a kind not known", one(&unknown), (0, 1), default),
+            ("Venus, either token", two(&venus_on_usdc, &venus_on_usdt), (0, 1), venus),
+            ("Morpho Blue one way, Venus the other", two(&morpho, &venus_on_usdt), (0, 1), default),
+            ("the same, Venus fenced off", two(&morpho, &fenced(&venus_on_usdt)), (0, 1), default),
+            ("the same, Morpho Blue so", two(&fenced(&morpho), &venus_on_usdt), (0, 1), venus),
+            ("both lending to one pair", two(&morpho, &venus_on_usdc), (0, 1), None),
+            ("one of Moolah's too", two(&morpho, &moolah), (0, 1), None),
+            ("one of Moolah's too, fenced off", two(&morpho, &fenced(&moolah)), (0, 1), default),
+            ("one of Moolah's alone, fenced off", one(&fenced(&moolah)), (0, 1), None),
+            ("no lender", views(0, Vec::new()), (0, 1), None),
+            ("one that did not answer", views(2, vec![morpho.clone()]), (0, 1), None),
+            ("one a word short", one(&morpho.slice(..9 * 32)), (0, 1), None),
+            ("more than are read", views(MAX_LENDERS + 1, vec![morpho; 8]), (0, 1), None),
         ] {
-            assert_eq!(routable(&views, pair), quoted, "{case}");
+            assert_eq!(routable(&views, pair), gas, "{case}");
         }
     }
 }

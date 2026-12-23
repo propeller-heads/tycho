@@ -7,8 +7,8 @@
 //!
 //! On every chain a listing is served only where its maker's desk contract is approved
 //! ([`EfficientPropFeedBuilder::with_approved_desks`]), and each swap sent direct is charged one of
-//! two fixed gas figures (see [Gas](#gas)). A new pool, pair, lender, price source or safety hook,
-//! and an upgrade of the front, change none of a feed's settings (see [What this integration
+//! three fixed gas figures (see [Gas](#gas)). A new pool, pair, lender, price source or safety
+//! hook, and an upgrade of the front, change none of a feed's settings (see [What this integration
 //! depends on](#what-this-integration-depends-on)).
 //!
 //! The front prices every listing on chain from what its operator last posted, so the feed does not
@@ -262,15 +262,16 @@
 //!
 //! # Gas
 //!
-//! A swap sent direct is charged one of two fixed figures, the same on every pool, lender, chain,
-//! price source and side: 91,000 where the listing's pool pays the fill from its own tokens,
-//! 420,000 where its credit route does. Each figure is set under the least first fill in a fresh
-//! block measured of its kind, so a slightly cheaper build of the front or the pool needs no change
-//! here. The fills are measured through `PropAMMExecutor` on Ethereum and BNB Chain, net of their
-//! refund. One may cost more: from a pool's own tokens up to about 76,000 above its figure was
-//! measured, through Morpho Blue about 213,000 and through Venus about 1,799,000, and a pool's
-//! safety hooks add their own. A swap through the fallback router is charged that path's figure
-//! (see [On Ethereum](#on-ethereum)).
+//! A swap sent direct is charged one of three fixed figures, the same on every pool, chain, price
+//! source and side: 91,000 where the listing's pool pays the fill from its own tokens, and where
+//! its credit route does, 1,100,000 at a cToken market (Venus) and 420,000 at any other lender, the
+//! least of them where the pool has several open for the pair. Each figure is set under the least
+//! first fill in a fresh block measured of its kind, so a slightly cheaper build of the front or
+//! the pool needs no change here. The fills are measured through `PropAMMExecutor` on Ethereum and
+//! BNB Chain, net of their refund. One may cost more: from a pool's own tokens up to about 76,000
+//! above its figure was measured, through Morpho Blue about 213,000 and through Venus about
+//! 1,119,000, and a pool's safety hooks add their own. A swap through the fallback router is
+//! charged that path's figure (see [On Ethereum](#on-ethereum)).
 //!
 //! Each book carries two more figures, as static attributes. [`GAS_LIMIT_ADDITION_ATTRIBUTE`] is
 //! what one swap's call adds to a transaction's gas limit: 3,500,000 on every book, the dearest

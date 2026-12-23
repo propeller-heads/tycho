@@ -423,14 +423,15 @@ A pool can have safety hooks, which every fill runs. The pool asks each for a li
 {% hint style="warning" %}
 **Efficient PropAMM: fills that borrow, and gas limits**
 
-A credit-mode listing fills sizes past its pool's own tokens through the pool's lender, which borrows or repays inside the swap. The simulator charges every swap one of two fixed figures, the same on every pool and chain:
+A credit-mode listing fills sizes past its pool's own tokens through the pool's lender, which borrows or repays inside the swap. The simulator charges every swap one of three fixed figures, the same on every pool and chain:
 
 | A fill that | Gas charged | It can cost more, up to |
 |---|---|---|
 | the pool pays from its own tokens | 91,000 | +76,170 |
-| goes through the pool's lender | 420,000 | +212,592 on Morpho Blue, +1,799,235 on Venus |
+| goes through the pool's lender | 420,000 | +212,592 on Morpho Blue |
+| goes through the pool's lender, where that is Venus | 1,100,000 | +1,119,235 |
 
-Each figure is set under the least first fill in a fresh block measured of its kind, after refunds, so a slightly cheaper build of the front or the pool needs no change here. A new pool, pair, price source, chain or lender needs no figure of its own. A fill after its lender's market was already touched in the same block can cost less than a first one: 392,805 was measured on Morpho Blue, 1,257,258 on Venus. No first fill is charged more than it costs, with one exception: where a pool's operator or guardian has shut its direct lane, every size of a credit-mode listing goes through the pool's own swap and is charged the second figure, even one the pool's own tokens cover, which costs 255,788. Safety hooks are not in them: with one to three of them, a fill from the pool's own tokens cost 274,879 to 509,612. No fill was measured on Base, Arbitrum or Robinhood: in the contracts' own tests, the same kind of fill costs 7,000 to 8,000 more gas on the build those chains run.
+Each figure is set under the least first fill in a fresh block measured of its kind, after refunds, so a slightly cheaper build of the front or the pool needs no change here. A pool with several lenders open for the pair is charged the least of their figures. A new pool, pair, price source or chain needs no figure of its own, and neither does a new lender: it is charged the lender figure. A fill after its lender's market was already touched in the same block can cost less than a first one: 392,805 was measured on Morpho Blue, 1,257,258 on Venus. No first fill is charged more than it costs, with one exception: where a pool's operator or guardian has shut its direct lane, every size of a credit-mode listing goes through the pool's own swap and is charged its lender's figure, even one the pool's own tokens cover, which costs 255,788. Safety hooks are not in them: with one to three of them, a fill from the pool's own tokens cost 274,879 to 509,612. No fill was measured on Base, Arbitrum or Robinhood: in the contracts' own tests, the same kind of fill costs 7,000 to 8,000 more gas on the build those chains run.
 
 **Never size a gas limit from those figures.** A fill uses its refund before the transaction ends, and each nested call holds back 1/64 of the gas it is given. Every book names what one swap adds to a transaction's gas limit in the static attribute `gas_limit_addition`: 3,500,000, the dearest fill measured (2,305,335 before refunds) and half of it. A book whose swaps are all charged the same also reports a figure under the least such a fill costs as `expected_gas`; a credit-mode listing omits it. Neither attribute covers your fallback pool.
 
