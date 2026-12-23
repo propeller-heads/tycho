@@ -32,6 +32,13 @@
       "uniswap_v4": "0x14A0925B3e3feb14C3247B8C73F8a350C204E8e2"
     }
   },
+  "polygon": {
+    "active_from": "2026-12-24T17:00:00Z",
+    "executors": {
+      "uniswap_v4": "0xEfB5E141e4079BcaB253eB45a5937bEf2F067514",
+      "rfq:aqua0": "0xEfB5E141e4079BcaB253eB45a5937bEf2F067514"
+    }
+  },
   "robinhood": {
     "active_from": "2026-12-24T14:20:00Z",
     "executors": {

@@ -221,6 +221,7 @@ INSERT INTO executors (chain, address, protocol_systems) VALUES
     ('polygon', '0x746cdaf8ef08a9d023155dddc95291ab8c9a7936', ARRAY['rfq:metric']),
     ('polygon', '0xb9f140f4f8d674c453b3ee00646189452a74e10c', ARRAY['quickswap_v2', 'uniswap_v2']),
     ('polygon', '0xc8f2a896d6d98b325889ce9c998f62779d17fee3', ARRAY['native_wrapper']),
+    ('polygon', '0xefb5e141e4079bcab253eb45a5937bef2f067514', ARRAY['uniswap_v4']),
     ('robinhood', '0x246877684ad7792738b0067247bc94df789e32c7', ARRAY['uniswap_v4']),
     ('robinhood', '0x24af2e5895a87ec319e5d8f801bafe0873248cc9', ARRAY['elfomofi']),
     ('robinhood', '0x3186942461a280f4ba4cf45f45a9b22b3e405a10', ARRAY['rfq:metric']),
