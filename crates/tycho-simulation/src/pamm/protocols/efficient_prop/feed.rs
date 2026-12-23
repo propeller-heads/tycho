@@ -409,10 +409,12 @@ impl EfficientPropFeedBuilder {
     /// own, sent at once: past the listings' read, the counts above are each pool's. A poll's books
     /// wait for the slowest pool, but no longer than half the request timeout, nor than half a
     /// block on BNB Chain: a pool that takes longer is left out of that poll, and from the second
-    /// time in a row for ten times as long. Makers whose books must not wait for one another's can
-    /// each be given a feed of their own, by a builder each with its own approved desks, added
-    /// under a label of its own. Desks that hold listings of one pool belong in one feed: only
-    /// there does a credit listing give up a route that moves what the pool's other listings fill.
+    /// time in a row for ten times as long, 10 s on Ethereum and 2.25 s on BNB Chain by default.
+    /// Where a poll asked only part of the pools and each of those took longer twice in a row, all
+    /// of those are left out so. Makers whose books must not wait for one another's can each be
+    /// given a feed of their own, by a builder each with its own approved desks, added under a
+    /// label of its own. Desks that hold listings of one pool belong in one feed: only there does a
+    /// credit listing give up a route that moves what the pool's other listings fill.
     ///
     /// One listing reading no print makes 12 calls a poll, 8 `eth_getStorageAt` and 4 `eth_call`,
     /// which run 64 door quotes of about 70k to 110k gas each: at 250 ms, 48 calls and 256 quotes a
@@ -2499,7 +2501,7 @@ mod tests {
 
         let books = books(node).await;
 
-        assert_eq!(least_charges(state_for(&books, &listing)), [96_744u64; 2].map(BigUint::from));
+        assert_eq!(least_charges(state_for(&books, &listing)), [91_000u64; 2].map(BigUint::from));
     }
 
     /// A listing of an asset-module pair (a stock token) runs its module's rules inside every fill,
@@ -2924,14 +2926,14 @@ mod tests {
             .points();
         for &(amount, output) in bid {
             assert_eq!(Some(output), listing.bid.quote(amount), "the door's own answer");
-            let gas = if amount > custody_most { 477_872u64 } else { 96_744 };
+            let gas = if amount > custody_most { 420_000u64 } else { 91_000 };
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
                 BigUint::from(gas),
                 "{amount}"
             );
         }
-        assert_eq!(least_charges(state), [96_744u64; 2].map(BigUint::from));
+        assert_eq!(least_charges(state), [91_000u64; 2].map(BigUint::from));
         bid.last()
             .is_some_and(|&(most, _)| most > custody_most)
     }
@@ -3015,7 +3017,7 @@ mod tests {
         assert_eq!(
             charged(state, SwapDirection::BaseToQuote, U256::from(875_000_000_000_000_000u64))
                 .unwrap(),
-            BigUint::from(96_744u64)
+            BigUint::from(91_000u64)
         );
     }
 
@@ -3088,7 +3090,7 @@ mod tests {
     /// A book names the one figure its swaps are charged, and what to add to a gas limit. A credit
     /// listing's names no figure, for its swaps are charged by their path.
     #[rstest]
-    #[case::of_no_credit_mode(0, Some(96_744))]
+    #[case::of_no_credit_mode(0, Some(91_000))]
     #[case::of_a_credit_mode(2, None)]
     #[tokio::test]
     async fn a_base_book_names_its_gas(#[case] credit_mode: u8, #[case] expected: Option<u64>) {
@@ -3142,7 +3144,7 @@ mod tests {
             assert_eq!(Some(output), listing.bid.quote(amount), "the door's own answer");
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
-                BigUint::from(477_872u64)
+                BigUint::from(420_000u64)
             );
         }
     }
@@ -3645,7 +3647,7 @@ mod tests {
         let books = source.fetch().await.unwrap().books;
 
         assert_eq!(ids_of(&books), ids([1, 2]));
-        assert_eq!(least_charges(state_of(&books, 2)), [96_744u64; 2].map(BigUint::from));
+        assert_eq!(least_charges(state_of(&books, 2)), [91_000u64; 2].map(BigUint::from));
     }
 
     /// A pool of a version read as 5 is refused by version 5's rule: where its compliance hook does
@@ -5945,12 +5947,12 @@ mod tests {
 
             assert_eq!(books.len(), 2);
             let plain = if through_the_router {
-                (FALLBACK_PROTOCOL_SYSTEM, 35_181u64, Some(97_538))
+                (FALLBACK_PROTOCOL_SYSTEM, 35_181u64, Some(91_794))
             } else {
-                (PROTOCOL_SYSTEM, 96_744, Some(96_744))
+                (PROTOCOL_SYSTEM, 91_000, Some(91_000))
             };
             for (listing, (system, charge, expected)) in
-                [(1, plain), (2, (PROTOCOL_SYSTEM, 96_744, None))]
+                [(1, plain), (2, (PROTOCOL_SYSTEM, 91_000, None))]
             {
                 let id = component_id(
                     system,
@@ -6002,9 +6004,9 @@ mod tests {
                 panic!("expected both paths in {bid:?}");
             };
             let bid_gas = |amount| charged(state, SwapDirection::BaseToQuote, amount);
-            assert_eq!(bid_gas(custody_most).unwrap(), BigUint::from(96_744u64));
-            assert_eq!(bid_gas(route_least).unwrap(), BigUint::from(477_872u64));
-            assert_eq!(bid_gas(bid.last().unwrap().0).unwrap(), BigUint::from(477_872u64));
+            assert_eq!(bid_gas(custody_most).unwrap(), BigUint::from(91_000u64));
+            assert_eq!(bid_gas(route_least).unwrap(), BigUint::from(420_000u64));
+            assert_eq!(bid_gas(bid.last().unwrap().0).unwrap(), BigUint::from(420_000u64));
             let across = bid_gas(custody_most + U256::from(1u8)).unwrap_err();
             let SimulationError::InvalidInput(_, Some(partial)) = across else {
                 panic!("expected the custody's fill handed back, got {across}");
@@ -6016,12 +6018,12 @@ mod tests {
                 .unwrap();
             assert!(handed_back < custody.last().unwrap().1);
             assert_eq!(partial.amount, BigUint::from_bytes_be(&handed_back.to_be_bytes::<32>()));
-            assert_eq!(partial.gas, BigUint::from(96_744u64), "a custody fill's gas");
+            assert_eq!(partial.gas, BigUint::from(91_000u64), "a custody fill's gas");
             let ask = samples(state, SwapDirection::QuoteToBase);
             assert_eq!(ask, door_quotes(&listing, &ask, false, ETHEREUM_NEXT_TIME));
             assert_eq!(
                 charged(state, SwapDirection::QuoteToBase, ask[0].0).unwrap(),
-                BigUint::from(96_744u64)
+                BigUint::from(91_000u64)
             );
         }
 
@@ -6061,7 +6063,7 @@ mod tests {
             for &(amount, _) in &bid {
                 assert_eq!(
                     charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
-                    BigUint::from(477_872u64)
+                    BigUint::from(420_000u64)
                 );
             }
         }
@@ -6101,15 +6103,14 @@ mod tests {
             assert!(sampled.contains(&(custody + step)), "{sampled:?}");
             assert_eq!(sampled.last(), Some(&most));
             let ask_gas = |amount| charged(state, SwapDirection::QuoteToBase, amount).unwrap();
-            assert_eq!(ask_gas(custody), BigUint::from(96_744u64));
-            assert_eq!(ask_gas(custody + step), BigUint::from(477_872u64));
-            assert_eq!(ask_gas(most), BigUint::from(477_872u64));
+            assert_eq!(ask_gas(custody), BigUint::from(91_000u64));
+            assert_eq!(ask_gas(custody + step), BigUint::from(420_000u64));
+            assert_eq!(ask_gas(most), BigUint::from(420_000u64));
         }
 
         /// A credit listing's ask is served past its custody only in a state where its route
-        /// fills there. A route on this side repays what the pool owes: while it owes nothing the
-        /// door refuses every size above the custody's most, so the side is its custody sizes
-        /// alone, each charged the custody's gas, and nothing is quoted above them.
+        /// fills there. Where the door refuses every size above the custody's most, the side is its
+        /// custody sizes alone, each charged the custody's gas, and nothing is quoted above them.
         #[tokio::test]
         async fn a_credit_ask_refused_past_its_custody_is_served_its_custody_alone() {
             let custody = U256::from(2_048_000_000u64);
@@ -6130,7 +6131,7 @@ mod tests {
             for &(amount, _) in &ask {
                 assert_eq!(
                     charged(state, SwapDirection::QuoteToBase, amount).unwrap(),
-                    BigUint::from(96_744u64)
+                    BigUint::from(91_000u64)
                 );
             }
             assert!(charged(state, SwapDirection::QuoteToBase, custody + U256::from(1u8)).is_err());
@@ -6335,7 +6336,7 @@ mod tests {
                 );
                 assert_eq!(
                     charged(state, SwapDirection::BaseToQuote, bid[0].0).unwrap(),
-                    BigUint::from(477_872u64)
+                    BigUint::from(420_000u64)
                 );
             } else {
                 assert!(
@@ -6345,7 +6346,7 @@ mod tests {
                 );
                 assert_eq!(
                     charged(state, SwapDirection::BaseToQuote, bid.last().unwrap().0).unwrap(),
-                    BigUint::from(96_744u64)
+                    BigUint::from(91_000u64)
                 );
             }
         }
@@ -6376,7 +6377,7 @@ mod tests {
             );
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, bid.last().unwrap().0).unwrap(),
-                BigUint::from(96_744u64)
+                BigUint::from(91_000u64)
             );
             assert_eq!(
                 state
@@ -8440,8 +8441,8 @@ mod tests {
                 .unwrap();
 
                 let plain = least_charges(state_for(&books, &plain));
-                assert_eq!(plain, [96_744u64; 2].map(BigUint::from));
-                assert_names_gas(&books[&id(1).to_string()], Some(96_744));
+                assert_eq!(plain, [91_000u64; 2].map(BigUint::from));
+                assert_names_gas(&books[&id(1).to_string()], Some(91_000));
                 assert!(routes(&books, &credit));
                 assert_names_gas(&books[&id(2).to_string()], None);
             }
@@ -8714,7 +8715,7 @@ mod tests {
                 .get_amount_out(eth(500), &weth(), &usdc())
                 .unwrap();
             assert_eq!(half.amount, BigUint::from(1_495_000_000u64));
-            assert_eq!(half.gas, BigUint::from(96_744u64));
+            assert_eq!(half.gas, BigUint::from(91_000u64));
         }
 
         /// Arbitrum and Robinhood run storage-lane fronts, served in whole-second `clockMode == 0`

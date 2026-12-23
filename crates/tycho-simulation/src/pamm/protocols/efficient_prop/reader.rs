@@ -2061,7 +2061,9 @@ impl DoorsReader {
     /// One the node refuses sooner is asked again on the next. Nothing is kept of a read some
     /// pool's doors are missing from, so that they are asked again as soon as they may be. The read
     /// fails where one pool's fails fatally, and where every pool's fails: if those are all the
-    /// `known` ones, none is held slow, since the node is.
+    /// `known` ones, none is held slow, since the node is. If they are only part of them, each that
+    /// ran out of its time twice in a row is left out, which may be all that were asked: by default
+    /// for 10 s on Ethereum and 2.25 s on BNB Chain.
     async fn by_pool<R>(
         &self,
         served: &[(Listing, (U256, U256))],

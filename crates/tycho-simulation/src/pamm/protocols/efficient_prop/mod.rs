@@ -263,13 +263,14 @@
 //! # Gas
 //!
 //! A swap sent direct is charged one of two fixed figures, the same on every pool, lender, chain,
-//! price source and side: 96,744 where the listing's pool pays the fill from its own tokens,
-//! 477,872 where its credit route does. Each is the least first fill of its kind in a fresh block
-//! measured through `PropAMMExecutor` on any chain, net of its refund, so a fill may cost more: one
-//! from a pool's own tokens was measured up to about 70,000 above its figure, a route through
-//! Morpho Blue up to about 155,000 and one through Venus up to about 1,742,000, and a pool's safety
-//! hooks add their own. A swap through the fallback router is charged that path's figure (see [On
-//! Ethereum](#on-ethereum)).
+//! price source and side: 91,000 where the listing's pool pays the fill from its own tokens,
+//! 420,000 where its credit route does. Each figure is set under the least first fill in a fresh
+//! block measured of its kind, so a slightly cheaper build of the front or the pool needs no change
+//! here. The fills are measured through `PropAMMExecutor` on Ethereum and BNB Chain, net of their
+//! refund. One may cost more: from a pool's own tokens up to about 76,000 above its figure was
+//! measured, through Morpho Blue about 213,000 and through Venus about 1,799,000, and a pool's
+//! safety hooks add their own. A swap through the fallback router is charged that path's figure
+//! (see [On Ethereum](#on-ethereum)).
 //!
 //! Each book carries two more figures, as static attributes. [`GAS_LIMIT_ADDITION_ATTRIBUTE`] is
 //! what one swap's call adds to a transaction's gas limit: 3,500,000 on every book, the dearest
@@ -277,9 +278,9 @@
 //! it, rounded up to 50,000. Size no limit from a charge: it is net of a refund, each nested call
 //! holds back a 64th of the gas it is given, and on a listing with a credit mode the front routes a
 //! fill wherever the pool's custody falls short when it lands, whatever its book quoted. The limit
-//! does not count the pool a solver names to fall back on. [`EXPECTED_GAS_ATTRIBUTE`] is what a
-//! fill the pool pays from its own tokens costs, in a charge's terms: the charge itself sent
-//! direct, and 97,538 through the fallback router, that fill and the least the router adds (48,794)
+//! does not count the pool a solver names to fall back on. [`EXPECTED_GAS_ATTRIBUTE`] is under the
+//! least a fill the pool pays from its own tokens costs, in a charge's terms: the charge itself
+//! sent direct, and 91,794 through the fallback router, that and the least the router adds (48,794)
 //! less the 48,000 tycho-execution's estimator adds at the least. A listing with a credit mode
 //! carries none, since its routed fills cost several times that.
 //!
@@ -725,11 +726,11 @@ pub const BID_VALID_UNTIL_MS_ATTRIBUTE: &str = "bid_valid_until_ms";
 /// The same for the ask (a purchase of the base): see [`BID_VALID_UNTIL_MS_ATTRIBUTE`].
 pub const ASK_VALID_UNTIL_MS_ATTRIBUTE: &str = "ask_valid_until_ms";
 
-/// Static attribute holding what a fill the listing's pool pays from its own tokens is measured to
-/// cost its transaction, big-endian, in the terms of a swap's charge (beside what tycho-execution's
-/// gas estimator adds): 96,744 sent direct, the charge itself, and 97,538 through the fallback
-/// router, whose charge is its cheaper branch's. Absent on a listing with a credit mode, whose
-/// routed fills cost several times that. See the module doc, Gas.
+/// Static attribute holding a figure under the least a fill the listing's pool pays from its own
+/// tokens costs its transaction, big-endian, in the terms of a swap's charge (beside what
+/// tycho-execution's gas estimator adds): 91,000 sent direct, the charge itself, and 91,794 through
+/// the fallback router, whose charge is its cheaper branch's. Absent on a listing with a credit
+/// mode, whose routed fills cost several times that. See the module doc, Gas.
 pub const EXPECTED_GAS_ATTRIBUTE: &str = "expected_gas";
 
 /// Static attribute holding what one swap's call adds to a transaction's gas limit, big-endian:

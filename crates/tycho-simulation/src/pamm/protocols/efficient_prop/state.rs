@@ -29,20 +29,28 @@ use crate::{
 };
 
 /// What a swap sent direct is charged where its listing's pool pays the fill from its own tokens,
-/// the same on every pool, chain, price source and side: the least first fill in a fresh block
-/// measured through `PropAMMExecutor` on any chain, net of its refund. That one was on Ethereum, of
-/// a listing that reads no price and has no credit mode, on a pool with no safety hook. A fill that
-/// takes the last of its pool's tokens may earn up to 9,600 more back (seen on an earlier build):
-/// no size a side's limit hands out does ([`Ladder::limit`]).
-pub(super) const OWN_TOKENS_GAS: u64 = 96_744;
+/// the same on every pool, chain, price source and side. Each figure is set under the least first
+/// fill in a fresh block measured of its kind, so a slightly cheaper build of the front or the pool
+/// needs no change here. The fills are measured through `PropAMMExecutor`, net of their refund.
+/// This kind's least is 91,944, measured in December 2026 at Ethereum block 26,685,400: a fill that
+/// takes all its pool holds of the output, on a listing that reads no price and has no credit mode,
+/// on a pool with no safety hook. One that leaves some costs 4,800 more. The receiver already held
+/// some of the token: one that holds none pays 17,100 more. Measure each figure again when the
+/// front's or the pool's code changes.
+pub(super) const OWN_TOKENS_GAS: u64 = 91_000;
 
 /// What a swap sent direct is charged where its fill takes the pool's credit route, the same on
-/// every pool, lender, chain and side, and measured as [`OWN_TOKENS_GAS`] was: a repayment of the
-/// whole debt at Morpho Blue. A route there was measured up to about 155,000 above it, one through
-/// Venus up to about 1,742,000. The front tags every fill that goes through the pool's own swap as
-/// routed: where the pool's direct lane is shut, that is every size of a credit listing, and one
-/// its own tokens cover is then charged this too, more than it costs.
-pub(super) const ROUTE_GAS: u64 = 477_872;
+/// every pool, lender, chain and side. The least is 422,673, measured at the same block as
+/// [`OWN_TOKENS_GAS`]'s: a fill that takes back all the pool's collateral at Morpho Blue, where it
+/// owes nothing any more. A route there was measured up to about 213,000 above the figure. One
+/// through Venus costs 1,328,500 at the least, the same kind of fill on BNB Chain at block
+/// 140,838,285, and was measured up to about 1,799,000 above the figure. A route after its lender's
+/// market was already touched in the same block can cost less, 392,805 measured at Morpho Blue and
+/// 1,257,258 at Venus: no figure counts on it. The front tags every fill that goes through the
+/// pool's own swap as routed: where the pool's operator or guardian has shut its direct lane, that
+/// is every size of a credit listing, and one its own tokens cover, which costs 255,788, is then
+/// charged this too.
+pub(super) const ROUTE_GAS: u64 = 420_000;
 
 /// What one swap's call adds to a transaction's gas limit, named by every book
 /// (`gas_limit_addition`): the dearest call measured on any route, 2,305,335 before refunds for a
@@ -373,8 +381,8 @@ impl EfficientPropState {
         })
     }
 
-    /// What a fill the pool pays from its own tokens is expected to cost its transaction, beside
-    /// what tycho-execution's estimator adds, published with the book (`expected_gas`). Through the
+    /// Under the least a fill the pool pays from its own tokens costs its transaction, beside what
+    /// tycho-execution's estimator adds, published with the book (`expected_gas`). Through the
     /// fallback router it is that fill at the door and the least of the router's additions, over
     /// the charge, which is the cheaper branch's. `None` on a listing with a credit mode, where
     /// `credit_mode`: its routed fills cost several times the others, whichever sizes the book
@@ -824,7 +832,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.amount, amount(expected));
-        assert_eq!(result.gas, amount(96_744));
+        assert_eq!(result.gas, amount(91_000));
     }
 
     #[test]
@@ -836,28 +844,50 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.amount, amount(1_000_000_000_000_000_000));
-        assert_eq!(result.gas, amount(96_744));
+        assert_eq!(result.gas, amount(91_000));
     }
 
-    /// Every fill measured through `PropAMMExecutor`, each the first of its block and its own
-    /// transaction, by the class of its listing: the least net of its refund, and the dearest call
-    /// before it. No class is charged above its least, and the one gas limit covers every dearest
-    /// and the most the fallback router adds to one, 74,415.
+    /// The fills measured through `PropAMMExecutor`, each the first of its block and its own
+    /// transaction, by its class, the figure it is charged: the least, net of its refund. No class
+    /// is charged above it. The one exception is no row here: see [`ROUTE_GAS`].
     #[rstest]
-    #[case::reading_no_price_on_ethereum(FillPath::Custody, 96_744, 134_257)]
-    #[case::reading_a_price_print_on_ethereum(FillPath::Custody, 107_457, 159_216)]
-    #[case::of_a_credit_mode_on_ethereum(FillPath::Custody, 117_667, 187_070)]
-    #[case::of_three_safety_hooks_on_ethereum(FillPath::Custody, 321_137, 529_512)]
-    #[case::of_a_credit_mode_on_bnb_chain(FillPath::Custody, 110_950, 180_326)]
-    #[case::through_morpho_blue(FillPath::Route, 477_872, 672_392)]
-    #[case::through_morpho_blue_with_three_safety_hooks(FillPath::Route, 587_899, 842_251)]
-    #[case::through_venus(FillPath::Route, 1_384_647, 2_305_335)]
-    fn the_fixed_gas_figures_hold_for_every_fill_measured(
-        #[case] path: FillPath,
+    #[case::of_all_the_pool_holds_on_ethereum(OWN_TOKENS_GAS, 91_944)]
+    #[case::reading_no_price_on_ethereum(OWN_TOKENS_GAS, 96_744)]
+    #[case::reading_a_price_print_on_ethereum(OWN_TOKENS_GAS, 107_457)]
+    #[case::of_a_credit_mode_on_ethereum(OWN_TOKENS_GAS, 117_667)]
+    #[case::of_three_safety_hooks_on_ethereum(OWN_TOKENS_GAS, 321_137)]
+    #[case::of_a_credit_mode_on_bnb_chain(OWN_TOKENS_GAS, 110_950)]
+    #[case::of_all_collateral_at_morpho_blue(ROUTE_GAS, 424_453)]
+    #[case::of_all_collateral_at_morpho_blue_paid_to_the_taker(ROUTE_GAS, 422_673)]
+    #[case::of_some_collateral_at_morpho_blue(ROUTE_GAS, 433_951)]
+    #[case::of_some_collateral_at_morpho_blue_paid_to_the_taker(ROUTE_GAS, 432_171)]
+    #[case::repaying_all_at_morpho_blue(ROUTE_GAS, 477_872)]
+    #[case::through_morpho_blue_with_three_safety_hooks(ROUTE_GAS, 587_899)]
+    #[case::of_all_collateral_at_venus(ROUTE_GAS, 1_328_500)]
+    #[case::repaying_at_venus(ROUTE_GAS, 1_384_647)]
+    #[case::borrowing_at_venus(ROUTE_GAS, 1_765_284)]
+    fn no_first_fill_measured_is_charged_more_than_it_costs(
+        #[case] class: u64,
         #[case] least: u64,
-        #[case] dearest: u64,
     ) {
-        assert!(weth_usdc_state().gas(path) <= amount(least));
+        assert!(class <= least);
+    }
+
+    /// Each of the two figures is at most 2 % under the least fill measured of its class.
+    #[test]
+    fn two_figures_are_within_2_percent_of_the_least_fill_of_their_class() {
+        for (class, least) in [(OWN_TOKENS_GAS, 91_944), (ROUTE_GAS, 422_673)] {
+            assert!((least * 98..=least * 100).contains(&(class * 100)), "{class}");
+        }
+    }
+
+    /// The dearest call measured of each class, before refunds: the one gas limit covers each and
+    /// the most the fallback router adds to one, 74,415.
+    #[rstest]
+    fn the_gas_limit_covers_every_fill_measured(
+        #[values(134_257, 159_216, 187_070, 529_512, 180_326, 672_392, 842_251, 2_305_335)]
+        dearest: u64,
+    ) {
         assert!(GAS_LIMIT_ADDITION >= dearest + 74_415);
     }
 
@@ -874,12 +904,12 @@ mod tests {
         assert_eq!(swap.gas, amount(35_181));
     }
 
-    /// A book names what a swap is expected to cost where one figure says it: a listing with no
-    /// credit mode, sent direct, or through the fallback router (96,744 + 48,794 at its door, less
+    /// A book names a figure under the least a swap costs where one says it: a listing with no
+    /// credit mode, sent direct, or through the fallback router (91,000 + 48,794 at its door, less
     /// the 40,000 and the 8,000 the gas estimator adds at the least).
     #[rstest]
-    #[case::sent_direct(false, false, Some(96_744))]
-    #[case::through_the_fallback_router(true, false, Some(97_538))]
+    #[case::sent_direct(false, false, Some(91_000))]
+    #[case::through_the_fallback_router(true, false, Some(91_794))]
     #[case::of_a_credit_mode(false, true, None)]
     fn a_book_names_an_expected_gas_where_one_figure_says_it(
         #[case] through_fallback: bool,
@@ -1156,7 +1186,7 @@ mod tests {
         };
         assert!(message.contains("consumed amount: 99990000000000000"), "{message}");
         assert_eq!(partial.amount, amount(298_970_099));
-        assert_eq!(partial.gas, amount(96_744));
+        assert_eq!(partial.gas, amount(91_000));
     }
 
     /// A custody filled at one size has nothing a margin under it to hand back: an amount between
@@ -1263,15 +1293,15 @@ mod tests {
     /// route's. A bid between the two is refused with a margin under the custody's most handed
     /// back, at the custody's gas.
     #[rstest]
-    #[case::a_custody_bid(50_000_000_000_000_000, true, Some(96_744))]
-    #[case::a_custody_chord(75_000_000_000_000_000, true, Some(96_744))]
-    #[case::the_custody_bid_handed_back(99_990_000_000_000_000, true, Some(96_744))]
-    #[case::the_largest_custody_bid(100_000_000_000_000_000, true, Some(96_744))]
-    #[case::a_routed_bid(250_000_000_000_000_000, true, Some(477_872))]
-    #[case::a_routed_chord(500_000_000_000_000_000, true, Some(477_872))]
-    #[case::the_largest_routed_bid(1_000_000_000_000_000_000, true, Some(477_872))]
-    #[case::a_custody_ask(1_505_000_000, false, Some(96_744))]
-    #[case::the_largest_custody_ask(3_010_000_000, false, Some(96_744))]
+    #[case::a_custody_bid(50_000_000_000_000_000, true, Some(91_000))]
+    #[case::a_custody_chord(75_000_000_000_000_000, true, Some(91_000))]
+    #[case::the_custody_bid_handed_back(99_990_000_000_000_000, true, Some(91_000))]
+    #[case::the_largest_custody_bid(100_000_000_000_000_000, true, Some(91_000))]
+    #[case::a_routed_bid(250_000_000_000_000_000, true, Some(420_000))]
+    #[case::a_routed_chord(500_000_000_000_000_000, true, Some(420_000))]
+    #[case::the_largest_routed_bid(1_000_000_000_000_000_000, true, Some(420_000))]
+    #[case::a_custody_ask(1_505_000_000, false, Some(91_000))]
+    #[case::the_largest_custody_ask(3_010_000_000, false, Some(91_000))]
     // 0.1 WETH is the most custody fills, 0.25 WETH the least the route was sampled at.
     #[case::across_the_step(200_000_000_000_000_000, true, None)]
     fn a_credit_state_charges_each_fill_its_paths_gas(
@@ -1293,7 +1323,7 @@ mod tests {
                 assert!(message.contains("credit route"), "{message}");
                 assert!(message.contains("consumed amount: 99990000000000000"), "{message}");
                 assert_eq!(partial.amount, amount(298_970_099));
-                assert_eq!(partial.gas, amount(96_744));
+                assert_eq!(partial.gas, amount(91_000));
             }
         }
     }
@@ -1316,8 +1346,8 @@ mod tests {
             panic!("expected the most the listing fills, got {most:?}");
         };
         assert_eq!(partial.amount, amount(2_699_729_999));
-        assert_eq!(partial.gas, amount(477_872));
-        assert_eq!(smallest.gas, amount(477_872));
+        assert_eq!(partial.gas, amount(420_000));
+        assert_eq!(smallest.gas, amount(420_000));
     }
 
     /// A credit state round-trips with its route marks.
