@@ -484,8 +484,9 @@ impl EfficientPropFeedBuilder {
     ///
     /// Fails for a chain other than Ethereum, Base, BNB Chain, Arbitrum and Robinhood, for Ethereum
     /// or BNB Chain without a state URL or another with one, for an RPC URL, a state URL or a desk
-    /// list URL that is not one, for a state URL or a desk list URL that is neither https nor http
-    /// to a loopback host, for a desk list's largest age under 30 s, for a front, factory or
+    /// list URL that is not one, for an RPC URL that is neither http nor https, for a state URL or
+    /// a desk list URL that is neither https nor http to a loopback host, for a desk list's largest
+    /// age under 30 s, for a `min_tvl_usd` that is negative or not finite, for a front, factory or
     /// implementation that is not an address or is the zero address, for a pool code version that
     /// cannot be read as 5, for a feed config that never withdraws a snapshot, for one whose books
     /// must hold for as long as a maker's word stands or longer ([`Self::feed_config`]), for a
@@ -576,8 +577,19 @@ impl EfficientPropFeedBuilder {
         let landing_allowance = self
             .landing_allowance
             .unwrap_or(default_landing_allowance);
-        let rpc_url = Url::parse(&self.rpc_url)
-            .map_err(|e| FeedError::InvalidInput(format!("Efficient PropAMM RPC URL: {e}")))?;
+        let invalid_url = |reason: String| {
+            FeedError::InvalidInput(format!("Efficient PropAMM RPC URL (omitted): {reason}"))
+        };
+        let rpc_url = Url::parse(&self.rpc_url).map_err(|e| invalid_url(e.to_string()))?;
+        if !matches!(rpc_url.scheme(), "http" | "https") {
+            return Err(invalid_url("the scheme must be http or https".to_string()));
+        }
+        let min_tvl_usd = self.book_config.min_tvl_usd;
+        if !min_tvl_usd.is_finite() || min_tvl_usd < 0.0 {
+            return Err(FeedError::InvalidInput(format!(
+                "Efficient PropAMM min_tvl_usd must be finite and not negative, got {min_tvl_usd}"
+            )));
+        }
         if !(1..=MAX_RUNGS).contains(&self.rungs) {
             return Err(FeedError::InvalidInput(format!(
                 "Efficient PropAMM sizes per side must be 1 to {MAX_RUNGS}, not {}",
@@ -4715,6 +4727,12 @@ mod tests {
         },
         "relative URL without a base"
     )]
+    #[case::a_websocket_url(
+        |builder: EfficientPropFeedBuilder| {
+            EfficientPropFeedBuilder::new(builder.book_config, "wss://node".into())
+        },
+        "RPC URL (omitted): the scheme must be http or https"
+    )]
     #[case::a_front_that_is_not_an_address(
         |mut builder: EfficientPropFeedBuilder| {
             builder.deployment.front = Bytes::from(vec![1u8; 4]);
@@ -4747,6 +4765,19 @@ mod tests {
         let builder = EfficientPropFeedBuilder::new(book_config(), "http://node".to_string());
 
         assert_refused(change(builder), reason);
+    }
+
+    /// A floor no worth can be held to does not build.
+    #[rstest]
+    fn the_builder_refuses_a_floor_that_is_no_amount(
+        #[values(f64::NAN, f64::INFINITY, -1.0)] min_tvl_usd: f64,
+    ) {
+        let config = BookFeedConfig { min_tvl_usd, ..book_config() };
+
+        assert_refused(
+            EfficientPropFeedBuilder::new(config, "http://node".to_string()),
+            "min_tvl_usd must be finite and not negative",
+        );
     }
 
     /// The default tuning on Base, withdrawing a snapshot after `max_snapshot_age`.
