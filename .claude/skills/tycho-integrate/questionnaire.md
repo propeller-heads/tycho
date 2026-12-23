@@ -60,6 +60,19 @@ Pitfalls that burned earlier integrations:
    oracle changed, a role granted), set it up on an anvil fork, trace the same quote and swap
    again, and add the slots that path reads. A slot read only in such a configuration is still in
    the table. For each piece of state, where it lives and what changes it.
+7a. **Static lists**: what the code can do, next to what the traces of §7 saw it do. For every
+   contract of §1 in which a quote or a swap executes code, run `analyse.py`
+   (`.claude/skills/bytecode-analysis/SKILL.md`) with the entry keys the traced calls entered, and
+   keep the lists under `RUN/bytecode/`. A contract is left out only when it is a traded token
+   that the swap calls solely through the standard ERC-20 selectors; propose any other exclusion
+   with its evidence. Then reconcile the lists with the rest of the spec:
+   - every slot of the read set belongs to a listed read, and a listed read that no trace touched
+     is a row of the read set too, marked as not exercised, with the configuration that reaches it
+     when you can find one;
+   - every writer of a listed read is a mutation surface of §8;
+   - every call whose target or selector the code does not fix, and every environment read, is
+     listed with what decides it and what it means for a quote;
+   - a list marked partial is reported as partial, with its reason.
 8. **Mutation surfaces**: every way that state changes (swaps, liquidity, fee or config writes,
    pause, upgrade, admin keys): who can trigger it, its signal (event, or storage write only), and
    blocks where it fired.
@@ -105,7 +118,7 @@ Pitfalls that burned earlier integrations:
 
 Sections in this order: Summary (integration type, chains, scope, sibling), Contracts and proxies,
 Interfaces, How a swap works, Pricing and integration type, Limits, Freshness, Read set (§7, per
-configuration), Mutation surfaces, Components and dependencies, Balances, Quote checks and golden
+configuration), Static lists and scope (§7a), Mutation surfaces, Components and dependencies, Balances, Quote checks and golden
 vectors, Gas, Test range, Differences from the sibling, Other implementations, Unknowns, Open risks,
 Out of scope.
 

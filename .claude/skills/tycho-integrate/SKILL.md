@@ -56,20 +56,27 @@ or a partial integration: build only the layers that differ, and say which.
 Spawn a subagent (fresh context) with: the intake, `questionnaire.md` from this skill,
 `.claude/knowledge/integration.md` § Baseline, `.claude/knowledge/verification.md` § Tycho and
 chain methods and `.claude/knowledge/architecture.md` § Choosing an integration type (pass their
-contents). It writes `RUN/SPEC.md` and may write fork setup scripts
-under `RUN/fork/`; it edits no repository code.
+contents), and `.claude/skills/bytecode-analysis/SKILL.md`. It writes `RUN/SPEC.md` and the static
+lists under `RUN/bytecode/` (questionnaire §7a), and may write fork setup scripts under `RUN/fork/`;
+it edits no repository code.
 
 Then spawn a second fresh subagent to break the spec: give it `SPEC.md` and the same knowledge
 sections, and ask it to rerun the evidence of every critical claim and to look for a block, a
 direction, a component or an admin-reachable configuration where the claim fails, and for a slot
-the swap or quote reads that the read set leaves out. Refuted claims go back to research once; anything
-still contested is marked so in SPEC.md as an open risk.
+the swap or quote reads that the read set leaves out. Give it `RUN/bytecode/` too, and ask it to
+attack every contract the spec leaves out of the static lists (a call into it with a selector
+outside the standard ERC-20 set, or behaviour of it the quote depends on) and to look for a listed
+read, writer, call site or environment read that the spec does not account for. Refuted claims go
+back to research once; anything still contested is marked so in SPEC.md as an open risk.
 
 ## 3. Gate: the spec
 
 Show the person the path to `RUN/SPEC.md` and a summary: the integration type and why, the layers it
 needs (an RFQ or a pAMM may have no indexing layer), contracts and proxies, how a swap works, limits
-per direction, the read set with every slot nothing tracks and why, components and dependencies,
+per direction, the read set with every slot nothing tracks and why, the contracts left out of the
+static lists and why, what the lists show that nothing accounts for (a read nothing tracks, a
+writer of a read slot with no block or fork case that exercises it, a call whose target the code
+does not fix, an environment read), any list marked partial, components and dependencies,
 balances, gas per direction, the test range, unknowns and open risks. In the same question, ask the
 design questions that have no precedent on main, and every trade-off with a quantified cost (an
 inexact limit, an execution tolerance), each with its options and their cost.
@@ -89,7 +96,8 @@ Before any code, write `RUN/DESIGN.md` from the approved spec:
   order every layer relies on; the executor's swap data.
 - **Read-set coverage**: every row of the spec's read set mapped to the attribute, balance or
   storage that carries it, or to the simulation refusing the direction while that configuration
-  holds. A slot with neither is a design question.
+  holds. A slot with neither is a design question. Every read of the static lists is a row, traced
+  or not, and every writer of one is mapped to the test that exercises it.
 - **Design questions**: each with at least three options when three exist, one of them tracking
   the state fully, each with its cost (code, RPC calls, inexact limits, refused directions).
 
@@ -167,13 +175,27 @@ Show the person each hit, with its reason. A hit that only carries out what they
 2. The full protocol-testing range run passes on the spec's test range, with execution on (no
    `skip_execution`: the executor is in `EXECUTOR_MAPPING` with its runtime-bytecode fixture).
 3. Every proxy in SPEC.md still points at the implementation the spec recorded.
-4. A fresh `/tycho-review integrate/<slug> --spec RUN/DESIGN.md` of the whole branch, from a context
+4. Branch coverage, when the integration has a range run
+   (`.claude/skills/bytecode-analysis/SKILL.md` § Coverage and the check): repeat the range run
+   with `--coverage` (it starts a local anvil fork for its traces, so `anvil` must be on the
+   PATH), write the static lists again with the entry keys the run entered, and write
+   `protocols/testing/bytecode/<protocol_system>.yaml`. Close what
+   `check.py` leaves open in this order: a test case that executes the edge (a guard's reverting
+   edge is executed by a case the harness expects to fail), a `dominated`, `tracked`, `constant`
+   or `target` decision where its mechanical check holds, and `accepted` with a reason only for
+   what is left. Then spawn a fresh subagent with the check's summary, the lists and SPEC.md, and
+   ask it to refute each `accepted` reason and each exclusion with evidence; a refuted one goes
+   back to a test case or to the person. An integration without a range run gets the lists and
+   the declaration file, and the check reports its coverage as not measured.
+5. A fresh `/tycho-review integrate/<slug> --spec RUN/DESIGN.md` of the whole branch, from a context
    that has not seen the build. A blocking finding sends its layer back to step 4.
 
 ## 6. Gate: the PR
 
 Write `RUN/PR.md`: what was built per layer, verified results (commands and counts), limitations,
-the decisions the person made, findings left open, and the output of the diff check in step 4.
+the decisions the person made, findings left open, the output of the diff check in step 4, and the
+summary `check.py` printed. Show the person every `accepted` decision and every excluded contract
+with its reason: each is theirs to approve, like a relaxed test.
 Show it and ask for approval to push. Only on approval:
 
 ```bash
