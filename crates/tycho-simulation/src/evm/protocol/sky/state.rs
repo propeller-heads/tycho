@@ -2,7 +2,6 @@ use std::{any::Any, collections::HashMap};
 
 use alloy::primitives::U256;
 use num_bigint::BigUint;
-use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 use tycho_common::{
     dto::ProtocolStateDelta,
@@ -22,7 +21,7 @@ use crate::evm::{
         safe_math::{safe_add_u256, safe_div_u256, safe_mul_u256, safe_sub_u256},
         u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
     },
-    query_pool_swap::{is_within_tolerance, price_to_f64_with_decimals, tolerance_width},
+    query_pool_swap::{flat_price_target_swap, price_to_f64_with_decimals},
 };
 
 const WAD: u128 = 1_000_000_000_000_000_000;
@@ -469,52 +468,8 @@ impl ProtocolSim for SkyState {
                 let result = self.get_amount_out(max_in.clone(), token_in, token_out)?;
                 Ok(PoolSwap::new(max_in, result.amount, result.new_state, None))
             }
-            SwapConstraint::PoolTargetPrice { target, tolerance, min_amount_in, max_amount_in } => {
-                if !tolerance.is_finite() || *tolerance < 0.0 {
-                    return Err(SimulationError::InvalidInput(
-                        format!("tolerance {tolerance} is negative or not finite"),
-                        None,
-                    ));
-                }
-                if let (Some(min), Some(max)) = (min_amount_in, max_amount_in) {
-                    if min > max {
-                        return Err(SimulationError::InvalidInput(
-                            format!("min_amount_in {min} is above max_amount_in {max}"),
-                            None,
-                        ));
-                    }
-                }
-                let target =
-                    price_to_f64_with_decimals(target, token_in.decimals, token_out.decimals)?;
-                let price = self.execution_price(gem_to_stable)?;
-                if price < target {
-                    return Err(SimulationError::InvalidInput(
-                        format!(
-                            "price {price} is below target {target}, and a swap cannot move it"
-                        ),
-                        None,
-                    ));
-                }
-                if is_within_tolerance(price, target, tolerance_width(*tolerance)) {
-                    return Ok(zero_swap());
-                }
-                let (mut amount_in, _) =
-                    self.get_limits(token_in.address.clone(), token_out.address.clone())?;
-                if let Some(max) = max_amount_in {
-                    amount_in = amount_in.min(max.clone());
-                }
-                if amount_in.is_zero() ||
-                    min_amount_in
-                        .as_ref()
-                        .is_some_and(|min| amount_in < *min)
-                {
-                    return Ok(zero_swap());
-                }
-                let result = self.get_amount_out(amount_in.clone(), token_in, token_out)?;
-                if result.amount.is_zero() {
-                    return Ok(zero_swap());
-                }
-                Ok(PoolSwap::new(amount_in, result.amount, result.new_state, None))
+            SwapConstraint::PoolTargetPrice { .. } => {
+                flat_price_target_swap(self, params, self.execution_price(gem_to_stable)?)
             }
         }
     }
@@ -1020,7 +975,7 @@ mod tests {
     }
 
     /// `price` scaled by `numerator / denominator`.
-    fn scaled(price: &Price, numerator: u32, denominator: u32) -> Price {
+    fn scaled(price: &Price, numerator: u64, denominator: u64) -> Price {
         Price::new(&price.numerator * numerator, &price.denominator * denominator)
     }
 
@@ -1207,18 +1162,73 @@ mod tests {
         assert_zero_swap(&swap, &state);
     }
 
-    #[test]
-    fn query_pool_swap_target_on_a_halted_direction_errors() {
-        let state = psm_state(HALTED, U256::ZERO);
-        let res = state.query_pool_swap(&target(
-            &usdc(),
-            &dai(),
-            usdc_dai_price(500_000_000_000_000_000),
-            1e-4,
-            None,
-            None,
-        ));
+    #[rstest]
+    #[case::sell_gem(psm_state(HALTED, U256::ZERO), usdc(), dai())]
+    #[case::buy_gem(psm_state(U256::ZERO, HALTED), dai(), usdc())]
+    fn query_pool_swap_target_on_a_halted_direction_errors(
+        #[case] state: SkyState,
+        #[case] token_in: Token,
+        #[case] token_out: Token,
+    ) {
+        // Half the price of the same direction without the halt.
+        let half =
+            scaled(&flat_price(&psm_state(U256::ZERO, U256::ZERO), &token_in, &token_out), 1, 2);
+
+        let res = state.query_pool_swap(&target(&token_in, &token_out, half, 1e-4, None, None));
+
         assert!(matches!(res, Err(SimulationError::RecoverableError(_))));
+    }
+
+    #[rstest]
+    #[case::inside_the_band(9_999_999_999_995, true)] // 5e-13 below the price
+    #[case::outside_the_band(9_999_999_999_900, false)] // 1e-11 below the price
+    fn query_pool_swap_target_with_zero_tolerance_has_a_1e12th_band(
+        #[case] parts_per_1e13: u64,
+        #[case] is_zero_swap: bool,
+    ) {
+        let (state, token_in, token_out) = leg(Leg::PsmBuyGem);
+        let near =
+            scaled(&flat_price(&state, &token_in, &token_out), parts_per_1e13, 10_000_000_000_000);
+
+        let swap = state
+            .query_pool_swap(&target(&token_in, &token_out, near, 0.0, None, None))
+            .unwrap();
+
+        if is_zero_swap {
+            assert_zero_swap(&swap, &state);
+        } else {
+            // 2M USDC at 1.002 DAI each.
+            assert_eq!(swap.amount_in(), &u256_to_biguint(wad(2_004_000)));
+            assert_eq!(swap.amount_out(), &BigUint::from(2_000_000_000_000u64));
+        }
+    }
+
+    #[test]
+    fn query_pool_swap_target_is_a_zero_swap_when_the_capped_input_pays_nothing() {
+        let (state, token_in, token_out) = leg(Leg::PsmBuyGem);
+        let below = scaled(&flat_price(&state, &token_in, &token_out), 99, 100);
+        // 1e12 wei of DAI is one raw USDC before the 0.2% tout, so it buys none.
+        let max_amount_in = BigUint::from(1_000_000_000_000u64);
+
+        let swap = state
+            .query_pool_swap(&target(&token_in, &token_out, below, 1e-4, None, Some(max_amount_in)))
+            .unwrap();
+
+        assert_zero_swap(&swap, &state);
+    }
+
+    #[rstest]
+    #[case::negative(-1e-4)]
+    #[case::nan(f64::NAN)]
+    #[case::infinite(f64::INFINITY)]
+    fn query_pool_swap_target_rejects_an_invalid_tolerance(#[case] tolerance: f64) {
+        let (state, token_in, token_out) = leg(Leg::PsmSellGem);
+        let below = scaled(&flat_price(&state, &token_in, &token_out), 99, 100);
+
+        let res =
+            state.query_pool_swap(&target(&token_in, &token_out, below, tolerance, None, None));
+
+        assert!(matches!(res, Err(SimulationError::InvalidInput(_, _))));
     }
 
     #[test]

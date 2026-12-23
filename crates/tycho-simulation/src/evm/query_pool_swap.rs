@@ -47,6 +47,70 @@ pub(crate) fn tolerance_width(tolerance: f64) -> f64 {
     }
 }
 
+/// Answers [`SwapConstraint::PoolTargetPrice`] for a venue whose price does not move with trade
+/// size, which [`query_pool_swap`]'s search cannot.
+///
+/// `price` is the flat price of selling `token_in`, net of fees, in whole `token_out` per whole
+/// `token_in`.
+///
+/// - A target that `price` is already within [`tolerance_width`] of gives a zero-amount swap.
+/// - Every tradable amount meets a target below that, so it gives the full fill: `get_limits`'
+///   input capped at `max_amount_in`, quoted by `get_amount_out`. The fill is a zero-amount swap
+///   when its input is zero or below `min_amount_in`, or when it pays nothing.
+///
+/// # Errors
+/// `InvalidInput` for a target above `price`, a negative or non-finite `tolerance`,
+/// `min_amount_in` above `max_amount_in`, or another constraint than `PoolTargetPrice`.
+pub(crate) fn flat_price_target_swap(
+    state: &dyn ProtocolSim,
+    params: &QueryPoolSwapParams,
+    price: f64,
+) -> Result<PoolSwap, SimulationError> {
+    let invalid = |message: String| Err(SimulationError::InvalidInput(message, None));
+    let SwapConstraint::PoolTargetPrice { target, tolerance, min_amount_in, max_amount_in } =
+        params.swap_constraint()
+    else {
+        return invalid("the constraint is not a PoolTargetPrice".to_string());
+    };
+    if !tolerance.is_finite() || *tolerance < 0.0 {
+        return invalid(format!("tolerance {tolerance} is negative or not finite"));
+    }
+    if let (Some(min), Some(max)) = (min_amount_in, max_amount_in) {
+        if min > max {
+            return invalid(format!("min_amount_in {min} is above max_amount_in {max}"));
+        }
+    }
+    let (token_in, token_out) = (params.token_in(), params.token_out());
+    let target = price_to_f64_with_decimals(target, token_in.decimals, token_out.decimals)?;
+    if price < target {
+        return invalid(format!(
+            "price {price} is below target {target}, and a swap cannot move it"
+        ));
+    }
+
+    let zero_swap = || PoolSwap::new(BigUint::zero(), BigUint::zero(), state.clone_box(), None);
+    if is_within_tolerance(price, target, tolerance_width(*tolerance)) {
+        return Ok(zero_swap());
+    }
+    let (mut amount_in, _) =
+        state.get_limits(token_in.address.clone(), token_out.address.clone())?;
+    if let Some(max) = max_amount_in {
+        amount_in = amount_in.min(max.clone());
+    }
+    if amount_in.is_zero() ||
+        min_amount_in
+            .as_ref()
+            .is_some_and(|min| amount_in < *min)
+    {
+        return Ok(zero_swap());
+    }
+    let result = state.get_amount_out(amount_in.clone(), token_in, token_out)?;
+    if result.amount.is_zero() {
+        return Ok(zero_swap());
+    }
+    Ok(PoolSwap::new(amount_in, result.amount, result.new_state, None))
+}
+
 /// Find the swap amount to reach a target price.
 ///
 /// Uses a history-based Brent's method adapted for AMM price curves.
