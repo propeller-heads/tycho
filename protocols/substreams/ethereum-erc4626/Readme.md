@@ -52,21 +52,22 @@ vault takes effect only after a resync from that vault's first interaction.
 Every vault except sDAI is an ERC1967 proxy. The package and the simulation rely on these
 properties of the implementations live at block 26,692,905:
 
-| Vault | Implementation | Share balances | Read only on the accrual branch | Other contracts read |
-|---|---|---|---|---|
-| spUSDC, spUSDT, spETH | `0x1b992302652a92611dcd5090d1cb388c6377f455` | mapping at slot 9 | `vsr` | the asset's balance of the vault (idle liquidity) |
-| sUSDS | `0x4e7991e5c547ce825bdeb665ee14a3274f9f61e0` | mapping at slot 2 | `ssr` | Vat (immutable) |
-| sUSDC | `0xf943cb8d5f06f2bbf352878ebef3ec5c537a20ba` | mapping at slot 2 | `ssr`, forwarded to sUSDS | sUSDS, LitePSM `0xa188eec8f81263234da3622a406892f3d630f98c` (both immutable) |
-| stUSDS | `0x7a61b7adcfd493f7cf0f86dfcecb94b72c227f22` | mapping at slot 2 | `str` | Vat, Jug, LockstakeClipper (all immutable) |
-| sDAI | not a proxy | mapping at slot 1 | — | Pot, which DCI indexes in full |
+| Vault | Implementation | Share balances | Other contracts its getters read |
+|---|---|---|---|
+| spUSDC, spUSDT, spETH | `0x1b992302652a92611dcd5090d1cb388c6377f455` | mapping at slot 9 | the asset's balance of the vault (idle liquidity) |
+| sUSDS | `0x4e7991e5c547ce825bdeb665ee14a3274f9f61e0` | mapping at slot 2 | none (only `drip` calls the Vat) |
+| sUSDC | `0xf943cb8d5f06f2bbf352878ebef3ec5c537a20ba` | mapping at slot 2 | sUSDS and the UsdsPsmWrapper `0xa188eec8f81263234da3622a406892f3d630f98c` (both immutable); through the wrapper, the DssLitePsm `0xf6e72db5454dd049d0788e411b06cfaf16853042` (`tin`, `tout`, its DAI balance) and the USDC balance of its pocket `0x37305b1cd40574e4c5ce33f8e8306be057fd7341` |
+| stUSDS | `0x7a61b7adcfd493f7cf0f86dfcecb94b72c227f22` | mapping at slot 2 | Vat, Jug, LockstakeClipper (all immutable) |
+| sDAI | not a proxy | mapping at slot 1 | Pot, which DCI indexes in full |
 
-After an implementation change, re-check each column:
+After an implementation change, re-check:
 
 - **Share balances:** a moved mapping makes the component fail to decode, so it shows up at once.
-- **Accrual-branch reads:** update `extra_entrypoints` and resync. DCI re-traces when a traced
-  slot changes, but on the branch the upgrade block takes. Upgrade spells usually drip, so that
-  is often the branch on which `rho == block.timestamp`, which skips the rate: the gap the extra
-  entrypoints close.
+- **Rate reads:** state the new implementation reads only on the accrual branch needs an
+  [extra entrypoint](#entrypoints) and a resync. DCI re-traces when a slot holding an address the
+  trace called changes, as the implementation slot does, but on the branch the upgrade block
+  takes. Upgrade spells usually drip, so that is often the branch on which
+  `rho == block.timestamp`, which skips the rate: the gap the extra entrypoints close.
 - **Other contracts:** a new Vat, Jug or Clipper address also needs the
   [Deployment](#deployment) blacklist updated.
 

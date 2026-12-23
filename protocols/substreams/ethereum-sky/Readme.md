@@ -29,9 +29,8 @@ subDAO) share one ecosystem, and their venues are split across Tycho protocols b
     the chainlog, yield = Sky Savings Rate) but *marketed* as "Spark Savings". Live.
   - sDAI `0x83f20f44975d03b1b09e64809b757c47f942beea` — Sky core (DSR). Live. Its rate
     reads only `pot`, which DCI indexes in full.
-  - spUSDC/spUSDT/spETH — Spark's own vaults backed by its Liquidity Layer. Configured; the
-    simulation drops the ones `erc4626_filter` lists until indexers resync on
-    `ethereum-erc4626` v0.2.0.
+  - spUSDC/spUSDT/spETH — Spark's own vaults backed by its Liquidity Layer. Configured;
+    clients drop the vaults `erc4626_filter` lists, until that filter is removed.
   - stUSDS `0x99cd4ec3f88a45940936f469e4bb72a2a701eeb9` — Sky core (Lockstake engine).
     Configured in `ethereum-erc4626` v0.2.0. Its deposit cap and utilization-gated withdrawals
     reach the simulation through `maxDeposit` and `maxRedeem`.
