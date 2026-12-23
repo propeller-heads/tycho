@@ -18,8 +18,43 @@ use crate::protocol::models::ProtocolComponent;
 pub const NATIVE_WRAPPER_ID: &str = "native_wrapper";
 const NATIVE_WRAPPER_PROTOCOL_SYSTEM: &str = "native_wrapper";
 const NATIVE_WRAPPER_PROTOCOL_TYPE: &str = "NativeWrapper";
-const WRAP_GAS: u64 = 7_000;
-const UNWRAP_GAS: u64 = 14_000;
+/// Gas that the router pays for one call to a chain's wrapped token.
+struct WrapperGas {
+    wrap: u64,
+    unwrap: u64,
+}
+
+/// Returns the gas that the router pays to wrap and to unwrap on `chain`.
+///
+/// Measured on traces of swaps through each chain's Tycho router in December 2026, with 10 to 26
+/// swaps per chain and direction. `call` is the gas that the trace reports for the call to the
+/// wrapped token:
+///
+/// - wrap = `call` + 100 to reach the contract, which the router touched earlier + 9,000 to send
+///   the native token - 2,300 that the EVM gives to a call that sends it.
+/// - unwrap = `call` + 100 to reach the contract.
+///
+/// Each value applies while the router holds some of the wrapped token, as it does on every
+/// measured chain. A wrap into an empty balance costs about 17,100 more. A wrap costs 2,800 less
+/// if the same transaction already changed the router's balance.
+///
+/// Arbitrum, Robinhood and Elysium cost more because their wrapped token is a proxy. Re-measure
+/// when a router or a wrapped token contract changes.
+fn get_wrapper_gas(chain: Chain) -> WrapperGas {
+    match chain {
+        Chain::Ethereum | Chain::Bsc => WrapperGas { wrap: 11_674, unwrap: 9_590 },
+        Chain::Base => WrapperGas { wrap: 11_502, unwrap: 9_514 },
+        Chain::Unichain => WrapperGas { wrap: 11_568, unwrap: 9_609 },
+        Chain::Polygon => WrapperGas { wrap: 10_837, unwrap: 9_625 },
+        Chain::Arbitrum => WrapperGas { wrap: 18_111, unwrap: 16_075 },
+        Chain::Robinhood | Chain::Elysium => WrapperGas { wrap: 17_783, unwrap: 15_771 },
+        // Not measured. Plasma's router has no swap through the wrapper in its last 1.5 million
+        // blocks. The other chains have no wrapper or no router in this repo.
+        Chain::Plasma | Chain::ZkSync | Chain::Starknet | Chain::Arc | Chain::Custom(_) | _ => {
+            WrapperGas { wrap: 11_674, unwrap: 9_590 }
+        }
+    }
+}
 
 /// Stateless 1:1 bridge between a chain's native token and its wrapped
 /// counterpart (e.g. ETH ↔ WETH).
@@ -92,7 +127,8 @@ impl ProtocolSim for NativeWrapperState {
     ) -> Result<GetAmountOutResult, SimulationError> {
         self.validate_tokens(&token_in.address, &token_out.address)?;
         let is_wrapping = token_in.address == self.native_token.address;
-        let gas = if is_wrapping { WRAP_GAS } else { UNWRAP_GAS };
+        let wrapper_gas = get_wrapper_gas(self.native_token.chain);
+        let gas = if is_wrapping { wrapper_gas.wrap } else { wrapper_gas.unwrap };
         Ok(GetAmountOutResult::new(amount_in, BigUint::from(gas), self.clone_box()))
     }
 
@@ -187,7 +223,7 @@ mod tests {
             .get_amount_out(amount.clone(), &native_token(), &wrapped_token())
             .expect("valid pair");
         assert_eq!(result.amount, amount);
-        assert_eq!(result.gas, BigUint::from(WRAP_GAS));
+        assert_eq!(result.gas, BigUint::from(11_674u64));
     }
 
     #[test]
@@ -198,7 +234,28 @@ mod tests {
             .get_amount_out(amount.clone(), &wrapped_token(), &native_token())
             .expect("valid pair");
         assert_eq!(result.amount, amount);
-        assert_eq!(result.gas, BigUint::from(UNWRAP_GAS));
+        assert_eq!(result.gas, BigUint::from(9_590u64));
+    }
+
+    #[test]
+    fn test_get_amount_out_gas_on_proxy_wrapper_chain() {
+        let state =
+            NativeWrapperState::new(Chain::Arbitrum).expect("Arbitrum should have a wrapper");
+        let native = Chain::Arbitrum.native_token();
+        let wrapped = Chain::Arbitrum
+            .wrapped_native_token()
+            .expect("Arbitrum should have a wrapper");
+        let amount = BigUint::from(1_000_000u64);
+
+        let wrap = state
+            .get_amount_out(amount.clone(), &native, &wrapped)
+            .expect("valid pair");
+        let unwrap = state
+            .get_amount_out(amount, &wrapped, &native)
+            .expect("valid pair");
+
+        assert_eq!(wrap.gas, BigUint::from(18_111u64));
+        assert_eq!(unwrap.gas, BigUint::from(16_075u64));
     }
 
     #[test]
