@@ -1,35 +1,16 @@
-//! The JSON-RPC transport the pAMM feeds that read a chain read it through, and the block number a
-//! node names on each chain.
+//! The JSON-RPC transport the Efficient PropAMM feed reads its node through.
 
 use alloy::{
-    primitives::{address, Address},
     providers::RootProvider,
     rpc::{
         client::RpcClient,
         json_rpc::{RequestPacket, ResponsePacket},
     },
-    sol,
     transports::{utils::guess_local_url, TransportError, TransportErrorKind, TransportFut},
 };
 use reqwest::Url;
 
 use crate::snapshot_feed::errors::FeedError;
-
-sol! {
-    /// Arbitrum Nitro and Orbit chains' own block number, answered by the precompile at
-    /// [`ARBSYS_ADDRESS`].
-    function arbBlockNumber() external view returns (uint256);
-}
-
-/// `ArbSys`, the precompile of Arbitrum Nitro and Orbit chains that answers the chain's own block
-/// number inside an EVM call.
-pub(super) const ARBSYS_ADDRESS: Address = address!("0000000000000000000000000000000000000064");
-
-/// Whether `chain_id` is an Arbitrum Nitro or Orbit chain, whose EVM answers its parent chain's
-/// block as `block.number` while its node names blocks by the chain's own height.
-pub(super) fn is_arbitrum_stack(chain_id: u64) -> bool {
-    matches!(chain_id, 42161 | 4663)
-}
 
 /// A provider of the node at `url` over HTTP, through [`NodeTransport`].
 pub(super) fn node_provider(url: Url) -> Result<RootProvider, FeedError> {

@@ -46,11 +46,14 @@ use alloy::{
         address, aliases::U24, b256, keccak256, Address, Bytes as AlloyBytes, B256, U256, U64,
     },
     providers::{
-        bindings::IMulticall3::{
-            aggregate3Call, getBlockNumberCall, getChainIdCall, getCurrentBlockTimestampCall,
-            Call3, Result as Call3Result,
+        bindings::{
+            ArbSys::arbBlockNumberCall,
+            IMulticall3::{
+                aggregate3Call, getBlockNumberCall, getChainIdCall, getCurrentBlockTimestampCall,
+                Call3, Result as Call3Result,
+            },
         },
-        Provider, RootProvider, MULTICALL3_ADDRESS,
+        Provider, RootProvider, ARB_SYS_ADDRESS, MULTICALL3_ADDRESS,
     },
     rpc::{
         client::{BatchRequest, ClientRef, Waiter},
@@ -69,7 +72,7 @@ use tycho_common::models::Chain;
 
 use crate::{
     pamm::{
-        node::{arbBlockNumberCall, is_arbitrum_stack, node_provider, ARBSYS_ADDRESS},
+        node::node_provider,
         protocols::efficient_prop::{
             desks::ApprovedDesks,
             finder::ListingFinder,
@@ -4401,8 +4404,8 @@ impl DoorsReader {
     /// chain's block and stays there under a block override, ArbSys's own height. Nothing else is
     /// read by number there: their fronts' clock is the block's second (mode 0).
     fn block_number_call(&self) -> Call3 {
-        if is_arbitrum_stack(self.chain.id()) {
-            call(ARBSYS_ADDRESS, arbBlockNumberCall {}.abi_encode())
+        if matches!(self.chain, Chain::Arbitrum | Chain::Robinhood) {
+            call(ARB_SYS_ADDRESS, arbBlockNumberCall {}.abi_encode())
         } else {
             call(MULTICALL3_ADDRESS, getBlockNumberCall {}.abi_encode())
         }
