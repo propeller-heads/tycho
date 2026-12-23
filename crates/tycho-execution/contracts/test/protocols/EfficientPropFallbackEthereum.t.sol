@@ -13,6 +13,8 @@ import {Constants} from "../Constants.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {IExecutor} from "@interfaces/IExecutor.sol";
 import {IPropAMM} from "@interfaces/IPropAMM.sol";
+import {FallbackExecutor} from "@src/executors/FallbackExecutor.sol";
+import {TychoFallbackRouter} from "@src/fallback/TychoFallbackRouter.sol";
 import {IEfficientPropDoor} from "./EfficientPropEthereum.t.sol";
 
 /// @notice Swaps through the PropAMMFallbackExecutor and the fallback router
@@ -109,11 +111,11 @@ contract EfficientPropDoorFallbackEthereumForkTest is TestUtils, Constants {
     {
         // The fallback encoder's layout: the two tokens, the pAMM, then the
         // fallback protocol and its pool.
-        bytes memory data = v2FeeBps == 0
-            ? abi.encodePacked(tokenIn, tokenOut, door, UNISWAP_V3, pool)
-            : abi.encodePacked(
-                tokenIn, tokenOut, door, UNISWAP_V2, pool, uint8(v2FeeBps)
-            );
+        bytes memory fallbackSwap = v2FeeBps == 0
+            ? abi.encodePacked(UNISWAP_V3, pool)
+            : abi.encodePacked(UNISWAP_V2, pool, uint8(v2FeeBps));
+        bytes memory data =
+            abi.encodePacked(tokenIn, tokenOut, door, fallbackSwap);
         deal(tokenIn, address(this), amountIn);
         deal(tokenOut, RECEIVER, 10 ** IERC20Metadata(tokenOut).decimals());
         uint256 poolHeld = IERC20(tokenIn).balanceOf(pool);
@@ -128,8 +130,22 @@ contract EfficientPropDoorFallbackEthereumForkTest is TestUtils, Constants {
         uint256 charged = FALLBACK_SWAP_GAS + FALLBACK_ROUTER_OVERHEAD_GAS
             + (v2FeeBps == 0 ? FALLBACK_V3_QUOTE_GAS : FALLBACK_V2_QUOTE_GAS);
         if (noUpdate) {
-            vm.expectRevert();
+            vm.expectRevert(IEfficientPropDoor.NoFill.selector);
             IPropAMM(door).quote(tokenIn, tokenOut, amountIn);
+            // The router answers this quote to itself alone.
+            address router = FallbackExecutor(EXECUTOR).fallbackRouter();
+            vm.prank(router);
+            uint256 poolOut = TychoFallbackRouter(router)
+                .quoteFallback(
+                    TychoFallbackRouter.Swap({
+                        tokenIn: tokenIn,
+                        tokenOut: tokenOut,
+                        amountIn: amountIn,
+                        receiver: RECEIVER
+                    }),
+                    fallbackSwap
+                );
+            assertEq(amountOut, poolOut);
             assertEq(poolTook, amountIn);
             assertGe(swapGas + BAND_UNDER, charged + POOL_BRANCH_REFUND);
             return;

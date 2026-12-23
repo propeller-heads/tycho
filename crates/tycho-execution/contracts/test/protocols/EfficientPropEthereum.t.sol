@@ -14,8 +14,11 @@ import {TestUtils} from "../TestUtils.sol";
 import {IExecutor} from "@interfaces/IExecutor.sol";
 import {IPropAMM} from "@interfaces/IPropAMM.sol";
 
-/// The listing door's base token, the pair's first.
 interface IEfficientPropDoor {
+    /// The door's `quote` where its listing fills nothing in the block.
+    error NoFill();
+
+    /// The listing door's base token, the pair's first.
     function BASE() external view returns (address);
 }
 
@@ -203,7 +206,7 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
                 assertEq(bytes4(reason), NO_WORD);
             }
             vm.revertToState(beforeFill);
-            vm.expectRevert();
+            vm.expectRevert(IEfficientPropDoor.NoFill.selector);
             IPropAMM(door).quote(tokenIn, tokenOut, amountIn);
             return;
         }
