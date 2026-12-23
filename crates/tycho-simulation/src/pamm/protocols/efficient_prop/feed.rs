@@ -5730,16 +5730,25 @@ mod tests {
             assert_eq!(door_quotes(), asked);
         }
 
-        /// A pool asked alone, the next block's state holding no other's update, is given the time
-        /// it has beside others: while a poll waits for it, their updates go unseen. It is held
-        /// slow the same way, so the poll after the second serves them and does not wait.
+        /// Slow pools asked without the others, the next block's state holding no update of those,
+        /// are given the time they have beside them: while a poll waits, the others' updates go
+        /// unseen. They are held slow the same way, so the poll after the second serves the others
+        /// and does not wait.
+        #[rstest]
+        #[case::one_slow_pool(vec![2], ids([1, 3]))]
+        #[case::two_slow_pools(vec![2, 3], ids([1]))]
         #[tokio::test]
-        async fn a_slow_pool_asked_alone_is_given_no_longer_where_the_feed_knows_others() {
-            let node = FakeNode {
-                hung_doors: vec![2],
-                ..FakeNode::ethereum(vec![FakeListing::ethereum(1), FakeListing::ethereum(2)])
-            };
-            let mut alone = Polled::new(node, next_map(&[(2, false)])).await;
+        async fn slow_pools_asked_alone_are_given_no_longer_where_the_feed_knows_others(
+            #[case] slow: Vec<u32>,
+            #[case] others: BTreeSet<String>,
+        ) {
+            let updates: Vec<_> = slow
+                .iter()
+                .map(|&desk| (desk, false))
+                .collect();
+            let listings = [1, 2, 3].map(FakeListing::ethereum);
+            let node = FakeNode { hung_doors: slow, ..FakeNode::ethereum(listings.to_vec()) };
+            let mut alone = Polled::new(node, next_map(&updates)).await;
             alone.source.reader.pool_timeout = Duration::from_secs(1);
             for _ in 0..2 {
                 let error = alone
@@ -5750,10 +5759,10 @@ mod tests {
                     .to_string();
                 assert!(error.contains("did not answer within 1s"), "{error}");
             }
-            *alone.map.lock().unwrap() = next_map(&[(1, false), (2, false)]);
+            *alone.map.lock().unwrap() = next_map(&[(1, false), (2, false), (3, false)]);
             let started = std::time::Instant::now();
 
-            assert_eq!(polled(&alone.source).await, ids([1]));
+            assert_eq!(polled(&alone.source).await, others);
 
             assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
         }
@@ -5778,6 +5787,30 @@ mod tests {
         #[tokio::test]
         async fn a_node_slow_on_every_pool_fails_the_poll_and_leaves_none_out() {
             let (node, source) = two_pools(Chain::Base).await;
+            node.lock().unwrap().hung_doors = vec![1, 2];
+            for _ in 0..2 {
+                let error = source.fetch().await.unwrap_err();
+                assert!(matches!(error, FeedError::Connection(_)), "{error}");
+            }
+            node.lock().unwrap().hung_doors.clear();
+
+            assert_eq!(polled(&source).await, ids([1, 2]));
+        }
+
+        /// A pool left out for its pause is none a poll could have asked: where every other pool's
+        /// doors hang, no pool is at fault, and the next poll asks those again.
+        #[tokio::test]
+        async fn a_node_slow_on_every_pool_beside_one_left_out_leaves_no_other_out() {
+            let (node, source) = two_pools(Chain::Base).await;
+            {
+                let mut node = node.lock().unwrap();
+                node.listings
+                    .push(FakeListing::weth_usdc(3));
+                node.hung_doors = vec![3];
+            }
+            for _ in 0..2 {
+                assert_eq!(polled(&source).await, ids([1, 2]));
+            }
             node.lock().unwrap().hung_doors = vec![1, 2];
             for _ in 0..2 {
                 let error = source.fetch().await.unwrap_err();

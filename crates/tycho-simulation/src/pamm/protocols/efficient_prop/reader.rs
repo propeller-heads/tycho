@@ -1570,17 +1570,17 @@ impl DoorsReader {
             });
         }
         let block = BlockId::number(clock.number);
-        let (listings, given) = self.asked_now(listings);
-        let served: Vec<_> = listings
+        let mut served: Vec<_> = listings
             .into_iter()
             .filter_map(|listing| {
                 let probes = (probe(decimals(&listing.token0)?), probe(decimals(&listing.token1)?));
                 Some((listing, probes))
             })
             .collect();
+        let pools = self.leave_out_paused(&mut served);
         let sampled = &clock;
         let (doors, _) = self
-            .by_pool(&served, given, |served| async move {
+            .by_pool(&served, pools, |served| async move {
                 let (open, _) = self
                     .open_doors(&served, block, None)
                     .await?;
@@ -1703,10 +1703,7 @@ impl DoorsReader {
         read.timestamp = next.time;
         read.until_ms = clock.ms.saturating_add(1);
         let block = BlockId::number(head.number);
-        let found = listings.len();
-        let (listings, given) = self.asked_now(listings);
-        telemetry::record_listings_not_covered(NotCovered::NotOpened, found - listings.len());
-        let served: Vec<_> = listings
+        let mut served: Vec<_> = listings
             .into_iter()
             .filter_map(|listing| {
                 let probes = decimals(&listing.token0)
@@ -1718,6 +1715,9 @@ impl DoorsReader {
                 Some((listing, probes?))
             })
             .collect();
+        let known = served.len();
+        let pools = self.leave_out_paused(&mut served);
+        telemetry::record_listings_not_covered(NotCovered::NotOpened, known - served.len());
         let NextTaken {
             served,
             state,
@@ -1828,7 +1828,7 @@ impl DoorsReader {
                     .refused
                     .store(false, Ordering::Relaxed);
                 let (doors, not_kept) = self
-                    .by_pool(&served, given, |served| {
+                    .by_pool(&served, pools, |served| {
                         self.ask_doors(served, by_hash, block, &clock, &moments, &state)
                     })
                     .await?;
@@ -2017,46 +2017,45 @@ impl DoorsReader {
         }
     }
 
-    /// `listings` less those of the pools left out for now, and how long each pool's doors are
-    /// given to answer: [`Self::pool_timeout`] where the listings are of several pools, however
-    /// many of them this poll asks, and no less than the poll itself where they are of one (see
-    /// [`Self::by_pool`]).
-    fn asked_now(&self, mut listings: Vec<Listing>) -> (Vec<Listing>, Duration) {
-        let pools: BTreeSet<_> = listings
-            .iter()
-            .map(|listing| listing.pool)
-            .collect();
-        let given = if pools.len() > 1 { self.pool_timeout } else { Duration::MAX };
+    /// Takes the listings of the pools left out for a pause off `served`, and counts the pools the
+    /// others are of (see [`Self::by_pool`]).
+    fn leave_out_paused(&self, served: &mut Vec<(Listing, (U256, U256))>) -> usize {
         let now = Instant::now();
         let slow = self
             .slow
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        listings.retain(|listing| {
+        served.retain(|(listing, _)| {
             slow.get(&listing.pool)
                 .copied()
                 .flatten()
                 .is_none_or(|until| until <= now)
         });
-        (listings, given)
+        let pools: BTreeSet<_> = served
+            .iter()
+            .map(|(listing, _)| listing.pool)
+            .collect();
+        pools.len()
     }
 
     /// The doors of `served`, each pool's by one `read` of its own and all pools' at once, and why
-    /// they are not kept, where they are not.
+    /// they are not kept, where they are not. `served` may hold the listings of fewer than the
+    /// `known` pools that are not left out: those the next block's state has an update of.
     ///
     /// A quote runs its pool's price feed, which the pool's creator chose: one pool can be slow to
-    /// quote, or make the node fail the request that asks it. So each pool's read is `given` a time
-    /// of its own, and one that fails or runs out of it costs its own listings alone, on that poll,
-    /// and is logged. The other pools' doors wait for it until then. One that runs out of its time
-    /// twice in a row is left out for [`POOL_LEFT_OUT`] times as long ([`Self::asked_now`]), so
-    /// that the others do not wait for it on every poll. One the node refuses sooner is asked again
-    /// on the next. Nothing is kept of a read some pool's doors are missing from, so that they are
-    /// asked again as soon as they may be. The read fails where every pool's does, none of several
-    /// held slow for it since the node then is, and where one fails fatally.
+    /// quote, or make the node fail the request that asks it. So where several are known, each
+    /// pool's read is given [`Self::pool_timeout`], and one that fails or runs out of it costs its
+    /// own listings alone, on that poll, and is logged. The other pools' doors wait for it until
+    /// then. One that runs out of its time twice in a row is left out for [`POOL_LEFT_OUT`] times
+    /// as long ([`Self::leave_out_paused`]), so that the others do not wait for it on every poll.
+    /// One the node refuses sooner is asked again on the next. Nothing is kept of a read some
+    /// pool's doors are missing from, so that they are asked again as soon as they may be. The read
+    /// fails where one pool's fails fatally, and where every pool's fails: if those are all the
+    /// `known` ones, none is held slow, since the node is.
     async fn by_pool<R>(
         &self,
         served: &[(Listing, (U256, U256))],
-        given: Duration,
+        known: usize,
         read: impl Fn(Vec<(Listing, (U256, U256))>) -> R,
     ) -> Result<(Vec<DoorRead>, Option<NotKept>), FeedError>
     where
@@ -2072,6 +2071,8 @@ impl DoorsReader {
         if pools.is_empty() {
             return read(Vec::new()).await;
         }
+        let given = if known > 1 { self.pool_timeout } else { Duration::MAX };
+        let asked = pools.len();
         let reads = pools.into_iter().map(|(pool, served)| {
             let listings: Vec<_> = served
                 .iter()
@@ -2103,15 +2104,17 @@ impl DoorsReader {
                 }
             }
         }
-        let Some(&not_kept) = kept.first() else {
-            let (pool, _, error, ran_out) = failed.swap_remove(0);
-            // Of several pools that all failed none is held slow: the node is.
-            if ran_out && failed.is_empty() {
-                self.ran_out(pool);
+        if !kept.is_empty() || asked < known {
+            for (pool, _, _, ran_out) in &failed {
+                if *ran_out {
+                    self.ran_out(*pool);
+                }
             }
-            return Err(error);
+        }
+        let Some(&not_kept) = kept.first() else {
+            return Err(failed.swap_remove(0).2);
         };
-        for (pool, listings, error, ran_out) in &failed {
+        for (pool, listings, error, _) in &failed {
             warn!(
                 front = %self.front,
                 %pool,
@@ -2119,9 +2122,6 @@ impl DoorsReader {
                 %error,
                 "leaving out the listings of a pool whose doors were not read on this poll"
             );
-            if *ran_out {
-                self.ran_out(*pool);
-            }
         }
         doors.sort_by_key(|door| door.listing);
         // One reason where every pool has it. Where they differ, some were answered by hash.
