@@ -168,18 +168,6 @@ impl Deadline {
     }
 }
 
-/// A deadline already past, which a state read back from a payload without one is given: a side
-/// whose deadline is unknown refuses every quote.
-#[expect(clippy::unnecessary_wraps, reason = "the shape serde's `default` takes")]
-fn lapsed() -> Option<Deadline> {
-    Some(Deadline { at: Instant::now(), unix_ms: 0 })
-}
-
-/// The figure a state read back from a payload without one is given.
-fn default_route_gas() -> u64 {
-    ROUTE_GAS
-}
-
 /// A side's deadline on the wire: its Unix milliseconds, or null where it has none. The monotonic
 /// `Instant` is rebuilt from the wall clock at the read, so it stays this process's own.
 mod until_ms {
@@ -261,19 +249,17 @@ pub struct EfficientPropState {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) through_fallback: bool,
     /// What a fill through the pool's credit route is charged, by the lenders it may draw on:
-    /// [`ROUTE_GAS`] or [`CTOKEN_ROUTE_GAS`]. A payload without the field reads as the first.
-    #[serde(default = "default_route_gas")]
+    /// [`ROUTE_GAS`] or [`CTOKEN_ROUTE_GAS`].
     pub(super) route_gas: u64,
     /// From when the bid refuses every quote: the last moment a route priced from it can be sent
     /// and still land while the price print it read lives, where that is sooner than the book's
     /// life. `None` where the side quotes for as long as the book is served. Serialized as its
     /// Unix milliseconds and read back against the wall clock, so a state read back refuses from
-    /// the same moment, give or take how far the reader's wall clock is off the writer's; a
-    /// payload without the field reads as already lapsed, never as no deadline.
-    #[serde(default = "lapsed", with = "until_ms")]
+    /// the same moment, give or take how far the reader's wall clock is off the writer's.
+    #[serde(with = "until_ms")]
     pub(super) bid_until: Option<Deadline>,
     /// The same for the ask.
-    #[serde(default = "lapsed", with = "until_ms")]
+    #[serde(with = "until_ms")]
     pub(super) ask_until: Option<Deadline>,
     /// On a chain whose builders land makers' updates, the block the state was priced for and
     /// the overrides its doors were asked under there ([`PricedBlock`]), shared by every state of
@@ -1027,23 +1013,22 @@ mod tests {
         assert!(matches!(sell, Err(SimulationError::RecoverableError(_))), "{sell:?}");
     }
 
-    /// A payload without the deadline fields, as an older writer made it, refuses both sides
-    /// rather than quoting for ever. Without its lender's figure it has the default one.
-    #[test]
-    fn a_payload_without_deadlines_refuses() {
+    /// A payload that names no deadline for a side, or no gas for its credit route, is refused: the
+    /// side would quote for ever, or the route be charged another lender's gas.
+    #[rstest]
+    #[case("bid_until")]
+    #[case("ask_until")]
+    #[case("route_gas")]
+    fn a_payload_without_a_deadline_or_its_route_gas_is_refused(#[case] field: &str) {
         let mut json = serde_json::to_value(weth_usdc_state()).unwrap();
-        let object = json.as_object_mut().unwrap();
-        object.remove("bid_until");
-        object.remove("ask_until");
-        object.remove("route_gas");
+        json.as_object_mut()
+            .unwrap()
+            .remove(field)
+            .unwrap();
 
-        let back: EfficientPropState = serde_json::from_value(json).unwrap();
+        let error = serde_json::from_value::<EfficientPropState>(json).unwrap_err();
 
-        let sell = back.get_amount_out(amount(500_000_000_000_000_000), &weth(), &usdc());
-        let buy = back.get_amount_out(amount(3_010_000_000), &usdc(), &weth());
-        assert!(matches!(sell, Err(SimulationError::RecoverableError(_))), "{sell:?}");
-        assert!(matches!(buy, Err(SimulationError::RecoverableError(_))), "{buy:?}");
-        assert_eq!(back.route_gas, ROUTE_GAS);
+        assert!(error.to_string().contains(field), "{error}");
     }
 
     /// The door refuses a size it cannot fill whole: the state hands back its limit, a margin
