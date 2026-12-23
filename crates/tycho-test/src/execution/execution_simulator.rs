@@ -6,7 +6,7 @@ use alloy::{
     primitives::{keccak256, Bytes, B256, U256},
     rpc::{
         client::ClientBuilder,
-        types::{Block, BlockId, BlockOverrides},
+        types::{Block, BlockId, BlockOverrides, TransactionRequest},
     },
     sol_types::SolValue,
 };
@@ -189,6 +189,18 @@ impl SimulationBase {
         }
     }
 
+    /// The number of the block [`state_block_id`](Self::state_block_id) names, or `None` when it
+    /// names the pending state or the parent of the first block.
+    pub(crate) fn state_block_number(self, block: &Block) -> Option<u64> {
+        if block.header.hash == B256::ZERO {
+            return None;
+        }
+        match self {
+            SimulationBase::AfterBlock | SimulationBase::NextBlock { .. } => Some(block.number()),
+            SimulationBase::BeforeBlock => block.number().checked_sub(1),
+        }
+    }
+
     /// The block overrides a simulation for `block` runs with: `block`'s number and timestamp when
     /// the state is its parent's, the next block's when it runs in that block, and none otherwise.
     fn block_overrides(self, block: &Block) -> Option<BlockOverrides> {
@@ -208,6 +220,29 @@ impl SimulationBase {
             ..Default::default()
         })
     }
+}
+
+/// The parameters of the `debug_traceCall` that runs `input` under `tracer` on the state `base`
+/// names for `block`: the transaction, the block whose state it reads, and the tracer with the
+/// input's state overrides and the base's block overrides.
+pub(super) fn trace_call_params(
+    input: &SimulationInput,
+    block: &Block,
+    base: SimulationBase,
+    tracer: GethDebugTracerType,
+) -> (TransactionRequest, BlockId, GethDebugTracingCallOptions) {
+    let options = GethDebugTracingCallOptions {
+        tracing_options: GethDebugTracingOptions {
+            tracer: Some(tracer),
+            config: Default::default(),
+            tracer_config: Default::default(),
+            timeout: None,
+        },
+        state_overrides: input.state_overwrites.clone(),
+        block_overrides: base.block_overrides(block),
+        tx_index: None,
+    };
+    (input.tx.clone(), base.state_block_id(block), options)
 }
 
 /// Simulated the execution with meaningful revert reason decoding.
@@ -242,21 +277,8 @@ impl ExecutionSimulator {
         block: &Block,
         base: SimulationBase,
     ) -> Result<HashMap<String, SimulationResult>, Box<dyn std::error::Error>> {
-        // Configure tracing options - use callTracer for better formatted results
-        let tracing_options = GethDebugTracingOptions {
-            tracer: Some(GethDebugTracerType::BuiltInTracer(
-                GethDebugBuiltInTracerType::CallTracer,
-            )),
-            config: Default::default(),
-            tracer_config: Default::default(),
-            timeout: None,
-        };
-
         let (simulation_ids, simulation_inputs): (Vec<String>, Vec<SimulationInput>) =
             inputs.into_iter().unzip();
-
-        let block_id = base.state_block_id(block);
-        let block_overrides = base.block_overrides(block);
 
         let client = ClientBuilder::default().http(self.rpc_url.parse()?);
 
@@ -264,14 +286,10 @@ impl ExecutionSimulator {
 
         let mut futures = Vec::new();
         for input in simulation_inputs.iter() {
-            let trace_options = GethDebugTracingCallOptions {
-                tracing_options: tracing_options.clone(),
-                state_overrides: input.state_overwrites.clone(),
-                block_overrides: block_overrides.clone(),
-                tx_index: None,
-            };
-            let fut =
-                batch.add_call("debug_traceCall", &(input.tx.clone(), block_id, trace_options))?;
+            // The call tracer's result is one nested frame per call, with its output and error.
+            let tracer = GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer);
+            let fut = batch
+                .add_call("debug_traceCall", &trace_call_params(input, block, base, tracer))?;
             futures.push(fut);
         }
 

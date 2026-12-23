@@ -1,0 +1,36 @@
+{
+  "frames": [
+    {"code": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "key": "0x70a08231", "count": 1},
+    {"code": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd", "key": "0x70a08231", "count": 1}
+  ],
+  "edges": [
+    {"code": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "key": "0x70a08231", "pc": 12, "edge": "fallthrough", "count": 1},
+    {"code": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "key": "0x70a08231", "pc": 64, "edge": "fallthrough", "count": 1},
+    {"code": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "key": "0x70a08231", "pc": 75, "edge": "fallthrough", "count": 1},
+    {"code": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "key": "0x70a08231", "pc": 86, "edge": "fallthrough", "count": 1},
+    {"code": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "key": "0x70a08231", "pc": 97, "edge": "fallthrough", "count": 1},
+    {"code": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "key": "0x70a08231", "pc": 108, "edge": "fallthrough", "count": 1},
+    {"code": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "key": "0x70a08231", "pc": 1459, "edge": "taken", "count": 1},
+    {"code": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd", "key": "0x70a08231", "pc": 11, "edge": "taken", "count": 1},
+    {"code": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd", "key": "0x70a08231", "pc": 25, "edge": "fallthrough", "count": 1},
+    {"code": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd", "key": "0x70a08231", "pc": 42, "edge": "taken", "count": 1},
+    {"code": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd", "key": "0x70a08231", "pc": 478, "edge": "fallthrough", "count": 1},
+    {"code": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd", "key": "0x70a08231", "pc": 489, "edge": "fallthrough", "count": 1},
+    {"code": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd", "key": "0x70a08231", "pc": 500, "edge": "fallthrough", "count": 1},
+    {"code": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd", "key": "0x70a08231", "pc": 511, "edge": "fallthrough", "count": 1},
+    {"code": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd", "key": "0x70a08231", "pc": 522, "edge": "taken", "count": 1},
+    {"code": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd", "key": "0x70a08231", "pc": 2542, "edge": "taken", "count": 1},
+    {"code": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "key": "0x70a08231", "pc": 1694, "edge": "fallthrough", "count": 1}
+  ],
+  "reads": [
+    {"code": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "storage": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "key": "0x70a08231", "pc": 1747, "op": "SLOAD", "slot": "0x10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b", "count": 1},
+    {"code": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "storage": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "key": "0x70a08231", "pc": 1660, "op": "SLOAD", "slot": "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3", "count": 1},
+    {"code": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd", "storage": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "key": "0x70a08231", "pc": 16895, "op": "SLOAD", "slot": "0x28c0947f463362aab09a2d7896ccc847fb7e52633a16b978fb2caf3db1a9b8f8", "count": 1}
+  ],
+  "calls": [
+    {"code": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "key": "0x70a08231", "pc": 1680, "op": "DELEGATECALL", "target": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd", "selector": "0x70a08231", "count": 1}
+  ],
+  "hashes": [
+    {"hash": "0x28c0947f463362aab09a2d7896ccc847fb7e52633a16b978fb2caf3db1a9b8f8", "input": "0x000000000000000000000000b4e16d0168e52d35cacd2c6185b44281ec28c9dc0000000000000000000000000000000000000000000000000000000000000009"}
+  ]
+}

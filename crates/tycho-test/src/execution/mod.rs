@@ -20,7 +20,8 @@ use tycho_simulation::evm::protocol::u256_num::u256_to_biguint;
 
 use crate::{
     execution::{
-        encoding::{detect_token_slots, setup_router_overwrites},
+        coverage::CoverageRecorder,
+        encoding::{detect_token_slots, planted_contracts, setup_router_overwrites},
         execution_simulator::{ExecutionSimulator, SimulationBase},
         models::{
             RouterOverwritesData, SimulationInput, SimulationResult, TychoExecutionInput,
@@ -30,6 +31,7 @@ use crate::{
     RPCTools,
 };
 
+pub mod coverage;
 pub mod encoding;
 mod execution_simulator;
 mod four_byte_client;
@@ -55,16 +57,22 @@ const MAX_CONCURRENT_BATCHES: usize = 4;
 /// [`account_overwrites`](TychoExecutionInput::account_overwrites) are merged in last, to that
 /// simulation only. An empty `execution_info` returns no results.
 ///
+/// With a `coverage` recorder, every simulation the node traced is traced once more, with the same
+/// transaction, block, state overwrites and block overrides, under a JavaScript tracer that
+/// records what it executed. Those traces run on a local anvil fork of the RPC that the recorder
+/// starts, so `anvil` must be on the PATH.
+///
 /// # Errors
 /// Per-simulation failures are reported as `TychoExecutionResult::Failed`/`Revert`; an input whose
 /// `account_overwrites` set an unsupported field is `Failed` without being simulated. An `Err`
-/// signals that the whole batch could not be simulated; its overwrites and metadata are always
-/// `None`.
+/// signals that the whole batch could not be simulated, or that its coverage could not be
+/// recorded; its overwrites and metadata are always `None`.
 pub async fn simulate_swap_transaction(
     rpc_tools: &RPCTools,
     execution_info: HashMap<String, TychoExecutionInput>,
     block: &Block,
     router_overwrites_data: RouterOverwritesData,
+    coverage: Option<&CoverageRecorder>,
 ) -> SwapSimulationResult {
     simulate_swap_transaction_on(
         rpc_tools,
@@ -72,6 +80,7 @@ pub async fn simulate_swap_transaction(
         block,
         router_overwrites_data,
         SimulationBase::AfterBlock,
+        coverage,
     )
     .await
 }
@@ -93,6 +102,7 @@ pub async fn simulate_swap_transaction_before_block(
         block,
         router_overwrites_data,
         SimulationBase::BeforeBlock,
+        None,
     )
     .await
 }
@@ -116,6 +126,7 @@ pub async fn simulate_swap_transaction_next_block(
         block,
         router_overwrites_data,
         SimulationBase::NextBlock { block_time_secs },
+        None,
     )
     .await
 }
@@ -134,6 +145,7 @@ async fn simulate_swap_transaction_on(
     block: &Block,
     router_overwrites_data: RouterOverwritesData,
     base: SimulationBase,
+    coverage: Option<&CoverageRecorder>,
 ) -> SwapSimulationResult {
     let mut inputs: HashMap<String, SimulationInput> = HashMap::new();
     let mut tycho_execution_results: HashMap<String, TychoExecutionResult> = HashMap::new();
@@ -157,11 +169,9 @@ async fn simulate_swap_transaction_on(
 
     let token_slots = detect_token_slots(rpc_tools, &token_addresses, &to_address).await;
 
-    let router_overwrites = setup_router_overwrites(
-        bytes_to_address(&to_address).map_err(|e| (miette!("{e}"), None, None))?,
-        router_overwrites_data,
-    )
-    .map_err(|e| (e, None, None))?;
+    let router_address = bytes_to_address(&to_address).map_err(|e| (miette!("{e}"), None, None))?;
+    let router_overwrites = setup_router_overwrites(router_address, router_overwrites_data)
+        .map_err(|e| (e, None, None))?;
 
     let fermiswap_pairs = collect_fermiswap_pairs(&execution_info).map_err(|e| (e, None, None))?;
     let fermiswap_overwrites = if fermiswap_pairs.is_empty() {
@@ -306,6 +316,25 @@ async fn simulate_swap_transaction_on(
     let execution_results = simulate_in_batches(&rpc_tools.rpc_url, &inputs, block, base)
         .await
         .map_err(|e| (e, None, None))?;
+
+    if let Some(coverage) = coverage {
+        // A simulation the node returned an error for executed nothing to record.
+        let traced: Vec<&SimulationInput> = execution_results
+            .iter()
+            .filter(|(_, result)| !matches!(result, SimulationResult::Failed { .. }))
+            .map(|(simulation_id, _)| {
+                inputs
+                    .get(simulation_id)
+                    .expect("Simulation must be present in inputs HashMap")
+            })
+            .collect();
+        let planted =
+            planted_contracts(router_address, &router_overwrites).map_err(|e| (e, None, None))?;
+        coverage
+            .record(&rpc_tools.rpc_url, &traced, block, base, planted)
+            .await
+            .map_err(|e| (e, None, None))?;
+    }
 
     // Process simulation results and add successful simulations to tycho_execution_results
     for (simulation_id, result) in execution_results {

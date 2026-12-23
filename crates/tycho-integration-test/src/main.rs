@@ -1528,10 +1528,15 @@ async fn process_update(
         results.extend(batch);
     }
     if !after_block.is_empty() {
-        let batch =
-            simulate_swap_transaction(&rpc_tools, after_block, &block, router_overwrites_data)
-                .await
-                .map_err(|(e, _, _)| batch_failed(e, &results))?;
+        let batch = simulate_swap_transaction(
+            &rpc_tools,
+            after_block,
+            &block,
+            router_overwrites_data,
+            None,
+        )
+        .await
+        .map_err(|(e, _, _)| batch_failed(e, &results))?;
         results.extend(batch);
     }
 

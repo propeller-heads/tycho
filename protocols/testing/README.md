@@ -457,6 +457,30 @@ bps, kept with its sign (negative when the simulation overquotes), and the large
 `executed - simulated` in magnitude, in base units of the token out named by
 `largest_difference_token`, which may come from another execution.
 
+### Coverage file
+
+`range --coverage <path>` traces every execution check a second time, with the same transaction,
+block, state overrides and block overrides, under a JavaScript tracer, and writes what those calls
+executed to the file as JSON when the run ends: per contract and entry selector, the JUMPI edges
+taken, the storage slots read, the calls made and the KECCAK256 inputs, with the runtime bytecode
+of every contract that ran. `.claude/skills/bytecode-analysis/formats.md` describes the file.
+
+Hosted nodes refuse JavaScript tracers, so the coverage traces run on a local anvil fork of the
+RPC, which the run starts itself: `anvil` must be on the PATH (foundry is pinned in `mise.toml`).
+For each test that reaches its execution checks, the run starts anvil on a free local port as a
+fork pinned at the test's snapshot block, sends it the coverage traces, and stops it when the
+test is done. The indexer and every other request of the run use the RPC as they do without the
+flag, and the fork reads the state its traces touch from that RPC.
+
+```bash
+cargo run -- range --package "ethereum-foo" --coverage coverage.json
+```
+
+One run writes one file for all its tests. The run fails, saying which, when anvil is missing,
+does not start or refuses a trace, and when an address holds different code at the snapshot
+blocks of two tests: the file has one bytecode per address, so such tests are recorded in runs of
+their own, selected with `--match-test`.
+
 ## How to Run with Docker
 
 ```bash
