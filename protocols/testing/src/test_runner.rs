@@ -1072,7 +1072,7 @@ impl TestRunner {
                     )
                     .wrap_err("Failed to get block header")?;
                 let fetched =
-                    self.fetch_from_tycho_rpc(&config.protocol_system, expected_ids, block)?;
+                    self.fetch_from_tycho_rpc(&config.protocol_system, &expected_ids, block)?;
                 Ok((header, fetched))
             })?
         else {
@@ -1534,7 +1534,7 @@ impl TestRunner {
     fn fetch_from_tycho_rpc(
         &self,
         protocol_system: &str,
-        expected_component_ids: Vec<String>,
+        expected_component_ids: &[String],
         block: u64,
     ) -> miette::Result<(Vec<ProtocolComponent>, Snapshot, HashMap<Bytes, Token>)> {
         info!("Fetching protocol data from Tycho at block {block}...");
@@ -1554,36 +1554,32 @@ impl TestRunner {
             .into_diagnostic()
             .wrap_err("Failed to get protocol components")?;
 
-        // If no expected component IDs are provided, use all components from the protocol
-        let expected_component_ids = if expected_component_ids.is_empty() {
-            protocol_components
-                .iter()
-                .map(|c| c.id.to_lowercase())
-                .collect::<Vec<String>>()
-        } else {
-            expected_component_ids
-        };
+        // Keyed by the ids as indexed: the entry points and the snapshot are requested by these
+        // keys, and the server matches them exactly. Some packages index a checksummed
+        // address.
+        let components_by_id: HashMap<String, ProtocolComponent> = protocol_components
+            .iter()
+            .filter(|c| {
+                expected_component_ids.is_empty() ||
+                    expected_component_ids.contains(&c.id.to_lowercase())
+            })
+            .map(|c| (c.id.clone(), c.clone()))
+            .collect();
 
         let traced_entry_points = self
             .runtime
-            .block_on(tycho_client.get_traced_entry_points(
-                protocol_system,
-                expected_component_ids.clone(),
-                chain,
-            ))
+            .block_on(
+                tycho_client.get_traced_entry_points(
+                    protocol_system,
+                    components_by_id
+                        .keys()
+                        .cloned()
+                        .collect(),
+                    chain,
+                ),
+            )
             .into_diagnostic()
             .wrap_err("Failed to get trace points")?;
-
-        // Keyed by the ids as indexed: the snapshot is requested by these keys, and the server
-        // matches them exactly. Some packages index a checksummed address.
-        let mut components_by_id: HashMap<String, ProtocolComponent> = protocol_components
-            .clone()
-            .into_iter()
-            .map(|c| (c.id.clone(), c))
-            .collect();
-        if !expected_component_ids.is_empty() {
-            components_by_id.retain(|id, _| expected_component_ids.contains(&id.to_lowercase()))
-        };
 
         let contract_ids: Vec<Bytes> = protocol_components
             .clone()
