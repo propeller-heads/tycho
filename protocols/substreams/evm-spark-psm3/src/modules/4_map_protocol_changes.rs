@@ -12,7 +12,7 @@ use substreams_ethereum::pb::eth;
 use tycho_substreams::prelude::*;
 
 use crate::{
-    abi::{psm3::events::PocketSet, ssr_oracle::events::SetSusdsData},
+    abi::ssr_oracle::events::SetSusdsData,
     allowance::{AllowanceBlock, ALLOWANCE_TOKEN, USDC_POCKET_ALLOWANCE},
     config::Config,
     encoding::{u256_to_bigint, uint_bytes},
@@ -28,17 +28,16 @@ use crate::{
 /// updates, the pocket's USDC allowance to the PSM, and the absolute balances. Readme.md,
 /// Component and Balances, give the attributes and the balances. Fails when the params do not
 /// parse, the stored pocket is not a 20-byte address, or as [`protocol_changes`] does.
-#[allow(clippy::too_many_arguments, reason = "one argument per manifest input")]
 #[substreams::handlers::map]
 pub fn map_protocol_changes(
     params: String,
     block: eth::v2::Block,
     components: BlockTransactionProtocolComponents,
-    balance_deltas: StoreDeltas,
+    store_deltas: StoreDeltas,
     balance_store: StoreGetRaw,
     pocket_store: StoreGetRaw,
-    deltas: BlockBalanceDeltas,
-    absolutes: BlockBalanceDeltas,
+    balance_deltas: BlockBalanceDeltas,
+    absolute_balances: BlockBalanceDeltas,
 ) -> Result<BlockChanges> {
     let config = Config::parse(&params)?;
     let pocket = stored_pocket(&config, &pocket_store)?;
@@ -47,7 +46,7 @@ pub fn map_protocol_changes(
         &block,
         components,
         BlockStores {
-            deltas: balance_deltas,
+            deltas: store_deltas,
             value_at: |ordinal, key: &str| {
                 balance_store
                     .get_at(ordinal, key)
@@ -56,7 +55,10 @@ pub fn map_protocol_changes(
             },
             pocket,
         },
-        BlockEntries { deltas: deltas.balance_deltas, absolutes: absolutes.balance_deltas },
+        BlockEntries {
+            deltas: balance_deltas.balance_deltas,
+            absolutes: absolute_balances.balance_deltas,
+        },
     )?;
     Ok(BlockChanges { block: Some((&block).into()), changes, storage_changes: vec![] })
 }
@@ -92,13 +94,18 @@ struct BlockEntries {
 ///   component's too. In any other block, a store delta of the allowance gives the attribute in its
 ///   transaction when the value changed.
 ///
-/// Fails when the anchor block lacks the anchor transaction, the pocket is `None` at or after the
-/// anchor block, a created component has no transaction, the anchor block or a block with a
-/// tracked `PocketSet` has no allowance entry, an entry has no transaction, a store delta has no
-/// entry at its ordinal, a store value does not parse (see [`store_amount`]) or a key does not
-/// (see [`parse_balance_key`]), the USDC balance is not stored, or a store value is negative: a
-/// balance only goes negative when a transfer was missed or a seed is wrong, and the allowance
-/// only when an allowance write was missed.
+/// Fails when:
+///
+/// - the block has no scope (see [`BlockScope::of`]);
+/// - the anchor block or a block with a tracked `PocketSet` has no allowance entry;
+/// - an entry or a created component has no transaction;
+/// - a component is created in a block that does not reset the allowance;
+/// - a store delta has no entry at its ordinal;
+/// - a store key or value does not parse (see [`parse_balance_key`] and [`store_amount`]);
+/// - the pocket is not the PSM and the store lacks its USDC balance or its allowance, except the
+///   allowance at the anchor block's seeds when a later `PocketSet` in that block moves the pocket;
+/// - a store value is negative. A balance only goes negative when a transfer was missed or a seed
+///   is wrong, and the allowance only when an allowance write was missed.
 fn protocol_changes(
     config: &Config,
     block: &eth::v2::Block,
@@ -110,11 +117,11 @@ fn protocol_changes(
         return Ok(vec![]);
     };
     let mut builders: HashMap<u64, TransactionChangesBuilder> = HashMap::new();
-    let id = config.component_id();
+    let id = &scope.component_id;
 
     // In a block that resets the allowance, the balance maps write it once, as an absolute entry.
     let reset_allowance = match scope.allowance {
-        AllowanceBlock::Reset { .. } => {
+        AllowanceBlock::Reset { ordinal: _, tx } => {
             let entry = entries
                 .absolutes
                 .iter()
@@ -125,10 +132,7 @@ fn protocol_changes(
                         block.number
                     )
                 })?;
-            let tx = entry.tx.clone().with_context(|| {
-                format!("allowance entry at ordinal {} without its transaction", entry.ord)
-            })?;
-            Some((tx, BigInt::from_signed_bytes_be(&entry.delta)))
+            Some((Transaction::from(tx), BigInt::from_signed_bytes_be(&entry.delta)))
         }
         AllowanceBlock::Events | AllowanceBlock::Unchanged => None,
     };
@@ -145,16 +149,35 @@ fn protocol_changes(
         })
         .collect::<Result<_>>()?;
 
-    // The pocket at each USDC or allowance store delta: the pocket after the block. In a block
-    // that moves the pocket, `map_balance_deltas` skips the USDC transfers and the allowance is
-    // reset at the last `PocketSet`, so only the anchor block's seeds come before that `PocketSet`,
-    // while the pocket is still the seeded one.
-    let pocket_at = |ordinal: u64| match (scope.tracking, &scope.last_pocket_set) {
-        (Tracking::AnchorBlock(_), Some(view)) if ordinal < view.log.ordinal => config.pocket,
-        _ => scope.pocket,
+    // Whether a USDC or allowance store delta is an anchor block's seed that a later `PocketSet`
+    // in the block replaces. In a block that moves the pocket, `map_balance_deltas` skips the USDC
+    // transfers and the allowance is reset at the last `PocketSet`, so only the seeds come before
+    // that `PocketSet`.
+    let is_replaced_seed = |ordinal: u64| match (scope.tracking, scope.last_pocket_set()) {
+        (Tracking::AnchorBlock(_), Some(view)) => ordinal < view.log.ordinal,
+        (Tracking::AnchorBlock(_), None) | (Tracking::BeforeAnchor | Tracking::AfterAnchor, _) => {
+            false
+        }
     };
-    let usdc_key = balance_key(&id, config.usdc.as_slice());
-    let allowance_key = balance_key(&id, ALLOWANCE_TOKEN);
+    // The pocket at such a delta: still the seeded one at a replaced seed, else the pocket after
+    // the block.
+    let pocket_at =
+        |ordinal: u64| if is_replaced_seed(ordinal) { config.pocket } else { scope.pocket };
+    // The USDC the PSM can pay out at an ordinal while the pocket is not the PSM: min(pocket
+    // balance, allowance).
+    let payable_usdc = |ordinal: u64| -> Result<BigInt> {
+        let usdc_key = balance_key(id, config.usdc.as_slice());
+        let usdc = (stores.value_at)(ordinal, &usdc_key)?
+            .with_context(|| format!("no USDC balance stored under {usdc_key}"))?;
+        let allowance_key = balance_key(id, ALLOWANCE_TOKEN);
+        let allowance = match (stores.value_at)(ordinal, &allowance_key)? {
+            Some(allowance) => allowance,
+            // The block's allowance is only set at the `PocketSet`, which emits the minimum again.
+            None if is_replaced_seed(ordinal) => BigInt::zero(),
+            None => bail!("no {USDC_POCKET_ALLOWANCE} stored under {allowance_key}"),
+        };
+        Ok(usdc.min(allowance))
+    };
     let usdc_change = |balance: BigInt| BalanceChange {
         token: config.usdc.to_vec(),
         balance: uint_bytes(&balance),
@@ -182,9 +205,7 @@ fn protocol_changes(
                 );
             }
             if external {
-                let usdc = (stores.value_at)(delta.ordinal, &usdc_key)?
-                    .with_context(|| format!("no USDC balance stored under {usdc_key}"))?;
-                balances.push((tx, usdc_change(usdc.min(value.clone()))));
+                balances.push((tx, usdc_change(payable_usdc(delta.ordinal)?)));
             }
             if reset_allowance.is_none() {
                 let before = (!delta.old_value.is_empty())
@@ -201,10 +222,7 @@ fn protocol_changes(
             );
         }
         let balance = if token == config.usdc.as_slice() && external {
-            // The anchor block's seeds come before its allowance read only when a later
-            // `PocketSet` in that block moves the pocket, which emits the minimum again.
-            let allowance = (stores.value_at)(delta.ordinal, &allowance_key)?.unwrap_or_default();
-            value.min(allowance)
+            payable_usdc(delta.ordinal)?
         } else {
             value
         };
@@ -248,7 +266,7 @@ fn protocol_changes(
             },
         );
     }
-    for (view, event) in tracked_events::<PocketSet>(block, &config.psm, scope.tracking) {
+    for (view, event) in scope.pocket_sets {
         builder(&mut builders, &view.receipt.transaction.into()).add_entity_change(
             &EntityChanges {
                 component_id: id.clone(),
@@ -284,22 +302,21 @@ fn protocol_changes(
         .collect())
 }
 
-/// The amount of a `store_component_balances` value: `set:<decimal>` or `sum:<decimal>` as written
-/// in the current segment, or the bare `<decimal>` Substreams leaves once it has merged the store
-/// (as `ethereum-uniswap-v4/foreign-events` parses it). Fails when the value is not UTF-8, carries
-/// another policy prefix, or its amount is not a decimal integer.
+/// The amount of a `store_component_balances` value: `set:<decimal>` or `sum:<decimal>` in the
+/// store's deltas, or the bare `<decimal>` a get-mode read returns, without the prefix. Fails when
+/// the value is not UTF-8, carries another policy prefix, or its amount is not a decimal integer.
 fn store_amount(store_key: &str, store_value: &[u8]) -> Result<BigInt> {
     let value = std::str::from_utf8(store_value)
         .map_err(|_not_utf8| anyhow!("balance store value of {store_key} is not UTF-8"))?;
     let amount = match value.split_once(':') {
         Some(("set" | "sum", amount)) => amount,
         Some((policy, _)) => {
-            bail!("balance store value {value} has policy {policy}, not set or sum")
+            bail!("balance store value {value} of {store_key} has policy {policy}, not set or sum")
         }
         None => value,
     };
     BigInt::from_str(amount).map_err(|_not_decimal| {
-        anyhow!("balance store value {value}: amount is not a decimal integer")
+        anyhow!("balance store value {value} of {store_key}: amount is not a decimal integer")
     })
 }
 
@@ -347,16 +364,17 @@ mod tests {
     const CREATION: i32 = ChangeType::Creation as i32;
     const UPDATE: i32 = ChangeType::Update as i32;
 
-    const OTHER_POCKET: [u8; 20] = [0x44; 20];
+    const OTHER_POCKET: Address = Address::repeat_byte(0x44);
 
-    /// A block's inputs to [`protocol_changes`], with no components created, the pocket the PSM
-    /// and no store values before the block unless set.
+    /// A block's inputs to [`protocol_changes`], with the Base params, no components created, the
+    /// pocket the PSM and no store values before the block unless set.
     struct Inputs {
+        config: Config,
         components: BlockTransactionProtocolComponents,
         store: Vec<StoreDelta>,
         deltas: Vec<BalanceDelta>,
         absolutes: Vec<BalanceDelta>,
-        pocket: Option<[u8; 20]>,
+        pocket: Option<Address>,
         /// The store values before the block, as (token, value).
         before: Vec<(Vec<u8>, i64)>,
     }
@@ -364,6 +382,7 @@ mod tests {
     impl Inputs {
         fn new(store: Vec<StoreDelta>, deltas: Vec<BalanceDelta>) -> Self {
             Self {
+                config: base_config(),
                 components: Default::default(),
                 store,
                 deltas,
@@ -376,7 +395,7 @@ mod tests {
         /// The changes of `block`. The store's value of a key at an ordinal is that of its last
         /// store delta up to the ordinal, or else its value before the block, as `get_at` gives.
         fn changes(self, block: &eth::v2::Block) -> Result<Vec<TransactionChanges>> {
-            let Self { components, store, deltas, absolutes, pocket, before } = self;
+            let Self { config, components, store, deltas, absolutes, pocket, before } = self;
             let before: HashMap<String, BigInt> = before
                 .into_iter()
                 .map(|(token, value)| (balance_key(ID, &token), BigInt::from(value)))
@@ -392,14 +411,10 @@ mod tests {
                 }
             };
             protocol_changes(
-                &base_config(),
+                &config,
                 block,
                 components,
-                BlockStores {
-                    deltas: StoreDeltas { deltas: store },
-                    value_at,
-                    pocket: pocket.map(Address::from),
-                },
+                BlockStores { deltas: StoreDeltas { deltas: store }, value_at, pocket },
                 BlockEntries { deltas, absolutes },
             )
         }
@@ -439,10 +454,10 @@ mod tests {
             .collect()
     }
 
-    fn store_delta(ordinal: u64, token: [u8; 20], value: &str) -> StoreDelta {
+    fn store_delta(ordinal: u64, token: Address, value: &str) -> StoreDelta {
         StoreDelta {
             ordinal,
-            key: balance_key(ID, &token),
+            key: balance_key(ID, token.as_slice()),
             new_value: value.as_bytes().to_vec(),
             ..Default::default()
         }
@@ -498,7 +513,7 @@ mod tests {
                 change
                     .balance_changes
                     .iter()
-                    .filter(|b| b.token == USDC)
+                    .filter(|b| b.token == USDC.as_slice())
                     .map(|b| (change.tx.as_ref().unwrap().index, b.balance.clone()))
             })
             .collect()
@@ -738,7 +753,7 @@ mod tests {
             err.to_string(),
             format!(
                 "negative balance -5 for {}: a transfer was missed or a seed is wrong",
-                balance_key(ID, &USDS)
+                balance_key(ID, USDS.as_slice())
             )
         );
     }
@@ -774,6 +789,29 @@ mod tests {
     }
 
     #[test]
+    fn test_allowance_entry_without_transaction_is_an_error() {
+        let creation = block(21452622, vec![tx(CREATION_TX, 87, 20, 39, vec![])]);
+        let inputs = Inputs {
+            absolutes: vec![BalanceDelta { tx: None, ..allowance_entry(20, 87, 0) }],
+            ..Inputs::new(vec![], vec![])
+        };
+        let err = inputs.changes(&creation).unwrap_err();
+        assert_eq!(err.to_string(), "balance entry at ordinal 20 without its transaction");
+    }
+
+    #[test]
+    fn test_creation_outside_an_allowance_reset_is_an_error() {
+        let inputs = Inputs { components: created_psm(anchor_tx()), ..Inputs::new(vec![], vec![]) };
+        let err = inputs
+            .changes(&block(30_000_000, vec![]))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the block creating the component does not reset the allowance"
+        );
+    }
+
+    #[test]
     fn test_balance_store_delta_gives_the_balance() {
         let later = block(30_000_000, vec![]);
         let store = vec![store_delta(12, USDS, "sum:1000000000000000000000")];
@@ -789,18 +827,18 @@ mod tests {
     #[rstest]
     #[case::other_policy(
         b"add:7".as_slice(),
-        "balance store value add:7 has policy add, not set or sum"
+        "balance store value add:7 of 0x1601843c5e9bc251a3272907010afa41fa18347e:820c137fa70c8691f0e44dc420a5e53c168921dc has policy add, not set or sum"
     )]
     #[case::not_decimal(
         b"set:abc".as_slice(),
-        "balance store value set:abc: amount is not a decimal integer"
+        "balance store value set:abc of 0x1601843c5e9bc251a3272907010afa41fa18347e:820c137fa70c8691f0e44dc420a5e53c168921dc: amount is not a decimal integer"
     )]
     #[case::not_utf8(
         [0xff].as_slice(),
         "balance store value of 0x1601843c5e9bc251a3272907010afa41fa18347e:820c137fa70c8691f0e44dc420a5e53c168921dc is not UTF-8"
     )]
     fn test_store_amount_rejects_malformed_values(#[case] value: &[u8], #[case] expected: &str) {
-        let key = balance_key(ID, &USDS);
+        let key = balance_key(ID, USDS.as_slice());
         assert_eq!(
             store_amount(&key, value)
                 .unwrap_err()
@@ -812,13 +850,12 @@ mod tests {
     #[rstest]
     #[case::set(b"set:7".as_slice(), 7)]
     #[case::sum(b"sum:-42".as_slice(), -42)]
-    // A merged set_sum store holds the bare number.
-    #[case::merged(b"1000".as_slice(), 1000)]
-    fn test_store_amount_reads_segment_and_merged_values(
+    #[case::get_mode_read(b"1000".as_slice(), 1000)]
+    fn test_store_amount_reads_delta_and_get_mode_values(
         #[case] value: &[u8],
         #[case] expected: i64,
     ) {
-        let key = balance_key(ID, &USDS);
+        let key = balance_key(ID, USDS.as_slice());
         assert_eq!(store_amount(&key, value).unwrap(), BigInt::from(expected));
     }
 
@@ -848,8 +885,8 @@ mod tests {
         hex!("0309").to_vec()
     )]
     fn test_pocket_set_emits_the_allowance_even_unchanged(
-        #[case] old: [u8; 20],
-        #[case] new: [u8; 20],
+        #[case] old: Address,
+        #[case] new: Address,
         #[case] allowance_change: Option<(&str, &str)>,
         #[case] allowance: u64,
         #[case] expected: Vec<u8>,
@@ -905,7 +942,7 @@ mod tests {
     #[case::over_the_allowance(NEW_POCKET, 600, hex!("0258").to_vec())]
     #[case::pocket_is_the_psm(PSM, 0, hex!("03e8").to_vec())]
     fn test_usdc_transfer_gives_the_payable_usdc(
-        #[case] pocket: [u8; 20],
+        #[case] pocket: Address,
         #[case] allowance: i64,
         #[case] expected: Vec<u8>,
     ) {
@@ -945,6 +982,54 @@ mod tests {
         assert_eq!(usdc_balances(&changes), vec![(87, vec![11]), (88, hex!("0309").to_vec())]);
     }
 
+    /// In an anchor block whose later transaction moves an external seeded pocket, the store has no
+    /// allowance yet at the seed. The seed then gives zero, and the move the new pocket's payable
+    /// USDC.
+    #[test]
+    fn test_anchor_seed_of_a_replaced_external_pocket_is_zero() {
+        let creation = block(
+            21452622,
+            vec![
+                tx(CREATION_TX, 87, 20, 39, vec![]),
+                tx(hash(5), 88, 40, 49, vec![pocket_set_log(OTHER_POCKET, NEW_POCKET, 0, 41)]),
+            ],
+        );
+        let store = vec![
+            store_delta(20, USDC, "set:11"),
+            store_delta(41, USDC, "set:123456"),
+            allowance_delta(41, "", "set:777"),
+        ];
+        let mut config = base_config();
+        config.pocket = OTHER_POCKET;
+        let inputs = Inputs {
+            config,
+            components: created_psm(anchor_tx()),
+            absolutes: vec![entry(20, 87), entry(41, 88), allowance_entry(41, 88, 777)],
+            pocket: Some(NEW_POCKET),
+            ..Inputs::new(store, vec![])
+        };
+        let changes = inputs.changes(&creation).unwrap();
+        // 777 = 0x0309
+        assert_eq!(usdc_balances(&changes), vec![(87, vec![0]), (88, hex!("0309").to_vec())]);
+    }
+
+    /// Outside a replaced seed, a USDC delta of an external pocket needs its stored allowance.
+    #[rstest]
+    #[case::anchor_block(block(21452622, vec![tx(CREATION_TX, 87, 20, 39, vec![])]))]
+    #[case::later_block(block(30_000_000, vec![]))]
+    fn test_usdc_delta_without_an_allowance_is_an_error(#[case] input: eth::v2::Block) {
+        let inputs = Inputs {
+            absolutes: vec![allowance_entry(20, 87, 5)],
+            pocket: Some(NEW_POCKET),
+            ..Inputs::new(vec![store_delta(20, USDC, "set:11")], vec![])
+        };
+        let err = inputs.changes(&input).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("no usdc_pocket_allowance stored under {}", balance_key(ID, ALLOWANCE_TOKEN))
+        );
+    }
+
     #[test]
     fn test_allowance_delta_without_a_usdc_balance_is_an_error() {
         let later = block(30_000_000, vec![]);
@@ -955,7 +1040,7 @@ mod tests {
         let err = inputs.changes(&later).unwrap_err();
         assert_eq!(
             err.to_string(),
-            format!("no USDC balance stored under {}", balance_key(ID, &USDC))
+            format!("no USDC balance stored under {}", balance_key(ID, USDC.as_slice()))
         );
     }
 }

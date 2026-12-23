@@ -33,6 +33,10 @@ pub fn map_balance_deltas(
 /// While the pocket is not the PSM, in a block that neither moves the pocket nor is the anchor
 /// block, each PSM log that spends the allowance (see [`spent_amount`]) subtracts its amount.
 /// Fails as [`BlockScope::of`] does.
+///
+/// `tycho_substreams::balances::extract_balance_deltas_from_tx` does not fit: it files each delta
+/// under the holder's address, while the component is the PSM even when the pocket holds its USDC,
+/// and it cannot skip the logs before the anchor transaction.
 pub(crate) fn balance_deltas(
     config: &Config,
     block: &eth::v2::Block,
@@ -42,7 +46,7 @@ pub(crate) fn balance_deltas(
         return Ok(vec![]);
     };
     let pocket = scope.pocket;
-    let pocket_moves = scope.last_pocket_set.is_some();
+    let pocket_moves = scope.last_pocket_set().is_some();
     let follows_spends = matches!(scope.allowance, AllowanceBlock::Events);
 
     let mut balance_deltas = vec![];
@@ -134,7 +138,7 @@ mod tests {
     #[test]
     fn test_anchor_block_applies_transfers_from_the_anchor_transaction() {
         let config = base_config();
-        let other = [0x55; 20];
+        let other = Address::repeat_byte(0x55);
         let creation = block(
             21452622,
             vec![
@@ -194,7 +198,7 @@ mod tests {
                 ],
             )],
         );
-        let deltas = balance_deltas(&config, &later, Some(NEW_POCKET.into())).unwrap();
+        let deltas = balance_deltas(&config, &later, Some(NEW_POCKET)).unwrap();
         assert_eq!(
             summary(&deltas),
             vec![(2, USDC.to_vec(), BigInt::from(-40)), (3, USDS.to_vec(), BigInt::from(8))]
@@ -221,7 +225,7 @@ mod tests {
                 ),
             ],
         );
-        let deltas = balance_deltas(&config, &later, Some(NEW_POCKET.into())).unwrap();
+        let deltas = balance_deltas(&config, &later, Some(NEW_POCKET)).unwrap();
         assert_eq!(summary(&deltas), vec![(13, USDS.to_vec(), BigInt::from(-2))]);
     }
 
@@ -266,7 +270,7 @@ mod tests {
                 tx(hash(4), 2, 10, 19, vec![swap_log(SUSDS, USDC, USER, USER, 10, 1, 11)]),
             ],
         );
-        let deltas = balance_deltas(&config, &later, Some(NEW_POCKET.into())).unwrap();
+        let deltas = balance_deltas(&config, &later, Some(NEW_POCKET)).unwrap();
         let allowance = ALLOWANCE_TOKEN.to_vec();
         assert_eq!(
             summary(&deltas),
@@ -293,7 +297,7 @@ mod tests {
     #[case::anchor_block(21452622, NEW_POCKET, vec![])]
     fn test_no_allowance_deltas(
         #[case] number: u64,
-        #[case] pocket: [u8; 20],
+        #[case] pocket: Address,
         #[case] extra: Vec<Log>,
     ) {
         let config = base_config();
@@ -301,7 +305,7 @@ mod tests {
             vec![swap_log(USDS, USDC, USER, USER, 10, 7, 1), withdraw_log(USDC, USER, USER, 9, 2)];
         logs.extend(extra);
         let input = block(number, vec![tx(CREATION_TX, 0, 0, 19, logs)]);
-        assert!(balance_deltas(&config, &input, Some(pocket.into()))
+        assert!(balance_deltas(&config, &input, Some(pocket))
             .unwrap()
             .is_empty());
     }
@@ -316,28 +320,18 @@ mod tests {
             .is_empty());
     }
 
-    #[test]
-    fn test_missing_pocket_after_the_anchor_is_an_error() {
-        let err = balance_deltas(&base_config(), &block(21452700, vec![]), None).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "no pocket recorded at block 21452700: the modules' initialBlock must be the anchor \
-             block 21452622"
-        );
-    }
-
     #[rstest]
     #[case::to_the_holder(transfer_log(USDS, USER, PSM, 1, 0), Some(Side::In))]
     #[case::from_the_holder(transfer_log(USDS, PSM, USER, 1, 0), Some(Side::Out))]
     #[case::self_transfer(transfer_log(USDS, PSM, PSM, 1, 0), None)]
     #[case::unrelated(transfer_log(USDS, USER, NEW_POCKET, 1, 0), None)]
     fn test_side_of_the_holder(#[case] log: Log, #[case] expected: Option<Side>) {
-        assert_eq!(side_of(&log.topics, PSM.into()), expected);
+        assert_eq!(side_of(&log.topics, PSM), expected);
     }
 
     #[test]
     fn test_side_of_a_log_with_too_few_topics_is_none() {
         let log = transfer_log(USDS, PSM, USER, 1, 0);
-        assert_eq!(side_of(&log.topics[..2], PSM.into()), None);
+        assert_eq!(side_of(&log.topics[..2], PSM), None);
     }
 }

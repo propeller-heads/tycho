@@ -47,7 +47,7 @@ mod tests {
     #[test]
     fn test_component_is_created_in_the_anchor_transaction() {
         let config = arbitrum_config();
-        let anchor_hash = config.creation_tx.0;
+        let anchor_hash = config.creation_tx;
         let creation = block(
             302358827,
             vec![tx(hash(1), 2, 0, 9, vec![]), tx(anchor_hash, 3, 10, 19, vec![])],

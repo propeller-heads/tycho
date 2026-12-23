@@ -112,49 +112,49 @@ mod tests {
         assert_eq!(order(&[12], &[12]), vec![(Op::Add, 12), (Op::Set, 12)]);
     }
 
-    /// The allowance after `block`, from `before`, as the store computes it from both maps'
-    /// entries while the pocket is `NEW_POCKET`.
-    fn allowance_after(block: &Block, before: i64) -> BigInt {
+    /// The allowance entries both balance maps give the store for `block`, in the order it applies
+    /// them, while the pocket is `NEW_POCKET`.
+    fn allowance_ops(block: &Block) -> Vec<(Op, BigInt)> {
         let config = base_config();
-        let pocket = Some(NEW_POCKET.into());
-        let deltas = balance_deltas(&config, block, pocket).unwrap();
-        let no_balance_read = |_: &Config, _: Address| -> BigInt { panic!("unexpected eth_call") };
-        let no_allowance_read =
-            |_: &Config, _: Address| -> BigInt { panic!("unexpected eth_call") };
-        let absolutes =
-            absolute_values(&config, block, pocket, no_balance_read, no_allowance_read).unwrap();
+        let pocket = Some(NEW_POCKET);
+        let no_read = |_: &Config, _: Address| -> BigInt { panic!("unexpected eth_call") };
         merged_in_ordinal_order(
-            BlockBalanceDeltas { balance_deltas: deltas },
-            BlockBalanceDeltas { balance_deltas: absolutes },
+            BlockBalanceDeltas { balance_deltas: balance_deltas(&config, block, pocket).unwrap() },
+            BlockBalanceDeltas {
+                balance_deltas: absolute_values(&config, block, pocket, no_read, no_read).unwrap(),
+            },
         )
         .filter(|(_, entry)| entry.token == ALLOWANCE_TOKEN)
-        .fold(BigInt::from(before), |value, (op, entry)| {
-            let amount = BigInt::from_signed_bytes_be(&entry.delta);
-            match op {
-                Op::Add => value + amount,
-                Op::Set => amount,
-            }
-        })
+        .map(|(op, entry)| (op, BigInt::from_signed_bytes_be(&entry.delta)))
+        .collect()
     }
 
-    /// Within a block, the pocket's approvals and the PSM's spends apply in log order: a spend
-    /// after an approval reduces the approved value, and an approval after a spend replaces it.
+    /// Within a block, the store gets the pocket's approvals, from one map, and the PSM's spends,
+    /// from the other, in log order: a spend after an approval reduces the approved value, and an
+    /// approval after a spend replaces it.
     #[rstest]
     #[case::approval_then_spend(
         vec![approval_log(USDC, NEW_POCKET, PSM, 500, 11), withdraw_log(USDC, USER, USER, 200, 12)],
-        300
+        vec![(Op::Set, 500), (Op::Add, -200)]
     )]
     #[case::spend_then_approval(
         vec![withdraw_log(USDC, USER, USER, 200, 11), approval_log(USDC, NEW_POCKET, PSM, 500, 12)],
-        500
+        vec![(Op::Add, -200), (Op::Set, 500)]
     )]
     #[case::spends_only(
         vec![withdraw_log(USDC, USER, USER, 200, 11), swap_log(USDS, USDC, USER, USER, 9, 9, 12)],
-        791
+        vec![(Op::Add, -200), (Op::Add, -9)]
     )]
-    fn test_allowance_events_apply_in_log_order(#[case] logs: Vec<Log>, #[case] expected: i64) {
+    fn test_both_maps_allowance_entries_merge_in_log_order(
+        #[case] logs: Vec<Log>,
+        #[case] expected: Vec<(Op, i64)>,
+    ) {
         let later = block(30_000_000, vec![tx(hash(5), 1, 10, 19, logs)]);
-        assert_eq!(allowance_after(&later, 1000), BigInt::from(expected));
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(op, amount)| (op, BigInt::from(amount)))
+            .collect();
+        assert_eq!(allowance_ops(&later), expected);
     }
 
     #[test]
