@@ -745,7 +745,10 @@ impl ProtocolSim for EfficientPropState {
         };
         if min_bound > max_bound {
             return Err(SimulationError::InvalidInput(
-                "no trade within the listing's bounds clears the limit price".into(),
+                format!(
+                    "no size the listing quotes is within the amounts asked for: at least \
+                     {min_bound}, at most {max_bound}"
+                ),
                 None,
             ));
         }
@@ -1596,7 +1599,11 @@ mod tests {
                 Some(600_000_000_000_000_000),
             ),
         ));
-        assert!(matches!(inverted, Err(SimulationError::InvalidInput(_, None))), "{inverted:?}");
+        assert!(
+            matches!(&inverted, Err(SimulationError::InvalidInput(message, None))
+                if message.contains("at least 900000000000000000, at most 600000000000000000")),
+            "{inverted:?}"
+        );
 
         // PoolTargetPrice is unsupported because a fill spends both sides.
         let pool_target = state.query_pool_swap(&QueryPoolSwapParams::new(
