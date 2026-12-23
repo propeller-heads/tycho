@@ -1453,10 +1453,10 @@ impl DoorsReader {
         price_sources: BTreeSet<u32>,
         desks: ApprovedDesks,
         next_block: Option<NextBlockReader>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, FeedError> {
+        Ok(Self {
             rpc_url: rpc_url.to_string(),
-            provider: node_provider(rpc_url),
+            provider: node_provider(rpc_url)?,
             chain,
             front,
             factory,
@@ -1490,7 +1490,7 @@ impl DoorsReader {
             pool_timeout: Duration::from_secs(1),
             slow: Arc::default(),
             unread: Arc::default(),
-        }
+        })
     }
 
     /// The front's proxy.
@@ -5992,7 +5992,8 @@ mod tests {
             )
             .unwrap(),
             None,
-        );
+        )
+        .unwrap();
 
         assert_eq!(reader.approves(U256::from(primary | (backup << 32))), served);
     }

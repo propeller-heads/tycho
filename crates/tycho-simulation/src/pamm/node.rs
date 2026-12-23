@@ -13,6 +13,8 @@ use alloy::{
 };
 use reqwest::Url;
 
+use crate::snapshot_feed::errors::FeedError;
+
 sol! {
     /// Arbitrum Nitro and Orbit chains' own block number, answered by the precompile at
     /// [`ARBSYS_ADDRESS`].
@@ -30,12 +32,14 @@ pub(super) fn is_arbitrum_stack(chain_id: u64) -> bool {
 }
 
 /// A provider of the node at `url` over HTTP, through [`NodeTransport`].
-pub(super) fn node_provider(url: Url) -> RootProvider {
+pub(super) fn node_provider(url: Url) -> Result<RootProvider, FeedError> {
     let is_local = guess_local_url(url.as_str());
-    RootProvider::new(RpcClient::new(
-        NodeTransport { client: reqwest::Client::new(), url },
-        is_local,
-    ))
+    // A redirect is not followed: the node answers for itself, or the request fails.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| FeedError::InvalidInput(format!("Efficient PropAMM node client: {e}")))?;
+    Ok(RootProvider::new(RpcClient::new(NodeTransport { client, url }, is_local)))
 }
 
 /// The node's JSON-RPC transport over HTTP: alloy's own, less the URL it records on every
@@ -84,5 +88,39 @@ impl tower_service::Service<RequestPacket> for NodeTransport {
             serde_json::from_slice(&body)
                 .map_err(|e| TransportError::deser_err(e, String::from_utf8_lossy(&body)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy::providers::Provider;
+
+    use super::*;
+    use crate::snapshot_feed::http::test_support::spawn_http_server;
+
+    /// A redirect is not followed: it is a failed request, and the server it names gets none.
+    #[tokio::test]
+    async fn a_node_that_redirects_is_a_failed_request() {
+        let block = r#"{"jsonrpc":"2.0","id":0,"result":"0x1"}"#;
+        let target = spawn_http_server(move |_| Some(("200 OK", block.to_string()))).await;
+        // The mock server writes its status line as given, so a header may follow it.
+        let status: &'static str =
+            format!("307 Temporary Redirect\r\nLocation: {}", target.url()).leak();
+        let redirect = spawn_http_server(move |_| Some((status, String::new()))).await;
+        let provider = node_provider(Url::parse(&redirect.url()).unwrap()).unwrap();
+
+        let error = provider
+            .get_block_number()
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("HTTP error 307"),
+            "{error}"
+        );
+        assert_eq!(redirect.request_count(), 1);
+        assert_eq!(target.request_count(), 0);
     }
 }

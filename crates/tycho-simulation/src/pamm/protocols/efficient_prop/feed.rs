@@ -680,7 +680,7 @@ impl EfficientPropFeedBuilder {
             self.price_sources,
             desks,
             next_block,
-        );
+        )?;
         reader.pool_versions = versions;
         // Half the poll's timeout, as a state URL is given: a pool that hangs leaves it time for
         // the listings' read before and the books after.
