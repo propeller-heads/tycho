@@ -98,6 +98,13 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// that ends within about 300 ms of the head, and a head is seen at the first poll after it.
 const BNB_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// The time a new feed gives a poll's requests.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The same on BNB Chain, where a carrying listing's side is served only by a poll that ends within
+/// about 750 ms of the head: a slower one publishes nothing and keeps the next from starting.
+const BNB_REQUEST_TIMEOUT: Duration = Duration::from_millis(800);
+
 /// The listing doors' book feed. Built through [`EfficientPropFeedBuilder`]. Neither its `Debug`
 /// output, its errors nor its logs, at any level, carry the RPC URL, which commonly carries a key
 /// in its query or its userinfo.
@@ -373,9 +380,10 @@ impl EfficientPropFeedBuilder {
     }
 
     /// The feed tuning a new builder on `chain` starts from: the feed polls every 250 ms, on BNB
-    /// Chain every 100 ms, gives a poll's requests 2 s, and withdraws a snapshot 4 s
-    /// (`MAX_READ_LAG_SECS`) after its last refresh. A poll slower than the interval is followed by
-    /// the next as soon as it answers, so a slow node is read as often as it answers and no more.
+    /// Chain every 100 ms, gives a poll's requests 2 s, on BNB Chain 800 ms, and withdraws a
+    /// snapshot 4 s (`MAX_READ_LAG_SECS`) after its last refresh. A poll slower than the interval
+    /// is followed by the next as soon as it answers, so a slow node is read as often as it answers
+    /// and no more.
     ///
     /// # The load on the node
     ///
@@ -474,7 +482,11 @@ impl EfficientPropFeedBuilder {
             } else {
                 DEFAULT_POLL_INTERVAL
             },
-            request_timeout: Duration::from_secs(2),
+            request_timeout: if chain == Chain::Bsc {
+                BNB_REQUEST_TIMEOUT
+            } else {
+                DEFAULT_REQUEST_TIMEOUT
+            },
             max_snapshot_age: Some(Duration::from_secs(MAX_READ_LAG_SECS)),
             ..default_http_feed_config()
         }
@@ -4650,20 +4662,26 @@ mod tests {
         assert_eq!(after_polls(&source, 3).await, ids([1, 2]));
     }
 
-    /// A new feed polls every 250 ms, and on BNB Chain, where a side good for one block alone must
-    /// be published within about 300 ms of the head, every 100 ms.
+    /// A new feed polls every 250 ms and gives a poll 2 s. On BNB Chain, where a side good for one
+    /// block alone must be published within about 300 ms of the head and one that carries within
+    /// about 750 ms, it polls every 100 ms and gives a poll 800 ms.
     #[rstest]
-    #[case::ethereum(Chain::Ethereum, 250)]
-    #[case::base(Chain::Base, 250)]
-    #[case::arbitrum(Chain::Arbitrum, 250)]
-    #[case::robinhood(Chain::Robinhood, 250)]
-    #[case::bnb(Chain::Bsc, 100)]
-    fn a_new_feed_polls_at_its_chains_interval(#[case] chain: Chain, #[case] interval_ms: u64) {
+    #[case::ethereum(Chain::Ethereum, 250, 2_000)]
+    #[case::base(Chain::Base, 250, 2_000)]
+    #[case::arbitrum(Chain::Arbitrum, 250, 2_000)]
+    #[case::robinhood(Chain::Robinhood, 250, 2_000)]
+    #[case::bnb(Chain::Bsc, 100, 800)]
+    fn a_new_feed_polls_at_its_chains_pace(
+        #[case] chain: Chain,
+        #[case] interval_ms: u64,
+        #[case] timeout_ms: u64,
+    ) {
         let config = BookFeedConfig { chain, ..book_config() };
 
         let builder = EfficientPropFeedBuilder::new(config, "http://node".to_string());
 
         assert_eq!(builder.feed_config.poll_interval, Duration::from_millis(interval_ms));
+        assert_eq!(builder.feed_config.request_timeout, Duration::from_millis(timeout_ms));
     }
 
     /// The caller may set how often a feed polls.
