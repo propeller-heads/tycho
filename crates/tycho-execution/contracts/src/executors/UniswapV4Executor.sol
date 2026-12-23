@@ -39,6 +39,7 @@ error UniswapV4Executor__UnknownCallback(bytes4 selector);
 error UniswapV4Executor__DeltaNotPositive(Currency currency);
 error UniswapV4Executor__InvalidAngstromAttestationDataLength(uint256 length);
 error UniswapV4Executor__ZeroAddressAngstromHook();
+error UniswapV4Executor__ZeroAddressToken();
 
 // forge-lint: disable-next-item(missing-inheritance) Only the poolManager() getter matches Uniswap V4's IImmutableState.
 contract UniswapV4Executor is IExecutor, ICallback {
@@ -572,6 +573,11 @@ contract UniswapV4Executor is IExecutor, ICallback {
     {
         tokenIn = address(bytes20(data[0:20]));
         tokenOut = address(bytes20(data[20:40]));
+        // Native ETH must arrive as ETH_ADDRESS. V4 also reads address(0) as
+        // native, which would make this hop pay ETH with no transfer recorded.
+        if (tokenIn == address(0) || tokenOut == address(0)) {
+            revert UniswapV4Executor__ZeroAddressToken();
+        }
         bool skipUnlock = data[41] != 0;
 
         // In the case where the unlock is skipped - the callback is not performed.
