@@ -35,9 +35,10 @@ use crate::{
         overrides::{BEACON_GENESIS, SLOT_SECS, STATE_METHOD},
         reader::{
             clockCall, complianceConfigCall, deskCellOfCall, doorOfCall, doorViewCall,
-            poolCodeVersionCall, quoteCall, quoteFillableCall, quoteFromCall, venueCountCall,
-            venueInfoCall, BASECall, CELL_CODEHASHCall, DOOR_CODEHASHCall, DoorView, FRONTCall,
-            LANE_KINDCall, LISTINGCall, Timing, IMPLEMENTATION_SLOT, POOL_VERSION,
+            laneStateOfCall, poolCodeVersionCall, quoteCall, quoteFillableCall, quoteFromCall,
+            venueCountCall, venueInfoCall, BASECall, CELL_CODEHASHCall, DOOR_CODEHASHCall,
+            DoorView, FRONTCall, LANE_KINDCall, LISTINGCall, Timing, IMPLEMENTATION_SLOT,
+            POOL_VERSION,
         },
         state::EfficientPropState,
         walk::{Quote, SideWalk},
@@ -459,6 +460,17 @@ impl FakeSide {
         Self { credit_route: None, ..self.clone() }.quote(amount_in)
     }
 
+    /// What the pool pays on the side out of its own balance: the ladder's output for the largest
+    /// input its custody fills.
+    fn own_out(&self) -> U256 {
+        let most = self
+            .credit_route
+            .map(|(prefix, _)| prefix)
+            .or(self.custody_most)
+            .unwrap_or(self.max_in);
+        self.planned(most).unwrap_or_default()
+    }
+
     fn fillable(&self, amount_in: U256) -> Option<(U256, U256)> {
         let fill = match self.custody_most {
             Some(custody) if amount_in > self.max_in => custody,
@@ -565,6 +577,8 @@ pub(super) enum PoolView {
     LenderCount,
     /// The lender of this id.
     Lender(u8),
+    /// What it pays of its own tokens on the side this word names.
+    LaneState(U256),
 }
 
 impl PoolView {
@@ -577,6 +591,9 @@ impl PoolView {
             venueInfoCall::SELECTOR => venueInfoCall::abi_decode(data)
                 .ok()
                 .map(|call| Self::Lender(call.id)),
+            laneStateOfCall::SELECTOR => laneStateOfCall::abi_decode(data)
+                .ok()
+                .map(|call| Self::LaneState(call.sidePair)),
             _ => None,
         }
     }
@@ -1040,6 +1057,27 @@ impl FakeListing {
             }
             _ => out,
         }
+    }
+
+    /// The word naming a side of the listing to its pool, the bid where `bid`: the side in bit 0,
+    /// and the places of its base and its quote among the pool's tokens from bits 8 and 12.
+    pub(super) fn side_pair(&self, bid: bool) -> U256 {
+        let view = self.door_view();
+        U256::from(u8::from(bid)) |
+            (U256::from(view.baseIndex) << 8usize) |
+            (U256::from(view.quoteIndex) << 12usize)
+    }
+
+    /// What its pool pays of its own tokens at `now_ms` on the side `side_pair` names, and no
+    /// limit on what it takes; `None` for a word naming neither of the listing's sides.
+    fn lane_state(&self, side_pair: U256, now_ms: u64) -> Option<(U256, U256)> {
+        let bid = side_pair == self.side_pair(true);
+        let (token_in, token_out) =
+            if bid { (self.base, self.quote) } else { (self.quote, self.base) };
+        (bid || side_pair == self.side_pair(false))
+            .then(|| self.side_at(token_in, token_out, now_ms))
+            .flatten()
+            .map(|side| (side.own_out(), U256::ZERO))
     }
 
     /// The side `token_in -> token_out` fills at `now_ms`, its credit route's prefix moved where
@@ -2440,6 +2478,12 @@ impl FakeNode {
                     let (hook, mask, hook_type) = listing.compliance;
                     Some((hook, U256::from(mask), U256::from(hook_type)).abi_encode())
                 }
+                PoolView::LaneState(side_pair) => self
+                    .listings
+                    .iter()
+                    .filter(|listing| listing.pool == target)
+                    .find_map(|listing| listing.lane_state(side_pair, self.front_ms(at)))
+                    .map(|state| state.abi_encode()),
                 PoolView::LenderCount => Some(U256::from(listing.lenders.len()).abi_encode()),
                 PoolView::Lender(id) => listing
                     .lenders

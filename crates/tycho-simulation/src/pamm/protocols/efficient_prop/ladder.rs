@@ -149,22 +149,20 @@ impl Ladder {
     /// refused size or the first output that does not grow. Nothing past that end is quoted, so a
     /// door that refuses a middle size is not quoted beyond it. On a credit listing, every size at
     /// or above `route_from` fills through the credit route and every one below it inside the
-    /// pool's custody; `None` where none routes.
+    /// pool's custody (`None` where none routes), and the first routed sizes, as long as they pay
+    /// no more than custody's last, are left out.
     pub(super) fn from_samples(samples: &[(U256, Option<U256>)], route_from: Option<U256>) -> Self {
+        let routed = |input: U256| route_from.is_some_and(|least| input >= least);
         let mut points: Vec<(U256, U256)> = Vec::new();
         for &(input, output) in samples {
-            match output {
-                Some(output) if !output.is_zero() && !input.is_zero() => {
-                    if points
-                        .last()
-                        .is_some_and(|&(a, o)| input <= a || output <= o)
-                    {
-                        break;
-                    }
-                    points.push((input, output));
-                }
-                _ if points.is_empty() => {}
-                _ => break,
+            match (output, points.last()) {
+                (None, Some(_)) => break,
+                (None, None) => {}
+                (Some(output), None) if input.is_zero() || output.is_zero() => {}
+                (Some(output), Some(last))
+                    if output <= last.1 && routed(input) && !routed(last.0) => {}
+                (Some(output), Some(last)) if input <= last.0 || output <= last.1 => break,
+                (Some(output), _) => points.push((input, output)),
             }
         }
         let route_from = route_from
@@ -629,11 +627,16 @@ mod tests {
     )]
     #[case::every_point_routes(&[(100, Some(190)), (200, Some(370))], Some(100), Some(0))]
     #[case::leading_refusals_skipped(&[(50, None), (100, Some(190)), (200, Some(370))], Some(100), Some(0))]
-    // A route paying less than custody's last output ends the run there.
+    // A routed size paying no more than custody's last is left out.
     #[case::a_falling_route_is_not_kept(
         &[(100, Some(190)), (200, Some(370)), (400, Some(300))],
         Some(400),
         None
+    )]
+    #[case::a_route_is_kept_from_its_first_size_paying_more(
+        &[(100, Some(190)), (200, Some(370)), (300, Some(0)), (400, Some(370)), (800, Some(1_100))],
+        Some(300),
+        Some(2)
     )]
     #[case::a_refusal_before_the_route_cuts_it(
         &[(100, Some(190)), (200, None), (400, Some(600))],

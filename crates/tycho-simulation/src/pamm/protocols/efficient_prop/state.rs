@@ -617,16 +617,16 @@ impl ProtocolSim for EfficientPropState {
                     self.handed_back(amount_out, path),
                 ))
             }
-            // Between a credit side's custody and its route nothing is quoted: the most of the
-            // amount a solver may send is a margin under its largest custody size, attached as the
-            // partial result at the custody's gas. The side's limit is in its route, so amounts
-            // under it fail here.
+            // Between the largest custody size sampled and the least routed one nothing is quoted,
+            // though the door fills there: the most of the amount a solver may send is a margin
+            // under that custody size, attached as the partial result at the custody's gas. The
+            // side's limit is in its route, so amounts between the two runs fail here though they
+            // are under it.
             Err(Refusal::AcrossStep { custody_most, custody_out, route_least }) => {
                 Err(SimulationError::InvalidInput(
                     format!(
-                        "Pool fills nothing between its custody and its credit route, which \
-                         starts at {route_least}. Input amount: {amount_in}, consumed amount: \
-                         {custody_most}"
+                        "Pool is not quoted between its custody and its credit route, quoted from \
+                         {route_least}. Input amount: {amount_in}, consumed amount: {custody_most}"
                     ),
                     self.handed_back(custody_out, FillPath::Custody),
                 ))

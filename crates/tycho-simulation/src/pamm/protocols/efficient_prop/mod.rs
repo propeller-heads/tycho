@@ -473,17 +473,17 @@
 //! door as the taker), the front's own decision of whether the size routes: an answer tagged
 //! `ROUTED` (bit 255) shows a size the route fills, an untagged one equal to the door's quote a
 //! size its pool's custody fills, and any other answer leaves the size unsampled. In the block
-//! after, a size whose path differs from the next block's is no sample. A side's samples are its
+//! after, a size whose path differs from the next block's is left out. A side's samples are its
 //! custody sizes, then its routed ones: a custody size above a routed one ends the run, as a
-//! refusal does, and so does a routed output that does not grow past custody's last. The state
-//! quotes each run exactly and along its own chords, nothing between the largest custody size and
-//! the smallest routed one (it hands back a fill a margin under that custody size as the partial
-//! result, so amounts under the side's limit can fail there), and charges each fill its path's
-//! figure. What the route refuses at the sample (a debt cap, a rate ceiling under the market's
-//! rate, a darkened print, a pause, a pool bucket) the door refuses, and the size is not quoted.
-//! What moves between the sample and the fill (another taker's borrow lifting the market's rate
-//! past the ceiling, a feed update, a venue's accrual) reverts the route at the taker's gas, held
-//! only by the route's minimum output. A route's preview costs more gas than a custody quote,
+//! refusal does, and the first routed sizes that pay no more than custody's last are left out. The
+//! state quotes each run exactly and along its own chords, nothing between the largest custody size
+//! and the smallest routed one (it hands back a fill a margin under that custody size as the
+//! partial result, so amounts under the side's limit can fail there), and charges each fill its
+//! path's figure. What the route refuses at the sample (a debt cap, a rate ceiling under the
+//! market's rate, a darkened print, a pause, a pool bucket) the door refuses, and the size is not
+//! quoted. What moves between the sample and the fill (another taker's borrow lifting the market's
+//! rate past the ceiling, a feed update, a venue's accrual) reverts the route at the taker's gas,
+//! held only by the route's minimum output. A route's preview costs more gas than a custody quote,
 //! 563,000 to 740,000 on a pool with three lender positions, so an `eth_call` of 48 such calls
 //! needs about 36M, inside the 50M most nodes grant one by default.
 //!
@@ -494,8 +494,10 @@
 //! across the token's scale and, where it reports some fillable, also at up to 17 sizes above
 //! that, a 64th more and that step doubled. The largest answered is its reach. The
 //! side is then sampled at the reach and the sizes under it, and at eight even steps from the
-//! reach to the first size refused. Every sample is still the door's own answer beside the
-//! front's plan in one batch: the first asks only choose the sizes.
+//! reach to the first size refused. Where the door reports the whole depth, the pool is asked what
+//! it pays of its own tokens (`laneStateOf`), and the side is sampled just under and just over
+//! their end, so that few sizes between its two runs go unquoted. Every sample is still the door's
+//! own answer beside the front's plan in one batch: the first asks only choose the sizes.
 //!
 //! A route borrows or repays inside the swap, which moves what some listings of its pool fill after
 //! it in the same transaction. Each listing is a book of its own, so a credit listing is served its

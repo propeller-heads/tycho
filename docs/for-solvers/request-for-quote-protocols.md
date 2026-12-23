@@ -445,6 +445,7 @@ Each figure is set under the least first fill in a fresh block measured of its k
 
 The feed quotes past the pool's own tokens only where the pool has an open lender for the pair, and only as far as the door answers at the read:
 
+* **Some sizes in between are not quoted.** The largest size read from the pool's own tokens and the smallest read through its lender are usually 1% to 2% apart. For a size between them, `get_amount_out` returns an error with the smaller fill attached.
 * **Another fill can come first.** If it takes the pool's own tokens before your swap lands, your swap goes through the lender at more gas, or reverts if the listing's credit path is off. If it repays the debt your swap would have repaid, the door can refuse the size (`NotEnoughDepth`) and your swap reverts.
 * **Lista's Moolah market refuses small loans.** The feed quotes a pool that borrows there from its own tokens only. It does the same for a pool that may borrow from two lenders on one pair, since the door can refuse a size between two it fills. It does the same for a listing when another listing of its pool trades one of its tokens or has a credit mode, since a fill of one through the lender moves what the other fills.
 {% endhint %}

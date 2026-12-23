@@ -307,6 +307,11 @@ sol! {
             uint128 debtCap,
             uint64 pinLtvWad
         );
+    /// The most a pool of code version 5 pays of one token out of its own balance now, and the
+    /// most it takes of the other (0 for no limit). `sidePair` names the side: bit 0 set where the
+    /// base comes in, and from bits 8 and 12 the places of the base and the quote among the
+    /// pool's tokens.
+    function laneStateOf(uint256 sidePair) external view returns (uint256 room, uint256 maxIn);
     /// The front's tip-taking quote of one listing, the one the door's `quote` asks: with bit 253
     /// of `tip` set, where the plan takes the credit route, the route's planned output tagged with
     /// bit 255, else the custody answer untagged.
@@ -464,6 +469,9 @@ struct OpenSide {
     fillable: U256,
     /// What it pays for that.
     fillable_out: U256,
+    /// On a credit listing, the most its pool pays on it out of its own balance, past which the
+    /// route fills; zero where the pool did not answer.
+    own_out: U256,
     /// The input that read asked for (see [`probe`]).
     probe: U256,
     /// The front's walk of it from where its board word stands, on the quote the block read
@@ -2737,7 +2745,8 @@ impl DoorsReader {
 
     /// The second request: the front's implementation and each listing's settings, session, source
     /// and live-source words at the block, which of `listings` have a door of this
-    /// front's, its base, and the most each side fills. A SESSION listing with a closed phase, or
+    /// front's, its base, and the most each side fills, with what a credit listing's pool pays of
+    /// its own tokens on each. A SESSION listing with a closed phase, or
     /// whose session word the node did not answer, is left out (see the module doc of
     /// `efficient_prop`); so is a listing reading a print bound to a source not approved, or whose
     /// source word is unread, a tied listing, and one reading a print whose live source's copy is
@@ -2783,6 +2792,21 @@ impl DoorsReader {
                 record_word_slot(*id, BOARD_WORDS[1]),
             ]);
         }
+        // After the doors, what each credit listing's pool pays of its own tokens on the bid and
+        // on the ask.
+        calls.extend(
+            listings
+                .iter()
+                .filter(|(listing, _)| listing.credit)
+                .flat_map(|(listing, _)| {
+                    let (base, quote) = listing.indices;
+                    let pair = (U256::from(base) << 8usize) | (U256::from(quote) << 12usize);
+                    [1u8, 0].map(|side| {
+                        let room = laneStateOfCall { sidePair: pair | U256::from(side) };
+                        call(listing.pool, room.abi_encode())
+                    })
+                }),
+        );
         // The implementation again, at the block every door is read at: the first request's read
         // at the latest block may have come from another backend than its listings.
         let at = next.map(|(clock, _)| clock.read_at());
@@ -2804,6 +2828,15 @@ impl DoorsReader {
             return Err(refused_next_block());
         }
         let answers = answers.unwrap_or_default();
+        let (answers, own) = answers.split_at(
+            answers
+                .len()
+                .min(listings.len() * DOOR_CALLS),
+        );
+        let mut own = own.iter().map(|answer| {
+            decode::<laneStateOfCall>(answer, "pool's laneStateOf")
+                .map_or(U256::ZERO, |state| state.room)
+        });
         let mut words = words.into_iter();
         let mut open = Vec::new();
         let mut answered = Answered::Whole;
@@ -2831,6 +2864,14 @@ impl DoorsReader {
             else {
                 return Err(FeedError::Parsing("multicall answered too few calls".into()));
             };
+            let mut own_out = || {
+                listing
+                    .credit
+                    .then(|| own.next())
+                    .flatten()
+                    .unwrap_or_default()
+            };
+            let (bid_own_out, ask_own_out) = (own_out(), own_out());
             // An unread board word leaves its side sampled as it would be with no post: its
             // boundaries move sizes only, so the read is whole without them.
             let (bid_board, ask_board) = (bid_board.ok(), ask_board.ok());
@@ -2942,7 +2983,8 @@ impl DoorsReader {
                 let walk = board.and_then(|board| {
                     SideWalk::of(&signed, bid, listing.pair_word, board, listing.step_ppm)
                 });
-                OpenSide { fillable, fillable_out, probe, walk }
+                let own_out = if bid { bid_own_out } else { ask_own_out };
+                OpenSide { fillable, fillable_out, own_out, probe, walk }
             };
             // `fill0` sells token0 and `fill1` token1: the bid's is the one selling the base.
             let (quote, bid, ask) = if base == listing.token0 {
@@ -3034,10 +3076,10 @@ impl DoorsReader {
     ///
     /// On a credit listing each size is also asked of the front's `quoteFrom` with `PLAN_ONLY`
     /// beside the door's quote in every group that asks it, and tagged by [`classify`] at each:
-    /// a size whose path differs between two moments, or whose plan disagrees with the door at
-    /// any, is no sample. Its sides that may route are first asked how far they reach at the
-    /// read's block ([`Self::reaches`]), and are run custody sizes then routed sizes
-    /// ([`stepped`]), its custody sizes alone where its route is not quoted
+    /// a size whose plan disagrees with the door at any moment is no sample, and one whose path
+    /// differs between two is left out ([`over_both`]). Its sides that may route are first asked
+    /// how far they reach at the read's block ([`Self::reaches`]), and are run custody sizes then
+    /// routed sizes ([`stepped`]), its custody sizes alone where its route is not quoted
     /// ([`Self::pool_to_quote`], [`custody_run`]). Every door's pool is asked its views at the
     /// block ([`pool_views`]): a door they do not let be quoted is left out of the read, and no
     /// other door is.
@@ -3402,8 +3444,7 @@ impl DoorsReader {
                 let known = later.iter().all(Option::is_some);
                 let first = classified(&at_block[offsets[s]..offsets[s] + call_count]);
                 // Each size's least output over the moments asked, where every one of them fills
-                // it by the same path: a size whose path differs between two moments bounds
-                // neither its gas nor its output over the life.
+                // it (see [`over_both`]).
                 let later: Vec<_> = later
                     .iter()
                     .flatten()
@@ -3416,9 +3457,8 @@ impl DoorsReader {
                         let least = here.and_then(|first| {
                             later
                                 .iter()
-                                .try_fold(first, |(least, path), there| {
-                                    let (output, later_path) = there.get(k)?.1?;
-                                    (later_path == path).then_some((least.min(output), path))
+                                .try_fold(first, |least, there| {
+                                    Some(over_both(least, there.get(k)?.1?))
                                 })
                         });
                         (amount, least)
@@ -3512,7 +3552,7 @@ impl DoorsReader {
     /// beside the door's quote in the same call: an answer tagged `ROUTED` shows the size fills
     /// through the credit route, an untagged one equal to the door's quote that it fills inside
     /// the pool's custody, and any other answer leaves the size unsampled (see [`classify`]). In
-    /// the block after, a size whose path differs from the next block's is no sample. The run is
+    /// the block after, a size whose path differs from the next block's is left out. The run is
     /// custody sizes, then routed sizes: a custody size above a routed one ends it, as a refusal
     /// does (see [`stepped`]). One whose route is not quoted is served its custody sizes alone
     /// (see [`Self::pool_to_quote`], [`custody_run`]).
@@ -3607,20 +3647,17 @@ impl DoorsReader {
                 let (quotes, plans) = answers.split_at(sizes.len().min(answers.len()));
                 classify(sizes, quotes, door.credit.then_some(plans))
             };
-            // The next block at each of its times: a size every one fills by the same path, at
-            // the least of their outputs, since the block lands at one of them.
+            // The next block at each of its times: a size every one fills, at the least of their
+            // outputs, since the block lands at one of them (see [`over_both`]).
             let mut samples = classified(&at_target[offset..offset + count]);
             for answers in at_next.iter().skip(1) {
                 for ((_, here), (_, there)) in samples
                     .iter_mut()
                     .zip(classified(&answers[offset..offset + count]))
                 {
-                    *here = match (*here, there) {
-                        (Some((here, path)), Some((there, later))) if path == later => {
-                            Some((here.min(there), path))
-                        }
-                        _ => None,
-                    };
+                    *here = here
+                        .zip(there)
+                        .map(|(here, there)| over_both(here, there));
                 }
             }
             offset += count;
@@ -3639,25 +3676,20 @@ impl DoorsReader {
                         .enumerate()
                         .map(|(k, (_, here))| match here {
                             None => Some(None),
-                            Some((here, path)) => {
-                                there
-                                    .iter()
-                                    .try_fold(Some(*here), |least, there| {
-                                        // A size whose path differs between the two blocks
-                                        // bounds neither its gas nor its output over the side's
-                                        // life; one the block after refuses ends the carry.
-                                        there[k].1.map(|(there, later)| {
-                                            least
-                                                .filter(|_| *path == later)
-                                                .map(|least| least.min(there))
-                                        })
-                                    })
-                                    .map(|least| least.map(|least| (least, *path)))
-                            }
+                            // A size the block after refuses ends the carry.
+                            Some(here) => there
+                                .iter()
+                                .try_fold(*here, |least, there| Some(over_both(least, there[k].1?)))
+                                .map(Some),
                         })
                         .collect()
                 });
-                if let Some(later) = later.filter(|later| later.iter().any(Option::is_some)) {
+                if let Some(later) = later.filter(|later| {
+                    later
+                        .iter()
+                        .flatten()
+                        .any(|(output, _)| !output.is_zero())
+                }) {
                     for ((_, sample), least) in samples.iter_mut().zip(later) {
                         *sample = least;
                     }
@@ -3770,7 +3802,8 @@ impl DoorsReader {
 
     /// The sizes one side of `door` is sampled at, the bid where `bid`, in increasing size: those
     /// of the most it reports fillable ([`sizes`]) and, on a credit listing's side, [`REACH_STEPS`]
-    /// even steps to that. Where the side's `reach` goes past it, the route's sizes too: where the
+    /// even steps to that and the sizes around the end of its pool's own tokens
+    /// ([`own_end_sizes`]). Where the side's `reach` goes past it, the route's sizes too: where the
     /// side reports nothing fillable, the reach and its halvings as [`sizes`] gives them, else
     /// every first ask up to the reach; then [`REACH_STEPS`] even steps from the reach to the size
     /// refused above it. The door's answer at each decides what is quoted: a size refused ends the
@@ -3810,7 +3843,8 @@ impl DoorsReader {
             all.extend(
                 (1..REACH_STEPS)
                     .map(|step| reach_step(side.fillable, step))
-                    .filter(|size| !size.is_zero() && *size >= floor),
+                    .chain(own_end_sizes(side))
+                    .filter(|size| !size.is_zero() && *size >= floor && *size <= side.fillable),
             );
             all.sort_unstable();
             all.dedup();
@@ -4846,6 +4880,17 @@ fn classify(
         .collect()
 }
 
+/// One size's fill over two moments: the lesser output where both take one path. A size that
+/// routes at one of them alone has neither gas nor output known over the two: it is a routed size
+/// that pays nothing, which the ladder leaves out between its runs ([`Ladder::from_samples`]).
+fn over_both((here, path): (U256, FillPath), (there, later): (U256, FillPath)) -> (U256, FillPath) {
+    if path == later {
+        (here.min(there), path)
+    } else {
+        (U256::ZERO, FillPath::Route)
+    }
+}
+
 /// A side's classified samples as its ladder takes them, and the least size that routes: a
 /// custody sample above a routed one is no sample, which ends the ladder's run there, as a
 /// refusal does. A side of any other listing, every sample inside custody, is unchanged.
@@ -4910,7 +4955,8 @@ pub(super) fn lagging(now: u64, number: u64, timestamp: u64) -> FeedError {
     ))
 }
 
-/// Calls per listing in the second request: see [`DoorsReader::open_doors`].
+/// Calls to each listing's door in the second request, after which a credit listing's pool is asked
+/// two: see [`DoorsReader::open_doors`].
 const DOOR_CALLS: usize = 5;
 
 /// Words of each listing's record read in the second request: its settings, session, source and
@@ -5046,6 +5092,21 @@ const REACH_STEPS: u64 = 8;
 fn reach_step(gap: U256, step: u64) -> U256 {
     let (steps, step) = (U256::from(REACH_STEPS), U256::from(step));
     gap / steps * step + gap % steps * step / steps
+}
+
+/// The sizes around the end of what a credit listing's pool pays on `side` out of its own balance,
+/// where the door reports more than that fillable: the input that pays it, less a 32nd and less a
+/// 256th, and more by a 256th. That input is reckoned at the full fill's average price, the worst
+/// of any smaller fill, so it lies past the true end by the side's fall in price and never short
+/// of it: the nearer size under it may route, and the farther one rarely does. Zeros where the
+/// pool's own tokens pay all the door reports, or are not known.
+fn own_end_sizes(side: &OpenSide) -> [U256; 3] {
+    let end = Some(side.own_out)
+        .filter(|own_out| *own_out < side.fillable_out)
+        .and_then(|own_out| own_out.checked_mul(side.fillable))
+        .map_or(U256::ZERO, |paid| paid / side.fillable_out);
+    let part = end >> 8usize;
+    [end - (end >> 5usize), end - part, end.saturating_add(part)]
 }
 
 /// The door's `quote` call at each of `sizes` on one side of `door`, the bid where `bid`.

@@ -421,13 +421,14 @@ impl EfficientPropFeedBuilder {
     ///   each block between it and the next ask, five blocks where the front's clock steps 200 ms
     ///   and one where it steps a second, each asking every size of their sides.
     ///
-    /// A credit listing served is sampled at four sizes more a side, asks the front's plan beside
-    /// each of its quotes, twice its calls, and its pool nine calls more, for its lenders. Where a
-    /// side of it may route, a request before the doors' asks its door at the read's block across
-    /// its token's scale, 17 to 34 sizes, how far the route reaches. A side whose route reaches
-    /// past its pool's own tokens is then sampled at those of them it fills and at seven sizes
-    /// between the last and the next, up to about 30 more. Each is a door quote and a plan at a
-    /// routed fill's gas, several times a plain quote's.
+    /// A credit listing served is sampled at up to seven sizes more a side, asks the front's plan
+    /// beside each of its quotes, twice its calls, and its pool eleven calls more, nine for its
+    /// lenders and two for what it pays of its own tokens. Where a side of it may route, a request
+    /// before the doors' asks its door at the read's block across its token's scale, 17 to 34
+    /// sizes, how far the route reaches. A side whose route reaches past its pool's own tokens is
+    /// then sampled at those of them it fills and at seven sizes between the last and the next, up
+    /// to about 30 more. Each is a door quote and a plan at a routed fill's gas, several times a
+    /// plain quote's.
     ///
     /// Where the listings are of several pools, each pool's doors are asked in requests of their
     /// own, sent at once: past the listings' read, the counts above are each pool's. A poll's books
@@ -3030,20 +3031,46 @@ mod tests {
         assert_eq!(partial.amount, BigUint::from_bytes_be(&handed_back.to_be_bytes::<32>()));
     }
 
-    /// Where the lender of a credit listing's pool can fill the maker's whole depth, the door
-    /// reports that depth fillable and not where the pool's own tokens end. The bid is sampled at
-    /// each eighth of it: of 1 WETH of depth and 0.95 WETH the pool pays itself, 0.875 WETH.
-    #[tokio::test]
-    async fn a_credit_listing_is_quoted_its_pools_own_tokens_to_the_last_eighth_of_its_depth() {
-        let own = U256::from(950_000_000_000_000_000u64);
-        let listing = FakeListing {
+    /// A credit listing on Base whose pool pays the bid itself up to `own` WETH base units, and
+    /// whose lender fills the maker's whole depth, 1 WETH, at 2,980: its door reports that depth
+    /// fillable, and not where the pool's own tokens end.
+    fn routed_whole(own: u64) -> FakeListing {
+        FakeListing {
             credit_mode: 2,
             bid: FakeSide {
-                credit_route: Some((own, U256::from(2_980_000_000u64))),
+                credit_route: Some((U256::from(own), U256::from(2_980_000_000u64))),
                 ..FakeSide::weth_bid()
             },
             ..FakeListing::weth_usdc(1)
-        };
+        }
+    }
+
+    /// The pool says what it pays of its own tokens, and the bid is sampled just under and just
+    /// over their end: a size 1% from it is quoted on either side, at its path's gas.
+    #[rstest]
+    #[case::at_a_fourteenth_of_the_depth(70_000_000_000_000_000)]
+    #[case::near_the_whole_of_it(950_000_000_000_000_000)]
+    #[tokio::test]
+    async fn a_credit_listing_is_quoted_on_both_sides_of_the_end_of_its_pools_own_tokens(
+        #[case] own: u64,
+    ) {
+        let listing = routed_whole(own);
+
+        let books = books(FakeNode::new(vec![listing.clone()])).await;
+
+        let state = state_for(&books, &listing);
+        let gas =
+            |amount: u64| charged(state, SwapDirection::BaseToQuote, U256::from(amount)).unwrap();
+        assert_eq!(gas(own - own / 100), BigUint::from(91_000u64));
+        assert_eq!(gas(own + own / 100), BigUint::from(420_000u64));
+    }
+
+    /// Where the pool does not say it, the bid is still sampled at each eighth of its depth: of 1
+    /// WETH, of which the pool pays 0.95 itself, 0.875 WETH.
+    #[tokio::test]
+    async fn a_credit_listing_is_quoted_its_pools_own_tokens_to_the_last_eighth_of_its_depth() {
+        let mut listing = routed_whole(950_000_000_000_000_000);
+        listing.pool_answers = vec![(PoolView::LaneState(listing.side_pair(true)), None)];
 
         let books = books(FakeNode::new(vec![listing.clone()])).await;
 
@@ -3061,23 +3088,26 @@ mod tests {
     }
 
     /// A size the front's plan routes at the read and fills from custody later in the life (the
-    /// pool's custody grew past it) bounds neither its gas nor its output over the life: it is
-    /// not quoted, and the run of the bid ends there, its custody sizes below it still served.
+    /// pool's custody grew past it, from 0.1 to 0.3 WETH) bounds neither its gas nor its output
+    /// over the life: it is not quoted. Those custody fills throughout are, and those the route
+    /// does.
     #[tokio::test]
     async fn a_size_whose_path_changes_within_the_life_is_not_quoted_on_base() {
+        let later = U256::from(300_000_000_000_000_000u64);
         let listing = FakeListing {
             credit_mode: 2,
             bid: FakeSide::credit_weth_bid(),
-            bid_prefix_from: Some((
-                NODE_TIMESTAMP * 1000 + 3_000,
-                U256::from(300_000_000_000_000_000u64),
-            )),
+            bid_prefix_from: Some((NODE_TIMESTAMP * 1000 + 3_000, later)),
             ..FakeListing::weth_usdc(1)
         };
 
         let books = books(FakeNode::new(vec![listing.clone()])).await;
 
-        assert!(!routes(&books, &listing));
+        assert!(routes(&books, &listing));
+        let state = state_for(&books, &listing);
+        for amount in [150_000_000_000_000_000u64, 299_000_000_000_000_000] {
+            assert!(charged(state, SwapDirection::BaseToQuote, U256::from(amount)).is_err());
+        }
     }
 
     /// A credit listing whose route is not quoted, here for its pool's Moolah lender, is served the
@@ -3760,7 +3790,7 @@ mod tests {
     /// none is Moolah's, whichever of the pair's tokens they lend, and what its pool's custody pays
     /// alone anywhere else: on a Moolah lender, with none, or with more than are read. One no
     /// longer live, fenced off or in bad debt is not one of them: no route draws on it. The pool is
-    /// asked its two views and nine more for its lenders.
+    /// asked its two views, nine more for its lenders and two for what it pays of its own tokens.
     #[rstest]
     #[case::one_lender(vec![FakeLender::of(0)], true)]
     #[case::one_lending_the_base(vec![FakeLender { tokens: (1, 0), ..FakeLender::of(0) }], true)]
@@ -3805,7 +3835,7 @@ mod tests {
         let books = books(node).await;
 
         assert_eq!(routes(&books, &listing), routed);
-        assert_eq!(views.load(Ordering::SeqCst), 2 + 9);
+        assert_eq!(views.load(Ordering::SeqCst), 2 + 9 + 2);
     }
 
     /// The flags of a lender that is live and lends.
@@ -6508,8 +6538,9 @@ mod tests {
 
         /// A carried credit listing whose route takes over at a smaller size in the block after
         /// (0.05 WETH there, 0.1 WETH in the next block) samples the sizes between inside custody
-        /// in the next block and routed in the one after: those are no sample, which ends the
-        /// bid's run below them; the side still lives through the block after.
+        /// in the next block and routed in the one after: those are not quoted, and the sizes
+        /// under them and over them are, at one path's gas in both blocks. The side lives through
+        /// the block after.
         #[tokio::test]
         async fn a_size_whose_path_changes_in_the_block_after_is_not_quoted() {
             let after_ms = (ETHEREUM_NEXT_TIME + SLOT_SECS) * 1000;
@@ -6524,16 +6555,14 @@ mod tests {
 
             let state = state_for(&books, &listing);
             let bid = samples(state, SwapDirection::BaseToQuote);
-            assert!(!bid.is_empty());
-            assert!(
-                bid.iter()
-                    .all(|&(amount, _)| amount <= moved),
-                "{bid:?}"
-            );
-            assert_eq!(
-                charged(state, SwapDirection::BaseToQuote, bid.last().unwrap().0).unwrap(),
-                BigUint::from(91_000u64)
-            );
+            let gas = |amount| charged(state, SwapDirection::BaseToQuote, amount);
+            for &(amount, _) in &bid {
+                let path_gas = if amount <= moved { 91_000u64 } else { 420_000 };
+                assert_eq!(gas(amount).unwrap(), BigUint::from(path_gas), "{amount}");
+                assert!(amount <= moved || amount > credit_prefix(), "{bid:?}");
+            }
+            assert!(bid.first().unwrap().0 <= moved && bid.last().unwrap().0 > moved, "{bid:?}");
+            assert!(gas(credit_prefix() - U256::from(1u8)).is_err());
             assert_eq!(
                 state
                     .side_until(SwapDirection::BaseToQuote)
