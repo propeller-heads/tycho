@@ -63,13 +63,14 @@ struct DeskList {
     desks: Vec<Address>,
 }
 
-/// The newest answer taken: its `updatedAt`, when it was read (both Unix seconds), its desks, and
-/// those of them the builder's own set names, which rule once the read is too old.
+/// The newest answer taken: its `updatedAt`, when it was read (both Unix seconds), its desks until
+/// a poll finds the read too old, and those of them the builder's own set names, which rule from
+/// then on.
 #[derive(Debug)]
 struct Taken {
     updated_at: u64,
     read_at: u64,
-    desks: Arc<BTreeSet<Address>>,
+    desks: Option<Arc<BTreeSet<Address>>>,
     also_fixed: Arc<BTreeSet<Address>>,
 }
 
@@ -145,11 +146,11 @@ impl ApprovedDesks {
     }
 
     /// The desks approved now: the URL's list while its read is fresh, the builder's own set less
-    /// the desks that list left out once it is not, and the builder's set before any list. Reads
-    /// the URL where it is due: the first poll waits for its answer, and a later one goes by what
-    /// it holds while the URL is read beside it, so a URL that hangs holds up no poll after the
-    /// first. Never fails: a read that fails or is refused is logged, and leaves what ruled before
-    /// it.
+    /// the desks that list left out once a poll finds it too old, until a later read is taken, and
+    /// the builder's set before any list. Reads the URL where it is due, in a task of its own, so a
+    /// poll that ends early loses no read: the first poll waits for the answer, and a later one
+    /// goes by what it holds, so a URL that hangs holds up no poll after the first. Never fails: a
+    /// read that fails or is refused is logged, and leaves what ruled before it.
     pub(super) async fn current(&self) -> Arc<BTreeSet<Address>> {
         let Some(remote) = &self.remote else {
             return Arc::clone(&self.fixed);
@@ -178,15 +179,22 @@ impl ApprovedDesks {
                 }
             }
         }
-        let held = remote
+        let mut held = remote
             .held
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        match &held.list {
-            Some(taken) if now.abs_diff(taken.read_at) <= remote.max_age_secs => {
-                Arc::clone(&taken.desks)
+        match &mut held.list {
+            Some(taken) => {
+                if now.abs_diff(taken.read_at) > remote.max_age_secs {
+                    taken.desks = None;
+                }
+                Arc::clone(
+                    taken
+                        .desks
+                        .as_ref()
+                        .unwrap_or(&taken.also_fixed),
+                )
             }
-            Some(taken) => Arc::clone(&taken.also_fixed),
             None => Arc::clone(&self.fixed),
         }
     }
@@ -224,7 +232,7 @@ impl Remote {
                             .copied()
                             .collect(),
                     ),
-                    desks: Arc::new(desks),
+                    desks: Some(Arc::new(desks)),
                 });
             }
             Err(error) => warn!(%error, "Efficient PropAMM desk list not read"),
@@ -464,6 +472,31 @@ mod tests {
         assert_eq!(*desks.current().await, BTreeSet::new());
         assert_eq!(settled(&desks).await, BTreeSet::from([B]));
         assert_eq!(server.request_count(), 2);
+    }
+
+    /// A list found too old does not rule again before a read is taken, whatever the clock reads
+    /// later: here one read on a clock an hour fast, once the clock is set right and an hour after
+    /// that.
+    #[tokio::test]
+    async fn a_list_found_too_old_stays_out_until_a_read_is_taken() {
+        let up = Arc::new(AtomicU64::new(1));
+        let served = Arc::clone(&up);
+        let server = spawn_http_server(move |_| {
+            (served.load(Ordering::Relaxed) == 1).then(|| ("200 OK", list(1, NOW, &[B])))
+        })
+        .await;
+        let now = Arc::new(AtomicU64::new(NOW + 3_600));
+        let desks = approved(&server.url(), &now);
+        assert_eq!(*desks.current().await, BTreeSet::from([B]));
+
+        up.store(0, Ordering::Relaxed);
+        for later in [0, 3_600] {
+            now.store(NOW + later, Ordering::Relaxed);
+            assert_eq!(settled(&desks).await, BTreeSet::new(), "{later} s after the clock was set");
+        }
+        up.store(1, Ordering::Relaxed);
+        now.store(NOW + 3_615, Ordering::Relaxed);
+        assert_eq!(settled(&desks).await, BTreeSet::from([B]));
     }
 
     /// The list is asked again only once fifteen seconds have passed.
