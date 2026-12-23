@@ -1,3 +1,17 @@
+## [0.578.0](https://github.com/propeller-heads/tycho/compare/0.577.0...0.578.0) (2026-12-23)
+
+
+### Features
+
+* remove the BopAMM integration ([77e108a](https://github.com/propeller-heads/tycho/commit/77e108a18dcb9b96a529cf55888e021043c5c0f1))
+* remove the CoW AMM integration ([4bbf0da](https://github.com/propeller-heads/tycho/commit/4bbf0da025537b0d818effe768a7053a96cec218))
+
+
+### Bug Fixes
+
+* **simulation:** fill a dollarstore PoolTargetPrice target below par ([e9b94a7](https://github.com/propeller-heads/tycho/commit/e9b94a7ae452bc6d2a19c89367c76543978c190a))
+* **simulation:** fill a sky PoolTargetPrice target below the flat price ([204b63d](https://github.com/propeller-heads/tycho/commit/204b63d3d5bf93f0f40a61da0d3b75df86350110))
+
 ## [0.577.0](https://github.com/propeller-heads/tycho/compare/0.576.0...0.577.0) (2026-12-23)
 
 
