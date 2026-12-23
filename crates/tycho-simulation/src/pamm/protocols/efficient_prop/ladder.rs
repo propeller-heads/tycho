@@ -146,22 +146,24 @@ impl Ladder {
 
     /// The ladder of `samples`, `(size, output or None where the door refused it)`, in
     /// increasing size: the run of answered sizes from the smallest one, ending at the first
-    /// refused size or the first output that does not grow. Nothing past that end is quoted, so a
-    /// door that refuses a middle size is not quoted beyond it. On a credit listing, every size at
-    /// or above `route_from` fills through the credit route and every one below it inside the
-    /// pool's custody (`None` where none routes), and the first routed sizes, as long as they pay
-    /// no more than custody's last, are left out.
+    /// refused size or the first output that falls. Nothing past that end is quoted, so a door
+    /// that refuses a middle size is not quoted beyond it. Of two sizes paying the same, the larger
+    /// stands: a chord from the smaller could quote more than the door. On a credit listing, every
+    /// size at or above `route_from` fills through the credit route and every one below it inside
+    /// the pool's custody (`None` where none routes), and the first routed sizes, as long as they
+    /// pay no more than custody's last, are left out.
     pub(super) fn from_samples(samples: &[(U256, Option<U256>)], route_from: Option<U256>) -> Self {
         let routed = |input: U256| route_from.is_some_and(|least| input >= least);
         let mut points: Vec<(U256, U256)> = Vec::new();
         for &(input, output) in samples {
-            match (output, points.last()) {
+            match (output, points.last_mut()) {
                 (None, Some(_)) => break,
                 (None, None) => {}
                 (Some(output), None) if input.is_zero() || output.is_zero() => {}
                 (Some(output), Some(last))
                     if output <= last.1 && routed(input) && !routed(last.0) => {}
-                (Some(output), Some(last)) if input <= last.0 || output <= last.1 => break,
+                (Some(output), Some(last)) if input <= last.0 || output < last.1 => break,
+                (Some(output), Some(last)) if output == last.1 => last.0 = input,
                 (Some(output), _) => points.push((input, output)),
             }
         }
@@ -500,10 +502,14 @@ mod tests {
         &[(100, Some(190)), (200, None), (400, Some(700))],
         &[(100, 190)]
     )]
-    // An output that does not grow ends the run.
-    #[case::an_output_that_does_not_grow_ends_it(
-        &[(100, Some(190)), (200, Some(190)), (400, Some(700))],
+    // An output that falls ends the run.
+    #[case::an_output_that_falls_ends_it(
+        &[(100, Some(190)), (200, Some(189)), (400, Some(700))],
         &[(100, 190)]
+    )]
+    #[case::of_two_sizes_paying_the_same_the_larger_stands(
+        &[(100, Some(190)), (200, Some(190)), (400, Some(700))],
+        &[(200, 190), (400, 700)]
     )]
     #[case::a_zero_output_is_no_sample(&[(100, Some(0)), (200, Some(370))], &[(200, 370)])]
     #[case::every_size_refused(&[(100, None), (200, None)], &[])]
