@@ -17,7 +17,6 @@ use tycho_simulation::{
             aero_basic::state::AeroBasicState,
             aerodrome_slipstreams::state::AerodromeSlipstreamsState,
             aerodrome_v1::state::AerodromeV1State,
-            balancer_v3::BalancerV3State,
             biconomy::BiconomyState,
             cowamm::state::CowAMMState,
             curve::CurveState,
@@ -293,7 +292,6 @@ impl ProtocolStreamProcessor {
                 "vm:fermiswap".to_string(),
                 "vm:bopamm".to_string(),
                 "ring_swap_v2".to_string(),
-                "vm:balancer_v3".to_string(),
                 "aero_cl".to_string(),
                 "aero_basic".to_string(),
                 "dodo_amm_v2".to_string(),
@@ -563,10 +561,6 @@ impl ProtocolStreamProcessor {
             "ring_swap_v2" => {
                 stream =
                     stream.exchange::<RingSwapV2State>("ring_swap_v2", tvl_filter.clone(), None);
-            }
-            "vm:balancer_v3" => {
-                stream =
-                    stream.exchange::<BalancerV3State>("vm:balancer_v3", tvl_filter.clone(), None);
             }
             _ => {
                 return Err(miette::miette!("Unknown protocol: {}", protocol));

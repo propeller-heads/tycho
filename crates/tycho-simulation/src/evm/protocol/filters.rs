@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use tracing::{debug, info};
+use tracing::debug;
 use tycho_client::feed::synchronizer::ComponentWithState;
 use tycho_common::Bytes;
 
@@ -69,24 +69,6 @@ pub fn uniswap_v4_angstrom_hook_pool_filter(component: &ComponentWithState) -> b
 /// `uniswap_v4_hooks` whenever the key is unset, alongside any filter function the caller passes.
 pub fn uniswap_v4_non_angstrom_hook_pool_filter(component: &ComponentWithState) -> bool {
     !uniswap_v4_angstrom_hook_pool_filter(component)
-}
-
-/// Filters out pools that rely on ERC4626 in Balancer V3
-pub fn balancer_v3_pool_filter(component: &ComponentWithState) -> bool {
-    if let Some(erc4626) = component
-        .component
-        .static_attributes
-        .get("erc4626")
-    {
-        if erc4626.to_vec() == [1u8] {
-            info!(
-                "Filtering out Balancer V3 pool {} because it uses ERC4626",
-                component.component.id
-            );
-            return false;
-        }
-    }
-    true
 }
 
 pub fn fluid_v1_paused_pools_filter(component: &ComponentWithState) -> bool {

@@ -22,7 +22,6 @@ members = [
     "ethereum-maverick-v2",
     "ethereum-lido",
     "ethereum-lido-v4",
-    "ethereum-balancer-v3",
     "ethereum-fluid",
     "base-aerodrome-v1",
     "evm-aero-basic",
