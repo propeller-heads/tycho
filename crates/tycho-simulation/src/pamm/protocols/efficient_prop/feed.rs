@@ -432,12 +432,14 @@ impl EfficientPropFeedBuilder {
     /// plain quote's.
     ///
     /// Where the listings are of several pools, each pool's doors are asked in requests of their
-    /// own, sent at once: past the listings' read, the counts above are each pool's. A poll's books
-    /// wait for the slowest pool, but no longer than half the request timeout, nor than half a
-    /// block on BNB Chain: a pool that takes longer is left out of that poll, and from the second
+    /// own, 64 pools at a time: past the listings' read, the counts above are each pool's. A poll's
+    /// books wait for the slowest pool, but no longer than half the request timeout, nor than half
+    /// a block on BNB Chain: a pool that takes longer is left out of that poll, and from the second
     /// time in a row for ten times as long, 10 s on Ethereum and 2.25 s on BNB Chain by default.
-    /// Where a poll asked only part of the pools and each of those took longer twice in a row, all
-    /// of those are left out so. Makers whose books must not wait for one another's can each be
+    /// When nine tenths of the request timeout are over, a pool that has not answered, or not been
+    /// asked, is left out of that poll alone, and each poll begins with other pools. Where a poll
+    /// asked only part of the pools and each of those took longer twice in a row, all of those are
+    /// left out so. Makers whose books must not wait for one another's can each be
     /// given a feed of their own, by a builder each with its own approved desks, added under a
     /// label of its own: name the desks with [`Self::with_approved_desks`] and give these feeds no
     /// list URL, since a list replaces that set and feeds that share one each serve every maker
@@ -681,9 +683,12 @@ impl EfficientPropFeedBuilder {
             next_block,
         )?;
         reader.pool_versions = versions;
-        // Half the poll's timeout, as a state URL is given: a pool that hangs leaves it time for
-        // the listings' read before and the books after.
-        reader.pool_timeout = cadence.pool_timeout(self.feed_config.request_timeout / 2);
+        // Half the poll's timeout, as a state URL is given, and less where what is read before took
+        // longer: a pool that hangs is cut at nine tenths of the whole, and the books of the others
+        // still go out in it.
+        let poll_timeout = self.feed_config.request_timeout;
+        reader.pool_timeout = cadence.pool_timeout(poll_timeout / 2);
+        reader.pools_within = poll_timeout * 9 / 10;
         Ok(EfficientPropFeed {
             feed_config: self.feed_config,
             source: EfficientPropBookSource {
@@ -1214,6 +1219,7 @@ mod tests {
         let mut source = builder.build().unwrap().source;
         source.clock = Arc::new(move || now_ms);
         source.reader.pool_timeout = Duration::from_secs(60);
+        source.reader.pools_within = Duration::from_secs(120);
         if let Some(next_block) = &mut source.reader.next_block {
             next_block.client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
@@ -6040,15 +6046,37 @@ mod tests {
             assert_eq!(polled(&source).await, ids([1, 2]));
         }
 
-        /// A pool's doors are given half a poll's time, and on BNB Chain no more than half a
-        /// block, past which the other pools' quotes have little life left.
+        /// Where what a poll reads before the pools' doors took most of its time, a pool that hangs
+        /// is cut while the poll still has time for the other pools' books. It did not have its
+        /// whole time, so it is not left out for a pause: the next poll asks it again.
         #[rstest]
-        #[case::base(Chain::Base, 1_000)]
-        #[case::ethereum(Chain::Ethereum, 1_000)]
-        #[case::bnb(Chain::Bsc, 225)]
+        #[case::base(Chain::Base)]
+        #[case::ethereum(Chain::Ethereum)]
+        #[tokio::test]
+        async fn a_pool_is_cut_before_the_poll_is_and_asked_again(#[case] chain: Chain) {
+            let (node, mut source) = two_pools(chain).await;
+            source.reader.pool_timeout = Duration::from_secs(3);
+            source.reader.pools_within = Duration::from_secs(1);
+            node.lock().unwrap().hung_doors = vec![2];
+            for _ in 0..2 {
+                assert_eq!(polled(&source).await, ids([1]));
+            }
+            node.lock().unwrap().hung_doors.clear();
+
+            assert_eq!(polled(&source).await, ids([1, 2]));
+        }
+
+        /// A pool's doors are given half a poll's time, and on BNB Chain no more than half a
+        /// block, past which the other pools' quotes have little life left. The last pool's answer
+        /// before nine tenths of the poll's time are over.
+        #[rstest]
+        #[case::base(Chain::Base, 1_000, 1_800)]
+        #[case::ethereum(Chain::Ethereum, 1_000, 1_800)]
+        #[case::bnb(Chain::Bsc, 225, 720)]
         fn a_pools_doors_are_given_half_a_poll_or_half_a_bnb_block(
             #[case] chain: Chain,
             #[case] given_ms: u64,
+            #[case] within_ms: u64,
         ) {
             let config = BookFeedConfig { chain, ..book_config() };
             let state_urls = ["https://state".to_string()]
@@ -6061,6 +6089,7 @@ mod tests {
                 .source;
 
             assert_eq!(source.reader.pool_timeout, Duration::from_millis(given_ms));
+            assert_eq!(source.reader.pools_within, Duration::from_millis(within_ms));
         }
 
         /// On Ethereum and BNB Chain the feed needs a state URL that is one; on storage chains
@@ -7054,6 +7083,48 @@ mod tests {
             assert_eq!(
                 *overridden.lock().unwrap(),
                 std::collections::BTreeSet::from([desk_cell(1), price_contract(1)])
+            );
+        }
+
+        /// A pool's doors are asked under its own listings' slots alone, so what one maker's update
+        /// writes adds nothing to the calls for another pool: not for one of the same desk, and not
+        /// for one beside a listing whose price contract the update writes.
+        #[tokio::test]
+        async fn a_pools_doors_are_asked_under_its_own_listings_slots() {
+            let listings = vec![
+                FakeListing::ethereum(1),
+                FakeListing { desk: 1, word_index: 2, ..FakeListing::ethereum(2) },
+                FakeListing { fence: FENCE_PRINT, ..FakeListing::ethereum(3) },
+            ];
+            let entries: Vec<_> = listings
+                .iter()
+                .map(|listing| {
+                    let word = quote_word(ETHEREUM_BLOCK + 1, 0, false, false);
+                    (format!("desk-{}", listing.id), listing.desk, listing.word_index, word)
+                })
+                .collect();
+            let map = state_map_of(ETHEREUM_BLOCK + 1, ETHEREUM_SLOT, &entries);
+            let map = with_account(map, "desk-3", price_contract(APPROVED_SOURCE));
+            let node = FakeNode::ethereum(listings.clone());
+            let doors_under = Arc::clone(&node.doors_under);
+
+            let books = fetch_with(node, vec![map], NOW_MS)
+                .await
+                .unwrap();
+
+            assert_eq!(books.len(), 3);
+            let word = |listing: &FakeListing| {
+                let slot = U256::from(QUOTE_BASE + u64::from(listing.word_index));
+                (desk_cell(listing.desk), slot)
+            };
+            let print = (price_contract(APPROVED_SOURCE), U256::ZERO);
+            assert_eq!(
+                *doors_under.lock().unwrap(),
+                BTreeMap::from([
+                    (1, BTreeSet::from([word(&listings[0])])),
+                    (2, BTreeSet::from([word(&listings[1])])),
+                    (3, BTreeSet::from([word(&listings[2]), print])),
+                ])
             );
         }
 

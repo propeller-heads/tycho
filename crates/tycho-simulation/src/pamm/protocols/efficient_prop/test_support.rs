@@ -1125,6 +1125,9 @@ pub(super) fn door_of(id: u32) -> Address {
     FACTORY.create2(B256::from(U256::from(id)), DOOR_CODEHASH)
 }
 
+/// Slots, each with its account, by listing.
+type SlotsByListing = BTreeMap<u32, BTreeSet<(Address, U256)>>;
+
 /// A JSON-RPC node serving a front, its factory and its doors. Every call the reader makes is
 /// allowed to fail, so a revert is a failed answer, and a call to an address with no code
 /// succeeds with no data, as on chain.
@@ -1181,6 +1184,8 @@ pub(super) struct FakeNode {
     pub lands_in_block: bool,
     /// On such a node, every account a call's state override has named.
     pub overridden: Arc<Mutex<BTreeSet<Address>>>,
+    /// On such a node, the slots each listing's door was asked under.
+    pub doors_under: Arc<Mutex<SlotsByListing>>,
     /// On such a node, each desk's desk word at the latest block, as `(epoch, stopped)`: a desk
     /// not listed is at epoch 0 and running. A stop and a revive raise the epoch.
     pub desk_heads: BTreeMap<u32, (u32, bool)>,
@@ -1502,6 +1507,7 @@ impl FakeNode {
             hold_ms_reads: Arc::new(AtomicUsize::new(0)),
             lands_in_block: false,
             overridden: Arc::default(),
+            doors_under: Arc::default(),
             desk_heads: BTreeMap::new(),
             desk_word_spare: U256::ZERO,
             head_hash: Some(HEAD_HASH),
@@ -2064,6 +2070,30 @@ impl FakeNode {
         assert!(calls.len() <= super::reader::CALLS_PER_MULTICALL);
         self.calls
             .fetch_add(calls.len(), Ordering::SeqCst);
+        if let Some(accounts) = overridden
+            .filter(|_| self.lands_in_block)
+            .and_then(serde_json::Value::as_object)
+        {
+            let mut doors_under = self.doors_under.lock().unwrap();
+            for listing in &self.listings {
+                let door = self.door_address(listing.id);
+                if !calls
+                    .iter()
+                    .any(|call| call.target == door)
+                {
+                    continue;
+                }
+                let under = doors_under
+                    .entry(listing.id)
+                    .or_default();
+                for (account, state) in accounts {
+                    let slots = state["stateDiff"].as_object().unwrap();
+                    under.extend(slots.keys().map(|slot| {
+                        (account.parse::<Address>().unwrap(), slot.parse::<U256>().unwrap())
+                    }));
+                }
+            }
+        }
         let spent: u64 = calls
             .iter()
             .map(|call| self.call_gas(call))

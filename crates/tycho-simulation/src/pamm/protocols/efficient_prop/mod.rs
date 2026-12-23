@@ -244,10 +244,10 @@
 //! On Ethereum and BNB Chain each state also names the context its quotes were read in
 //! ([`EfficientPropState::priced_block`], a [`PricedBlock`]): the block's number and time as its
 //! block override set them, BNB Chain's `prevRandao` where the front reads the millisecond
-//! precompile, and the state override of the builder's state map the doors were asked under. A
-//! consumer that simulates a swap of the book (tycho-integration-test does) runs it there, on the
-//! state after the block before, to compare it with the quote: on the mined head alone the door
-//! refuses (`NoWord`) or fills at another block's word.
+//! precompile, and the state override of the builder's state map, each pool's doors asked under its
+//! own listings' part of it. A consumer that simulates a swap of the book (tycho-integration-test
+//! does) runs it there, on the state after the block before, to compare it with the quote: on the
+//! mined head alone the door refuses (`NoWord`) or fills at another block's word.
 //!
 //! # Fills between polls
 //!

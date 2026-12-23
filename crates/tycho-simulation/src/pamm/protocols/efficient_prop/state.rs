@@ -218,8 +218,9 @@ pub struct PricedBlock {
     /// 1000) and the precompile answers as its sub-second; `None` elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_randao: Option<B256>,
-    /// The state override the doors were asked under: per account its `stateDiff`, and a
-    /// `balance` and `nonce` where the builder's state map named them.
+    /// The state override of the builder's state map: per account its `stateDiff`, and a `balance`
+    /// and `nonce` where the map named them. Each pool's doors were asked under its own listings'
+    /// part of it.
     pub state_override: StateOverride,
 }
 

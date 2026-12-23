@@ -34,7 +34,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -63,7 +63,10 @@ use alloy::{
     sol_types::{SolCall, SolValue},
     transports::TransportError,
 };
-use futures::future::{join_all, try_join_all, BoxFuture};
+use futures::{
+    future::{join_all, pending, try_join_all, BoxFuture},
+    stream, StreamExt,
+};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tokio::time::{timeout, Instant};
@@ -185,6 +188,9 @@ pub(super) const CALLS_PER_MULTICALL: usize = 48;
 /// How many times [`DoorsReader::pool_timeout`] a pool is left out for once its doors' read ran out
 /// of that time twice in a row.
 const POOL_LEFT_OUT: u32 = 10;
+
+/// The most pools whose doors are read at a time, whatever the makers approved bind.
+const POOLS_AT_ONCE: usize = 64;
 
 /// The most requests sent in one JSON-RPC batch, `tycho-ethereum`'s own default: a node takes no
 /// more than so many in one and refuses a larger batch whole, so a read asking more sends several
@@ -1264,11 +1270,12 @@ struct Sampled {
 }
 
 /// What [`DoorsReader::take_next_block`] answers: the listings the next block's state serves, the
-/// state override their doors are asked under, and the head it was all read at, where the node
-/// names it.
+/// state override of them all and of each pool's own, which its doors are asked under, and the
+/// head it was all read at, where the node names it.
 struct NextTaken {
     served: Vec<(Listing, (U256, U256))>,
     state: serde_json::Value,
+    pool_states: BTreeMap<Address, serde_json::Value>,
     listings: Vec<TakenListing>,
     head: Option<B256>,
     /// The head's milliseconds, where its header names them (BNB Chain).
@@ -1428,9 +1435,14 @@ pub(super) struct DoorsReader {
     /// How long one pool's doors are given to answer where the feed knows several pools: see
     /// [`Self::by_pool`].
     pub(super) pool_timeout: Duration,
+    /// How long after a read's start the last of several pools' doors may answer, so that the
+    /// poll is not cut while one of them hangs.
+    pub(super) pools_within: Duration,
     /// The pools whose doors the last read of them ran out of that time, each with when it is
     /// asked again where that was not the first in a row: see [`Self::by_pool`].
     slow: Arc<Mutex<BTreeMap<Address, Option<Instant>>>>,
+    /// Where in their order the next read of several pools begins: see [`Self::by_pool`].
+    first_pool: Arc<AtomicUsize>,
 }
 
 impl DoorsReader {
@@ -1473,7 +1485,9 @@ impl DoorsReader {
             next_request: Arc::default(),
             out_of_gas: Arc::default(),
             pool_timeout: Duration::from_secs(1),
+            pools_within: Duration::from_secs(2),
             slow: Arc::default(),
+            first_pool: Arc::default(),
         })
     }
 
@@ -1515,9 +1529,10 @@ impl DoorsReader {
         decimals: impl Fn(&Address) -> Option<u32>,
         hold: Hold,
     ) -> Result<DoorsRead, FeedError> {
+        let pools_until = Instant::now() + self.pools_within;
         if let Some(next_block) = &self.next_block {
             return self
-                .read_next_block(next_block, decimals, hold)
+                .read_next_block(next_block, decimals, hold, pools_until)
                 .await;
         }
         let (clock, listings) = self.read_listings(None, None).await?;
@@ -1572,7 +1587,7 @@ impl DoorsReader {
         let pools = self.leave_out_paused(&mut served);
         let sampled = &clock;
         let (doors, _) = self
-            .by_pool(&served, pools, |served| async move {
+            .by_pool(&served, pools, pools_until, |served| async move {
                 let (open, _) = self
                     .open_doors(&served, block, None)
                     .await?;
@@ -1652,6 +1667,7 @@ impl DoorsReader {
         next_block: &NextBlockReader,
         decimals: impl Fn(&Address) -> Option<u32>,
         hold: Hold,
+        pools_until: Instant,
     ) -> Result<DoorsRead, FeedError> {
         let (HeadRead { clock: head, listings, pinned }, maps) =
             tokio::try_join!(self.read_head(), next_block.read())?;
@@ -1727,6 +1743,7 @@ impl DoorsReader {
         let NextTaken {
             served,
             state,
+            pool_states,
             listings,
             head: taken_at,
             head_ms,
@@ -1834,8 +1851,12 @@ impl DoorsReader {
                     .refused
                     .store(false, Ordering::Relaxed);
                 let (doors, not_kept) = self
-                    .by_pool(&served, pools, |served| {
-                        self.ask_doors(served, by_hash, block, &clock, &moments, &state)
+                    .by_pool(&served, pools, pools_until, |served| {
+                        let own = served
+                            .first()
+                            .and_then(|(listing, _)| pool_states.get(&listing.pool))
+                            .unwrap_or(&state);
+                        self.ask_doors(served, by_hash, block, &clock, &moments, own)
                     })
                     .await?;
                 match not_kept {
@@ -2047,27 +2068,31 @@ impl DoorsReader {
         pools.len()
     }
 
-    /// The doors of `served`, each pool's by one `read` of its own and all pools' at once, and why
-    /// they are not kept, where they are not. `served` may hold the listings of fewer than the
-    /// `known` pools that are not left out: those the next block's state has an update of.
+    /// The doors of `served`, each pool's by one `read` of its own, [`POOLS_AT_ONCE`] pools at a
+    /// time, and why they are not kept, where they are not. `served` may hold the listings of fewer
+    /// than the `known` pools that are not left out: those the next block's state has an update of.
     ///
     /// A quote runs its pool's price feed, which the pool's creator chose: one pool can be slow to
     /// quote, or make the node fail the request that asks it. So where several are known, each
-    /// pool's read is given [`Self::pool_timeout`], and one that fails or runs out of it costs its
-    /// own listings alone, on that poll, and is logged. The other pools' doors wait for it until
-    /// then. One that runs out of its time twice in a row is left out for [`POOL_LEFT_OUT`] times
-    /// as long ([`Self::leave_out_paused`]), so that the others do not wait for it on every poll:
-    /// by default 10 s on Ethereum and 2.25 s on BNB Chain. One the node refuses sooner is asked
-    /// again on the next. Nothing is kept of a read some pool's doors are missing from, so that
-    /// they are asked again as soon as they may be. The read fails where one pool's fails fatally,
-    /// and where all the `known` pools are asked and every one's fails: none is then held slow,
-    /// since the node is. Where only part of them are asked and every one's fails, the read holds
-    /// no door and does not fail ([`NotKept::Unanswered`]): a failed poll has the feed back off,
-    /// and the updates of the pools not asked would go unseen meanwhile.
+    /// pool's read is given [`Self::pool_timeout`], or what is left until `until` where that is
+    /// less, and one that fails or runs out of it costs its own listings alone, on that poll, and
+    /// is logged. The other pools' doors wait for it until then. One that runs out of its whole
+    /// time twice in a row is left out for [`POOL_LEFT_OUT`] times as long
+    /// ([`Self::leave_out_paused`]), so that the others do not wait for it on every poll: by
+    /// default 10 s on Ethereum and 2.25 s on BNB Chain. One the node refuses sooner is asked
+    /// again on the next. One whose turn comes after `until` is not asked, and each read begins
+    /// with other pools, so that none is always the last. Nothing is kept of a read some pool's
+    /// doors are missing from, so that they are asked again as soon as they may be. The read fails
+    /// where one pool's fails fatally, and where all the `known` pools are asked and every one's
+    /// fails: none is then held slow, since the node is. Where only part of them are asked and
+    /// every one's fails, the read holds no door and does not fail ([`NotKept::Unanswered`]): a
+    /// failed poll has the feed back off, and the updates of the pools not asked would go unseen
+    /// meanwhile.
     async fn by_pool<R>(
         &self,
         served: &[(Listing, (U256, U256))],
         known: usize,
+        until: Instant,
         read: impl Fn(Vec<(Listing, (U256, U256))>) -> R,
     ) -> Result<(Vec<DoorRead>, Option<NotKept>), FeedError>
     where
@@ -2083,20 +2108,40 @@ impl DoorsReader {
         if pools.is_empty() {
             return read(Vec::new()).await;
         }
-        let given = if known > 1 { self.pool_timeout } else { Duration::MAX };
         let asked = pools.len();
+        let mut pools: Vec<_> = pools.into_iter().collect();
+        let first = self
+            .first_pool
+            .fetch_add(POOLS_AT_ONCE, Ordering::Relaxed);
+        pools.rotate_left(first % asked);
         let reads = pools.into_iter().map(|(pool, served)| {
             let listings: Vec<_> = served
                 .iter()
                 .map(|(listing, _)| listing.id)
                 .collect();
-            let read = timeout(given, read(served));
-            async move { (pool, listings, read.await) }
+            let given = if known > 1 {
+                self.pool_timeout
+                    .min(until.saturating_duration_since(Instant::now()))
+            } else {
+                Duration::MAX
+            };
+            let read = read(served);
+            let read = timeout(given, async move {
+                if given.is_zero() {
+                    pending::<()>().await; // too late to ask it
+                }
+                read.await
+            });
+            async move { (pool, listings, given, read.await) }
         });
+        let reads: Vec<_> = stream::iter(reads)
+            .buffer_unordered(POOLS_AT_ONCE)
+            .collect()
+            .await;
         let mut doors = Vec::with_capacity(served.len());
         let mut kept = Vec::new();
         let mut failed = Vec::new();
-        for (pool, listings, read) in join_all(reads).await {
+        for (pool, listings, given, read) in reads {
             match read {
                 Ok(Ok((read, not_kept))) => {
                     doors.extend(read);
@@ -2112,7 +2157,7 @@ impl DoorsReader {
                     let error = FeedError::Connection(format!(
                         "Efficient PropAMM pool {pool} did not answer within {given:?}"
                     ));
-                    failed.push((pool, listings, error, true));
+                    failed.push((pool, listings, error, given == self.pool_timeout));
                 }
             }
         }
@@ -2452,13 +2497,18 @@ impl DoorsReader {
         );
         let mut results = taken.listings.into_iter();
         let mut read = Vec::new();
+        let mut pools: BTreeMap<Address, Vec<Wanted>> = BTreeMap::new();
         let served = listings
             .into_iter()
             .zip(wanted)
             .filter_map(|((listing, probes), wanted)| {
-                let taken = wanted.map(|(_, read)| (read, results.next()));
+                let taken = wanted.map(|wanted| (wanted, results.next()));
                 let reason = match taken {
-                    Some((taken, Some(Ok(())))) => {
+                    Some(((wanted, taken), Some(Ok(())))) => {
+                        pools
+                            .entry(listing.pool)
+                            .or_default()
+                            .push(wanted);
                         read.push(taken);
                         return Some((listing, probes));
                     }
@@ -2475,9 +2525,16 @@ impl DoorsReader {
                 None
             })
             .collect();
+        // Taken again by themselves, a pool's listings hold the same words of the same answers. Its
+        // calls name no other pool's, so what one maker writes adds nothing to another's.
+        let pool_states = pools
+            .into_iter()
+            .map(|(pool, wanted)| (pool, next.take(&wanted).state))
+            .collect();
         Ok(NextTaken {
             served,
             state: taken.state,
+            pool_states,
             listings: read,
             head: taken_at,
             head_ms,
@@ -5958,7 +6015,14 @@ mod tests {
         #[case] backup: u64,
         #[case] served: bool,
     ) {
-        let reader = DoorsReader::new(
+        let reader = reader(named);
+
+        assert_eq!(reader.approves(U256::from(primary | (backup << 32))), served);
+    }
+
+    /// A reader of Base that names the price sources `named`.
+    fn reader(named: &[u32]) -> DoorsReader {
+        DoorsReader::new(
             Url::parse("http://127.0.0.1:8545").unwrap(),
             Chain::Base,
             Address::repeat_byte(0xf0),
@@ -5977,9 +6041,81 @@ mod tests {
             .unwrap(),
             None,
         )
-        .unwrap();
+        .unwrap()
+    }
 
-        assert_eq!(reader.approves(U256::from(primary | (backup << 32))), served);
+    /// `pools` pools of one listing each, as [`DoorsReader::by_pool`] takes them.
+    fn one_listing_each(pools: usize) -> Vec<(Listing, (U256, U256))> {
+        let listing = |id: u32| Listing {
+            id,
+            view: B256::ZERO,
+            token0: Address::ZERO,
+            token1: Address::ZERO,
+            door: Address::ZERO,
+            runs_out_ms: 0,
+            tip_cap_wei: None,
+            desk: 0,
+            desk_contract: Address::ZERO,
+            word_index: 0,
+            indices: (0, 1),
+            credit: false,
+            pool: Address::left_padding_from(&id.to_be_bytes()),
+            quote: Quote { mantissa: 0, bid_offset_ppm: 0, ask_offset_ppm: 0, high: 0 },
+            pair_word: U256::ZERO,
+            step_ppm: 0,
+        };
+        (1..)
+            .take(pools)
+            .map(|id| (listing(id), (U256::ZERO, U256::ZERO)))
+            .collect()
+    }
+
+    /// However many pools a poll knows, it reads the doors of [`POOLS_AT_ONCE`] at a time. Each
+    /// pool's time starts when it is asked, so none runs out of it waiting for its turn.
+    #[tokio::test(start_paused = true)]
+    async fn the_doors_of_so_many_pools_are_read_at_a_time() {
+        let reader = reader(&[]);
+        let served = one_listing_each(2 * POOLS_AT_ONCE + 1);
+        let until = Instant::now() + reader.pool_timeout * 10;
+        let (running, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+
+        let (_, not_kept) = reader
+            .by_pool(&served, served.len(), until, |_| async {
+                most.fetch_max(running.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                tokio::time::sleep(reader.pool_timeout * 3 / 4).await;
+                running.fetch_sub(1, Ordering::Relaxed);
+                Ok((Vec::new(), None))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(not_kept, None);
+        assert_eq!(most.into_inner(), POOLS_AT_ONCE);
+    }
+
+    /// The pools a read had no time left for are not asked, and the next read begins with others,
+    /// so pools that hang keep none out for good.
+    #[tokio::test(start_paused = true)]
+    async fn the_pools_a_read_had_no_time_for_come_first_on_a_later_one() {
+        let reader = reader(&[]);
+        let served = one_listing_each(3 * POOLS_AT_ONCE);
+        let asked = &Mutex::new(BTreeSet::new());
+        for after in [2 * POOLS_AT_ONCE, 3 * POOLS_AT_ONCE] {
+            let until = Instant::now() + reader.pool_timeout * 3 / 2;
+
+            let read = reader
+                .by_pool(&served, served.len(), until, |served| async move {
+                    asked
+                        .lock()
+                        .unwrap()
+                        .insert(served[0].0.id);
+                    pending().await
+                })
+                .await;
+
+            assert!(read.is_err());
+            assert_eq!(asked.lock().unwrap().len(), after);
+        }
     }
 
     /// The lenders two pools of version 5 answered with on forks, byte for byte: one of Morpho Blue
