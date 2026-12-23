@@ -3,21 +3,8 @@
 //! Anyone can open a listing on the front and post quotes to it, so a listing is served only
 //! where its maker's desk contract is approved: the set given to
 //! [`EfficientPropFeedBuilder::with_approved_desks`], or the list read from
-//! [`EfficientPropFeedBuilder::with_approved_desks_url`] while that list is fresh.
-//!
-//! The URL is https, or http to a loopback host, and a redirect it answers is not followed. It
-//! answers a GET with `{"chainId": 1, "updatedAt": <Unix seconds>, "desks": ["0x…"]}`,
-//! `updatedAt` being when the list last changed; fields beside those three are ignored, and an
-//! address reads in either case. The list is read every [`READ_EVERY`] at most: the first poll
-//! waits for it, and a later read runs beside the poll that finds it due. The last answer
-//! taken rules, in place of the builder's own set, until its read is [`DEFAULT_MAX_AGE`] old (or
-//! the age the builder was given): an empty list approves nobody. Past that age the builder's set
-//! rules less every desk that answer left out, and before any answer the builder's set alone, so
-//! a URL that fails never brings a desk in: not one of the list's the builder did not name, and
-//! not one of the builder's the list had dropped. An answer is refused whole, and changes
-//! nothing, where its status is not 200, its body is over [`MAX_BODY`] bytes or does not parse,
-//! it is for another chain, names more than [`MAX_DESKS`] desks or the zero address, or is
-//! stamped zero, before the answer held or more than a minute ahead of the wall clock.
+//! [`EfficientPropFeedBuilder::with_approved_desks_url`] while that list is fresh. The setter's doc
+//! says what the URL answers, when it is read and what rules while it is not.
 //!
 //! [`EfficientPropFeedBuilder::with_approved_desks`]:
 //! crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::with_approved_desks
@@ -49,8 +36,9 @@ pub(super) const MAX_DESKS: usize = 1024;
 /// How far ahead of the wall clock an answer's `updatedAt` may be, seconds.
 const MAX_AHEAD_SECS: u64 = 60;
 
-/// How often the list is read at most, so how long a desk the list dropped is still served at
-/// most.
+/// How often the list is read at most. A desk it drops is served until a later read is in: while
+/// the URL fails, up to the list's largest age, or for as long as it fails where the builder names
+/// the desk too.
 pub(super) const READ_EVERY: Duration = Duration::from_secs(15);
 
 /// The URL's answer.

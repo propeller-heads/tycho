@@ -278,12 +278,15 @@ impl EfficientPropFeedBuilder {
     /// given half the request timeout and, after the first, beside the poll that finds it due,
     /// which does not wait for it. The last one taken replaces
     /// [`Self::with_approved_desks`]'s set, an empty list approving nobody, until its read is ten
-    /// minutes old ([`Self::with_approved_desks_max_age`]). Past that age that set rules less
-    /// every desk the list left out, and before any answer that set alone: a URL that fails
-    /// brings no desk in. Where that leaves nobody, every poll fails until a list is read. An
-    /// answer is refused whole where its status is not 200, it is for another chain, over 64 KiB or
-    /// 1,024 desks, names the zero address, or is stamped zero, before the one held or ahead of the
-    /// clock.
+    /// minutes old ([`Self::with_approved_desks_max_age`]): whoever serves the list decides whose
+    /// listings are quoted, also of desks that set does not name. Past that age that set rules less
+    /// every desk the list left out. Before this process has read a list that set rules alone,
+    /// after a restart too, so take a desk the list drops out of that set as well. Where it then
+    /// leaves nobody, every poll fails until a list is read.
+    ///
+    /// An answer is refused whole where its status is not 200, it is for another chain, over 64 KiB
+    /// or 1,024 desks, names the zero address, or is stamped zero, before the one held or more than
+    /// a minute ahead of the clock.
     ///
     /// The URL must be https, or http to a loopback host, and a redirect it answers is not
     /// followed: it is a failed read.
@@ -424,7 +427,10 @@ impl EfficientPropFeedBuilder {
     /// A credit listing served is sampled at four sizes more a side, asks the front's plan beside
     /// each of its quotes, twice its calls, and its pool nine calls more, for its lenders. Where a
     /// side of it may route, a request before the doors' asks its door at the read's block across
-    /// its token's scale, how far the route reaches.
+    /// its token's scale, 17 to 34 sizes, how far the route reaches. A side whose route reaches
+    /// past its pool's own tokens is then sampled at those of them it fills and at seven sizes
+    /// between the last and the next, up to about 30 more. Each is a door quote and a plan at a
+    /// routed fill's gas, several times a plain quote's.
     ///
     /// Where the listings are of several pools, each pool's doors are asked in requests of their
     /// own, sent at once: past the listings' read, the counts above are each pool's. A poll's books
@@ -434,7 +440,9 @@ impl EfficientPropFeedBuilder {
     /// Where a poll asked only part of the pools and each of those took longer twice in a row, all
     /// of those are left out so. Makers whose books must not wait for one another's can each be
     /// given a feed of their own, by a builder each with its own approved desks, added under a
-    /// label of its own. Desks that hold listings of one pool belong in one feed: only there does a
+    /// label of its own: name the desks with [`Self::with_approved_desks`] and give these feeds no
+    /// list URL, since a list replaces that set and feeds that share one each serve every maker
+    /// on it. Desks that hold listings of one pool belong in one feed: only there does a
     /// credit listing give up a route that moves what the pool's other listings fill.
     ///
     /// One listing reading no print makes 12 calls a poll, 8 `eth_getStorageAt` and 4 `eth_call`,
