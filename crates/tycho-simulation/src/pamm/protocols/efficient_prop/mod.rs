@@ -376,11 +376,13 @@
 //! chain), over https or over http to a loopback host, following no redirect: one JSON-RPC POST of
 //! that method a URL. A map names a block, its beacon slot and, for each account the block's
 //! updates write, the storage they write. The poll waits up to 300 ms for the other URLs once a map
-//! carrying an update has answered (100 ms on BNB Chain), and fails where every URL fails, without
-//! logging a URL. Each URL is given half the request timeout (at most 400 ms on BNB Chain), so one
-//! that hangs does not fail the poll, and an answer over 4 MiB is not read. A key of an answer that
-//! names no `stateOverride` (a `timestamp`) is passed over; a slot's value, a balance and a nonce
-//! are read as hex numbers, compact or padded, and reach the node re-encoded.
+//! carrying an update, every entry of it readable, has answered (100 ms on BNB Chain). It fails
+//! where no URL answers with a map, or where every map that answers has an entry that cannot be
+//! read. A URL is warned of when it starts to fail or to answer such a map, by its number in the
+//! order given, never by the URL. Each URL is given half the request timeout (at most 400 ms on BNB
+//! Chain), so one that hangs does not fail the poll, and an answer over 4 MiB is not read. A key of
+//! an answer that names no `stateOverride` (a `timestamp`) is passed over; a slot's value, a
+//! balance and a nonce are read as hex numbers, compact or padded, and reach the node re-encoded.
 //!
 //! Only a map for the block after the node's latest is used, and only at the slot right after the
 //! latest block's, its time 12 s after the latest block's: a map at or behind the latest block is

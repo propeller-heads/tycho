@@ -15,6 +15,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -23,7 +27,7 @@ use futures::{stream::FuturesUnordered, StreamExt};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::Value;
-use tracing::{debug, warn, Instrument};
+use tracing::{debug, info, warn, Instrument};
 
 use crate::{
     pamm::protocols::efficient_prop::slots::{fills_at, is_pair_slot, ListingSlots},
@@ -131,6 +135,34 @@ pub(super) async fn capped_body(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// The most characters of a text an endpoint writes that an error or a log repeats.
+const MAX_ENDPOINT_TEXT: usize = 200;
+
+/// The shortest piece of a URL taken for a key: a shorter one, such as a version or a chain id, is
+/// found in texts that don't quote the URL.
+const MIN_KEY: usize = 8;
+
+/// `text`, which holds what the endpoint at `url` wrote, without the parts of the URL that may be
+/// a key and cut to [`MAX_ENDPOINT_TEXT`].
+fn endpoint_text(mut text: String, url: &Url) -> String {
+    let pieces = url
+        .as_str()
+        .split(['/', '?', '&', '=', '@', ':', '#'])
+        .filter(|piece| piece.len() >= MIN_KEY);
+    let whole = [url.query(), url.password(), Some(url.username())];
+    for part in whole
+        .into_iter()
+        .flatten()
+        .chain(pieces)
+        .filter(|part| !part.is_empty())
+    {
+        text = text.replace(part, "<state url>");
+    }
+    text.chars()
+        .take(MAX_ENDPOINT_TEXT)
+        .collect()
 }
 
 /// A hex quantity of up to 32 bytes as a `/state` answer may write it, compact (`0x1`) or padded:
@@ -252,8 +284,9 @@ pub(super) struct Map {
     /// Unix seconds: the slot's start; zero on [`Cadence::Blocks`], whose map names no time.
     time: u64,
     accounts: Accounts,
-    /// Whether any entry of the answer could not be read whole: it covers no listing.
-    malformed: bool,
+    /// The first entry of the answer that could not be read whole, and why: with one it covers no
+    /// listing.
+    malformed: Option<String>,
 }
 
 /// The maps of one poll, in the configured order of the URLs that answered them.
@@ -291,7 +324,7 @@ impl StateMaps {
             .0
             .into_iter()
             .filter(|map| map.number == number && (cadence != Cadence::Slots || map.time == time))
-            .map(|map| (map.accounts, map.malformed))
+            .map(|map| (map.accounts, map.malformed.is_some()))
             .unzip();
         (!answers.is_empty()).then_some(NextBlock { number, time, answers, malformed })
     }
@@ -583,14 +616,25 @@ struct Answer {
     error: Option<Value>,
 }
 
+/// One state URL.
+struct StateUrl {
+    url: Url,
+    /// Whether its last answer failed or was a malformed map: its warning is logged when an answer
+    /// first does (see [`NextBlockReader::log_answer`]).
+    failing: AtomicBool,
+    /// How many times that warning was logged.
+    #[cfg(test)]
+    warnings: std::sync::atomic::AtomicUsize,
+}
+
 /// Reads the map from each of its URLs. Neither its `Debug` output nor its errors carry a URL,
-/// which may carry a key.
+/// which may carry a key: a log names it by its number, the first being 1.
 #[derive(Clone, derive_more::Debug)]
 pub(super) struct NextBlockReader {
     #[debug(skip)]
     pub(super) client: Client,
     #[debug(skip)]
-    urls: Vec<Url>,
+    urls: Arc<[StateUrl]>,
     /// How the chain spaces its blocks.
     pub(super) cadence: Cadence,
 }
@@ -616,6 +660,15 @@ impl NextBlockReader {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| FeedError::InvalidInput(format!("Efficient PropAMM state client: {e}")))?;
+        let urls = urls
+            .into_iter()
+            .map(|url| StateUrl {
+                url,
+                failing: AtomicBool::new(false),
+                #[cfg(test)]
+                warnings: std::sync::atomic::AtomicUsize::default(),
+            })
+            .collect();
         Ok(Self { client, urls, cadence })
     }
 
@@ -624,8 +677,8 @@ impl NextBlockReader {
     /// others have the cadence's merge window ([`Cadence::merge_window`]) more to answer: a map
     /// that covers no listing does not start the window, so it does not cut off a slower one
     /// carrying the updates, which has until its request times out. An answer that is not a map
-    /// with a block number and a slot on the beacon grid is left out, and so is an entry that does
-    /// not parse; the read fails only where no URL answers with a map.
+    /// with a block number and a slot on the beacon grid is left out; the read fails where no URL
+    /// answers with a map, and where every map that answers is malformed.
     pub(super) async fn read(&self) -> Result<StateMaps, FeedError> {
         // Each request runs in a task of its own: one the window cuts off still ends, so that its
         // connection is kept for the next read's.
@@ -633,10 +686,10 @@ impl NextBlockReader {
             .map(|i| {
                 let reader = self.clone();
                 let read = async move {
-                    let answer = reader.read_one(&reader.urls[i]).await;
-                    if let Err(error) = &answer {
-                        debug!(url = i + 1, %error, "state map not read");
-                    }
+                    let answer = reader
+                        .read_one(&reader.urls[i].url)
+                        .await;
+                    reader.log_answer(i, &answer);
                     answer
                 };
                 let answer = tokio::spawn(read.in_current_span());
@@ -659,7 +712,7 @@ impl NextBlockReader {
             let answer = answer.unwrap_or_else(|e| {
                 Err(FeedError::Connection(format!("Efficient PropAMM state map: {e}")))
             });
-            if matches!(&answer, Ok(map) if !map.malformed && !map.accounts.is_empty()) {
+            if matches!(&answer, Ok(map) if map.malformed.is_none() && !map.accounts.is_empty()) {
                 window.get_or_insert_with(|| {
                     tokio::time::Instant::now() + self.cadence.merge_window()
                 });
@@ -678,13 +731,52 @@ impl NextBlockReader {
                 }
             }
         }
-        if maps.is_empty() {
-            return Err(FeedError::Connection(format!(
+        if maps
+            .iter()
+            .any(|map| map.malformed.is_none())
+        {
+            return Ok(StateMaps(maps));
+        }
+        let malformed = maps
+            .into_iter()
+            .find_map(|map| map.malformed);
+        Err(match malformed {
+            Some(reason) => FeedError::Parsing(format!(
+                "Efficient PropAMM: every state map answered has an entry that does not read: \
+                 {reason}"
+            )),
+            None => FeedError::Connection(format!(
                 "Efficient PropAMM: no state URL answered with a map: {}",
                 failure.map_or_else(|| "none is given".to_string(), |error| error.to_string())
-            )));
+            )),
+        })
+    }
+
+    /// Logs what URL `i` answered: a warning where it starts to fail or to answer malformed maps,
+    /// an info line where it answers well again, and at debug the failures in between.
+    fn log_answer(&self, i: usize, answer: &Result<Map, FeedError>) {
+        let state_url = &self.urls[i];
+        let reason = match answer {
+            Ok(map) => map.malformed.clone(),
+            Err(error) => Some(error.to_string()),
+        };
+        let changed = state_url
+            .failing
+            .swap(reason.is_some(), Ordering::Relaxed) !=
+            reason.is_some();
+        let url = i + 1;
+        match reason {
+            Some(reason) if changed => {
+                warn!(url, %reason, "state map not read");
+                #[cfg(test)]
+                state_url
+                    .warnings
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Some(reason) => debug!(url, %reason, "state map not read"),
+            None if changed => info!(url, "state map read again"),
+            None => {}
         }
-        Ok(StateMaps(maps))
     }
 
     /// One URL's map.
@@ -711,33 +803,41 @@ impl NextBlockReader {
             )));
         }
         let body = capped_body(response, MAX_STATE_BODY, "Efficient PropAMM state map").await?;
-        let answer: Answer = serde_json::from_slice(&body)
-            .map_err(|e| FeedError::Parsing(format!("Efficient PropAMM state map: {e}")))?;
+        let answer: Answer = serde_json::from_slice(&body).map_err(|e| {
+            FeedError::Parsing(format!(
+                "Efficient PropAMM state map: {}",
+                endpoint_text(e.to_string(), url)
+            ))
+        })?;
         if let Some(error) = answer.error {
             return Err(FeedError::Connection(format!(
-                "Efficient PropAMM state map refused: {error}"
+                "Efficient PropAMM state map refused: {}",
+                endpoint_text(error.to_string(), url)
             )));
         }
         let result = answer.result.ok_or_else(|| {
             FeedError::Parsing("Efficient PropAMM state map: no result".to_string())
         })?;
-        parse_map_in(result, self.cadence)
+        let mut map = parse_map_in(result, self.cadence)?;
+        map.malformed = map
+            .malformed
+            .map(|reason| endpoint_text(reason, url));
+        Ok(map)
     }
 }
 
 /// A map from a `/state` answer's result: its `blockNumber` (hex), its `slot` (a number, whose
 /// start must be a Unix second) and every other key naming a `stateOverride` an entry; a key that
 /// names none (a `timestamp`, say) is passed over. A slot's value, a balance and a nonce are read
-/// as hex numbers, compact or padded, and forwarded re-encoded. An entry that does not parse is
-/// left out, with a warning naming how many and the first reason; the rest are kept. The entries'
-/// accounts are gathered per account: one answer may write an account from several entries, and
-/// where two writes of the same slot (in two entries, or an account or slot named twice in one)
-/// differ, the first in key order is kept and the slot is marked in conflict, which drops the
-/// listing that owns it. Addresses and slot keys are normalised before they are compared; two
-/// spellings of one key stay apart in the JSON and are compared, while byte-identical duplicate
-/// JSON keys collapse in the JSON parse itself, the later value kept. An entry that cannot be read
-/// whole is left out, and the answer is marked malformed: it covers no listing for its block (a
-/// later clean answer still can), whatever the entry was meant to write.
+/// as hex numbers, compact or padded, and forwarded re-encoded. The entries' accounts are gathered
+/// per account: one answer may write an account from several entries, and where two writes of the
+/// same slot (in two entries, or an account or slot named twice in one) differ, the first in key
+/// order is kept and the slot is marked in conflict, which drops the listing that owns it.
+/// Addresses and slot keys are normalised before they are compared; two spellings of one key stay
+/// apart in the JSON and are compared, while byte-identical duplicate JSON keys collapse in the
+/// JSON parse itself, the later value kept. An entry that cannot be read whole is left out, and the
+/// answer is marked malformed with the first one and its reason: it covers no listing for its block
+/// (a later clean answer still can), whatever the entry was meant to write.
 #[cfg(test)]
 fn parse_map(result: BTreeMap<String, Value>) -> Result<Map, FeedError> {
     parse_map_in(result, Cadence::Slots)
@@ -769,28 +869,20 @@ fn parse_map_in(mut result: BTreeMap<String, Value>, cadence: Cadence) -> Result
         Cadence::Blocks { .. } => 0,
     };
     let mut accounts = Accounts::new();
-    let mut dropped: Vec<(String, String)> = Vec::new();
-    // Whether any entry could not be read whole: the answer then covers no listing.
-    let mut malformed = false;
+    let mut malformed = None;
     for (key, entry) in result {
         // Only an object naming a `stateOverride` is an entry: any other key of the answer (a
         // `timestamp`, say) writes nothing and is passed over.
         if entry.get("stateOverride").is_none() {
             continue;
         }
-        let parsed = match serde_json::from_value::<Entry>(entry) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                malformed = true;
-                dropped.push((key, error.to_string()));
-                continue;
-            }
-        };
-        let numbers = match numbers(&parsed) {
-            Ok(numbers) => numbers,
+        let read = serde_json::from_value::<Entry>(entry)
+            .map_err(|e| e.to_string())
+            .and_then(|parsed| Ok((numbers(&parsed)?, parsed)));
+        let (numbers, parsed) = match read {
+            Ok(read) => read,
             Err(reason) => {
-                malformed = true;
-                dropped.push((key, reason));
+                malformed.get_or_insert_with(|| format!("{key}: {reason}"));
                 continue;
             }
         };
@@ -826,14 +918,6 @@ fn parse_map_in(mut result: BTreeMap<String, Value>, cadence: Cadence) -> Result
             account.nonce = account.nonce.or(nonce);
         }
     }
-    if let Some((key, reason)) = dropped.first() {
-        warn!(
-            dropped = dropped.len(),
-            first = %key,
-            %reason,
-            "state map entries left out"
-        );
-    }
     Ok(Map { number: number.to(), time, accounts, malformed })
 }
 
@@ -867,10 +951,7 @@ fn given(value: Option<&str>) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
+    use std::sync::atomic::AtomicUsize;
 
     use tokio::{
         io::{AsyncWriteExt, BufReader},
@@ -1374,6 +1455,117 @@ mod tests {
             .unwrap();
 
         assert_eq!(maps.0.len(), 2);
+    }
+
+    /// Where every map that answered has an entry that cannot be read, the read fails and names
+    /// it, whatever the other URLs failed with.
+    #[tokio::test]
+    async fn a_read_of_malformed_maps_alone_fails() {
+        let failing =
+            spawn_http_server(|_| Some(("500 Internal Server Error", String::new()))).await;
+        let malformed = state_server(&malformed_map(), Duration::ZERO).await;
+
+        let error = reader_of(&[&failing, &malformed])
+            .read()
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, FeedError::Parsing(message) if message.contains("other")
+                && message.contains("0xnot-hex")),
+            "{error}"
+        );
+    }
+
+    /// A URL that fails, or whose map has an entry that cannot be read, is warned of when it starts
+    /// to and not at every read, and again where it has answered well since.
+    #[rstest::rstest]
+    #[case::a_failed_read("500 Internal Server Error")]
+    #[case::a_malformed_map("200 OK")]
+    #[tokio::test]
+    async fn a_failing_url_is_warned_of_once(#[case] status: &'static str) {
+        let fails = Arc::new(AtomicBool::new(true));
+        let failing = Arc::clone(&fails);
+        let malformed = result(&malformed_map());
+        let good = result(&map(NEXT, &[("desk", DESK, 1)]));
+        let server = spawn_http_server(move |_| {
+            Some(if failing.load(Ordering::SeqCst) {
+                (status, malformed.clone())
+            } else {
+                ("200 OK", good.clone())
+            })
+        })
+        .await;
+        let reader = reader_of(&[&server]);
+        let warnings = || {
+            reader.urls[0]
+                .warnings
+                .load(Ordering::SeqCst)
+        };
+
+        for _ in 0..3 {
+            reader.read().await.unwrap_err();
+        }
+        assert_eq!(warnings(), 1);
+
+        fails.store(false, Ordering::SeqCst);
+        reader.read().await.unwrap();
+        fails.store(true, Ordering::SeqCst);
+        reader.read().await.unwrap_err();
+        assert_eq!(warnings(), 2);
+    }
+
+    /// What an endpoint writes reaches an error cut to some 200 characters and without any part of
+    /// the URL it repeats, which may be a key: its refusal, a result of the wrong type and an entry
+    /// that cannot be read.
+    #[rstest::rstest]
+    #[case::a_refusal(
+        |text: String| serde_json::json!({ "error": { "code": -32000, "message": text } }),
+        "-32000"
+    )]
+    #[case::a_result_of_the_wrong_type(
+        |text: String| serde_json::json!({ "result": text }),
+        "invalid type"
+    )]
+    #[case::an_entry(
+        |text: String| {
+            let mut map = map(NEXT, &[]);
+            map["entry"] = serde_json::json!({ "stateOverride": text });
+            serde_json::json!({ "result": map })
+        },
+        "entry"
+    )]
+    #[tokio::test]
+    async fn an_endpoints_own_text_is_cut_and_names_no_part_of_the_url(
+        #[case] answer: fn(String) -> Value,
+        #[case] kept: &str,
+    ) {
+        let server = spawn_http_server(move |request| {
+            let text = format!(
+                "{} user_key password_key path_key query_key{}",
+                request.target,
+                "x".repeat(10_000)
+            );
+            Some(("200 OK", answer(text).to_string()))
+        })
+        .await;
+        let mut url = Url::parse(&server.url()).unwrap();
+        url.set_username("user_key").unwrap();
+        url.set_password(Some("password_key"))
+            .unwrap();
+        url.set_path("/v1/path_key/state");
+        url.set_query(Some("apikey=query_key"));
+        let reader = NextBlockReader::new(vec![url], LONG).unwrap();
+
+        let error = reader
+            .read()
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains(kept), "{error}");
+        assert!(!error.contains("_key"), "{error}");
+        assert!(error.chars().count() < 400, "{error}");
     }
 
     /// A `/state` server that keeps its first connection open, and holds the first answer there
