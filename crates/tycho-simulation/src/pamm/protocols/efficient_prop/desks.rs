@@ -198,6 +198,24 @@ impl ApprovedDesks {
             None => Arc::clone(&self.fixed),
         }
     }
+
+    /// Whether the last poll approved nobody for want of the URL's list: none rules, never read or
+    /// too old, and the builder's set leaves no desk. An empty list that rules approves nobody by
+    /// itself.
+    pub(super) fn wants_a_list(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|remote| {
+                let held = remote
+                    .held
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match &held.list {
+                    Some(taken) => taken.desks.is_none() && taken.also_fixed.is_empty(),
+                    None => self.fixed.is_empty(),
+                }
+            })
+    }
 }
 
 impl Remote {
@@ -424,7 +442,8 @@ mod tests {
     /// A list taken replaces the builder's set, desks it leaves out included, until its read is
     /// ten minutes old, however long ago it last changed. A read that fails meanwhile (a 503, as
     /// the list's server answers with no valid source) changes nothing, and once the read is too
-    /// old the builder's set rules less what the list left out: the failing URL brings no desk in.
+    /// old the builder's set rules less what the list left out: the failing URL brings no desk in,
+    /// and where that leaves nobody a list is wanted, as it is not while an empty one rules.
     #[rstest::rstest]
     #[case::a_list_dropping_the_builders_desk(&[B], BTreeSet::new())]
     #[case::a_list_keeping_it(&[A, B], BTreeSet::from([A]))]
@@ -449,12 +468,14 @@ mod tests {
         let listed: BTreeSet<Address> = listed.iter().copied().collect();
 
         assert_eq!(*desks.current().await, listed);
+        assert!(!desks.wants_a_list());
         up.store(0, Ordering::Relaxed);
         now.store(NOW + 600, Ordering::Relaxed);
         assert_eq!(settled(&desks).await, listed);
         assert_eq!(server.request_count(), 2);
         now.store(NOW + 601, Ordering::Relaxed);
         assert_eq!(*desks.current().await, after);
+        assert_eq!(desks.wants_a_list(), after.is_empty());
     }
 
     /// A clock set back an hour, having run fast, leaves the list read on the fast clock neither

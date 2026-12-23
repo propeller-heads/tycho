@@ -270,9 +270,10 @@ impl EfficientPropFeedBuilder {
     /// [`Self::with_approved_desks`]'s set, an empty list approving nobody, until its read is ten
     /// minutes old ([`Self::with_approved_desks_max_age`]). Past that age that set rules less
     /// every desk the list left out, and before any answer that set alone: a URL that fails
-    /// brings no desk in. An answer is refused whole where its status is not 200, it is for
-    /// another chain, over 64 KiB or 1,024 desks, names the zero address, or is stamped zero,
-    /// before the one held or ahead of the clock.
+    /// brings no desk in. Where that leaves nobody, every poll fails until a list is read. An
+    /// answer is refused whole where its status is not 200, it is for another chain, over 64 KiB or
+    /// 1,024 desks, names the zero address, or is stamped zero, before the one held or ahead of the
+    /// clock.
     ///
     /// The URL must be https, or http to a loopback host, and a redirect it answers is not
     /// followed: it is a failed read.
@@ -741,9 +742,10 @@ impl HttpSource for EfficientPropBookSource {
     /// node whose latest block is more than two slots and that lag behind the poll's start fails
     /// it too, so a stalled node is warned of rather than silent. Doors whose sides quoted nothing
     /// are left out, so a poll where no listing fills publishes no book; so does a front with no
-    /// door open yet. The read samples the doors for the books' whole life, [`Self::hold_ms`] from
-    /// the poll's start; a poll that ends too late for its books to be served and land within it
-    /// fails.
+    /// door open yet. A poll that approves nobody for want of the desk list fails
+    /// ([`ApprovedDesks::wants_a_list`]). The read samples the doors for the books' whole life,
+    /// [`Self::hold_ms`] from the poll's start; a poll that ends too late for its books to be
+    /// served and land within it fails.
     async fn fetch(&self) -> Result<BookSnapshot<ReceivedAt>, FeedError> {
         let mut counted = telemetry::CountedPoll(PollOutcome::Failed);
         let (snapshot, outcome) = self.poll().await?;
@@ -777,6 +779,13 @@ impl EfficientPropBookSource {
                 },
             )
             .await?;
+        if self.reader.desks.wants_a_list() {
+            return Err(FeedError::Connection(
+                "Efficient PropAMM desk list was not read, or too long ago, and no other desk is \
+                 approved"
+                    .into(),
+            ));
+        }
         let mut read = read;
         let now_ms = (self.clock)();
         let now = now_ms / 1000;
@@ -4315,6 +4324,32 @@ mod tests {
             .await
             .contains(&id(1).to_string()));
         assert_eq!(after_polls(&source, 2).await, ids([2]));
+    }
+
+    /// Where the list alone names desks, a poll fails while it was never read: nobody is approved,
+    /// for want of the list and not by it. A desk the builder names is served meanwhile.
+    #[tokio::test]
+    async fn a_feed_of_an_unread_desk_list_alone_fails_its_polls() {
+        let node = FakeNode::new(vec![FakeListing::weth_usdc(1)])
+            .spawn()
+            .await;
+        let list = spawn_http_server(|_| None::<(&str, String)>).await;
+        let source = |desks: Vec<Bytes>| {
+            known_source(
+                feed_builder(book_config(), node.url())
+                    .with_approved_desks(desks)
+                    .with_approved_desks_url(list.url()),
+            )
+        };
+
+        let error = source(Vec::new())
+            .fetch()
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, FeedError::Connection(_)), "{error}");
+        assert!(error.to_string().contains("desk list"), "{error}");
+        assert_eq!(quoted_by(&source(cells([1]))).await, ids([1]));
     }
 
     /// No later poll can succeed against a deployment that is not the one configured.
