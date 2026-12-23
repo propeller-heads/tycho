@@ -17,6 +17,10 @@ This Substreams package tracks ERC4626 vaults on Ethereum, emitting `ProtocolCom
    - `extra_entrypoints` (optional): DCI entrypoints traced in addition to the standard ones,
      each a `signature` (e.g. `str()`) and its full `calldata` (hex, no `0x`). See
      [Entrypoints](#entrypoints).
+
+   The vault's `balanceOf` must read a plain Solidity mapping declared at one of the base slots in
+   `SHARE_BALANCE_MAPPING_SLOTS` (`crates/tycho-simulation/src/evm/protocol/erc4626/vm.rs`), or
+   its component fails to decode.
 2. Generate the encoded params string:
    ```bash
    python params.py
@@ -43,20 +47,35 @@ entrypoint that reads that state directly:
 Extra entrypoints are emitted only at a vault's first interaction, so adding one to an indexed
 vault takes effect only after a resync from that vault's first interaction.
 
-The simulation reads each vault's redeem limit as `maxRedeem` for an owner holding the whole
-supply, with the owner's balance written into the vault's balance mapping. `balanceOf` must read
-that balance unchanged from a Solidity mapping declared at one of the base slots in
-`SHARE_BALANCE_MAPPING_SLOTS` (`crates/tycho-simulation/src/evm/protocol/erc4626/vm.rs`), or the
-component fails to decode. A Vyper vault, or one that packs or scales its balances, needs a
-different lookup, not another slot. `get_amount_out` refuses a deposit above `maxDeposit` or a
-redeem above `maxRedeem`.
+## Upgrade boundary
+
+Every vault except sDAI is an ERC1967 proxy. The package and the simulation rely on these
+properties of the implementations live at block 26,692,905:
+
+| Vault | Implementation | Share balances | Read only on the accrual branch | Other contracts read |
+|---|---|---|---|---|
+| spUSDC, spUSDT, spETH | `0x1b992302652a92611dcd5090d1cb388c6377f455` | mapping at slot 9 | `vsr` | the asset's balance of the vault (idle liquidity) |
+| sUSDS | `0x4e7991e5c547ce825bdeb665ee14a3274f9f61e0` | mapping at slot 2 | `ssr` | Vat (immutable) |
+| sUSDC | `0xf943cb8d5f06f2bbf352878ebef3ec5c537a20ba` | mapping at slot 2 | `ssr`, forwarded to sUSDS | sUSDS, LitePSM `0xa188eec8f81263234da3622a406892f3d630f98c` (both immutable) |
+| stUSDS | `0x7a61b7adcfd493f7cf0f86dfcecb94b72c227f22` | mapping at slot 2 | `str` | Vat, Jug, LockstakeClipper (all immutable) |
+| sDAI | not a proxy | mapping at slot 1 | — | Pot, which DCI indexes in full |
+
+After an implementation change, re-check each column:
+
+- **Share balances:** a moved mapping makes the component fail to decode, so it shows up at once.
+- **Accrual-branch reads:** update `extra_entrypoints` and resync. DCI re-traces when a traced
+  slot changes, but on the branch the upgrade block takes. Upgrade spells usually drip, so that
+  is often the branch on which `rho == block.timestamp`, which skips the rate: the gap the extra
+  entrypoints close.
+- **Other contracts:** a new Vat, Jug or Clipper address also needs the
+  [Deployment](#deployment) blacklist updated.
 
 ## Deployment
 
 stUSDS's `maxRedeem` reads `vat.ilks(ilk)` from the MakerDAO Vat
 (`0x35d1b3f3d7966a1dfe207aa4514c12a259a0492b`), `jug.ilks(ilk)` from the Jug
 (`0x19c0976f590d67707e62397c87829d896dc0f1f1`) and `Due()` from the LockstakeClipper
-(`0x836f56750517b1528b5078cba4ac4b94fba4a399`). DCI indexes the full storage of a traced contract
+(`0x836f56750517b1528b5078cba4ac4b94fbe4a399`). DCI indexes the full storage of a traced contract
 that is not a token, unless it is listed in the indexer's `DCI_BLACKLIST_ADDRESSES`
 (comma-separated). The Vat holds about 140k storage slots, so without the blacklist the erc4626
 extractor stores and streams all of them to every client. Before deploying, add the Vat (and
