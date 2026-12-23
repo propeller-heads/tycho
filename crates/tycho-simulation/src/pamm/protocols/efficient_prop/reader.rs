@@ -1,20 +1,21 @@
 //! Reads every listing door of one front over JSON-RPC, all at one block.
 //!
-//! A read is three JSON-RPC batches, and a fourth where a print lapses within the book's life (see
+//! A read is three JSON-RPC batches, one more where a credit listing may route (see
+//! [`DoorsReader::reaches`]) and one where a print lapses within the book's life (see
 //! [`DoorsReader::sample`]), each one HTTP request, or as many at once as its requests fill at
 //! [`REQUESTS_PER_BATCH`] in each. Where the listings are of several pools, each pool's doors are
 //! read in batches of their own after the first (see [`DoorsReader::by_pool`]). The first, at the
 //! latest block, reads the front proxy's EIP-1967 implementation slot (no contract can read it for
 //! Multicall3) and runs `Multicall3.aggregate3` over the block's number, timestamp and chain id,
 //! the factory's `FRONT` and `DOOR_CODEHASH`, the front's `clock`, `CELL_CODEHASH` and `LANE_KIND`,
-//! and BaseTime, the millisecond source its clock may read, the front's `doorView` for each listing
-//! the front's slot map names for an approved desk, and the words of that map which name them (see
-//! `finder.rs`). Each listing's door is the CREATE2 address, under the factory, of the door code
-//! hash the factory itself answered, and its maker's desk contract that, under the front, of the
-//! code hash the front answered, both computed here: no code hash is configured. The two that
-//! follow are pinned to that block's number. The second reads the implementation slot again, at
-//! that block, and each listing's settings and session words from the front's storage, and asks
-//! each door with code for its front, listing and base and for the most each side fills
+//! on Base the milliseconds BaseTime answers, which that clock may read, the front's `doorView` for
+//! each listing the front's slot map names for an approved desk, and the words of that map which
+//! name them (see `finder.rs`). Each listing's door is the CREATE2 address, under the factory, of
+//! the door code hash the factory itself answered, and its maker's desk contract that, under the
+//! front, of the code hash the front answered, both computed here: no code hash is configured. The
+//! two that follow are pinned to that block's number. The second reads the implementation slot
+//! again, at that block, and each listing's words ([`RECORD_WORDS`]) from the front's storage, and
+//! asks each door with code for its front, listing and base and for the most each side fills
 //! (`quoteFillable`). The third asks each side's `quote` at the sizes sampled, at the block and
 //! again under block overrides at the end of the book's life, on a listing reading a guarded
 //! source at each block of its lane's hold, and on a listing that reads a price print, whether the
@@ -1518,12 +1519,13 @@ impl DoorsReader {
     /// no sample at a few blocks bounds what the door quotes over the book's life there.
     ///
     /// Fails fatally when the front runs an implementation the caller's list leaves out, or keeps
-    /// its makers' updates otherwise than its chain's fronts do, when the node serves another
-    /// chain, when the factory serves another front, or when the front's or the factory's views
-    /// revert, since no later read will differ. A factory with no code yet fails only the read: a
-    /// factory's address is known before it is deployed. So does a node lagging the poll's start by
-    /// more than `hold.max_lag_secs`, at the first request, before any door is asked: the asks of a
-    /// print's life run from the block to the book's end, one more for each second the node lags.
+    /// its makers' updates otherwise than its chain's fronts do, when the node serves another chain
+    /// the front stands on, when the factory serves another front, or when the front's or the
+    /// factory's views revert, since no later read will differ. A front or a factory with no code
+    /// yet fails only the read, a node of a chain without the front among those: their addresses
+    /// are known before they are deployed. So does a node lagging the poll's start by more than
+    /// `hold.max_lag_secs`, at the first request, before any door is asked: the asks of a print's
+    /// life run from the block to the book's end, one more for each second the node lags.
     pub(super) async fn read(
         &self,
         decimals: impl Fn(&Address) -> Option<u32>,
@@ -5127,7 +5129,9 @@ fn reach_probes(side: &OpenSide) -> Vec<U256> {
 const REACH_PROBES: usize = 17;
 
 /// The even steps a credit listing's side is refined in, up to the most it reports fillable, and
-/// from its reach up to the first size its door refused: see [`DoorsReader::side_sizes`].
+/// from its reach up to the first size its door refused: see [`DoorsReader::side_sizes`]. The
+/// reach is a size the door answered and the true most lies under the next size refused, so a side
+/// is quoted at most 3/11 less than that most: the door names no exact most for a route.
 const REACH_STEPS: u64 = 8;
 
 /// `step` of [`REACH_STEPS`] even steps across `gap`: `gap * step / REACH_STEPS`, rounded down,

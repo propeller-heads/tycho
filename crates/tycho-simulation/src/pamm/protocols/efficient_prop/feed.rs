@@ -479,7 +479,8 @@ impl EfficientPropFeedBuilder {
     /// zero address, for a pool code version that cannot be read as 5, for a feed config that never
     /// withdraws a snapshot, for a number of sizes outside 1 to 64, and for the fallback router off
     /// Ethereum or on a front its figures were not measured on. The node's chain is checked on
-    /// every poll, which fails fatally when the node serves another one.
+    /// every poll, which fails fatally when the node serves another one the front stands on; where
+    /// no front stands there, each poll fails and is retried.
     pub fn build(self) -> Result<EfficientPropFeed, FeedError> {
         telemetry::init();
         let chain = self.book_config.chain;
