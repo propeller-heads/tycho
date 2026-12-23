@@ -18,7 +18,6 @@ use tycho_simulation::{
             aerodrome_slipstreams::state::AerodromeSlipstreamsState,
             aerodrome_v1::state::AerodromeV1State,
             biconomy::BiconomyState,
-            cowamm::state::CowAMMState,
             curve::CurveState,
             dodo_amm_v2::state::DodoAmmV2State,
             dollarstore::state::DollarStoreState,
@@ -282,7 +281,6 @@ impl ProtocolStreamProcessor {
                 "vm:maverick_v2".to_string(),
                 "fluid_v1".to_string(),
                 "erc4626".to_string(),
-                "cowamm".to_string(),
                 "ekubo_v3".to_string(),
                 "rocketpool".to_string(),
                 "sky".to_string(),
@@ -504,9 +502,6 @@ impl ProtocolStreamProcessor {
             }
             "etherfi" => {
                 stream = stream.exchange::<EtherfiState>("etherfi", tvl_filter.clone(), None);
-            }
-            "cowamm" => {
-                stream = stream.exchange::<CowAMMState>("cowamm", tvl_filter.clone(), None);
             }
             "vm:liquidityparty" => {
                 stream = stream.exchange::<EVMPoolState<PreCachedDB>>(

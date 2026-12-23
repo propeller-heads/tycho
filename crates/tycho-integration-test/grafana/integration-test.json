@@ -2666,7 +2666,7 @@
     {
       "type": "table",
       "title": "Not-run reasons by protocol",
-      "description": "Probe checks that did not run over the range, and why (limit_probes::NotRun, whose docs say what each means): book_venue, next_block, not_executable, no_declaration, zero_limit, zero_amount, execution_cap, quote_failed, at_limit_failed, at_limit_not_executed, encoding, storage_slot, rpc, router, harness, batch_failed, execution_disabled, no_result, and unrecorded, a bug in the probes.",
+      "description": "Probe checks that did not run over the range, and why (limit_probes::NotRun, whose docs say what each means): book_venue, next_block, no_declaration, zero_limit, zero_amount, execution_cap, quote_failed, at_limit_failed, at_limit_not_executed, encoding, storage_slot, rpc, router, harness, batch_failed, execution_disabled, no_result, and unrecorded, a bug in the probes.",
       "datasource": {
         "type": "prometheus",
         "uid": "P4169E866C3094E38"
