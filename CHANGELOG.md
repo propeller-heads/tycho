@@ -1,3 +1,17 @@
+## [0.576.0](https://github.com/propeller-heads/tycho/compare/0.575.2...0.576.0) (2026-12-23)
+
+
+### Features
+
+* **execution:** charge gas only for transfers the router makes ([6c0c6da](https://github.com/propeller-heads/tycho/commit/6c0c6da85683f9fb768ca73bcdcbfb41f648976f))
+
+
+### Bug Fixes
+
+* **simulation:** measure the native wrapper's gas on each chain ([bb16695](https://github.com/propeller-heads/tycho/commit/bb166951bce535a4e76fa7503422e221ce59717a))
+* **simulation:** name the chains without a measured wrap ([1b82292](https://github.com/propeller-heads/tycho/commit/1b8229266b7b6c03964318e5d1f44ed225bd5e93))
+* **simulation:** price the native wrapper's gas from measured swaps ([e3ab6e1](https://github.com/propeller-heads/tycho/commit/e3ab6e1b626024caa385e934c033995f561232ba))
+
 ## [0.575.2](https://github.com/propeller-heads/tycho/compare/0.575.1...0.575.2) (2026-12-23)
 
 
