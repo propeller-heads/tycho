@@ -8,5 +8,6 @@
 //! `price_level_stream` (behind its own cargo feature), with a `Stream`-based API.
 
 pub(crate) mod ladder;
+mod node;
 pub mod protocols;
 pub(crate) mod read_guard;

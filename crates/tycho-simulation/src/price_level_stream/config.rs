@@ -146,10 +146,10 @@ pub fn default_served_pamms() -> Vec<PriceLevelStreamConfig> {
         .collect()
 }
 
-/// The streamed venues known NOT to be executable through the generic executor, excluded from
-/// auto-detection via
+/// The streamed venues known NOT to be executable through the generic executor, or served by an
+/// integration of their own, excluded from auto-detection via
 /// [`with_known_pamms`](super::stream::PriceLevelStreamBuilder::with_known_pamms): quoting them
-/// would advertise liquidity every routed swap reverts on. An
+/// would advertise liquidity every routed swap reverts on, or the same liquidity twice. An
 /// [`add_pamm`](super::stream::PriceLevelStreamBuilder::add_pamm) entry for one of these
 /// addresses overrides the denial.
 pub fn default_denied_pamms() -> Vec<Bytes> {
@@ -166,6 +166,12 @@ pub fn default_denied_pamms() -> Vec<Bytes> {
         // Unnamed venue whose simulation overrides include Metric's streamed state; every swap
         // reverts `Dispatcher__SwapReverted` (7,920 of 7,920 integration test swaps, 2026-11-22).
         "0x38e6f145586043a030d02f1aa32eb55c65183a1d",
+        // The Efficient PropAMM's desk contract on Ethereum. It holds a maker's quotes and takes
+        // no swap: one sent to it reverts.
+        "0x7b5e145257ecb84aa35c748b9941df564750a1d0",
+        // The Efficient PropAMM's pair door on Ethereum. Its listings are served by an integration
+        // of their own, `EfficientPropFeedBuilder`: its streamed books would offer them twice.
+        "0xbb19377f3481b3c47ac946f9ecb339a60895d2c6",
     ];
     pamms
         .into_iter()
@@ -232,6 +238,20 @@ pub(super) fn canonical_pamm_address(address: &Bytes) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Efficient PropAMM's desk contract takes no swap, and its pair door streams the books of
+    /// listings its own feed serves.
+    #[test]
+    fn the_efficient_prop_desk_and_pair_door_are_denied() {
+        let denied = default_denied_pamms();
+
+        for address in [
+            "0x7B5E145257eCb84Aa35c748b9941df564750a1d0",
+            "0xBb19377F3481B3c47Ac946f9ECB339a60895d2c6",
+        ] {
+            assert!(denied.contains(&Bytes::from_str(address).unwrap()), "{address}");
+        }
+    }
 
     /// An alias exists to carry a streamed key onto an address a swap can be sent to, and
     /// `default_served_pamms` is what makes that address a named venue. An alias pointing at an

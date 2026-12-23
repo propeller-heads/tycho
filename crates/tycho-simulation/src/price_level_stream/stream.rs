@@ -225,8 +225,9 @@ impl PriceLevelStreamBuilder {
     }
 
     /// Applies what is known about the streamed venues: registers the known-good ones
-    /// ([`default_served_pamms`]) to be served and denies the known-bad ones
-    /// ([`default_denied_pamms`]) — venues that stream quotes but whose swaps are not executable.
+    /// ([`default_served_pamms`]) to be served and denies the others ([`default_denied_pamms`]) —
+    /// venues that stream quotes but whose swaps are not executable, or that an integration of
+    /// their own serves.
     ///
     /// These defaults never override an explicit [`add_pamm`](Self::add_pamm) or
     /// [`deny_pamm`](Self::deny_pamm) for the same venue, regardless of call order.

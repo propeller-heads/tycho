@@ -18,6 +18,7 @@ use tycho_simulation::{
     },
     pamm::protocols::{
         baibai::{self, BaibaiFeedBuilder},
+        efficient_prop::{self, EfficientPropFeedBuilder},
         elfomofi::{self, feed::ElfomofiFeedBuilder},
         hanji::{self, HanjiFeedBuilder},
         liquidfi::{self, feed::LiquidfiFeedBuilder, DiscountVouchers},
@@ -69,6 +70,11 @@ pub enum PammVenue {
     Metric,
     /// Base only. Reads its books from the chain over `--rpc-url`, so it needs no credentials.
     Baibai,
+    /// Efficient PropAMM listing doors, on Ethereum, Base, BSC, Arbitrum and Robinhood. Reads
+    /// every door's quotes over `--rpc-url`. `EFFICIENT_PROP_APPROVED_DESKS` names the makers'
+    /// desk contracts whose listings are served, and on Ethereum and BSC
+    /// `EFFICIENT_PROP_STATE_URLS` the URLs of the next block's state map, both comma-separated.
+    EfficientProp,
     /// Base, BSC and Robinhood. Reads its books from the chain over `--rpc-url`, so it needs no
     /// credentials.
     Elfomofi,
@@ -100,6 +106,7 @@ impl Display for PammVenue {
         match self {
             PammVenue::Metric => write!(f, "{}", metric::PROTOCOL_SYSTEM),
             PammVenue::Baibai => write!(f, "{}", baibai::PROTOCOL_SYSTEM),
+            PammVenue::EfficientProp => write!(f, "{}", efficient_prop::PROTOCOL_SYSTEM),
             PammVenue::Elfomofi => write!(f, "{}", elfomofi::PROTOCOL_SYSTEM),
             PammVenue::Hanji => write!(f, "{}", hanji::PROTOCOL_SYSTEM),
             PammVenue::Liquidfi => write!(f, "{}", liquidfi::PROTOCOL_SYSTEM),
@@ -520,10 +527,9 @@ impl BookStreamProcessor {
                     .entry(protocol_system.clone())
                     .or_insert_with(tokio::time::Instant::now);
                 let now = tokio::time::Instant::now();
-                if now < *next_stream_time {
+                if !samples_snapshot(books.len(), next_stream_time, now, skip_messages_duration) {
                     continue;
                 }
-                *next_stream_time = now + skip_messages_duration;
 
                 // Sample random books from the venue's complete snapshot
                 let books = Arc::new(
@@ -574,6 +580,23 @@ impl BookStreamProcessor {
         });
         Ok(Some(handle))
     }
+}
+
+/// Whether the harness samples a provider's snapshot of `books` books received at `now`. A
+/// sampled one starts the provider's next wait of `skip_messages_duration`, until
+/// `next_stream_time`. An empty one is not sampled and starts none: a feed's first snapshots can
+/// be empty.
+fn samples_snapshot(
+    books: usize,
+    next_stream_time: &mut tokio::time::Instant,
+    now: tokio::time::Instant,
+    skip_messages_duration: Duration,
+) -> bool {
+    let samples = books > 0 && now >= *next_stream_time;
+    if samples {
+        *next_stream_time = now + skip_messages_duration;
+    }
+    samples
 }
 
 /// Adds the feed a builder `built` under `venue`'s name: `Ok(false)` when that name is taken.
@@ -635,6 +658,19 @@ fn add_pamm_feeds(
                 venue,
                 HanjiFeedBuilder::new(book_config.clone(), rpc_url.to_string()).build(),
             ),
+            PammVenue::EfficientProp => efficient_prop_approved_desks(&secret).and_then(|desks| {
+                // On Ethereum each book is priced for the block after the node's latest under the
+                // builder's state map, and its swaps run there: on the state after the block the
+                // feed read, in the priced block's context, under the map's state override
+                // (`priced_block` in main.rs).
+                let mut builder =
+                    EfficientPropFeedBuilder::new(book_config.clone(), rpc_url.to_string())
+                        .with_approved_desks(desks);
+                if let Some(state_urls) = efficient_prop_state_urls(&secret) {
+                    builder = builder.state_urls(state_urls);
+                }
+                add_built(feeds, venue, builder.build())
+            }),
             PammVenue::Liquidfi => {
                 let mut builder =
                     LiquidfiFeedBuilder::new(book_config.clone(), rpc_url.to_string());
@@ -664,6 +700,47 @@ fn add_pamm_feeds(
     Ok(())
 }
 
+/// The desk contracts whose listings are served, from `EFFICIENT_PROP_APPROVED_DESKS`
+/// (comma-separated addresses). `secret` looks up an environment variable.
+fn efficient_prop_approved_desks(
+    secret: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<Bytes>, Unavailable> {
+    let name = "EFFICIENT_PROP_APPROVED_DESKS";
+    let list = secret(name).ok_or(Unavailable::MissingSecret(name))?;
+    let desks = list
+        .split(',')
+        .map(str::trim)
+        .filter(|desk| !desk.is_empty())
+        .map(|desk| {
+            Bytes::from_str(desk)
+                .ok()
+                .filter(|bytes| bytes.len() == 20)
+                .ok_or_else(|| {
+                    Unavailable::BuildFailed(format!(
+                        "EFFICIENT_PROP_APPROVED_DESKS {list} holds {desk}, not an address"
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if desks.is_empty() {
+        return Err(Unavailable::MissingSecret(name));
+    }
+    Ok(desks)
+}
+
+/// The URLs the listing doors read the next block's state map from on Ethereum and BSC, from
+/// `EFFICIENT_PROP_STATE_URLS` (comma-separated): none when it is unset, which the feed refuses
+/// on Ethereum and BSC, and a URL set on Base, Arbitrum or Robinhood fails the feed's build.
+fn efficient_prop_state_urls(secret: impl Fn(&str) -> Option<String>) -> Option<Vec<String>> {
+    secret("EFFICIENT_PROP_STATE_URLS").map(|list| {
+        list.split(',')
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+}
+
 /// What a pAMM venue that cannot run does to the run.
 enum OnFailure {
     /// A default venue: logged and skipped.
@@ -674,7 +751,7 @@ enum OnFailure {
 
 /// Why a pAMM venue cannot run.
 enum Unavailable {
-    /// This environment variable, which holds the venue's credentials, is not set.
+    /// This environment variable, which holds the venue's credentials, is not set, or names none.
     MissingSecret(&'static str),
     /// The venue's feed failed to build, for this reason.
     BuildFailed(String),
@@ -761,12 +838,26 @@ mod tests {
         assert_eq!(PammVenue::Metric.to_string(), metric::PROTOCOL_SYSTEM);
         assert_eq!(PammVenue::Baibai.cli_name(), "baibai");
         assert_eq!(PammVenue::Baibai.to_string(), baibai::PROTOCOL_SYSTEM);
+        assert_eq!(PammVenue::EfficientProp.cli_name(), "efficient-prop");
+        assert_eq!(PammVenue::EfficientProp.to_string(), efficient_prop::PROTOCOL_SYSTEM);
         assert_eq!(PammVenue::Elfomofi.cli_name(), "elfomofi");
         assert_eq!(PammVenue::Elfomofi.to_string(), elfomofi::PROTOCOL_SYSTEM);
         assert_eq!(PammVenue::Hanji.cli_name(), "hanji");
         assert_eq!(PammVenue::Hanji.to_string(), hanji::PROTOCOL_SYSTEM);
         assert_eq!(PammVenue::Liquidfi.cli_name(), "liquidfi");
         assert_eq!(PammVenue::Liquidfi.to_string(), liquidfi::PROTOCOL_SYSTEM);
+    }
+
+    #[test]
+    fn an_empty_snapshot_starts_no_wait() {
+        let start = tokio::time::Instant::now();
+        let skip = Duration::from_secs(600);
+        let mut next = start;
+
+        assert!(!samples_snapshot(0, &mut next, start, skip));
+        assert!(samples_snapshot(1, &mut next, start, skip));
+        assert!(!samples_snapshot(1, &mut next, start + skip / 2, skip));
+        assert!(samples_snapshot(1, &mut next, start + skip, skip));
     }
 
     #[tokio::test]
@@ -841,6 +932,118 @@ mod tests {
         let listed = PammSelection::Listed(vec![PammVenue::Elfomofi]);
         for chain in [Chain::Base, Chain::Bsc, Chain::Robinhood] {
             assert_eq!(added_on(chain, &listed, None).unwrap(), [elfomofi::PROTOCOL_SYSTEM]);
+        }
+    }
+
+    /// The listing doors' one variable on every chain: an approved desk.
+    fn efficient_prop_env(name: &str) -> Option<String> {
+        (name == "EFFICIENT_PROP_APPROVED_DESKS")
+            .then(|| "0x00000000000000000000000000000000000000d1".into())
+    }
+
+    /// The labels of the feeds `--pamm efficient-prop` adds on `chain` when the environment holds
+    /// `env`'s variables.
+    fn efficient_prop_added_on(
+        chain: Chain,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> miette::Result<Vec<String>> {
+        let book_config =
+            BookFeedConfig { chain, tokens: Arc::new(HashMap::new()), min_tvl_usd: 0.0 };
+        let mut feeds = BookFeedStreams::new();
+        let listed = PammSelection::Listed(vec![PammVenue::EfficientProp]);
+        add_pamm_feeds(&listed, &book_config, "http://127.0.0.1:8545", &mut feeds, env)?;
+        Ok(feeds
+            .labels()
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Where makers' updates stand in storage the listing doors build from an approved desk alone.
+    #[rstest::rstest]
+    #[case::base(Chain::Base)]
+    #[case::arbitrum(Chain::Arbitrum)]
+    #[case::robinhood(Chain::Robinhood)]
+    #[tokio::test]
+    async fn the_listing_doors_need_an_approved_desk_alone(#[case] chain: Chain) {
+        let added = efficient_prop_added_on(chain, efficient_prop_env);
+
+        assert_eq!(added.unwrap(), [efficient_prop::PROTOCOL_SYSTEM]);
+    }
+
+    #[rstest::rstest]
+    #[case::none(None, "EFFICIENT_PROP_APPROVED_DESKS is not set")]
+    #[case::a_blank_list(Some(""), "EFFICIENT_PROP_APPROVED_DESKS is not set")]
+    #[case::commas_alone(Some(" , "), "EFFICIENT_PROP_APPROVED_DESKS is not set")]
+    #[case::one_that_is_no_address(
+        Some("0xabababababababababababababababababababab, desk"),
+        "holds desk, not an address"
+    )]
+    #[tokio::test]
+    async fn the_listing_doors_without_approved_desks_fail_the_run(
+        #[case] desks: Option<&str>,
+        #[case] reason: &str,
+    ) {
+        let env = |name: &str| {
+            desks
+                .filter(|_| name == "EFFICIENT_PROP_APPROVED_DESKS")
+                .map(str::to_string)
+        };
+
+        let message = efficient_prop_added_on(Chain::Base, env)
+            .unwrap_err()
+            .to_string();
+
+        assert!(message.contains("--pamm"), "{message}");
+        assert!(message.contains(reason), "{message}");
+    }
+
+    /// On Ethereum and BSC the listing doors read the next block's state map from the URLs
+    /// `EFFICIENT_PROP_STATE_URLS` names, and fail the run without them; on Base, Arbitrum and
+    /// Robinhood a state URL fails it.
+    #[rstest::rstest]
+    #[case::ethereum_with_state_urls(
+        Chain::Ethereum,
+        Some("http://127.0.0.1:29222/v1/1/state, http://127.0.0.1:29223/v1/1/state"),
+        None
+    )]
+    #[case::ethereum_without(Chain::Ethereum, None, Some("state URL"))]
+    #[case::bsc_with_one(Chain::Bsc, Some("http://127.0.0.1:29222/v1/56/state"), None)]
+    #[case::bsc_without(Chain::Bsc, None, Some("state URL"))]
+    #[case::base_with_one(
+        Chain::Base,
+        Some("http://127.0.0.1:29222/v1/1/state"),
+        Some("read on Ethereum and BNB Chain only")
+    )]
+    #[case::arbitrum_with_one(
+        Chain::Arbitrum,
+        Some("http://127.0.0.1:29222/v1/42161/state"),
+        Some("read on Ethereum and BNB Chain only")
+    )]
+    #[case::robinhood_with_one(
+        Chain::Robinhood,
+        Some("http://127.0.0.1:29222/v1/4663/state"),
+        Some("read on Ethereum and BNB Chain only")
+    )]
+    #[tokio::test]
+    async fn the_listing_doors_read_their_state_urls_from_the_environment(
+        #[case] chain: Chain,
+        #[case] state_urls: Option<&str>,
+        #[case] refused: Option<&str>,
+    ) {
+        let env = |name: &str| match name {
+            "EFFICIENT_PROP_STATE_URLS" => state_urls.map(str::to_string),
+            name => efficient_prop_env(name),
+        };
+
+        let added = efficient_prop_added_on(chain, env);
+
+        match refused {
+            None => assert_eq!(added.unwrap(), [efficient_prop::PROTOCOL_SYSTEM]),
+            Some(reason) => {
+                let message = added.unwrap_err().to_string();
+                assert!(message.contains("--pamm"), "{message}");
+                assert!(message.contains(reason), "{message}");
+            }
         }
     }
 

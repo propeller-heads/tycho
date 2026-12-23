@@ -370,7 +370,7 @@ pub(crate) mod test_support {
 
     /// The headers and however many bytes of body `Content-Length` announced. A request that
     /// announces none has none: nothing here speaks chunked transfer encoding.
-    async fn read_body(reader: &mut BufReader<tokio::net::TcpStream>) -> String {
+    pub async fn read_body(reader: &mut BufReader<tokio::net::TcpStream>) -> String {
         let mut length = 0;
         loop {
             let mut header = String::new();
