@@ -234,6 +234,27 @@ contract TychoRouterForEkuboTest is TychoRouterTestSetup, EkuboDeployment {
         assertEq(balanceAfter - balanceBefore, 999804);
         assertEq(IERC20(WETH_ADDR).balanceOf(tychoRouterAddr), 0);
     }
+
+    function testSingleSwapRejectsZeroAddressNativeToken() public {
+        // address(0) is Ekubo's native token but not the router's. Without the
+        // check, the executor paid this swap with the router's own ETH.
+        vm.stopPrank();
+        vm.deal(tychoRouterAddr, 1 ether);
+        bytes32 oracleConfig =
+            0x51d02a5948496a67827242eabc5725531342527c000000000000000000000000;
+        bytes memory swap = encodeSingleSwap(
+            _ekuboExecutor,
+            abi.encodePacked(address(0), USDC_ADDR, oracleConfig)
+        );
+        ClientFeeParams memory noFee;
+
+        vm.expectRevert(EkuboExecutor.EkuboExecutor__ZeroAddressToken.selector);
+        tychoRouter.singleSwap(
+            1 ether, WETH_ADDR, USDC_ADDR, 1, 1, ALICE, noFee, swap
+        );
+
+        assertEq(tychoRouterAddr.balance, 1 ether);
+    }
 }
 
 contract TychoRouterForEkuboMevTest is TychoRouterTestSetup, EkuboDeployment {

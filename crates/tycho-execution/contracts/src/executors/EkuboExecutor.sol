@@ -28,6 +28,7 @@ contract EkuboExecutor is IExecutor, ILocker, IPayer, ICallback {
     error EkuboExecutor__InvalidDataLength();
     error EkuboExecutor__CoreOnly();
     error EkuboExecutor__UnknownCallback();
+    error EkuboExecutor__ZeroAddressToken();
 
     ICore private immutable _core;
     address private immutable _mevResist;
@@ -261,6 +262,12 @@ contract EkuboExecutor is IExecutor, ILocker, IPayer, ICallback {
         tokenIn = address(bytes20(data[0:20]));
         tokenOut =
             address(bytes20(data[lastHopOffset:lastHopOffset + _ADDRESS_LEN]));
+        // Native ETH must arrive as ETH_ADDRESS. Ekubo also reads address(0)
+        // as native, which would make this swap pay ETH with no transfer
+        // recorded.
+        if (tokenIn == address(0) || tokenOut == address(0)) {
+            revert EkuboExecutor__ZeroAddressToken();
+        }
         return (
             TransferManager.TransferType.None,
             address(0),
