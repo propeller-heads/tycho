@@ -1011,6 +1011,8 @@ pub(super) struct FakeNode {
     pub overrides: Overrides,
     /// The block numbers whose override the node refuses, whatever `overrides` says.
     pub refused_blocks: Vec<u64>,
+    /// Whether the node answers each `aggregate3` without its last call's result.
+    pub short_answers: bool,
     /// The front's clock, and what BaseTime answers.
     pub clock: FakeClock,
     /// How many `eth_call`s the node has answered.
@@ -1340,6 +1342,7 @@ impl FakeNode {
             door_view_reverts: false,
             overrides: Overrides::Honoured,
             refused_blocks: Vec::new(),
+            short_answers: false,
             clock: FakeClock::seal(),
             eth_calls: Arc::new(AtomicUsize::new(0)),
             calls: Arc::default(),
@@ -1922,7 +1925,7 @@ impl FakeNode {
                 "error": { "code": -32000, "message": "out of gas" },
             });
         }
-        let answers: Vec<_> = calls
+        let mut answers: Vec<_> = calls
             .iter()
             .map(|call| {
                 assert!(call.allowFailure, "every call may fail");
@@ -1964,6 +1967,9 @@ impl FakeNode {
                 }
             })
             .collect();
+        if self.short_answers {
+            answers.pop();
+        }
         let encoded = aggregate3Call::abi_encode_returns(&answers);
         let result = format!("0x{}", alloy::primitives::hex::encode(encoded));
         serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })

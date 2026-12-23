@@ -4409,6 +4409,21 @@ mod tests {
         assert_eq!(quoted_by(&source).await, ids([1]));
     }
 
+    /// A node answering fewer results than the calls it was asked fails the poll: which call each
+    /// result is of cannot be told.
+    #[tokio::test]
+    async fn a_multicall_answered_one_result_short_fails_the_poll() {
+        let mut node = FakeNode::new(vec![FakeListing::weth_usdc(1)]);
+        node.short_answers = true;
+
+        let error = fetch(node, book_config())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, FeedError::Parsing(_)), "{error}");
+        assert!(error.to_string().contains(" of "), "{error}");
+    }
+
     /// A node whose latest block trails the wall clock by more than four seconds is lagging.
     #[rstest]
     #[case::within_the_lag(4, true)]
