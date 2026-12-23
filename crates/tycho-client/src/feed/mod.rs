@@ -774,25 +774,31 @@ fn ready_header(state: &SynchronizerState) -> Option<&BlockHeader> {
     }
 }
 
+/// How reverts rank in [`round_key`], the deepest first: by the block they name, then one that
+/// drops sealed blocks (no partial index) over one that drops only partials, then by the index of
+/// the first partial dropped.
+type RevertOrder = (u64, Option<u32>);
+
 /// How new blocks rank in [`round_key`]: by number, then a sealed block over its partials, then by
 /// partial index.
 type NewBlockOrder = (u64, bool, Option<u32>);
 
 /// Picks the key of the header that wins among `headers`: a revert over new blocks, the deepest
-/// if there are several; otherwise the newest block, a sealed one over the partials of the same
-/// block (as the block history orders them), and of those partials the latest. Of equal headers,
-/// the first revert and the last new block win.
+/// if there are several (see [`RevertOrder`]); otherwise the newest block, a sealed one over the
+/// partials of the same block (as the block history orders them), and of those partials the
+/// latest. Of equal headers, the first revert and the last new block win.
 fn round_key<K, B: Borrow<BlockHeader>>(headers: impl IntoIterator<Item = (K, B)>) -> Option<K> {
-    let mut deepest_revert: Option<(K, u64)> = None;
+    let mut deepest_revert: Option<(K, RevertOrder)> = None;
     let mut newest: Option<(K, NewBlockOrder)> = None;
     for (key, header) in headers {
         let header = header.borrow();
         if header.revert {
+            let order = (header.number, header.partial_block_index);
             if deepest_revert
                 .as_ref()
-                .is_none_or(|(_, number)| header.number < *number)
+                .is_none_or(|(_, deepest_order)| order < *deepest_order)
             {
-                deepest_revert = Some((key, header.number));
+                deepest_revert = Some((key, order));
             }
         } else {
             let order = (header.number, !header.is_partial(), header.partial_block_index);
@@ -1379,7 +1385,7 @@ mod tests {
     #[case::ready_with_a_message(SynchronizerState::Ready(header_message(2).header), true, Some(2))]
     #[case::no_ready_synchronizer(SynchronizerState::Delayed(header_message(2).header), true, None)]
     #[case::ready_without_a_message(SynchronizerState::Ready(header_message(2).header), false, None)]
-    fn test_new_tip_is_the_ready_synchronizers_header(
+    fn test_new_tip_by_synchronizer_state(
         #[case] state: SynchronizerState,
         #[case] sent: bool,
         #[case] expected: Option<u64>,
@@ -1447,6 +1453,28 @@ mod tests {
             .into_iter()
             .map(|message| message.header)
             .collect();
+        // Each message has its own `HashMap` seed, so the order of its synchronizers varies.
+        for _ in 0..20 {
+            assert_eq!(ready_new_tip(&headers), Some(expected));
+            let reversed: Vec<_> = headers.iter().rev().cloned().collect();
+            assert_eq!(ready_new_tip(&reversed), Some(expected));
+        }
+    }
+
+    /// A revert to block 3 as the indexer builds it when it drops only partials of block 4, from
+    /// partial `dropped` on.
+    fn partial_revert_header(dropped: u32) -> BlockHeader {
+        BlockHeader { partial_block_index: Some(dropped), ..revert_header_message(3).header }
+    }
+
+    #[rstest::rstest]
+    #[case::the_deeper_block(vec![revert_header_message(3).header, revert_header_message(2).header], (2, None))]
+    #[case::sealed_blocks_over_partials(vec![partial_revert_header(0), revert_header_message(3).header], (3, None))]
+    #[case::the_earlier_dropped_partial(vec![partial_revert_header(2), partial_revert_header(1)], (3, Some(1)))]
+    fn test_new_tip_ranks_reverts(
+        #[case] headers: Vec<BlockHeader>,
+        #[case] expected: (u64, Option<u32>),
+    ) {
         // Each message has its own `HashMap` seed, so the order of its synchronizers varies.
         for _ in 0..20 {
             assert_eq!(ready_new_tip(&headers), Some(expected));
@@ -3434,6 +3462,41 @@ mod tests {
         let mut new_3 = header_message(3);
         new_3.header.hash = Bytes::from(vec![0x33]);
         advance_both(&v2, &v3, &mut rx, new_3).await;
+
+        shutdown_block_synchronizer(nanny, rx).await;
+    }
+
+    /// In one round on top of block 3, v2 sends block 4 sealed and v3 a partial of it: the round
+    /// pushes the sealed block. v3's next partial of block 4 then trails a sealed tip and leaves
+    /// v3 Delayed; after a partial tip it would be the next partial, and v3 Ready.
+    #[test_log::test(tokio::test)]
+    async fn test_sealed_block_wins_the_round_over_its_partial() {
+        let (v2, v3, nanny, mut rx) = setup_block_sync().await;
+        advance_both(&v2, &v3, &mut rx, header_message(2)).await;
+        advance_both(&v2, &v3, &mut rx, header_message(3)).await;
+
+        v2.send_header(header_message(4))
+            .await
+            .expect("v2 send failed");
+        v3.send_header(partial_header_message(4, 3))
+            .await
+            .expect("v3 send failed");
+        let feed = receive_message(&mut rx).await;
+        assert_ready_at(&feed, "uniswap-v2", 4, None);
+        assert_ready_at(&feed, "uniswap-v3", 4, Some(3));
+
+        v3.send_header(partial_header_message(4, 4))
+            .await
+            .expect("v3 send failed");
+        let feed = receive_message(&mut rx).await;
+        assert!(
+            matches!(
+                feed.sync_states.get("uniswap-v3").unwrap(),
+                SynchronizerState::Delayed(header) if header.partial_block_index == Some(4)
+            ),
+            "{:?}",
+            feed.sync_states
+        );
 
         shutdown_block_synchronizer(nanny, rx).await;
     }

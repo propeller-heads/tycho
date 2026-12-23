@@ -1147,16 +1147,18 @@ async fn process_update(
             // nothing names a lagging block while its states stay priced for an earlier
             // projection, so no block's state matches the next-block protocols' quotes.
             let next_block = match protocol_update.execution_block {
-                _ if protocol_update.is_partial => NextBlock::NotFullBlock,
+                _ if protocol_update.is_partial => NextBlockPricing::NotFullBlock,
                 Some(block) if block.number() == update_block_number + 1 => {
-                    NextBlock::At(block.timestamp())
+                    NextBlockPricing::At(block.timestamp())
                 }
                 execution_block => {
                     info!(
-                        "Update of block {update_block_number} is priced for {execution_block:?}, \
-                         skipping its next-block swaps."
+                        update_block_number,
+                        ?execution_block,
+                        "Update is priced for another block than the next, skipping its \
+                         next-block swaps."
                     );
-                    NextBlock::Unpriced
+                    NextBlockPricing::Unpriced
                 }
             };
 
@@ -1275,7 +1277,7 @@ async fn process_update(
                 .ok()
                 .flatten()
             {
-                Some(b) => (Arc::new(b), NextBlock::NotFullBlock),
+                Some(b) => (Arc::new(b), NextBlockPricing::NotFullBlock),
                 None => {
                     warn!("Failed to retrieve latest block, continuing to next message...");
                     return Ok(());
@@ -1300,7 +1302,7 @@ async fn process_update(
                             .expect("Failed to get write lock for statistics (record block)");
                         stats.record_block_processed(target_block);
                     }
-                    (Arc::new(b), NextBlock::NotFullBlock)
+                    (Arc::new(b), NextBlockPricing::NotFullBlock)
                 }
                 None => {
                     metrics::record_price_level_target_block_miss();
@@ -1507,7 +1509,7 @@ async fn process_update(
     let (next_block_swaps, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
         .into_iter()
         .partition(|(_, info)| {
-            next_block != NextBlock::NotFullBlock &&
+            next_block != NextBlockPricing::NotFullBlock &&
                 executes_in_next_block(chain, &info.protocol_system)
         });
     record_swaps_without_simulation_overrides(&before_block);
@@ -1528,6 +1530,11 @@ async fn process_update(
         .await
         .map_err(|(e, _, _)| batch_failed(e, &results))?;
         results.extend(batch);
+    }
+    if next_block == NextBlockPricing::Unpriced {
+        for info in next_block_swaps.values() {
+            metrics::record_next_block_swap_unpriced(&info.protocol_system);
+        }
     }
     if let Some(timestamp) = next_block
         .timestamp()
@@ -2374,7 +2381,7 @@ const NEXT_BLOCK_CHAIN_PROTOCOLS: [(Chain, &str); 1] = [(Chain::Elysium, "uniswa
 
 /// The block a full block's update prices its next-block protocols' states for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NextBlock {
+enum NextBlockPricing {
     /// A partial block's update, a book update or a price level update: no swap runs in the
     /// next block.
     NotFullBlock,
@@ -2385,7 +2392,7 @@ enum NextBlock {
     Unpriced,
 }
 
-impl NextBlock {
+impl NextBlockPricing {
     /// The timestamp the next-block swaps run at, if they run.
     fn timestamp(self) -> Option<u64> {
         match self {

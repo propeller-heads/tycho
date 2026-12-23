@@ -84,6 +84,16 @@ struct Sample {
     phase: PhaseBounds,
 }
 
+impl Sample {
+    /// The blocks from this sample to `header` and the whole seconds its timestamp gained.
+    fn gap_to(&self, header: &BlockHeader) -> (i128, i128) {
+        (
+            i128::from(header.number) - i128::from(self.number),
+            i128::from(header.timestamp) - i128::from(self.timestamp),
+        )
+    }
+}
+
 /// The confirmed headers of a chain, and what they say about the next one.
 #[derive(Debug)]
 struct PhaseTracker {
@@ -101,26 +111,35 @@ impl PhaseTracker {
         Self { timing, samples: VecDeque::new(), stale_reported: false }
     }
 
-    /// The whole seconds the block after the newest sample most likely gains.
-    fn next_increment(&self) -> i128 {
+    /// The whole seconds the block after `header` most likely gains, from the phase the newest
+    /// sample carries to `header`.
+    fn next_increment(&self, header: &BlockHeader) -> i128 {
         let phase = self
             .samples
             .back()
-            .map_or(PhaseBounds::UNKNOWN, |sample| sample.phase);
+            .and_then(|reference| {
+                let (blocks, increment_secs) = reference.gap_to(header);
+                if blocks > 0 && increment_secs < 0 {
+                    return None;
+                }
+                self.carried(reference.phase, blocks, increment_secs)
+                    .or_else(|| PhaseBounds::UNKNOWN.moved(self.shift(blocks, increment_secs)))
+            })
+            .unwrap_or(PhaseBounds::UNKNOWN);
         phase.likely_increment(self.micros_per_block())
     }
 
-    fn observe(&mut self, number: u64, timestamp: u64) {
+    fn observe(&mut self, header: &BlockHeader) {
         // A header at or below the newest sample replaces the samples from its height on (a
         // revert, a reorg or a repeat). Its phase follows from the newest sample left or, when
         // none is left, from the newest one dropped.
         let newest = self.samples.back().copied();
         let kept = self
             .samples
-            .partition_point(|sample| sample.number < number);
+            .partition_point(|sample| sample.number < header.number);
         self.samples.truncate(kept);
         let phase = match self.samples.back().copied().or(newest) {
-            Some(reference) => self.phase_after(reference, number, timestamp),
+            Some(reference) => self.phase_after(reference, header),
             None => PhaseBounds::UNKNOWN,
         };
         let most = match self.timing {
@@ -132,50 +151,73 @@ impl PhaseTracker {
         if self.samples.len() == most {
             self.samples.pop_front();
         }
-        self.samples
-            .push_back(Sample { number, timestamp, phase });
+        self.samples.push_back(Sample {
+            number: header.number,
+            timestamp: header.timestamp,
+            phase,
+        });
     }
 
-    /// The phase bounds of block `number` at `timestamp`, carried over from `reference`.
-    fn phase_after(&mut self, reference: Sample, number: u64, timestamp: u64) -> PhaseBounds {
-        let blocks = i128::from(number) - i128::from(reference.number);
-        let increment_secs = i128::from(timestamp) - i128::from(reference.timestamp);
+    /// The phase bounds of `header`, carried over from `reference`.
+    fn phase_after(&mut self, reference: Sample, header: &BlockHeader) -> PhaseBounds {
+        let (blocks, increment_secs) = reference.gap_to(header);
         if blocks > 0 && increment_secs < 0 {
             warn!(
-                number,
-                timestamp,
+                number = header.number,
+                timestamp = header.timestamp,
                 previous_timestamp = reference.timestamp,
                 "execution block timestamp went backwards"
             );
             return PhaseBounds::UNKNOWN;
         }
-        // phase' = phase + steps·step - increment·1s, a step being a block, or a slot when slots
-        // are skipped.
-        let step_micros = self.micros_per_block();
-        let shift = |steps: i128| steps * step_micros - increment_secs * MICROS_PER_SEC;
-        let mut narrowed = reference.phase.moved(shift(blocks));
-        if narrowed.is_none() && matches!(self.timing, BlockTiming::Slotted { .. }) {
-            narrowed = reference
-                .phase
-                .after_skipped_slots(blocks, increment_secs, step_micros);
-        }
+        let shift = self.shift(blocks, increment_secs);
+        let narrowed = self.carried(reference.phase, blocks, increment_secs);
         // A header at or below the reference has replaced it (see `observe`), and a fork's
         // block can carry any timestamp: only a later block is held to the schedule.
         if blocks > 0 {
             if !self.rate_explains(blocks, increment_secs) {
-                debug!(number, increment_secs, "execution block ends the measured run");
+                debug!(
+                    number = header.number,
+                    increment_secs, "execution block ends the measured run"
+                );
                 self.samples.clear();
                 return PhaseBounds::UNKNOWN;
             }
             if narrowed.is_none() {
-                self.report(number, increment_secs, shift(blocks));
+                self.report(header.number, increment_secs, shift);
             }
         }
         // A header the phase does not explain restarts it: at the bounds its increment allows
         // alone, if any.
         narrowed
-            .or_else(|| PhaseBounds::UNKNOWN.moved(shift(blocks)))
+            .or_else(|| PhaseBounds::UNKNOWN.moved(shift))
             .unwrap_or(PhaseBounds::UNKNOWN)
+    }
+
+    /// The microseconds a phase gains over `blocks` blocks whose timestamps gained
+    /// `increment_secs`: phase' = phase + blocks·step - increment·1s.
+    fn shift(&self, blocks: i128, increment_secs: i128) -> i128 {
+        blocks * self.micros_per_block() - increment_secs * MICROS_PER_SEC
+    }
+
+    /// `phase` carried `blocks` blocks on, over which a timestamp gained `increment_secs`, a step
+    /// being a block or, on a slotted chain whose blocks the phase does not explain, a slot of
+    /// which some are skipped. `None` when no phase in `phase` explains the increment.
+    fn carried(
+        &self,
+        phase: PhaseBounds,
+        blocks: i128,
+        increment_secs: i128,
+    ) -> Option<PhaseBounds> {
+        phase
+            .moved(self.shift(blocks, increment_secs))
+            .or_else(|| {
+                matches!(self.timing, BlockTiming::Slotted { .. })
+                    .then(|| {
+                        phase.after_skipped_slots(blocks, increment_secs, self.micros_per_block())
+                    })
+                    .flatten()
+            })
     }
 
     /// Logs a later header that the phase before it does not explain: the phase would have
@@ -262,13 +304,17 @@ impl PhaseTracker {
 ///   stale: the first logs a warning, the rest log at debug level;
 /// - by the rate measured over the last headers, at most [`WINDOW`], of a variable one, or its
 ///   average until they measure one. A header that no rate within the whole-second uncertainty of
-///   those headers explains (a halt, a change of block time) starts the measurement again.
+///   those headers explains (a halt, a jump in block time) starts the measurement again. A change
+///   of block time that the uncertainty admits stays in the window, which projects blocks up to a
+///   second off until it holds mostly the new rate. On a chain whose intervals vary by more than a
+///   second, few runs last long enough to measure, and the average sets most steps.
 ///
-/// A block on schedule is projected at most a second off, at a second boundary the phase leaves
-/// open; a late block is projected early by its delay, and the first block after a variable chain
-/// speeds up late by up to the slower block time, rounded up to whole seconds.
+/// Its projections are as accurate as [`Update::execution_block`] states, a block on schedule at
+/// most a second off at a second boundary the phase leaves open.
 /// `execution_block_projections_total{chain, outcome}` counts the projections from confirmed
 /// headers by `exact`, `early` and `late`, each when the next confirmed header names its block.
+///
+/// [`Update::execution_block`]: crate::protocol::models::Update::execution_block
 pub struct ExecutionBlockProjector {
     chain: Chain,
     tracker: PhaseTracker,
@@ -294,15 +340,14 @@ impl ExecutionBlockProjector {
     pub fn project(&mut self, header: &BlockHeader) -> BlockContext {
         if header.partial_block_index.is_none() {
             self.score(header);
-            self.tracker
-                .observe(header.number, header.timestamp);
-            let projected = self.next_block(header.number, header.timestamp);
+            self.tracker.observe(header);
+            let projected = self.next_block(header);
             self.projected = Some(projected);
             projected
         } else if header.revert {
             // A revert that drops only partials names the newest sealed block, the parent of the
             // open block whose later partials were dropped. Quotes execute in that open block.
-            self.next_block(header.number, header.timestamp)
+            self.next_block(header)
         } else {
             // A partial header describes the open block itself. Its block is recorded once the
             // confirmed header arrives.
@@ -338,11 +383,16 @@ impl ExecutionBlockProjector {
         .increment(1);
     }
 
-    /// The block after block `number` at `timestamp`, the newest sample.
-    fn next_block(&self, number: u64, timestamp: u64) -> BlockContext {
-        let increment =
-            u64::try_from(self.tracker.next_increment()).expect("a block interval is not negative");
-        BlockContext::new(number + 1, timestamp + increment)
+    /// The block after `header`. A header at the end of the `u64` range projects to that end.
+    fn next_block(&self, header: &BlockHeader) -> BlockContext {
+        let increment = u64::try_from(self.tracker.next_increment(header))
+            .expect("a block interval is not negative");
+        BlockContext::new(
+            header.number.saturating_add(1),
+            header
+                .timestamp
+                .saturating_add(increment),
+        )
     }
 }
 
@@ -386,7 +436,9 @@ mod tests {
     }
 
     /// Timestamp increments of consecutive recorded blocks, one digit per block, named
-    /// `<chain>_<first block>.txt`.
+    /// `<chain>_<first block>.txt`: the `timestamp` of each block from the chain's JSON-RPC
+    /// (`eth_getBlockByNumber`, `starknet_getBlockWithTxHashes` on Starknet), from the first
+    /// block on.
     macro_rules! recorded {
         ($name:literal) => {
             include_str!(concat!(
@@ -618,8 +670,10 @@ mod tests {
         let phase = PhaseBounds { lo: 500_000, hi: 1_000_000 };
         let mut tracker = PhaseTracker::new(BlockTiming::Slotted { interval: millis(slot_ms) });
 
-        let after =
-            tracker.phase_after(Sample { number: 0, timestamp: 0, phase }, blocks, increment_secs);
+        let after = tracker.phase_after(
+            Sample { number: 0, timestamp: 0, phase },
+            &header_at(blocks, increment_secs),
+        );
 
         assert_eq!(after, expected);
     }
@@ -704,6 +758,7 @@ mod tests {
     #[case::robinhood_100ms(Chain::Robinhood, recorded!("robinhood_128161943"), (809, 871))]
     #[case::arbitrum_regular(Chain::Arbitrum, recorded!("arbitrum_501622803"), (375, 383))]
     #[case::arbitrum_irregular(Chain::Arbitrum, recorded!("arbitrum_527849000"), (671, 871))]
+    #[case::starknet_1_or_2s(Chain::Starknet, recorded!("starknet_19958043"), (740, 871))]
     fn recorded_headers_are_projected(
         #[case] chain: Chain,
         #[case] recorded: impl Iterator<Item = u64>,
@@ -852,10 +907,10 @@ mod tests {
     ) {
         let mut tracker = PhaseTracker::new(BlockTiming::Variable { average: millis(100) });
         for k in 0..=128 {
-            tracker.observe(k, cadence_timestamp(k, 100, 0));
+            tracker.observe(&header_at(k, cadence_timestamp(k, 100, 0)));
         }
 
-        tracker.observe(138, cadence_timestamp(128, 100, 0) + increment_secs);
+        tracker.observe(&header_at(138, cadence_timestamp(128, 100, 0) + increment_secs));
 
         assert_eq!(tracker.samples.len(), expected_samples);
     }
@@ -953,6 +1008,26 @@ mod tests {
         let revert = BlockHeader { revert: true, ..partial_at(400, at(400), 1) };
 
         assert_eq!(projector.project(&revert), BlockContext::new(401, at(401)));
+    }
+
+    #[rstest]
+    fn a_revert_of_partials_above_the_newest_sample_carries_its_phase(
+        #[values(100, 200, 300)] block_ms: u64,
+        #[values(0, 100, 300, 500, 700, 900)] offset_ms: u64,
+        #[values(1, 2, 3, 4, 7)] above: u64,
+    ) {
+        let at = |number| cadence_timestamp(number, block_ms, offset_ms);
+        let mut projector = projector_with(BlockTiming::Exact { interval: millis(block_ms) });
+        for number in 0..=400 {
+            projector.project(&header_at(number, at(number)));
+        }
+
+        // Blocks after 400 arrive as partials only; a dropped partial of the open block names
+        // its sealed parent, `above` blocks past block 400.
+        let sealed = 400 + above;
+        let revert = BlockHeader { revert: true, ..partial_at(sealed, at(sealed), 1) };
+
+        assert_eq!(projector.project(&revert), BlockContext::new(sealed + 1, at(sealed + 1)));
     }
 
     #[test]

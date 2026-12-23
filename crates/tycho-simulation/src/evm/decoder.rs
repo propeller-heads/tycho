@@ -397,14 +397,14 @@ where
     /// components
     ///
     /// The round advances the chain to the header of a synchronizer `msg.sync_states` lists as
-    /// Ready ([`FeedMessage::new_tip`]). The update's execution block is the block after a
-    /// sealed header, and the open block of a partial one. A message without a Ready
-    /// synchronizer is a round that advanced nothing: its update carries the lagging
-    /// extractors' changes, each from its own block, names the header
-    /// [`FeedMessage::leading_header`] ranks first, and prices them for the previous execution
-    /// block;
-    /// before the first round with a Ready synchronizer, it has none. A message built outside a
-    /// stream lists its extractor as Ready at the message's header.
+    /// Ready ([`FeedMessage::new_tip`]), and the update's [`Update::execution_block`] is the
+    /// block after a sealed header, or the open block of a partial one.
+    ///
+    /// A message without a Ready synchronizer is a round that advanced nothing. Its update
+    /// carries the lagging extractors' changes, each from its own block, and names the header
+    /// [`FeedMessage::leading_header`] ranks first. It prices them for the previous execution
+    /// block, and before the first round with a Ready synchronizer for none. A message built
+    /// outside a stream lists its extractor as Ready at the message's header.
     ///
     /// Fails with [`StreamDecodeError::Fatal`] when `msg.sync_states` is empty, which
     /// tycho-client's `BlockSynchronizer` never sends: it starts only with at least one
@@ -436,7 +436,11 @@ where
         let new_tip = msg.new_tip();
         let header = new_tip
             .or_else(|| msg.leading_header())
-            .ok_or_else(|| StreamDecodeError::Fatal("Missing block!".into()))?;
+            .ok_or_else(|| {
+                StreamDecodeError::Fatal(
+                    "the round advanced nothing and no message's header carries a block".into(),
+                )
+            })?;
         let block_number = header
             .clone()
             .block_number_or_timestamp();
@@ -1118,8 +1122,8 @@ where
         });
 
         let execution_block = new_tip
-            .and_then(|tip| tip.clone().block())
-            .map_or(state_guard.execution_block, |tip| Some(state_guard.projector.project(&tip)));
+            .and(current_block.as_ref())
+            .map_or(state_guard.execution_block, |tip| Some(state_guard.projector.project(tip)));
         state_guard.execution_block = execution_block;
         if let Some(execution_block) = &execution_block {
             let decoder_state = &mut *state_guard;
@@ -3084,22 +3088,6 @@ mod tests {
         .await;
 
         assert_eq!(blocks, HashSet::from([2_000]));
-    }
-
-    /// After a revert, a Ready stream's header names the block the chain went back to. A stream
-    /// that has not seen the revert yet can hold a higher block, which must not win.
-    #[tokio::test]
-    async fn test_decode_revert_with_delayed_stream_above_it() {
-        let revert = BlockHeader { revert: true, ..header_at(98, 1_176) };
-        let delayed = header_at(99, 1_188);
-
-        let blocks = decoded_blocks(&[
-            ("uniswap_v2", revert.clone(), SynchronizerState::Ready(revert)),
-            ("ekubo_v3", delayed.clone(), SynchronizerState::Delayed(delayed)),
-        ])
-        .await;
-
-        assert_eq!(blocks, HashSet::from([98]));
     }
 
     /// With no Ready stream, the update takes the newest header in the message.
