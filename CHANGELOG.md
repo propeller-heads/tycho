@@ -1,3 +1,10 @@
+## [0.575.0](https://github.com/propeller-heads/tycho/compare/0.574.3...0.575.0) (2026-12-23)
+
+
+### Features
+
+* **simulation:** remove Balancer V3 ([d18f8ff](https://github.com/propeller-heads/tycho/commit/d18f8ffa0d2dc89b6f20663a72f00449e406bb35))
+
 ## [0.574.3](https://github.com/propeller-heads/tycho/compare/0.574.2...0.574.3) (2026-12-22)
 
 
