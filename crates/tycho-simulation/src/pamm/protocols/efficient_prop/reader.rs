@@ -5008,7 +5008,7 @@ fn custody_run(
 /// `now` by more than a poll allows.
 pub(super) fn lagging(now: u64, number: u64, timestamp: u64) -> FeedError {
     FeedError::Connection(format!(
-        "Efficient PropAMM node is {} s behind: its latest block {number} is from {timestamp}",
+        "Efficient PropAMM read is {} s behind: block {number} is of {timestamp}",
         now.saturating_sub(timestamp)
     ))
 }
