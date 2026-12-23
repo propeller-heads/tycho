@@ -1479,24 +1479,16 @@ async fn process_update(
         }
     }
 
-    // The next-block context the harness simulates in sets a block's number and time, and no
-    // `prevRandao`, which a book priced on BNB Chain needs for the sub-second its quotes were
-    // read at. Its swaps are left out: run at the start of the block's second, they would meet
-    // another time than the book's.
-    if priced
-        .as_ref()
-        .is_some_and(|priced| priced.prev_randao.is_some())
-    {
-        let gathered = block_execution_info.len();
-        block_execution_info.retain(|_, info| !is_efficient_prop(&info.protocol_system));
-        let left_out = gathered - block_execution_info.len();
-        if left_out > 0 {
-            warn!(
-                left_out,
-                "Leaving out Efficient PropAMM swaps of a book priced under a prevRandao: the \
-                 harness sets none"
-            );
-        }
+    let gathered = block_execution_info.len();
+    block_execution_info
+        .retain(|_, info| !needs_prev_randao(priced.as_ref(), &info.protocol_system));
+    let left_out = gathered - block_execution_info.len();
+    if left_out > 0 {
+        warn!(
+            left_out,
+            "Leaving out Efficient PropAMM swaps of a book priced under a prevRandao: the \
+             harness sets none"
+        );
     }
 
     if block_execution_info.is_empty() {
@@ -2484,6 +2476,15 @@ fn is_efficient_prop(protocol_system: &str) -> bool {
         .contains(&protocol_system)
 }
 
+/// Whether a swap of `protocol_system` has to run under a `prevRandao`: one of an Efficient
+/// PropAMM book set priced under one (`priced`), as on BNB Chain, for the sub-second its quotes
+/// were read at. The next-block context the harness simulates in sets a block's number and time
+/// alone, so at the start of the block's second such a swap would meet another time than the
+/// book's.
+fn needs_prev_randao(priced: Option<&PricedBlock>, protocol_system: &str) -> bool {
+    is_efficient_prop(protocol_system) && priced.is_some_and(|priced| priced.prev_randao.is_some())
+}
+
 /// The account overwrites a state's swaps are simulated with: for a price level stream state, the
 /// account state Titan priced its quote on; for an Efficient PropAMM state priced for the block
 /// after `block_number`, the state override its doors were asked under there (see
@@ -2506,7 +2507,7 @@ fn simulation_overwrites(
                 block_number, "An Efficient PropAMM state names a block other than the next"
             );
         }
-        return Some(priced_overwrites(priced));
+        return Some(priced.state_override.clone());
     }
     let overrides = state
         .as_any()
@@ -2521,11 +2522,6 @@ fn simulation_overwrites(
         debug!(overrides_block, block_number, "Simulation overrides name a different block");
     }
     Some(pamm_account_overwrites(overrides))
-}
-
-/// The state override an Efficient PropAMM book was priced under, as account overwrites.
-fn priced_overwrites(priced: &PricedBlock) -> AddressHashMap<AccountOverride> {
-    priced.state_override.clone()
 }
 
 /// Whether a pAMM swap's revert is a stale quote: a freshness-guard revert of a swap simulated
@@ -2648,7 +2644,7 @@ fn format_error_chain(e: &miette::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
+    use std::{collections::HashMap, str::FromStr, sync::Arc};
 
     use alloy::{
         primitives::{Address, B256},
@@ -2658,14 +2654,17 @@ mod tests {
     use rstest::rstest;
     use tycho_common::{models::token::Token, Bytes};
     use tycho_simulation::{
-        pamm::protocols::efficient_prop::PricedBlock, tycho_common::models::Chain,
+        book::Book,
+        pamm::protocols::efficient_prop::{EfficientPropState, PricedBlock},
+        protocol::models::ProtocolComponent,
+        tycho_common::models::Chain,
     };
 
     use super::{
         book_swap_directions, categorize_error, executes_in_next_block, fetched_block_id,
-        is_oracle_stale_revert, is_stale_quote, pamm_venue, priced_overwrites, runs_in_next_block,
-        sample_swap_directions, secs_past_fetched_block, should_fetch_block_by_number, Cli,
-        ErrorCategory, PammVenue, TychoState,
+        is_oracle_stale_revert, is_stale_quote, needs_prev_randao, pamm_venue, runs_in_next_block,
+        sample_swap_directions, secs_past_fetched_block, should_fetch_block_by_number,
+        simulation_overwrites, Cli, ErrorCategory, PammVenue, TychoState,
     };
 
     #[test]
@@ -2727,27 +2726,57 @@ mod tests {
         }
     }
 
-    /// An Efficient PropAMM book's state override is the account overwrites its swaps run under.
+    /// The block an Efficient PropAMM state was priced for is its book set's, and the state
+    /// override its doors were asked under is what its swaps run under.
     #[test]
-    fn a_priced_blocks_state_override_is_its_swaps_account_overwrites() {
-        let cell = Address::repeat_byte(0xab);
-        let (slot, word) = (B256::with_last_byte(7), B256::with_last_byte(9));
-        let account = AccountOverride {
-            state_diff: Some([(slot, word)].into_iter().collect()),
-            nonce: Some(2),
-            ..AccountOverride::default()
-        };
+    fn a_priced_state_names_its_book_sets_block_and_its_swaps_overwrites() {
+        let account = AccountOverride { nonce: Some(2), ..Default::default() };
         let priced = PricedBlock {
-            state_override: [(cell, account.clone())]
+            state_override: [(Address::repeat_byte(0xab), account)]
                 .into_iter()
                 .collect(),
             ..priced_block(None)
         };
+        let token = Token::new(&Bytes::zero(20), "WETH", 18, 0, &[], Chain::Ethereum, 100);
+        let state: EfficientPropState = serde_json::from_value(serde_json::json!({
+            "base_token": token,
+            "quote_token": token,
+            "door": Bytes::zero(20),
+            "bid": [],
+            "ask": [],
+            "route_gas": 420_000,
+            "bid_until": null,
+            "ask_until": null,
+            "priced_block": priced,
+        }))
+        .unwrap();
 
-        let overwrites = priced_overwrites(&priced);
+        let overwrites = simulation_overwrites(&state, priced.number - 1);
+        let book = Book {
+            component: ProtocolComponent::from_with_tokens(Default::default(), vec![]),
+            state: Arc::new(state),
+            updated_at: None,
+        };
 
-        assert_eq!(overwrites.len(), 1);
-        assert_eq!(overwrites[&cell], account);
+        assert_eq!(overwrites.as_ref(), Some(&priced.state_override));
+        assert_eq!(super::priced_block(&HashMap::from([("door".into(), book)])), Some(priced));
+    }
+
+    /// A swap of a book priced under a `prevRandao` needs one, and no other swap does.
+    #[rstest]
+    #[case::priced_under_one(true, Some(B256::ZERO), "pamm:efficient_prop", true)]
+    #[case::priced_under_none(true, None, "pamm:efficient_prop", false)]
+    #[case::not_priced(false, None, "pamm:efficient_prop", false)]
+    #[case::of_another_system(true, Some(B256::ZERO), "lido_v4", false)]
+    fn a_swap_needs_the_prev_randao_its_book_was_priced_under(
+        #[case] priced: bool,
+        #[case] prev_randao: Option<B256>,
+        #[case] protocol_system: &str,
+        #[case] expected: bool,
+    ) {
+        let priced = priced.then(|| PricedBlock { prev_randao, ..priced_block(None) });
+
+        assert_eq!(needs_prev_randao(priced.as_ref(), protocol_system), expected);
     }
 
     /// A book update's swaps run on the state after the block the feed read, fetched by the hash
