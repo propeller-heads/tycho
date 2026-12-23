@@ -8260,9 +8260,10 @@ mod tests {
                     other => panic!("{name} {label:?} is not a counter recorded: {other:?}"),
                 }
             };
-            for (outcome, polls) in
-                [("sampled", 1), ("reused", 1), ("no_state_map", 1), ("failed", 0)]
-            {
+            let ended = [PollOutcome::Sampled, PollOutcome::Reused, PollOutcome::NoStateMap];
+            for outcome in PollOutcome::iter() {
+                let polls = u64::from(ended.contains(&outcome));
+                let outcome = <&'static str>::from(outcome);
                 assert_eq!(counter(POLLS, Some(("outcome", outcome))), polls, "{outcome}");
             }
             assert_eq!(counter(LISTINGS_COVERED, None), 6);
@@ -8466,23 +8467,30 @@ mod tests {
                 assert!(shortest < Duration::from_millis(300), "{shortest:?}");
             }
 
-            /// A poll ending too late for a route to land before the next block is sealed serves
-            /// no side of a listing that does not carry, and counts each of the two it leaves out.
-            #[test]
-            fn a_bnb_poll_too_late_for_the_next_block_serves_nothing() {
+            /// A listing that does not carry is served where its sides quote for 50 ms more, which
+            /// end 100 ms before the next block. A poll ending later serves neither side, and
+            /// counts each of the two.
+            #[rstest]
+            #[case::fifty_milliseconds_left(300, 1, 0)]
+            #[case::less_left(320, 0, 2)]
+            fn a_bnb_poll_too_late_for_the_next_block_serves_nothing(
+                #[case] past_the_head_ms: u64,
+                #[case] served: usize,
+                #[case] left_out: u64,
+            ) {
                 let counter = counted(async {
                     let books = bnb_fetch(
                         FakeNode::bnb(vec![FakeListing::ethereum(1)]),
                         vec![bnb_map(&[(1, false)])],
-                        HEAD_MS + 320,
+                        HEAD_MS + past_the_head_ms,
                     )
                     .await
                     .unwrap();
 
-                    assert!(books.is_empty());
+                    assert_eq!(books.len(), served);
                 });
 
-                assert_eq!(counter("efficient_prop_sides_ending_too_soon_total", None), 2);
+                assert_eq!(counter("efficient_prop_sides_ending_too_soon_total", None), left_out);
             }
 
             /// A side's life is timed from the head's milliseconds by the chain's 450 ms blocks, so
