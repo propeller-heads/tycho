@@ -5832,6 +5832,64 @@ mod tests {
         assert_eq!(written_quote(&state, Address::repeat_byte(0xdf), U256::from(0x107u64)), None);
     }
 
+    /// Only a listing reading no print and of no credit mode is quoted along its walk: a print's
+    /// fence may clamp a level the walk does not, and a route may take over at any size.
+    #[rstest]
+    #[case::reading_no_print_and_of_no_credit_mode(false, false, true)]
+    #[case::reading_a_print(true, false, false)]
+    #[case::of_a_credit_mode(false, true, false)]
+    fn only_a_listing_with_no_print_and_no_route_is_walked(
+        #[case] prints: bool,
+        #[case] credit: bool,
+        #[case] walked: bool,
+    ) {
+        let view = view_of(0x16_e800_0d40);
+        let quote = Quote::of_view(view.word, view.depth[0]);
+        let side = OpenSide {
+            walk: SideWalk::of(&quote, true, view.pairWord, U256::ZERO, 10),
+            ..OpenSide::default()
+        };
+        assert!(side.walk.is_some());
+        let door = OpenDoor {
+            listing: 1,
+            door: Address::ZERO,
+            base: Address::ZERO,
+            quote: Address::ZERO,
+            runs_out_ms: 0,
+            bid: side,
+            ask: side,
+            prints,
+            guarded_lane: None,
+            indices: (0, 1),
+            min_fill: U256::ZERO,
+            tip_cap_wei: None,
+            carries: false,
+            credit,
+            pool: Address::ZERO,
+        };
+
+        assert_eq!(door.exact_walk(true).is_some(), walked);
+        assert_eq!(door.exact_walk(false).is_some(), walked);
+    }
+
+    /// A custody sample above a routed one is no sample, and the least routed size is where the
+    /// route starts.
+    #[test]
+    fn a_custody_sample_above_a_routed_one_is_no_sample() {
+        let output = U256::from(9u8);
+        let size = U256::from::<u8>;
+        let classified = vec![
+            (size(1), Some((output, FillPath::Custody))),
+            (size(2), Some((output, FillPath::Route))),
+            (size(3), Some((output, FillPath::Custody))),
+        ];
+
+        let (samples, route_from) = stepped(classified);
+
+        assert_eq!(samples, [(size(1), Some(output)), (size(2), Some(output)), (size(3), None)]);
+        assert_eq!(route_from, Some(size(2)));
+    }
+
     /// Tiny residual custody dust (`0 < fillable < 64`) must not collapse credit-route probes to
     /// zero: every probe stays strictly above `fillable`.
     #[test]
