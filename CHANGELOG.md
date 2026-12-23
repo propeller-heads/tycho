@@ -1,3 +1,10 @@
+## [0.575.1](https://github.com/propeller-heads/tycho/compare/0.575.0...0.575.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **ramses-v3:** follow pool balances through token transfers ([81e49b1](https://github.com/propeller-heads/tycho/commit/81e49b199643967add7034c1c7d62bac2175de07))
+
 ## [0.575.0](https://github.com/propeller-heads/tycho/compare/0.574.3...0.575.0) (2026-12-23)
 
 
