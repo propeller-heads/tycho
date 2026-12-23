@@ -1108,7 +1108,7 @@ impl TestRunner {
                     .iter()
                     .filter_map(|token| all_tokens.get(token).cloned())
                     .collect();
-                (component.id.clone(), tokens)
+                (component.id.to_lowercase(), tokens)
             })
             .collect();
 
