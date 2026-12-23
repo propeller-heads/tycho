@@ -63,17 +63,28 @@ mod test {
 
         let pools = PoolParams::parse_params(params).unwrap();
 
-        assert_eq!(pools.len(), 7);
-        let stusds = pools
+        let configured: Vec<(&str, Vec<&str>)> = pools
             .iter()
-            .find(|pool| pool.address == "99cd4ec3f88a45940936f469e4bb72a2a701eeb9")
-            .expect("stUSDS is configured");
+            .map(|pool| {
+                let signatures = pool
+                    .extra_entrypoints
+                    .iter()
+                    .map(|entrypoint| entrypoint.signature.as_str())
+                    .collect();
+                (pool.address.as_str(), signatures)
+            })
+            .collect();
         assert_eq!(
-            stusds.extra_entrypoints,
-            vec![ExtraEntrypoint {
-                signature: "str()".to_string(),
-                calldata: hex::decode("c15bae84").unwrap()
-            }]
+            configured,
+            [
+                ("28b3a8fb53b741a8fd78c0fb9a6b2393d896a43d", vec!["vsr()"]), // spUSDC
+                ("e2e7a17dff93280dec073c995595155283e3c372", vec!["vsr()"]), // spUSDT
+                ("fe6eb3b609a7c8352a241f7f3a21cea4e9209b8f", vec!["vsr()"]), // spETH
+                ("a3931d71877c0e7a3148cb7eb4463524fec27fbd", vec!["ssr()"]), // sUSDS
+                ("bc65ad17c5c0a2a4d159fa5a503f4992c7b545fe", vec!["ssr()"]), // sUSDC
+                ("83f20f44975d03b1b09e64809b757c47f942beea", vec![]),        // sDAI
+                ("99cd4ec3f88a45940936f469e4bb72a2a701eeb9", vec!["str()"]), // stUSDS
+            ]
         );
         for entrypoint in pools
             .iter()

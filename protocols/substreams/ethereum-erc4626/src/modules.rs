@@ -345,7 +345,13 @@ pub fn map_protocol_changes(
                 let vault = log.address.to_hex();
                 let pool = pool_params_by_vault
                     .get(&vault)
-                    .ok_or_else(|| anyhow::anyhow!("Vault {vault} has no params"))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Vault {vault} is in the component store but not in \
+                             map_protocol_changes' params: the two modules must read the same \
+                             `&vaults` string"
+                        )
+                    })?;
                 for entrypoint in &pool.extra_entrypoints {
                     add_entrypoint(&entrypoint.signature, entrypoint.calldata.clone());
                 }
