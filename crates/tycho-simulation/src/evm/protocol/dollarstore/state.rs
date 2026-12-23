@@ -591,22 +591,22 @@ impl ProtocolSim for DollarStoreState {
             .is_some_and(|other| self == other)
     }
 
-    /// Closed form: the price is flat at 1 up to the limit, so no search is needed. A fill is in
-    /// whole units, without the sub-unit dust `get_limits` adds to its input.
+    /// The full fill that meets the constraint, or a zero-amount swap. The price is flat at 1 up to
+    /// the limit, so no search is needed. A fill is in whole units, without the sub-unit dust
+    /// `get_limits` adds to its input.
     ///
-    /// - `TradeLimitPrice` gives the whole limit if the flat price meets the trade limit, and a
-    ///   zero-amount swap otherwise or for a refused direction. The price is compared exactly: the
-    ///   flat price pays `want_scaling` per `offer_scaling`. It ignores `tolerance`,
-    ///   `min_amount_in` and `max_amount_in`.
-    /// - `PoolTargetPrice` gives a zero-amount swap for a target the price is already within
-    ///   `tolerance` of (1e-12 at tolerance 0). Every tradable amount meets a target below that, so
-    ///   it gives the whole limit, capped at `max_amount_in`. That fill is a zero-amount swap when
-    ///   it is below one unit or below `min_amount_in`.
+    /// - `TradeLimitPrice` gives the whole limit if a price of 1 meets the trade limit, compared
+    ///   exactly in integers, and a zero-amount swap otherwise or for a refused direction. It
+    ///   ignores `min_amount_in` and `max_amount_in`, as the generic search does, and `tolerance`,
+    ///   since an exact comparison has nothing to loosen.
+    /// - `PoolTargetPrice` gives a zero-amount swap if 1 is at most `tolerance` above the target.
+    ///   For a lower target it gives the whole limit, capped at `max_amount_in`, or a zero-amount
+    ///   swap if that is below one unit or below `min_amount_in`.
     ///
     /// # Errors
-    /// `InvalidInput` for a token pair the component does not swap. For `PoolTargetPrice`, also
-    /// `InvalidInput` for a target above the price, a negative or non-finite `tolerance`, or
-    /// `min_amount_in` above `max_amount_in`, and a `RecoverableError` for a refused direction.
+    /// `InvalidInput` for a token pair the component does not swap, and `FatalError` for a broken
+    /// indexed state. For `PoolTargetPrice`, also `InvalidInput` for a target above 1 or invalid
+    /// bounds, and a `RecoverableError` for a refused direction.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         let token_in = params.token_in();
         let token_out = params.token_out();
@@ -642,14 +642,12 @@ impl ProtocolSim for DollarStoreState {
                 Ok(PoolSwap::new(amount_in, result.amount, result.new_state, None))
             }
             SwapConstraint::PoolTargetPrice { .. } => {
-                let (offer, want) = self.direction(&token_in.address, &token_out.address)?;
-                // A refused direction gives its refusal.
-                self.route(offer, want)?;
-                let scaling = u256_to_biguint(self.tokens[offer].scaling);
-                // One unit pays one unit, so in whole tokens the price is 1.
-                flat_price_target_swap(self, params, 1.0, |amount_in| {
-                    amount_in / &scaling * &scaling
-                })
+                let (offer, _) = self.direction(&token_in.address, &token_out.address)?;
+                // Asked this way round, it gives the refusal of the trade `token_in` ->
+                // `token_out`. The price is 1 either way round.
+                let price = self.spot_price(token_out, token_in)?;
+                let unit = u256_to_biguint(self.tokens[offer].scaling);
+                flat_price_target_swap(self, params, price, &unit)
             }
         }
     }

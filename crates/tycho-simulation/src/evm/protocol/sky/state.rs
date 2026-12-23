@@ -470,7 +470,7 @@ impl ProtocolSim for SkyState {
             }
             SwapConstraint::PoolTargetPrice { .. } => {
                 let price = self.execution_price(gem_to_stable)?;
-                flat_price_target_swap(self, params, price, |amount_in| amount_in)
+                flat_price_target_swap(self, params, price, &BigUint::from(1u8))
             }
         }
     }
