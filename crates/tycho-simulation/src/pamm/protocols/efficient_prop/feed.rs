@@ -9019,6 +9019,27 @@ mod tests {
             assert!(builder.build().is_ok());
         }
 
+        /// The live front and factory of the default deployment answer a feed's polls on each chain
+        /// whose fronts store their makers' updates, where no state URL is needed. The desk
+        /// approved is nobody's, so no book is published.
+        #[rstest]
+        #[case::base(Chain::Base, "BASE_RPC_URL")]
+        #[case::arbitrum(Chain::Arbitrum, "ARB_RPC_URL")]
+        #[case::robinhood(Chain::Robinhood, "ROBINHOOD_RPC_URL")]
+        #[tokio::test]
+        #[ignore = "reads the live fronts; set BASE_RPC_URL, ARB_RPC_URL and ROBINHOOD_RPC_URL"]
+        async fn live_fronts_answer_a_feeds_polls(#[case] chain: Chain, #[case] variable: &str) {
+            let url = std::env::var(variable).unwrap_or_else(|_| panic!("{variable} is not set"));
+            let config = BookFeedConfig { chain, ..book_config() };
+            let source = EfficientPropFeedBuilder::new(config, url)
+                .with_approved_desks([bytes(Address::repeat_byte(0x77))])
+                .build()
+                .unwrap()
+                .source;
+
+            assert_eq!(after_polls(&source, 3).await, ids([]));
+        }
+
         /// A storage-lane front this crate names nowhere is served from the caller's settings
         /// alone, here on Arbitrum: its deployment and one approved desk contract. The feed finds
         /// that desk's listing itself.
