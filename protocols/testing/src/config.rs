@@ -817,16 +817,22 @@ tests:
     }
 
     #[test]
-    fn dci_blacklist_addresses_default_to_none_and_reject_a_malformed_address() {
+    fn dci_blacklist_addresses_default_to_none() {
         let config = parse(&yaml("", "")).unwrap();
         assert!(config
             .dci_blacklist_addresses
             .is_empty());
+    }
 
+    #[test]
+    fn dci_blacklist_addresses_parse_the_listed_addresses() {
         let config =
             parse(&yaml(&format!("dci_blacklist_addresses: [\"{ACCOUNT_A}\"]"), "")).unwrap();
         assert_eq!(config.dci_blacklist_addresses, [ACCOUNT_A.parse::<Address>().unwrap()]);
+    }
 
+    #[test]
+    fn dci_blacklist_addresses_reject_a_malformed_address() {
         let malformed = format!("dci_blacklist_addresses: [\"{}\"]", &ACCOUNT_A[..40]);
         assert!(parse(&yaml(&malformed, "")).is_err());
     }
