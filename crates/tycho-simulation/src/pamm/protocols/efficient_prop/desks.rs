@@ -163,7 +163,7 @@ impl ApprovedDesks {
             let first = held.asked_at.is_none();
             let due = held
                 .asked_at
-                .is_none_or(|asked| now.saturating_sub(asked) >= READ_EVERY.as_secs());
+                .is_none_or(|asked| now.abs_diff(asked) >= READ_EVERY.as_secs());
             if due {
                 held.asked_at = Some(now);
             }
@@ -182,7 +182,7 @@ impl ApprovedDesks {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match &held.list {
-            Some(taken) if now.saturating_sub(taken.read_at) <= remote.max_age_secs => {
+            Some(taken) if now.abs_diff(taken.read_at) <= remote.max_age_secs => {
                 Arc::clone(&taken.desks)
             }
             Some(taken) => Arc::clone(&taken.also_fixed),
@@ -398,6 +398,23 @@ mod tests {
         assert_eq!(server.request_count(), 2);
         now.store(NOW + 601, Ordering::Relaxed);
         assert_eq!(*desks.current().await, after);
+    }
+
+    /// A clock set back an hour, having run fast, leaves the list read on the fast clock neither
+    /// ruling nor waited out: it is read again at once.
+    #[tokio::test]
+    async fn a_clock_set_back_leaves_the_list_due_and_no_longer_ruling() {
+        let server = spawn_http_server(|_| Some(("200 OK", list(1, NOW - 86_400, &[B])))).await;
+        let now = Arc::new(AtomicU64::new(NOW + 3_600));
+        let desks = approved(&server.url(), &now);
+        assert_eq!(*desks.current().await, BTreeSet::from([B]));
+
+        now.store(NOW, Ordering::Relaxed);
+
+        // The builder's own desk, less those the list left out, until the read beside this poll.
+        assert_eq!(*desks.current().await, BTreeSet::new());
+        assert_eq!(settled(&desks).await, BTreeSet::from([B]));
+        assert_eq!(server.request_count(), 2);
     }
 
     /// The list is asked again only once fifteen seconds have passed.
