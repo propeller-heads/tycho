@@ -427,8 +427,20 @@ impl EfficientPropState {
 
     /// The state after a fill: the same pair, quoting nothing.
     fn spent(&self) -> Self {
+        // Field by field: a struct update of a clone would copy both ladders first.
         let empty = || Ladder::from_samples(&[], None);
-        Self { bid: empty(), ask: empty(), ..self.clone() }
+        Self {
+            base_token: self.base_token.clone(),
+            quote_token: self.quote_token.clone(),
+            door: self.door.clone(),
+            bid: empty(),
+            ask: empty(),
+            through_fallback: self.through_fallback,
+            route_gas: self.route_gas,
+            bid_until: self.bid_until,
+            ask_until: self.ask_until,
+            priced_block: self.priced_block.clone(),
+        }
     }
 
     /// Searches `[lo, hi]` for the largest integer `amount_in` whose quote clears
