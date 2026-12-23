@@ -6592,7 +6592,8 @@ mod tests {
         }
 
         /// A state URL and the desk list's URL are read over https, or over http from a loopback
-        /// host alone. A URL refused is not repeated in the error, as it may hold a key.
+        /// host alone. As it may hold a key, a URL refused is not repeated in the error, nor one
+        /// taken in what `Debug` prints of the feed.
         #[rstest]
         #[case::https("https://lists.example/secret_key", true)]
         #[case::http_to_localhost("http://localhost:8080/secret_key", true)]
@@ -6621,7 +6622,10 @@ mod tests {
             let built = builder.build();
 
             match built {
-                Ok(_) => assert!(taken, "{url} is taken"),
+                Ok(feed) => {
+                    assert!(taken, "{url} is taken");
+                    assert!(!format!("{feed:?}").contains("secret_key"), "{feed:?}");
+                }
                 Err(error) => {
                     assert!(!taken, "{error}");
                     assert!(

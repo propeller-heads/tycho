@@ -582,6 +582,7 @@ mod tests {
     #[case::stamped_zero("200 OK", list(1, 0, &[B]))]
     #[case::ahead_of_the_clock("200 OK", list(1, NOW + 61, &[B]))]
     #[case::not_the_shape("200 OK", r#"{"chainId":1,"desks":["0x0b"]}"#.to_string())]
+    #[case::no_desks_named("200 OK", format!(r#"{{"chainId":1,"updatedAt":{NOW}}}"#))]
     #[case::the_zero_address("200 OK", list(1, NOW, &[B, Address::ZERO]))]
     #[case::too_many_desks("200 OK", list(1, NOW, &[B; MAX_DESKS + 1]))]
     #[case::too_large(
@@ -604,6 +605,28 @@ mod tests {
         let desks = approved("http://127.0.0.1:1/desks", &Arc::new(AtomicU64::new(NOW)));
 
         assert_eq!(*desks.current().await, BTreeSet::from([A]));
+    }
+
+    /// The URL may carry a key: the error of a read that fails, which is logged, holds no part of
+    /// it.
+    #[tokio::test]
+    async fn the_error_of_a_failed_read_holds_no_part_of_the_url() {
+        let desks = approved(
+            "http://user_key:password_key@127.0.0.1:1/path_key?apikey=query_key",
+            &Arc::new(AtomicU64::new(NOW)),
+        );
+
+        let error = desks
+            .remote
+            .as_ref()
+            .unwrap()
+            .read(NOW)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("desk list"), "{error}");
+        assert!(!error.contains("_key") && !error.contains("127.0.0.1"), "{error}");
     }
 
     /// A redirect is not followed: it is a failed read, and the server it names gets no request.
