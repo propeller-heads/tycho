@@ -37,7 +37,6 @@ use tycho_execution::encoding::evm::{
 };
 use tycho_simulation::{
     book::{decode_swap_directions, Book, SWAP_DIRECTIONS_ATTRIBUTE},
-    evm::protocol::cowamm::constants::PROTOCOL_SYSTEM as COWAMM_PROTOCOL_SYSTEM,
     pamm::protocols::efficient_prop::{self, EfficientPropState, PricedBlock},
     price_level_stream::state::PriceLevelStreamState,
     protocol::models::ProtocolComponent,
@@ -2035,11 +2034,6 @@ async fn process_state(
             continue;
         }
 
-        if component.protocol_system == COWAMM_PROTOCOL_SYSTEM {
-            debug!("CowAMM protocol system is not supported for execution");
-            continue;
-        }
-
         // Simulate execution amount out against the RPC
         let (solution, transaction) = match encode_swap(
             &component,
@@ -2077,15 +2071,12 @@ async fn process_state(
 }
 
 /// Why a strict protocol's swaps cannot be probed, if they cannot: a price level venue quotes a
-/// block not built yet, a next-block protocol's quote moves with the block it executes in, and
-/// CoWAMM is not executed at all.
+/// block not built yet, and a next-block protocol's quote moves with the block it executes in.
 fn unprobeable(chain: Chain, protocol_system: &str) -> Option<NotRun> {
     if simulates_before_block(protocol_system) {
         Some(NotRun::BookVenue)
     } else if executes_in_next_block(chain, protocol_system) {
         Some(NotRun::NextBlock)
-    } else if protocol_system == COWAMM_PROTOCOL_SYSTEM {
-        Some(NotRun::NotExecutable)
     } else {
         None
     }
