@@ -57,10 +57,10 @@ pub const FEE_CALCULATOR_ADDRESS: &str = "0xfEEcA1C0fEEcA1C0fEEcA1C0fEEcA1C0fEEc
 /// `forge inspect TychoRouterV3 storageLayout`.
 /// `TychoRouterTest.testStorageSlotsOfTychoTestOverrides` checks it against the router, so a layout
 /// change fails there rather than reverting every execution the harness simulates.
-pub const ROUTER_EXECUTORS_ACTIVATION_SLOT: u64 = 7;
+pub const ROUTER_EXECUTORS_ACTIVATION_SLOT: u64 = 2;
 
 /// `TychoRouterV3`'s storage slot of `_feeCalculator`, checked the same way.
-pub const ROUTER_FEE_CALCULATOR_SLOT: u64 = 10;
+pub const ROUTER_FEE_CALCULATOR_SLOT: u64 = 5;
 const FERMISWAP_REGISTRY_ADDRESS: &str = "0xDA7AFeEd01fe625cF15D187A19F94B45F00b8C5f";
 // The Fermi engine currently pointed at by the swapper's storage slot 2. Fermi migrates engines
 // by re-pointing the swapper (last: 2026-07-21, block 25581704); update this together with

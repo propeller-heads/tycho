@@ -712,8 +712,8 @@ contract TychoRouterForHanjiTest is TychoRouterTestSetup, HanjiDeployment {
         assertEq(IERC20(BASE_USDC).balanceOf(BOB), expected);
     }
 
-    /// @dev A 1% client fee is taken from the fill's output into the fee receiver's vault, and BOB
-    ///      receives the rest.
+    /// @dev A 1% client fee is taken from the fill's output and transferred to the fee receiver,
+    ///      and BOB receives the rest.
     function testClientFee() public {
         uint256 amount = 1e6;
         uint256 filled =
@@ -725,7 +725,6 @@ contract TychoRouterForHanjiTest is TychoRouterTestSetup, HanjiDeployment {
         );
         ClientFeeParams memory feeParams = makeClientFeeParams(
             1_000_000,
-            0,
             amount,
             BASE_cbBTC,
             BASE_USDC,
@@ -745,12 +744,7 @@ contract TychoRouterForHanjiTest is TychoRouterTestSetup, HanjiDeployment {
 
         assertEq(received, filled - fee);
         assertEq(IERC20(BASE_USDC).balanceOf(BOB), filled - fee);
-        assertEq(
-            tychoRouter.balanceOf(
-                clientFeeReceiver, uint256(uint160(BASE_USDC))
-            ),
-            fee
-        );
+        assertEq(IERC20(BASE_USDC).balanceOf(clientFeeReceiver), fee);
     }
 
     /// @dev A minimum output one unit above what the orderbook fills reverts the swap.
