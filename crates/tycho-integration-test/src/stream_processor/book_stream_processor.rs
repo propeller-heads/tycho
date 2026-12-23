@@ -691,7 +691,8 @@ fn efficient_prop_approved_desks(
 ) -> Result<Vec<Bytes>, Unavailable> {
     let name = "EFFICIENT_PROP_APPROVED_DESKS";
     let list = secret(name).ok_or(Unavailable::MissingSecret(name))?;
-    list.split(',')
+    let desks = list
+        .split(',')
         .map(str::trim)
         .filter(|desk| !desk.is_empty())
         .map(|desk| {
@@ -704,7 +705,11 @@ fn efficient_prop_approved_desks(
                     ))
                 })
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    if desks.is_empty() {
+        return Err(Unavailable::MissingSecret(name));
+    }
+    Ok(desks)
 }
 
 /// The URLs the listing doors read the next block's state map from on Ethereum and BSC, from
@@ -730,7 +735,7 @@ enum OnFailure {
 
 /// Why a pAMM venue cannot run.
 enum Unavailable {
-    /// This environment variable, which holds the venue's credentials, is not set.
+    /// This environment variable, which holds the venue's credentials, is not set, or names none.
     MissingSecret(&'static str),
     /// The venue's feed failed to build, for this reason.
     BuildFailed(String),
@@ -939,6 +944,8 @@ mod tests {
 
     #[rstest::rstest]
     #[case::none(None, "EFFICIENT_PROP_APPROVED_DESKS is not set")]
+    #[case::a_blank_list(Some(""), "EFFICIENT_PROP_APPROVED_DESKS is not set")]
+    #[case::commas_alone(Some(" , "), "EFFICIENT_PROP_APPROVED_DESKS is not set")]
     #[case::one_that_is_no_address(
         Some("0xabababababababababababababababababababab, desk"),
         "holds desk, not an address"
