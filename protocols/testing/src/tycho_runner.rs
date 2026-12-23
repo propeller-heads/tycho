@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 
+use alloy::primitives::Address;
+use itertools::Itertools;
 use miette::{IntoDiagnostic, WrapErr};
 use tempfile::NamedTempFile;
 use tracing::{debug, info, warn};
@@ -15,6 +17,7 @@ pub struct TychoRunner {
     db_url: String,
     server_port: u16,
     initialized_accounts: Vec<String>,
+    dci_blacklist_addresses: Vec<Address>,
 }
 
 pub struct TychoRpcServer {
@@ -28,8 +31,32 @@ impl TychoRunner {
         db_url: String,
         server_port: u16,
         initialized_accounts: Vec<String>,
+        dci_blacklist_addresses: Vec<Address>,
     ) -> Self {
-        Self { chain, db_url, server_port, initialized_accounts }
+        Self { chain, db_url, server_port, initialized_accounts, dci_blacklist_addresses }
+    }
+
+    /// A `tycho-indexer` command with the environment every indexing run shares.
+    fn indexer_command(&self) -> Command {
+        let mut cmd = Command::new("tycho-indexer");
+        cmd.env(
+            "RUST_LOG",
+            std::env::var("RUST_LOG").unwrap_or_else(|_| "tycho_indexer=info".to_string()),
+        )
+        .env("AUTH_API_KEY", "dummy");
+        // Set or cleared on every run, so an inherited value never changes what is indexed.
+        if self.dci_blacklist_addresses.is_empty() {
+            cmd.env_remove("DCI_BLACKLIST_ADDRESSES");
+        } else {
+            cmd.env(
+                "DCI_BLACKLIST_ADDRESSES",
+                self.dci_blacklist_addresses
+                    .iter()
+                    .map(Address::to_string)
+                    .join(","),
+            );
+        }
+        cmd
     }
 
     pub fn run_tycho(
@@ -43,12 +70,7 @@ impl TychoRunner {
     ) -> miette::Result<()> {
         info!("Running Tycho indexer from block {start_block} to {end_block}...");
 
-        let mut cmd = Command::new("tycho-indexer");
-        cmd.env(
-            "RUST_LOG",
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "tycho_indexer=info".to_string()),
-        )
-        .env("AUTH_API_KEY", "dummy");
+        let mut cmd = self.indexer_command();
 
         let all_accounts = self.initialized_accounts.clone();
 
@@ -223,12 +245,7 @@ impl TychoRunner {
             .to_str()
             .ok_or_else(|| miette::miette!("Invalid temp file path"))?;
 
-        let mut cmd = Command::new("tycho-indexer");
-        cmd.env(
-            "RUST_LOG",
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "tycho_indexer=info".to_string()),
-        )
-        .env("AUTH_API_KEY", "dummy");
+        let mut cmd = self.indexer_command();
 
         cmd.args([
             "--database-url",

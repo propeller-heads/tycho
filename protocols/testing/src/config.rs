@@ -3,6 +3,7 @@ use std::{
     io::Read,
 };
 
+use alloy::primitives::Address;
 use colored::Colorize;
 use itertools::Itertools;
 use miette::{miette, IntoDiagnostic, WrapErr};
@@ -292,6 +293,10 @@ pub struct IntegrationTestsConfig {
     pub adapter_build_signature: Option<String>,
     pub adapter_build_args: Option<String>,
     pub initialized_accounts: Option<Vec<InitializedAccount>>,
+    /// Contracts DCI must not index in full: the `DCI_BLACKLIST_ADDRESSES` that a deployment of
+    /// this package needs. The harness runs its indexer with exactly this list.
+    #[serde(default)]
+    pub dci_blacklist_addresses: Vec<Address>,
     /// Off by default. Strict mode rejects it: the package declares its `balance_lens`, and a
     /// component its lens cannot read sets its own `skip_balance_check`.
     #[serde(default)]
@@ -809,6 +814,21 @@ tests:
                 "mode: {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn dci_blacklist_addresses_default_to_none_and_reject_a_malformed_address() {
+        let config = parse(&yaml("", "")).unwrap();
+        assert!(config
+            .dci_blacklist_addresses
+            .is_empty());
+
+        let config =
+            parse(&yaml(&format!("dci_blacklist_addresses: [\"{ACCOUNT_A}\"]"), "")).unwrap();
+        assert_eq!(config.dci_blacklist_addresses, [ACCOUNT_A.parse::<Address>().unwrap()]);
+
+        let malformed = format!("dci_blacklist_addresses: [\"{}\"]", &ACCOUNT_A[..40]);
+        assert!(parse(&yaml(&malformed, "")).is_err());
     }
 
     #[test]

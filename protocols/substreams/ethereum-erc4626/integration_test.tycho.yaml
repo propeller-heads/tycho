@@ -4,6 +4,9 @@ protocol_type_names:
   - "erc4626"
 module_name: "map_protocol_changes"
 skip_balance_check: true
+# The MakerDAO Vat, which stUSDS reads; the Readme's Deployment section requires it.
+dci_blacklist_addresses:
+  - "0x35d1b3f3d7966a1dfe207aa4514c12a259a0492b"
 initialized_accounts:
 tests:
   - name: test_spUSDC
