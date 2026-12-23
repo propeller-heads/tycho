@@ -87,6 +87,9 @@ pub(super) const BNB_MIN_SIDE_SERVED_MS: u64 = 50;
 /// The most sizes a side may be sampled at.
 const MAX_RUNGS: u32 = 64;
 
+/// The longest a maker's word stands where it is written in the front's storage.
+const MAX_WORD_LIFE: Duration = Duration::from_secs(30);
+
 /// How often a new feed polls. An operator posts a listing's price every few seconds, and its
 /// quotes move with each post.
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -360,7 +363,10 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// Tune the poll loop (poll cadence, request timeout, failure limit).
+    /// Tune the poll loop (poll cadence, request timeout, failure limit). On Base, Arbitrum and
+    /// Robinhood `request_timeout`, `max_snapshot_age` and [`Self::landing_allowance`] together are
+    /// how long a maker's word must still stand for its listing to be served, unless it reads a
+    /// print: a word stands 30 s at most, so the feed does not build where they come to that.
     pub fn feed_config(mut self, feed_config: HttpFeedConfig) -> Self {
         self.feed_config = feed_config;
         self
@@ -481,10 +487,11 @@ impl EfficientPropFeedBuilder {
     /// list URL that is not one, for a state URL or a desk list URL that is neither https nor http
     /// to a loopback host, for a desk list's largest age under 30 s, for a front, factory or
     /// implementation that is not an address or is the zero address, for a pool code version that
-    /// cannot be read as 5, for a feed config that never withdraws a snapshot, for a number of
-    /// sizes outside 1 to 64, and for the fallback router off Ethereum or on a front its figures
-    /// were not measured on. The node's chain is checked on every poll, which fails fatally when
-    /// the node serves another one the front stands on; where no front stands there, each poll
+    /// cannot be read as 5, for a feed config that never withdraws a snapshot, for one whose books
+    /// must hold for as long as a maker's word stands or longer ([`Self::feed_config`]), for a
+    /// number of sizes outside 1 to 64, and for the fallback router off Ethereum or on a front its
+    /// figures were not measured on. The node's chain is checked on every poll, which fails fatally
+    /// when the node serves another one the front stands on; where no front stands there, each poll
     /// fails and is retried.
     pub fn build(self) -> Result<EfficientPropFeed, FeedError> {
         telemetry::init();
@@ -620,9 +627,16 @@ impl EfficientPropFeedBuilder {
                 "Efficient PropAMM books must be withdrawn once stale: set max_snapshot_age".into(),
             ));
         };
-        let served = max_snapshot_age + landing_allowance;
+        let served = max_snapshot_age.saturating_add(landing_allowance);
+        let hold = served.saturating_add(self.feed_config.request_timeout);
+        if !builder_chain && hold >= MAX_WORD_LIFE {
+            return Err(FeedError::InvalidInput(format!(
+                "Efficient PropAMM request_timeout, max_snapshot_age and landing allowance must \
+                 come to less than {MAX_WORD_LIFE:?}, the longest a maker's word stands on \
+                 {chain}, not {hold:?}"
+            )));
+        }
         let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-        let hold_ms = millis(self.feed_config.request_timeout + served);
         let mut reader = DoorsReader::new(
             rpc_url,
             self.book_config.chain,
@@ -649,7 +663,7 @@ impl EfficientPropFeedBuilder {
                     usd_quote_tokens: Arc::new(self.usd_quote_tokens),
                     landing_ms: millis(landing_allowance),
                 },
-                hold_ms,
+                hold_ms: millis(hold),
                 served_ms: millis(served),
                 clock: Arc::new(unix_now_ms),
                 read_guard: Arc::new(ReadGuard::new(
@@ -4733,6 +4747,38 @@ mod tests {
         let builder = EfficientPropFeedBuilder::new(book_config(), "http://node".to_string());
 
         assert_refused(change(builder), reason);
+    }
+
+    /// The default tuning on Base, withdrawing a snapshot after `max_snapshot_age`.
+    fn withdrawing_after(max_snapshot_age: Duration) -> HttpFeedConfig {
+        HttpFeedConfig {
+            max_snapshot_age: Some(max_snapshot_age),
+            ..EfficientPropFeedBuilder::default_feed_config(Chain::Base)
+        }
+    }
+
+    /// Where makers' words stand in storage, a book must hold for the request timeout, the
+    /// snapshot's age and the landing allowance, the first and the last 2 s each by default. A word
+    /// stands 30 s at most, so a builder whose books must hold that long or longer does not build.
+    #[rstest]
+    #[case::a_millisecond_under(withdrawing_after(Duration::from_millis(25_999)), true)]
+    #[case::thirty_seconds(withdrawing_after(Duration::from_secs(26)), false)]
+    #[case::the_shared_default(default_http_feed_config(), false)]
+    #[case::an_age_without_end(withdrawing_after(Duration::MAX), false)]
+    fn the_builder_refuses_a_hold_no_word_stands(
+        #[case] feed_config: HttpFeedConfig,
+        #[case] builds: bool,
+        #[values(Chain::Base, Chain::Arbitrum, Chain::Robinhood)] chain: Chain,
+    ) {
+        let config = BookFeedConfig { chain, ..book_config() };
+        let builder = EfficientPropFeedBuilder::new(config, "http://node".to_string())
+            .feed_config(feed_config);
+
+        if builds {
+            assert!(builder.build().is_ok());
+        } else {
+            assert_refused(builder, "the longest a maker's word stands");
+        }
     }
 
     #[test]
