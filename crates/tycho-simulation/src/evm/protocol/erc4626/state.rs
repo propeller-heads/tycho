@@ -91,6 +91,17 @@ fn swap_gas(vault: &Bytes, direction: Direction) -> BigUint {
     BigUint::from(gas)
 }
 
+/// A zero deposit or redeem is never worth routing, and vaults such as stUSDS revert on one.
+fn refuse_zero(amount_in: U256) -> Result<(), SimulationError> {
+    if amount_in.is_zero() {
+        return Err(SimulationError::InvalidInput(
+            "a vault swap needs a non-zero amount".into(),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ERC4626State {
     pool_address: Bytes,
@@ -192,6 +203,7 @@ impl ProtocolSim for ERC4626State {
         {
             // asset → share: this corresponds to an ERC4626.deposit operation.
             // The user deposits underlying assets and receives vault shares.
+            refuse_zero(amount_in)?;
             new_state.max_deposit = self
                 .max_deposit
                 .checked_sub(amount_in)
@@ -214,6 +226,7 @@ impl ProtocolSim for ERC4626State {
         {
             // share → asset: this corresponds to an ERC4626.redeem operation.
             // The user burns vault shares and receives underlying assets.
+            refuse_zero(amount_in)?;
             new_state.max_redeem = self
                 .max_redeem
                 .checked_sub(amount_in)
@@ -429,6 +442,15 @@ mod test {
             panic!("a swap above the limit was quoted: {result:?}")
         };
         assert!(err.contains(message), "{err}");
+    }
+
+    #[rstest]
+    #[case::deposit(weth(), speth())]
+    #[case::redeem(speth(), weth())]
+    fn test_zero_amount_is_refused(#[case] sell: Token, #[case] buy: Token) {
+        let result = state().get_amount_out(BigUint::ZERO, &sell, &buy);
+
+        assert!(matches!(result, Err(SimulationError::InvalidInput(..))), "{result:?}");
     }
 
     /// Without the vault in the shared database the read fails, so the state quotes nothing
