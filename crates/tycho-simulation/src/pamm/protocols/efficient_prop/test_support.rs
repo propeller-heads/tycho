@@ -602,6 +602,8 @@ pub(super) struct FakeListing {
     /// What its door answers for `FRONT` and `LISTING`.
     pub door_front: Address,
     pub door_listing: u32,
+    /// What its door answers for `BASE`, its answer's bytes as they are; `None` for its base.
+    pub door_base: Option<Vec<u8>>,
     pub bid: FakeSide,
     pub ask: FakeSide,
     /// The standing word's maker time, ms, and its life, s.
@@ -721,6 +723,7 @@ impl FakeListing {
             opened: true,
             door_front: FRONT,
             door_listing: id,
+            door_base: None,
             bid: FakeSide::weth_bid(),
             ask: FakeSide::weth_ask(),
             maker_ms: NODE_TIMESTAMP * 1000,
@@ -2339,7 +2342,10 @@ impl FakeNode {
         Some(match selector {
             FRONTCall::SELECTOR => listing.door_front.abi_encode(),
             LISTINGCall::SELECTOR => U256::from(listing.door_listing).abi_encode(),
-            BASECall::SELECTOR => listing.base.abi_encode(),
+            BASECall::SELECTOR => listing
+                .door_base
+                .clone()
+                .unwrap_or_else(|| listing.base.abi_encode()),
             quoteCall::SELECTOR => {
                 self.door_quotes
                     .fetch_add(1, Ordering::SeqCst);
@@ -2356,6 +2362,9 @@ impl FakeNode {
                 self.door_quotes
                     .fetch_add(1, Ordering::SeqCst);
                 let call = quoteFillableCall::abi_decode(data).unwrap();
+                if self.lands_in_block && !self.word_fresh(listing, at, landings) {
+                    return None;
+                }
                 listing
                     .side(call.tokenIn, call.tokenOut)?
                     .fillable(call.amountIn)?

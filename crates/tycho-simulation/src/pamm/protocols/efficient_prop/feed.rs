@@ -3507,16 +3507,24 @@ mod tests {
     }
 
     /// Doors the factory has not opened, and contracts at a door's address that name another
-    /// front or listing, are not served; the rest are.
+    /// front or listing, name a base that is neither of the listing's tokens, or answer what does
+    /// not decode, are not served; the rest are.
     #[rstest]
     #[case::not_opened(|listing: &mut FakeListing| listing.opened = false)]
     #[case::naming_another_front(|listing: &mut FakeListing| listing.door_front = FACTORY)]
     #[case::naming_another_listing(|listing: &mut FakeListing| listing.door_listing = 9)]
+    #[case::naming_a_base_of_another_pair(|listing: &mut FakeListing| {
+        listing.door_base = Some(cbbtc_address().into_word().to_vec());
+    })]
+    #[case::answering_what_does_not_decode(|listing: &mut FakeListing| {
+        listing.door_base = Some(vec![1]);
+    })]
     #[tokio::test]
     async fn only_the_doors_of_the_front_and_listing_are_served(
         #[case] change: fn(&mut FakeListing),
     ) {
-        let mut other = FakeListing::weth_usdc(2);
+        // Of one pool, whose doors are read together: a door left out costs the other nothing.
+        let mut other = FakeListing { pool: own_pool(1), ..FakeListing::weth_usdc(2) };
         change(&mut other);
 
         let books = books(FakeNode::new(vec![FakeListing::weth_usdc(1), other])).await;
