@@ -494,10 +494,10 @@
 //! across the token's scale and, where it reports some fillable, also at up to 17 sizes above
 //! that, a 64th more and that step doubled. The largest answered is its reach. The
 //! side is then sampled at the reach and the sizes under it, and at eight even steps from the
-//! reach to the first size refused. Where the door reports the whole depth, the pool is asked what
-//! it pays of its own tokens (`laneStateOf`), and the side is sampled just under and just over
-//! their end, so that few sizes between its two runs go unquoted. Every sample is still the door's
-//! own answer beside the front's plan in one batch: the first asks only choose the sizes.
+//! reach to the first size refused. Its pool is asked at every read what it pays of its own tokens
+//! (`laneStateOf`). Where the door reports more than that, the side is sampled just under and just
+//! over their end, so that few sizes between its two runs go unquoted. Every sample is still the
+//! door's own answer beside the front's plan in one batch: the first asks only choose the sizes.
 //!
 //! A route borrows or repays inside the swap, which moves what some listings of its pool fill after
 //! it in the same transaction. Each listing is a book of its own, so a credit listing is served its

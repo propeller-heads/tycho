@@ -5096,10 +5096,11 @@ fn reach_step(gap: U256, step: u64) -> U256 {
 
 /// The sizes around the end of what a credit listing's pool pays on `side` out of its own balance,
 /// where the door reports more than that fillable: the input that pays it, less a 32nd and less a
-/// 256th, and more by a 256th. That input is reckoned at the full fill's average price, the worst
-/// of any smaller fill, so it lies past the true end by the side's fall in price and never short
-/// of it: the nearer size under it may route, and the farther one rarely does. Zeros where the
-/// pool's own tokens pay all the door reports, or are not known.
+/// 256th, and more by a 256th. That input is reckoned at the full fill's average price. Unless the
+/// route pays better than the pool's own tokens, that price is the worst of any smaller fill, so
+/// the input lies past the true end by the side's fall in price and never short of it: the nearer
+/// size under it may route, and the farther one rarely does. Zeros where the pool's own tokens pay
+/// all the door reports, or are not known.
 fn own_end_sizes(side: &OpenSide) -> [U256; 3] {
     let end = Some(side.own_out)
         .filter(|own_out| *own_out < side.fillable_out)
