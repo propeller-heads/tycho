@@ -657,9 +657,9 @@
 //! clock behind by less than the head's age at the poll's end goes unseen, so keep the host's
 //! clock synchronised. Each condition is warned of once a minute at most, and its polls count under
 //! the outcomes `off_cadence` and `clock_behind` of `efficient_prop_polls_total`. A host clock
-//! ahead of the chain's takes its lead off the 300 ms a poll has: by 0.1 to 0.3 s, no side good for
-//! one block is served, no warning says so, and `efficient_prop_sides_ending_too_soon_total` rises
-//! on every poll.
+//! ahead of the chain's takes its lead off the 300 ms a poll has: ahead by 0.3 s, no side good for
+//! one block is served, and by less wherever the poll answers later than what is left. No warning
+//! says so, and `efficient_prop_sides_ending_too_soon_total` rises on every poll.
 //!
 //! tycho-execution runs no deployed `PropAMMExecutor` on BNB Chain, Arbitrum or Robinhood yet
 //! (pending deployment and `executor_addresses.json` entries), so books there are simulated and

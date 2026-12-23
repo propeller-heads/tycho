@@ -1709,8 +1709,8 @@ impl DoorsReader {
                     latest = head.number,
                     ?maps_of,
                     "no listing served for a minute: no state URL answers a map for the block \
-                     after the node's latest. Check that each URL serves this chain, and that the \
-                     node keeps up with it"
+                     after the node's latest at its next slot. Check that each URL serves this \
+                     chain, and that the node keeps up with it"
                 );
             }
             return Ok(read);
