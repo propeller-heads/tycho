@@ -59,8 +59,8 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
 
     /// The PropAMMExecutor `executor_addresses.json` lists for Ethereum.
     address constant EXECUTOR = 0xc196f22d69d41A2B1DbF6ef8d28C09bc2CA4E4fa;
-    /// The charges a fill selling the door's base and one buying it are held
-    /// to where `EFFICIENT_PROP_ETH_SELL_GAS` and `EFFICIENT_PROP_ETH_BUY_GAS`
+    /// The gas a fill selling the door's base and one buying it are held to
+    /// where `EFFICIENT_PROP_ETH_SELL_GAS` and `EFFICIENT_PROP_ETH_BUY_GAS`
     /// are not set: the least measured at Ethereum block 26,685,860 on a
     /// listing that reads a price print and has no credit mode.
     uint256 constant SELL_BASE_PRINT_SWAP_GAS = 109_596;
@@ -68,15 +68,14 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
     /// `OWN_TOKENS_GAS` in tycho-simulation's `efficient_prop/state.rs`: the
     /// least a book charges a fill sent direct, so no fill may cost less.
     uint256 constant OWN_TOKENS_GAS = 91_000;
-    /// How far a fill's gas may fall under the charge and its refund. Each
-    /// charge is the
-    /// least first fill seen across runs in real transactions, where
-    /// same-size first fills vary by up to about 500 gas from run to run.
-    /// This frame meters the same call its own way: its same-size fills have
-    /// varied by up to about 750 from run to run, and have come in up to
-    /// about 340 under the charge.
+    /// How far a fill's gas may fall under the measured gas and its refund.
+    /// Each figure is the least first fill seen across runs in real
+    /// transactions, where same-size first fills vary by up to about 500 gas
+    /// from run to run. This frame meters the same call its own way: its
+    /// same-size fills have varied by up to about 750 from run to run, and
+    /// have come in up to about 340 under the figure.
     uint256 constant BAND_UNDER = 600;
-    /// How far it may rise over the charge: this frame's swing, and other
+    /// How far it may rise over that: this frame's swing, and other
     /// sizes costing up to about 1,100 more.
     uint256 constant BAND_OVER = 1500;
     /// What a custody fill earns back at its transaction's end as the only
@@ -102,13 +101,13 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
     uint256 quoteIn;
     /// Whether the latest block carries no update of the door's quote.
     bool noUpdate;
-    /// The charges the fills are held to.
+    /// The measured gas the fills are held to.
     uint256 sellGas;
     uint256 buyGas;
-    /// The refund each fill earns, which its charge is net of.
+    /// The refund each fill earns, which its measured gas is net of.
     uint256 sellRefund;
     uint256 buyRefund;
-    /// How far each fill may rise over its charge and refund.
+    /// How far each fill may rise over its measured gas and refund.
     uint256 sellOver;
     uint256 buyOver;
 
@@ -188,7 +187,7 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
         address tokenIn,
         address tokenOut,
         uint256 amountIn,
-        uint256 chargedSwapGas,
+        uint256 measuredSwapGas,
         uint256 refund,
         uint256 over
     ) internal {
@@ -220,18 +219,18 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
         emit log_named_uint("executor swap gas", swapGas);
         assertGt(quoted, 0);
         assertEq(amountOut, quoted);
-        // The charge is what the fill costs its transaction: this frame's
-        // gas less the refund the fill earns there.
+        // What the fill costs its transaction is this frame's gas less the
+        // refund the fill earns there.
         assertGe(swapGas + BAND_UNDER, OWN_TOKENS_GAS + refund);
-        assertGe(swapGas + BAND_UNDER, chargedSwapGas + refund);
-        assertLe(swapGas, chargedSwapGas + refund + over);
+        assertGe(swapGas + BAND_UNDER, measuredSwapGas + refund);
+        assertLe(swapGas, measuredSwapGas + refund + over);
     }
 
     /// The router's hop around the executor, as `Dispatcher` makes it: the
     /// executor's transfer data, the receiver's output balance, the input sent
     /// to the address the executor names, then a delegatecall of the
-    /// executor's `swap`. Only that delegatecall is metered: the gas
-    /// tycho-simulation charges for a swap, the router's own transfers being
+    /// executor's `swap`. Only that delegatecall is metered: the part of a
+    /// swap tycho-simulation charges for, the router's own transfers being
     /// charged on top of it. A test calls it through `this`, so that it runs
     /// in a fresh frame, as the router's does.
     function hop(bytes calldata data, uint256 amountIn)
