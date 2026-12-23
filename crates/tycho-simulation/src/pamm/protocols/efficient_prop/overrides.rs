@@ -296,6 +296,14 @@ pub(super) struct Map {
 pub(super) struct StateMaps(Vec<Map>);
 
 impl StateMaps {
+    /// The block each map is for.
+    pub(super) fn blocks(&self) -> Vec<u64> {
+        self.0
+            .iter()
+            .map(|map| map.number)
+            .collect()
+    }
+
     /// The next block's state, from the maps for the block after the node's latest, `head`, made
     /// at `head_time`, Unix seconds, at the slot right after the head's: `head_time` + 12 s.
     /// `None` where no map names both. A map for any other block is never used: one at or behind

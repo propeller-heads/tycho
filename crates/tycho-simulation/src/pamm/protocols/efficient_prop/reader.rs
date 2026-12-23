@@ -1675,15 +1675,31 @@ impl DoorsReader {
             head_ms: None,
             priced: None,
         };
+        let maps_of = maps.blocks();
         let Some(next) = maps.for_block_after_in(head.number, head.timestamp, next_block.cadence)
         else {
             debug!(
                 front = %self.front,
                 latest = head.number,
+                ?maps_of,
                 "serving no listing: no state map is for the block after the node's latest at its next slot"
             );
+            if self
+                .warned
+                .due_lasting(Fault::NoStateMap)
+            {
+                warn!(
+                    front = %self.front,
+                    latest = head.number,
+                    ?maps_of,
+                    "no listing served for a minute: no state URL answers a map for the block \
+                     after the node's latest. Check that each URL serves this chain, and that the \
+                     node keeps up with it"
+                );
+            }
             return Ok(read);
         };
+        self.warned.passed(Fault::NoStateMap);
         if started >
             next.time
                 .saturating_add(hold.max_lag_secs)

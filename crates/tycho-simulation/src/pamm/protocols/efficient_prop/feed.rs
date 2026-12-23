@@ -6609,6 +6609,35 @@ mod tests {
         }
 
         /// The fallback router's gas figures were measured on an earlier build of the front,
+        /// A state URL that goes on answering a map for another block than the next leaves the feed
+        /// serving nothing, on polls that succeed: that is warned of once it has lasted a minute.
+        #[tokio::test]
+        async fn state_maps_for_another_block_are_warned_of_after_a_minute() {
+            let logs = Logs::default();
+            let _logging = logs.warnings();
+            let node = FakeNode::ethereum(vec![FakeListing::ethereum(1)])
+                .spawn()
+                .await;
+            let map = state_map(ETHEREUM_BLOCK, ETHEREUM_SLOT - 1, &[(1, false)]);
+            let state = spawn_state_server(map).await;
+            let source = ethereum_source(&node.url(), vec![state.url()], NOW_MS);
+            for (minutes, warnings) in [(0, 0), (1, 1), (0, 1)] {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(60 * minutes)).await;
+                tokio::time::resume();
+
+                assert!(source
+                    .fetch()
+                    .await
+                    .unwrap()
+                    .books
+                    .is_empty());
+
+                assert_eq!(logs.count("no listing served for a minute"), warnings);
+                assert_eq!(logs.count(&format!("maps_of=[{ETHEREUM_BLOCK}]")), warnings);
+            }
+        }
+
         /// through an executor and a router config has since replaced. A feed through the router
         /// builds only where its deployment names its front's implementations and the figures were
         /// measured on each: one the proxy may be upgraded to is as much a build as the one it

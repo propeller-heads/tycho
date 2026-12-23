@@ -396,7 +396,8 @@
 //! start has stalled, and that poll fails as lagging, map or none: the feed logs it as a warning
 //! and backs off, as for any failed poll, at most 250 ms × 2³ = 2 s at the default tuning, under a
 //! slot. Where no map is used the poll publishes no book and does not fail, so the feed does not
-//! back off, and the next poll reads the maps afresh.
+//! back off, and the next poll reads the maps afresh. Such polls count under the outcome
+//! `no_state_map` of `efficient_prop_polls_total`, and a minute of them on end is warned of.
 //! Otherwise every later request is pinned to the latest block and runs each call there under the
 //! next block's number and time (its slot's time, as a block override) and the listings' accounts
 //! (as a state override). A node that refuses or ignores either override shows no quote, since the

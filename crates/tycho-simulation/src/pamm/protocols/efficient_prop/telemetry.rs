@@ -6,7 +6,7 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -243,6 +243,8 @@ pub(super) enum Fault {
     PoolNotRead(Address),
     /// The state URL of this number gave no map, or one with an entry that does not read.
     StateUrl(usize),
+    /// See [`PollOutcome::NoStateMap`].
+    NoStateMap,
 }
 
 /// The least time between two warnings of one fault.
@@ -256,18 +258,35 @@ pub(super) struct Warned(Mutex<BTreeMap<Fault, Instant>>);
 impl Warned {
     /// Whether to warn of `fault`, found now.
     pub(super) fn due(&self, fault: Fault) -> bool {
+        self.due_since(fault, None)
+    }
+
+    /// Whether to warn of `fault`, found now, one a healthy feed finds too and that passes there
+    /// ([`Self::passed`]): only once it has lasted [`WARN_EVERY`].
+    pub(super) fn due_lasting(&self, fault: Fault) -> bool {
+        self.due_since(fault, Some(Instant::now()))
+    }
+
+    /// `fault`, warned of where it lasts, was not found now.
+    pub(super) fn passed(&self, fault: Fault) {
+        self.lock().remove(&fault);
+    }
+
+    /// Whether to warn of `fault`, found now: where it was not found before, as if it had been
+    /// warned of at `first`.
+    fn due_since(&self, fault: Fault, first: Option<Instant>) -> bool {
         let now = Instant::now();
-        let mut warned = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let due = warned
-            .get(&fault)
-            .is_none_or(|at| now.duration_since(*at) >= WARN_EVERY);
-        if due {
-            warned.insert(fault, now);
-        }
+        let mut warned = self.lock();
+        let last = warned.get(&fault).copied().or(first);
+        let due = last.is_none_or(|at| now.duration_since(at) >= WARN_EVERY);
+        warned.insert(fault, last.filter(|_| !due).unwrap_or(now));
         due
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<Fault, Instant>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -345,5 +364,25 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(warned.due(Fault::StateUrl(1)));
         assert!(!warned.due(Fault::StateUrl(1)));
+    }
+
+    /// A fault that comes and goes on a healthy feed is warned of only once it has lasted a
+    /// minute, and once a minute while it lasts.
+    #[tokio::test(start_paused = true)]
+    async fn a_fault_that_lasts_is_warned_of_after_a_minute() {
+        let warned = Warned::default();
+        assert!(!warned.due_lasting(Fault::NoStateMap));
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(!warned.due_lasting(Fault::NoStateMap));
+        warned.passed(Fault::NoStateMap);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!warned.due_lasting(Fault::NoStateMap), "it lasts from now");
+
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_secs(59)).await;
+            assert!(!warned.due_lasting(Fault::NoStateMap));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(warned.due_lasting(Fault::NoStateMap));
+        }
     }
 }
