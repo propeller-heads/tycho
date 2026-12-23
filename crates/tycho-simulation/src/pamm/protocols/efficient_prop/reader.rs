@@ -1594,7 +1594,7 @@ impl DoorsReader {
         let mut served: Vec<_> = listings
             .into_iter()
             .filter_map(|listing| {
-                let probes = (probe(decimals(&listing.token0)?), probe(decimals(&listing.token1)?));
+                let probes = probes_of(&listing, &decimals)?;
                 Some((listing, probes))
             })
             .collect();
@@ -1727,9 +1727,7 @@ impl DoorsReader {
         let mut served: Vec<_> = listings
             .into_iter()
             .filter_map(|listing| {
-                let probes = decimals(&listing.token0)
-                    .zip(decimals(&listing.token1))
-                    .map(|(decimals0, decimals1)| (probe(decimals0), probe(decimals1)));
+                let probes = probes_of(&listing, &decimals);
                 if probes.is_none() {
                     telemetry::record_listing_not_covered(NotCovered::UnknownToken);
                 }
@@ -5081,6 +5079,26 @@ pub(super) fn tip_cap_wei(stored: u16) -> Option<U256> {
     let mantissa = U256::from(stored & 0xfff);
     let exponent = U256::from(stored >> 12);
     (stored != 0).then(|| mantissa * U256::from(10u8).pow(exponent))
+}
+
+/// The inputs the most-fillable reads of `listing` ask for, of its token 0 and of its token 1:
+/// `None`, and a line in the log, where the feed was not given one of them.
+fn probes_of(
+    listing: &Listing,
+    decimals: impl Fn(&Address) -> Option<u32>,
+) -> Option<(U256, U256)> {
+    let probes = decimals(&listing.token0)
+        .zip(decimals(&listing.token1))
+        .map(|(decimals0, decimals1)| (probe(decimals0), probe(decimals1)));
+    if probes.is_none() {
+        debug!(
+            listing = listing.id,
+            token0 = %listing.token0,
+            token1 = %listing.token1,
+            "skipping listing of a token the feed was not given"
+        );
+    }
+    probes
 }
 
 /// The input the most-fillable read asks for, of a token with `decimals`.
