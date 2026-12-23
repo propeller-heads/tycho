@@ -288,7 +288,6 @@ impl ProtocolStreamProcessor {
                 "etherfi".to_string(),
                 "vm:liquidityparty".to_string(),
                 "vm:fermiswap".to_string(),
-                "vm:bopamm".to_string(),
                 "ring_swap_v2".to_string(),
                 "aero_cl".to_string(),
                 "aero_basic".to_string(),
@@ -532,13 +531,6 @@ impl ProtocolStreamProcessor {
             "vm:fermiswap" => {
                 stream = stream.exchange::<EVMPoolState<PreCachedDB>>(
                     "vm:fermiswap",
-                    tvl_filter.clone(),
-                    None,
-                );
-            }
-            "vm:bopamm" => {
-                stream = stream.exchange::<EVMPoolState<PreCachedDB>>(
-                    "vm:bopamm",
                     tvl_filter.clone(),
                     None,
                 );
