@@ -1033,6 +1033,8 @@ pub(super) struct FakeNode {
     pub desk_word_spare: U256,
     /// The hash the node names its latest block by; `None` for a node that names no block.
     pub head_hash: Option<B256>,
+    /// How the node answers a request for its latest block's header alone.
+    pub latest_header: LatestHeader,
     /// The latest block's milliseconds its header names (`milliTimestamp`, BNB Chain's), where
     /// it names them.
     pub head_ms: Option<u64>,
@@ -1257,6 +1259,17 @@ impl FakeClock {
     }
 }
 
+/// How a node answers a request for its latest block's header alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LatestHeader {
+    /// With the header, or with no block where it names none ([`FakeNode::head_hash`]).
+    Named,
+    /// With a header whose hash is null.
+    NoHash,
+    /// With a web page and HTTP 200, as a gateway in front of a node may: no JSON-RPC answer.
+    Page,
+}
+
 /// What a node does with a request naming its block by hash (EIP-1898).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HashPins {
@@ -1335,6 +1348,7 @@ impl FakeNode {
             desk_heads: BTreeMap::new(),
             desk_word_spare: U256::ZERO,
             head_hash: Some(HEAD_HASH),
+            latest_header: LatestHeader::Named,
             head_ms: None,
             head_spacing_ms: Some(450),
             parent_hash: PARENT_HASH,
@@ -1493,6 +1507,11 @@ impl FakeNode {
     /// Answers one request or a batch of them, each by its method.
     fn answer(&self, request: &MockRequest) -> String {
         let request: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        if self.latest_header == LatestHeader::Page && request["params"][0] == "latest" {
+            self.latest_headers
+                .fetch_add(1, Ordering::SeqCst);
+            return "<html></html>".to_string();
+        }
         let answer = match request.as_array() {
             // One error, for the batch's first request, is all geth answers to a batch too large.
             Some(batch)
@@ -1576,6 +1595,11 @@ impl FakeNode {
                         });
                         if let Some(ms) = self.head_ms {
                             header["milliTimestamp"] = serde_json::json!(format!("{ms:#x}"));
+                        }
+                        if self.latest_header == LatestHeader::NoHash &&
+                            request["params"][0] == "latest"
+                        {
+                            header["hash"] = Value::Null;
                         }
                         header
                     })

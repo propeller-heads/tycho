@@ -4695,8 +4695,8 @@ mod tests {
                 test_support::{
                     left_out_of_a_poll, price_contract, quote_word, spawn_shared_state_server,
                     spawn_state_server, state_map, state_map_of, with_account, HashPins,
-                    ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT, FENCE_NONE, HEAD_HASH,
-                    IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
+                    LatestHeader, ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT, FENCE_NONE,
+                    HEAD_HASH, IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
                 },
             },
             protocol::models::ProtocolComponent,
@@ -7097,6 +7097,13 @@ mod tests {
                     .load(Ordering::SeqCst)
             }
 
+            /// How many times the node was asked its latest block's header.
+            fn latest_headers(&self) -> usize {
+                let node = self.node.lock().unwrap();
+                node.latest_headers
+                    .load(Ordering::SeqCst)
+            }
+
             /// How many of the source's polls asked no door.
             fn reuses(&self) -> usize {
                 self.source
@@ -7256,22 +7263,21 @@ mod tests {
             assert!(storage() > words);
         }
 
-        /// A node that names its latest block by no hash has its listings read at the latest
-        /// block, as before the header was read first, and is not asked that header again until a
-        /// poll has read a head 32 past the one it named none at.
+        /// A node that names its latest block by no hash, answering no block or one whose hash is
+        /// null, has its listings read at the latest block, and is not asked that header again
+        /// until a poll has read a head 32 past the one it named none at.
+        #[rstest]
+        #[case::no_block(|node: &mut FakeNode| node.head_hash = None)]
+        #[case::a_block_of_no_hash(|node: &mut FakeNode| node.latest_header = LatestHeader::NoHash)]
         #[tokio::test]
-        async fn a_node_naming_no_latest_hash_is_read_at_the_latest_block_for_32_heads() {
+        async fn a_node_naming_no_latest_hash_is_read_at_the_latest_block_for_32_heads(
+            #[case] unnamed: fn(&mut FakeNode),
+        ) {
             let (listings, map) = reuse_fixture();
-            let node = FakeNode { head_hash: None, ..FakeNode::ethereum(listings) };
+            let mut node = FakeNode::ethereum(listings);
+            unnamed(&mut node);
             let polled = Polled::new(node, map).await;
-            let headers = || {
-                polled
-                    .node
-                    .lock()
-                    .unwrap()
-                    .latest_headers
-                    .load(Ordering::SeqCst)
-            };
+            let headers = || polled.latest_headers();
 
             published(&polled.source).await;
             assert_eq!(headers(), 1);
@@ -7285,6 +7291,24 @@ mod tests {
             assert_eq!(headers(), 1);
             assert_eq!(published(&polled.source).await.len(), 3);
             assert_eq!(headers(), 2);
+        }
+
+        /// A latest header answered with a web page, as a gateway in front of a node may, is a read
+        /// that failed: that poll reads the listings at the latest block, and the next asks for the
+        /// header again.
+        #[tokio::test]
+        async fn a_page_in_place_of_the_latest_header_leaves_it_asked_on_the_next_poll() {
+            let (listings, map) = reuse_fixture();
+            let node =
+                FakeNode { latest_header: LatestHeader::Page, ..FakeNode::ethereum(listings) };
+            let polled = Polled::new(node, map).await;
+
+            assert_eq!(published(&polled.source).await.len(), 3);
+            assert_eq!(polled.latest_headers(), 1);
+            let node = &polled.node;
+            node.lock().unwrap().latest_header = LatestHeader::Named;
+            assert_eq!(published(&polled.source).await.len(), 3);
+            assert_eq!(polled.latest_headers(), 2);
         }
 
         /// A node that does not name its blocks by hash is asked every door on every poll: no

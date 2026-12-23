@@ -2010,23 +2010,26 @@ impl DoorsReader {
     }
 
     /// The node's latest header: `None` where the node answers it with no block or with one
-    /// that names no hash or number, an error where the request fails.
+    /// that names no hash or number, an error where the request fails or what answers it is no
+    /// JSON-RPC answer. It is read as JSON first, as the transport names one error for that and
+    /// for a header of another shape.
     async fn latest_head(&self) -> Result<Option<LatestHead>, TransportError> {
         let header = self
             .provider
             .client()
-            .request::<_, Option<Header>>("eth_getBlockByNumber", (BlockNumberOrTag::Latest, false))
-            .await;
-        match header {
-            Ok(header) => Ok(header.map(|header| LatestHead {
+            .request::<_, Option<serde_json::Value>>(
+                "eth_getBlockByNumber",
+                (BlockNumberOrTag::Latest, false),
+            )
+            .await?;
+        Ok(header
+            .and_then(|header| serde_json::from_value::<Header>(header).ok())
+            .map(|header| LatestHead {
                 number: header.number.to::<u64>(),
                 hash: header.hash,
                 ms: header.ms(),
                 parent_hash: header.parent_hash,
-            })),
-            Err(TransportError::DeserError { .. }) => Ok(None),
-            Err(error) => Err(error),
-        }
+            }))
     }
 
     /// Takes the listings of the pools left out for a pause off `served`, and counts the pools the
