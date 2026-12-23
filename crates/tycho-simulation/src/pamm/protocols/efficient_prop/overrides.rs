@@ -145,19 +145,21 @@ const MAX_ENDPOINT_TEXT: usize = 200;
 const MIN_KEY: usize = 8;
 
 /// `text`, which holds what the endpoint at `url` wrote, with `name` in place of the URL and of
-/// every part of it that may be a key, and cut to [`MAX_ENDPOINT_TEXT`].
+/// every part of it that may be a key, and cut to [`MAX_ENDPOINT_TEXT`]. A host of one word, such
+/// as `execution`, is no key, and a node's own errors may hold it.
 pub(super) fn endpoint_text(mut text: String, url: &Url, name: &str) -> String {
-    let pieces = url
+    let word = url
+        .host_str()
+        .filter(|host| !host.contains('.'));
+    let mut parts: Vec<_> = url
         .as_str()
         .split(['/', '?', '&', '=', '@', ':', '#'])
-        .filter(|piece| piece.len() >= MIN_KEY);
-    let whole = [Some(url.as_str()), url.query(), url.password(), Some(url.username())];
-    for part in whole
-        .into_iter()
-        .flatten()
-        .chain(pieces)
-        .filter(|part| !part.is_empty())
-    {
+        .filter(|part| part.len() >= MIN_KEY && Some(*part) != word)
+        .chain([url.as_str()])
+        .collect();
+    // The longest first, so that no part breaks up a longer one it stands in.
+    parts.sort_unstable_by_key(|part| std::cmp::Reverse(part.len()));
+    for part in parts {
         text = text.replace(part, name);
     }
     text.chars()
@@ -1012,6 +1014,25 @@ mod tests {
     /// A listing at word index 0 of `cell`, its desk at epoch 0 and running.
     fn quote_contract(cell: Address) -> Wanted {
         pair(cell, 0, 0, false)
+    }
+
+    /// A part of the URL shorter than a key, and a host of one word, are left in what the endpoint
+    /// wrote, which may hold them by chance; a key is hidden whole, whatever part stands in it.
+    #[rstest::rstest]
+    #[case::a_short_password("https://token_key:x@node.example/", "execution reverted: 0x08c3")]
+    #[case::a_short_user_name(
+        "https://api:secret_key@node.example/",
+        "capital: execution reverted"
+    )]
+    #[case::a_host_of_one_word("http://execution:8545/secret_key", "execution reverted")]
+    #[case::a_user_name_inside_a_key(
+        "https://ab:secret_key@node.example/v1/abcdef123456",
+        "POST /v1/<url>"
+    )]
+    fn an_endpoints_text_hides_whole_keys_alone(#[case] url: &str, #[case] expected: &str) {
+        let wrote = expected.replace("<url>", "abcdef123456");
+
+        assert_eq!(endpoint_text(wrote, &Url::parse(url).unwrap(), "<url>"), expected);
     }
 
     /// Only the maps for the block after the head are kept, whatever their order: a map behind it,
