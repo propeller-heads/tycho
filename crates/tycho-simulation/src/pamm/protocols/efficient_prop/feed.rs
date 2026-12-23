@@ -2809,37 +2809,48 @@ mod tests {
     /// long a print lives, so a listing reading one is left out, however long its print lasts
     /// and though its levels cannot age; a listing reading none beside it is served. So is one
     /// that answers some overrides and not others: here the life's end, at an odd block, and
-    /// every other second's ask.
+    /// every other second's ask. A node that shows nothing at the life's end is warned of once.
     #[rstest]
-    #[case::refused(Overrides::Refused)]
-    #[case::ignored(Overrides::Ignored)]
-    #[case::time_only(Overrides::TimeOnly)]
-    #[case::some_answered(Overrides::OddBlocksOnly)]
+    #[case::refused(Overrides::Refused, 1)]
+    #[case::ignored(Overrides::Ignored, 1)]
+    #[case::time_only(Overrides::TimeOnly, 1)]
+    #[case::some_answered(Overrides::OddBlocksOnly, 0)]
     #[tokio::test]
-    async fn without_overrides_a_listing_reading_a_print_is_left_out(#[case] overrides: Overrides) {
+    async fn without_overrides_a_listing_reading_a_print_is_left_out(
+        #[case] overrides: Overrides,
+        #[case] warnings: usize,
+    ) {
         let word = FakeListing::weth_usdc(1);
         let mut node = FakeNode::new(Vec::new());
         node.clock = FakeClock::counted(0);
         let mut print = print_listing_on(&mut node, FENCE_PRINT, 60_000, None);
         print.id = 2;
         print.door_listing = 2;
+        print.desk = 2;
         let mut session = print_listing_on(&mut node, FENCE_SESSION, 60_000, Some(120_000));
         session.id = 3;
         session.door_listing = 3;
+        session.desk = 3;
         node.listings = vec![word.clone(), print, session];
         node.overrides = overrides;
-        let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
+        let now = node.timestamp * 1000;
+        let life = node.life(now, BOOK_LIFE_MS);
+        let node = node.spawn().await;
+        let source = source(&node.url(), book_config(), now);
 
-        let books = books(node).await;
+        for _ in 0..2 {
+            let books = source.fetch().await.unwrap().books;
+            assert_eq!(ids_of(&books), ids([1]));
+            assert_holds(&word, state_of(&books, 1), &life);
+        }
 
         assert_eq!(
-            books
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>(),
-            [id(1).to_string()]
+            source
+                .reader
+                .life_unseen_warnings
+                .load(Ordering::SeqCst),
+            warnings
         );
-        assert_holds(&word, state_of(&books, 1), &life);
     }
 
     /// A listing reading a print is probed at the last block of each second of the book's life

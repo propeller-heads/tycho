@@ -1395,6 +1395,12 @@ pub(super) struct DoorsReader {
     /// How many times that warning was logged.
     #[cfg(test)]
     pub(super) step_back_warnings: Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether the last read of a listing reading a print was shown no quote at the life's end: its
+    /// warning is logged when a read first finds it so (see [`Self::sample`]).
+    life_unseen: Arc<AtomicBool>,
+    /// How many times that warning was logged.
+    #[cfg(test)]
+    pub(super) life_unseen_warnings: Arc<std::sync::atomic::AtomicUsize>,
     /// Whether the last next-block read on BNB Chain found the chain off its block time: its
     /// warning is logged when a read first finds it so (see [`Self::on_cadence`]).
     off_cadence: Arc<AtomicBool>,
@@ -1465,6 +1471,9 @@ impl DoorsReader {
             stepping_back: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             step_back_warnings: Arc::default(),
+            life_unseen: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            life_unseen_warnings: Arc::default(),
             off_cadence: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             off_cadence_warnings: Arc::default(),
@@ -3091,8 +3100,8 @@ impl DoorsReader {
     /// A node that refuses the override or runs it at another moment on the front's clock (caught
     /// by the reads of the clock under it, see [`DoorsReader::batch`]) leaves a side its samples
     /// at the read, which hold for the life on a listing that reads no print. On a side reading a
-    /// print the asks are then unknown, it is marked as not holding, and it lives to the read
-    /// alone.
+    /// print the asks are then unknown, so it lives to the read alone, which no book serves: such a
+    /// node is warned of once.
     async fn sample(
         &self,
         doors: &[OpenDoor],
@@ -3262,6 +3271,31 @@ impl DoorsReader {
                 "the node refused the block override or ran it at another moment on the front's \
                  clock; samples hold only on listings that cannot age"
             );
+        }
+        if doors.iter().any(|door| door.prints) {
+            let unseen = at_end.is_none();
+            let changed = self
+                .life_unseen
+                .swap(unseen, Ordering::Relaxed) !=
+                unseen;
+            if changed && unseen {
+                warn!(
+                    front = %self.front,
+                    block = clock.number,
+                    "serving no listing that reads a price print: the node shows no quote at a \
+                     later block, so it refuses or ignores an `eth_call`'s block overrides"
+                );
+                #[cfg(test)]
+                self.life_unseen_warnings
+                    .fetch_add(1, Ordering::Relaxed);
+            } else if changed {
+                info!(
+                    front = %self.front,
+                    block = clock.number,
+                    "serving the listings that read a price print again: the node shows quotes at \
+                     later blocks"
+                );
+            }
         }
         // Each door's pool's views at the block ([`pool_views`]).
         let mut pools = views_of(
