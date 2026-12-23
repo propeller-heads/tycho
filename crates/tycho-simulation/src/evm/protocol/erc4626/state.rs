@@ -58,11 +58,15 @@ const SWAP_GAS: [SwapGas; 5] = [
         deposit: 172_000,
         redeem: 170_000,
     },
-    // stUSDS: sUSDS's figures plus the median difference between direct stUSDS and sUSDS calls
-    // (`eth_estimateGas` at the same blocks, 40 blocks in each of 26,505,000–26,510,500,
-    // 26,540,000–26,560,000 and 26,600,000–26,690,000): +23k deposit, +75k redeem, for `_drip`,
-    // `jug.drip`, `clip.Due()` and `vat.file`. It is not replayed like the others because it
-    // sits at its supply cap (deposits revert) or fully lent (redeems revert) for whole ranges.
+    // stUSDS: sUSDS's figures plus the median difference between direct calls to the two vaults
+    // at the same blocks (`eth_estimateGas` of `deposit(1000e18, caller)` and
+    // `redeem(1000e18, caller, caller)`, with the caller's USDS balance, USDS allowance and share
+    // balance set by state override): +23k deposit over 67 blocks (40 in 26,505,000–26,510,500,
+    // 27 in 26,600,000–26,690,000), +75k redeem over 61 blocks (40 in 26,540,000–26,560,000, 21
+    // in 26,600,000–26,690,000), for `_drip`, `jug.drip`, `clip.Due()` and `vat.file`. Blocks
+    // where stUSDS reverts are left out: it sits at its supply cap (deposits revert) or fully
+    // lent (redeems revert) for whole ranges, which is also why it is not replayed like the
+    // others.
     SwapGas {
         vault: address!("0x99cd4ec3f88a45940936f469e4bb72a2a701eeb9"),
         deposit: 161_000,
