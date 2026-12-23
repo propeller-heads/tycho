@@ -6,7 +6,6 @@ import {TransferManager} from "../TransferManager.sol";
 
 error SparkPsm3Executor__InvalidDataLength();
 error SparkPsm3Executor__InvalidAsset();
-error SparkPsm3Executor__UnhandledAsset();
 
 /// The subset of Spark's PSM3 (sparkdotfi/spark-psm, src/PSM3.sol) the executor uses.
 interface IPSM3 {
@@ -74,13 +73,11 @@ contract SparkPsm3Executor is IExecutor {
         external
         payable
     {
-        (Asset assetIn, Asset assetOut) = _decodeData(data);
+        (address tokenIn, address tokenOut) = _decodeData(data);
         // A zero minimum: the router checks the route's minimum output. The PSM fills the whole
         // input or reverts.
         // slither-disable-next-line unused-return The Dispatcher derives the output from balance diffs, not from return values.
-        _psm.swapExactIn(
-            _token(assetIn), _token(assetOut), amountIn, 0, receiver, 0
-        );
+        _psm.swapExactIn(tokenIn, tokenOut, amountIn, 0, receiver, 0);
     }
 
     function getTransferData(bytes calldata data)
@@ -94,39 +91,29 @@ contract SparkPsm3Executor is IExecutor {
             bool outputToRouter
         )
     {
-        (Asset assetIn, Asset assetOut) = _decodeData(data);
+        (tokenIn, tokenOut) = _decodeData(data);
         transferType = TransferManager.TransferType.ProtocolWillDebit;
         receiver = address(_psm);
-        tokenIn = _token(assetIn);
-        tokenOut = _token(assetOut);
         outputToRouter = false;
-    }
-
-    function _token(Asset asset) internal view returns (address) {
-        if (asset == Asset.Usdc) return _usdc;
-        if (asset == Asset.Usds) return _usds;
-        if (asset == Asset.Susds) return _susds;
-        // Reached only if a variant is added to `Asset` without a branch here; `_asset`
-        // bounds-checks against `type(Asset).max`.
-        revert SparkPsm3Executor__UnhandledAsset();
     }
 
     function _decodeData(bytes calldata data)
         internal
-        pure
-        returns (Asset assetIn, Asset assetOut)
+        view
+        returns (address tokenIn, address tokenOut)
     {
         if (data.length != _DATA_LENGTH) {
             revert SparkPsm3Executor__InvalidDataLength();
         }
-        assetIn = _asset(uint8(data[0]));
-        assetOut = _asset(uint8(data[1]));
+        tokenIn = _token(uint8(data[0]));
+        tokenOut = _token(uint8(data[1]));
     }
 
-    function _asset(uint8 raw) internal pure returns (Asset) {
-        if (raw > uint8(type(Asset).max)) {
-            revert SparkPsm3Executor__InvalidAsset();
-        }
-        return Asset(raw);
+    /// The token whose `Asset` ordinal is `asset`.
+    function _token(uint8 asset) internal view returns (address) {
+        if (asset == uint8(Asset.Usdc)) return _usdc;
+        if (asset == uint8(Asset.Usds)) return _usds;
+        if (asset == uint8(Asset.Susds)) return _susds;
+        revert SparkPsm3Executor__InvalidAsset();
     }
 }

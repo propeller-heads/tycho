@@ -49,7 +49,7 @@ const BICONOMY_BYTECODE_JSON: &str = include_str!("../fixtures/Biconomy.runtime.
 const LUNARBASE_BYTECODE_JSON: &str = include_str!("../fixtures/LunarBase.runtime.json");
 const SKY_BYTECODE_JSON: &str = include_str!("../fixtures/Sky.runtime.json");
 const SLIPSTREAMS_BYTECODE_JSON: &str = include_str!("../fixtures/Slipstreams.runtime.json");
-const SPARK_PSM3_BASE_BYTECODE_JSON: &str = include_str!("../fixtures/SparkPsm3.runtime.json");
+const SPARK_PSM3_BASE_BYTECODE_JSON: &str = include_str!("../fixtures/SparkPsm3Base.runtime.json");
 const SPARK_PSM3_ARBITRUM_BYTECODE_JSON: &str =
     include_str!("../fixtures/SparkPsm3Arbitrum.runtime.json");
 const LIDO_V4_BYTECODE_JSON: &str = include_str!("../fixtures/LidoV4.runtime.json");
@@ -271,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn test_spark_psm3_executor_holds_its_chains_psm() {
+    fn spark_psm3_executor_holds_its_chains_psm() {
         const BASE_PSM: &str = "1601843c5e9bc251a3272907010afa41fa18347e";
         const ARBITRUM_PSM: &str = "2b05f8e1cacc6974fd79a673a341fe1f58d27266";
         let base = load_executor_bytecode(Chain::Base, "spark_psm3").unwrap();
@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn test_spark_psm3_has_no_executor_on_other_chains() {
+    fn spark_psm3_has_no_executor_on_other_chains() {
         let err = load_executor_bytecode(Chain::Ethereum, "spark_psm3").unwrap_err();
         assert_eq!(err.to_string(), "No executor for protocol system 'spark_psm3' on ethereum");
     }

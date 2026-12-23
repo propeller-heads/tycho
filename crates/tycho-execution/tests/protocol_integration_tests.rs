@@ -4912,20 +4912,6 @@ fn test_sequential_encoding_strategy_elfomofi_fallback() {
 /// Writes the calldata of `swaps`, encoded as one route on `chain` for Bob, under `name`. The
 /// route sells `amount` of the first swap's input for the last swap's output, with a minimum of 1.
 fn write_route(name: &str, chain: Chain, amount: u128, swaps: Vec<Swap>) {
-    let one = BigUint::from(1u8);
-    write_bounded_route(name, chain, BigUint::from(amount), one.clone(), one, swaps);
-}
-
-/// Writes the calldata of `swaps` for `amount` under `name`, expecting `expected_amount_out` and
-/// accepting at least `min_amount_out`.
-fn write_bounded_route(
-    name: &str,
-    chain: Chain,
-    amount: BigUint,
-    expected_amount_out: BigUint,
-    min_amount_out: BigUint,
-    swaps: Vec<Swap>,
-) {
     let token_in = swaps[0].token_in().address.clone();
     let token_out = swaps
         .last()
@@ -4938,9 +4924,9 @@ fn write_bounded_route(
         bob_address(),
         token_in,
         token_out,
-        amount,
-        expected_amount_out,
-        min_amount_out,
+        BigUint::from(amount),
+        BigUint::from(1u8),
+        BigUint::from(1u8),
         swaps,
     );
     write_solution_calldata(name, chain, &solution, None, 0);
@@ -5725,15 +5711,8 @@ impl SparkPsm3Deployment {
     }
 
     /// Writes the calldata of a route through the PSM along `path`, one hop per consecutive pair
-    /// of tokens, under `name`. The amounts are in base units.
-    fn write_route(
-        &self,
-        name: &str,
-        path: &[&str],
-        amount_in: &str,
-        expected_amount_out: &str,
-        min_amount_out: &str,
-    ) {
+    /// of tokens, under `name`. `amount_in` is in base units.
+    fn write_route(&self, name: &str, path: &[&str], amount_in: u128) {
         let component = self.component();
         let swaps = path
             .windows(2)
@@ -5746,14 +5725,7 @@ impl SparkPsm3Deployment {
                 )
             })
             .collect();
-        write_bounded_route(
-            name,
-            self.chain,
-            BigUint::from_str(amount_in).unwrap(),
-            BigUint::from_str(expected_amount_out).unwrap(),
-            BigUint::from_str(min_amount_out).unwrap(),
-            swaps,
-        );
+        write_route(name, self.chain, amount_in, swaps);
     }
 }
 
@@ -5763,9 +5735,7 @@ fn test_single_encoding_strategy_spark_psm3_base() {
     base.write_route(
         "test_single_encoding_strategy_spark_psm3_base",
         &[base.usdc, base.susds],
-        "1000000000", // 1000 USDC
-        "890000000000000000000",
-        "880000000000000000000",
+        1_000_000_000, // 1000 USDC
     );
 }
 
@@ -5775,9 +5745,7 @@ fn test_single_encoding_strategy_spark_psm3_arbitrum() {
     arbitrum.write_route(
         "test_single_encoding_strategy_spark_psm3_arbitrum",
         &[arbitrum.susds, arbitrum.usdc],
-        "1000000000000000000000", // 1000 sUSDS
-        "1100000000",
-        "1090000000",
+        1_000_000_000_000_000_000_000, // 1000 sUSDS
     );
 }
 
@@ -5788,8 +5756,6 @@ fn test_sequential_encoding_strategy_spark_psm3() {
     base.write_route(
         "test_sequential_encoding_strategy_spark_psm3",
         &[base.usds, base.susds, base.usdc],
-        "1000000000000000000000", // 1000 USDS
-        "999000000",
-        "990000000",
+        1_000_000_000_000_000_000_000, // 1000 USDS
     );
 }
