@@ -49,10 +49,9 @@ impl SwapEncoder for PropAMMSwapEncoder {
             chain,
             Chain::Ethereum | Chain::Base | Chain::Bsc | Chain::Arbitrum | Chain::Robinhood
         ) {
-            return Err(EncodingError::FatalError(
-                "pAMM swaps are only supported on Ethereum, Base, BSC, Arbitrum and Robinhood"
-                    .to_string(),
-            ));
+            return Err(EncodingError::FatalError(format!(
+                "pAMM swaps are not supported on {chain}"
+            )));
         }
 
         Ok(Self { executor_address })
@@ -259,7 +258,12 @@ mod tests {
 
     #[test]
     fn test_encoder_rejects_unsupported_chain() {
-        let result = PropAMMSwapEncoder::new(Bytes::zero(20), Chain::Polygon, None);
-        assert!(result.is_err());
+        let error = PropAMMSwapEncoder::new(Bytes::zero(20), Chain::Polygon, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            EncodingError::FatalError("pAMM swaps are not supported on polygon".into())
+        );
     }
 }
