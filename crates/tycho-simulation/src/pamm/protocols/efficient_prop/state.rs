@@ -433,129 +433,100 @@ impl EfficientPropState {
             priced_block: self.priced_block.clone(),
         }
     }
-
-    /// Searches `[lo, hi]` for the largest integer `amount_in` whose quote clears
-    /// `amount_out * limit_den >= amount_in * limit_num`, using monotone snap-down and tooth-peak
-    /// bisection against the sawtooth the integer floor makes of the output. What it returns
-    /// always clears. Where the limit is within rounding of the side's own price, it can fall
-    /// short of the largest that clears, or be `None` though one does.
-    fn find_largest_clearing_in_span(
-        &self,
-        lo: &BigUint,
-        hi: BigUint,
-        tokens: (&Token, &Token),
-        limit: (&BigUint, &BigUint),
-    ) -> Result<Option<PoolSwap>, SimulationError> {
-        let (token_in, token_out) = tokens;
-        let (limit_num, limit_den) = limit;
-        let clears = |amount_in: &BigUint, amount_out: &BigUint| {
-            amount_out * limit_den >= amount_in * limit_num
-        };
-        let snap = |amount_out: &BigUint| (amount_out * limit_den) / limit_num;
-        let one = BigUint::from(1u32);
-
-        let hi_quote = self.get_amount_out(hi.clone(), token_in, token_out)?;
-        if clears(&hi, &hi_quote.amount) {
-            return Ok(Some(PoolSwap::new(hi, hi_quote.amount, hi_quote.new_state, None)));
-        }
-        if lo == &hi {
-            return Ok(None);
-        }
-
-        // Monotone snap-down: for any non-clearing `x` with output `y`, no `z` in
-        // `(floor(y * D / N), x]` can clear because `y(z) <= y` implies `y(z) * D < z * N`. If the
-        // snapped input clears, it is the proven maximum in `[lo, hi]`; two steps cover both
-        // sawtooth chords (1 step) and flat-span endpoint jumps (2 steps).
-        let mut upper = hi;
-        let mut upper_quote = hi_quote;
-        for _ in 0..2 {
-            let snapped = snap(&upper_quote.amount);
-            if &snapped < lo {
-                return Ok(None);
-            }
-            if snapped >= upper {
-                break;
-            }
-            let snapped_quote = self.get_amount_out(snapped.clone(), token_in, token_out)?;
-            if clears(&snapped, &snapped_quote.amount) {
-                return Ok(Some(PoolSwap::new(
-                    snapped,
-                    snapped_quote.amount,
-                    snapped_quote.new_state,
-                    None,
-                )));
-            }
-            upper = snapped;
-            upper_quote = snapped_quote;
-        }
-        if &upper == lo || &snap(&upper_quote.amount) < lo {
-            return Ok(None);
-        }
-
-        let lo_quote = self.get_amount_out(lo.clone(), token_in, token_out)?;
-        let lo_out = lo_quote.amount.clone();
-        let mut best =
-            if clears(lo, &lo_quote.amount) { Some((lo.clone(), lo_quote)) } else { None };
-        // A span's average price is highest at one of its ends. The upper one misses, so nothing
-        // clears where the lower one pays as little or misses by more than its output's rounding.
-        if best.is_none() &&
-            (lo_out == upper_quote.amount || (&lo_out + &one) * limit_den < lo * limit_num)
-        {
-            return Ok(None);
-        }
-
-        // Tooth-peak bisection decouples `best` from `[search_lo, search_hi]`: when `mid` falls in
-        // a floor trough whose tooth peak `snap(y(mid))` clears, we record that peak and go on
-        // searching above `mid`.
-        let mut search_lo = lo.clone();
-        let mut search_hi = upper;
-        while &search_hi - &search_lo > one {
-            let mid = (&search_lo + &search_hi) / 2u32;
-            let mid_quote = self.get_amount_out(mid.clone(), token_in, token_out)?;
-            if clears(&mid, &mid_quote.amount) {
-                record_best(&mut best, mid.clone(), mid_quote);
-                search_lo = mid;
-                continue;
-            }
-            let snapped = snap(&mid_quote.amount);
-            if &snapped < lo {
-                if mid_quote.amount == lo_out && (&lo_out + &one) * limit_den >= &mid * limit_num {
-                    search_lo = mid;
-                } else {
-                    search_hi = mid;
-                }
-                continue;
-            }
-            if snapped >= mid {
-                search_hi = mid;
-                continue;
-            }
-            let snapped_quote = self.get_amount_out(snapped.clone(), token_in, token_out)?;
-            if clears(&snapped, &snapped_quote.amount) {
-                record_best(&mut best, snapped, snapped_quote);
-                search_lo = mid;
-            } else {
-                search_hi = snapped.max(search_lo.clone());
-            }
-        }
-
-        Ok(best.map(|(amount_in, quote)| {
-            PoolSwap::new(amount_in, quote.amount, quote.new_state, None)
-        }))
-    }
 }
 
-fn record_best(
-    best: &mut Option<(BigUint, GetAmountOutResult)>,
-    cand: BigUint,
-    quote: GetAmountOutResult,
-) {
-    if best
-        .as_ref()
-        .is_none_or(|(prev, _)| prev < &cand)
-    {
-        *best = Some((cand, quote));
+/// The largest input in `[lo, hi]` whose output under `quote` clears
+/// `output * limit_den >= input * limit_num`, by monotone snap-down and tooth-peak bisection
+/// against the sawtooth the integer floor makes of the output. What it returns always clears.
+/// Where the limit is within rounding of the side's own price, it can fall short of the largest
+/// that clears, or be `None` though one does.
+fn largest_clearing(
+    lo: &BigUint,
+    hi: BigUint,
+    (limit_num, limit_den): (&BigUint, &BigUint),
+    mut quote: impl FnMut(&BigUint) -> Result<BigUint, SimulationError>,
+) -> Result<Option<BigUint>, SimulationError> {
+    let clears =
+        |amount_in: &BigUint, amount_out: &BigUint| amount_out * limit_den >= amount_in * limit_num;
+    let snap = |amount_out: &BigUint| (amount_out * limit_den) / limit_num;
+    let one = BigUint::from(1u32);
+
+    let hi_out = quote(&hi)?;
+    if clears(&hi, &hi_out) {
+        return Ok(Some(hi));
     }
+    if lo == &hi {
+        return Ok(None);
+    }
+
+    // Monotone snap-down: for any non-clearing `x` with output `y`, no `z` in
+    // `(floor(y * D / N), x]` can clear because `y(z) <= y` implies `y(z) * D < z * N`. If the
+    // snapped input clears, it is the proven maximum in `[lo, hi]`; two steps cover both sawtooth
+    // chords (1 step) and flat-span endpoint jumps (2 steps).
+    let mut upper = hi;
+    let mut upper_out = hi_out;
+    for _ in 0..2 {
+        let snapped = snap(&upper_out);
+        if &snapped < lo {
+            return Ok(None);
+        }
+        if snapped >= upper {
+            break;
+        }
+        let snapped_out = quote(&snapped)?;
+        if clears(&snapped, &snapped_out) {
+            return Ok(Some(snapped));
+        }
+        upper = snapped;
+        upper_out = snapped_out;
+    }
+    if &upper == lo || &snap(&upper_out) < lo {
+        return Ok(None);
+    }
+
+    let lo_out = quote(lo)?;
+    let mut best = clears(lo, &lo_out).then(|| lo.clone());
+    // A span's average price is highest at one of its ends. The upper one misses, so nothing
+    // clears where the lower one pays as little or misses by more than its output's rounding.
+    if best.is_none() && (lo_out == upper_out || (&lo_out + &one) * limit_den < lo * limit_num) {
+        return Ok(None);
+    }
+
+    // Tooth-peak bisection decouples `best` from `[search_lo, search_hi]`: when `mid` falls in a
+    // floor trough whose tooth peak `snap(y(mid))` clears, we record that peak and go on searching
+    // above `mid`.
+    let mut search_lo = lo.clone();
+    let mut search_hi = upper;
+    while &search_hi - &search_lo > one {
+        let mid = (&search_lo + &search_hi) / 2u32;
+        let mid_out = quote(&mid)?;
+        if clears(&mid, &mid_out) {
+            best = best.max(Some(mid.clone()));
+            search_lo = mid;
+            continue;
+        }
+        let snapped = snap(&mid_out);
+        if &snapped < lo {
+            if mid_out == lo_out && (&lo_out + &one) * limit_den >= &mid * limit_num {
+                search_lo = mid;
+            } else {
+                search_hi = mid;
+            }
+            continue;
+        }
+        if snapped >= mid {
+            search_hi = mid;
+            continue;
+        }
+        let snapped_out = quote(&snapped)?;
+        if clears(&snapped, &snapped_out) {
+            best = best.max(Some(snapped));
+            search_lo = mid;
+        } else {
+            search_hi = snapped.max(search_lo.clone());
+        }
+    }
+    Ok(best)
 }
 
 impl PairState for EfficientPropState {
@@ -625,8 +596,6 @@ impl ProtocolSim for EfficientPropState {
             &token_out.address,
         )?;
         self.ensure_quotable(direction, Instant::now())?;
-        #[cfg(test)]
-        tests::QUOTES.set(tests::QUOTES.get() + 1);
         if amount_in.bits() > 256 {
             return Err(SimulationError::InvalidInput("amount exceeds uint256".into(), None));
         }
@@ -768,13 +737,14 @@ impl ProtocolSim for EfficientPropState {
             if lo > hi {
                 continue;
             }
-            if let Some(swap) = self.find_largest_clearing_in_span(
-                &lo,
-                hi,
-                (token_in, token_out),
-                (&limit.numerator, &limit.denominator),
-            )? {
-                return Ok(swap);
+            let quote = |amount_in: &BigUint| {
+                self.get_amount_out(amount_in.clone(), token_in, token_out)
+                    .map(|quoted| quoted.amount)
+            };
+            let limit = (&limit.numerator, &limit.denominator);
+            if let Some(amount_in) = largest_clearing(&lo, hi, limit, quote)? {
+                let quoted = self.get_amount_out(amount_in.clone(), token_in, token_out)?;
+                return Ok(PoolSwap::new(amount_in, quoted.amount, quoted.new_state, None));
             }
         }
         Err(SimulationError::InvalidInput(
@@ -802,8 +772,6 @@ impl ProtocolSim for EfficientPropState {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
     use num_traits::ToPrimitive;
     use rstest::rstest;
 
@@ -813,11 +781,6 @@ mod tests {
         test_support::{usdc, weth, weth_usdc_credit_state, weth_usdc_state},
         walk::SideWalk,
     };
-
-    thread_local! {
-        /// How many quotes this test's thread has asked of a state.
-        pub(super) static QUOTES: Cell<usize> = const { Cell::new(0) };
-    }
 
     fn amount(value: u64) -> BigUint {
         BigUint::from(value)
@@ -1662,18 +1625,21 @@ mod tests {
             .unwrap()
             .with_walk(walk)
             .unwrap();
-        let stretches = state.bid.quotable_spans().len();
-        QUOTES.set(0);
+        let limit = (&BigUint::from(usdc_per_weth), &amount(1_000_000_000_000_000_000));
 
-        let swap = state.query_pool_swap(&QueryPoolSwapParams::new(
-            weth(),
-            usdc(),
-            trade_limit(usdc_per_weth, 1_000_000_000_000_000_000, None, None),
-        ));
+        for (lo, hi) in state.bid.quotable_spans() {
+            let mut quotes = 0;
+            let largest =
+                largest_clearing(&u256_to_biguint(lo), u256_to_biguint(hi), limit, |amount_in| {
+                    quotes += 1;
+                    state
+                        .get_amount_out(amount_in.clone(), &weth(), &usdc())
+                        .map(|quoted| quoted.amount)
+                });
 
-        assert!(matches!(swap, Err(SimulationError::InvalidInput(_, None))), "{swap:?}");
-        let quotes = QUOTES.get();
-        assert!(quotes <= 4 * stretches, "{quotes} quotes over {stretches} stretches");
+            assert_eq!(largest.unwrap(), None);
+            assert!(quotes <= 4, "{quotes} quotes from {lo} to {hi}");
+        }
     }
 
     /// A flat 18-decimal-to-8-decimal ladder whose endpoints both land in integer-floor sawtooth
