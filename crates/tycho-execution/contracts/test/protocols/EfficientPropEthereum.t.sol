@@ -221,7 +221,7 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
         assertEq(amountOut, quoted);
         // What the fill costs its transaction is this frame's gas less the
         // refund the fill earns there.
-        assertGe(swapGas + BAND_UNDER, OWN_TOKENS_GAS + refund);
+        assertGe(swapGas, OWN_TOKENS_GAS + refund);
         assertGe(swapGas + BAND_UNDER, measuredSwapGas + refund);
         assertLe(swapGas, measuredSwapGas + refund + over);
     }
