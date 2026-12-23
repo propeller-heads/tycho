@@ -32,8 +32,8 @@ struct SwapGas {
 
 /// Median gas measured on Ethereum at blocks 26,505,000–26,510,500 by replaying swaps through
 /// the deployed TychoRouter with cold storage (40 blocks per vault and direction, spread under
-/// 0.3%), minus the router estimate's other terms.
-const SWAP_GAS: [SwapGas; 4] = [
+/// 0.3%), minus the router estimate's other terms. stUSDS is the exception, see its entry.
+const SWAP_GAS: [SwapGas; 5] = [
     // spETH: Spark vault over WETH.
     SwapGas {
         vault: address!("0xfe6eb3b609a7c8352a241f7f3a21cea4e9209b8f"),
@@ -57,6 +57,16 @@ const SWAP_GAS: [SwapGas; 4] = [
         vault: address!("0x83f20f44975d03b1b09e64809b757c47f942beea"),
         deposit: 172_000,
         redeem: 170_000,
+    },
+    // stUSDS: sUSDS's figures plus the median difference between direct stUSDS and sUSDS calls
+    // (`eth_estimateGas` at the same blocks, 40 blocks in each of 26,505,000–26,510,500,
+    // 26,540,000–26,560,000 and 26,600,000–26,690,000): +23k deposit, +75k redeem, for `_drip`,
+    // `jug.drip`, `clip.Due()` and `vat.file`. It is not replayed like the others because it
+    // sits at its supply cap (deposits revert) or fully lent (redeems revert) for whole ranges.
+    SwapGas {
+        vault: address!("0x99cd4ec3f88a45940936f469e4bb72a2a701eeb9"),
+        deposit: 161_000,
+        redeem: 222_000,
     },
 ];
 
@@ -372,6 +382,10 @@ mod test {
         assert!(err.contains(message), "{err}");
     }
 
+    fn stusds() -> Token {
+        token("0x99cd4ec3f88a45940936f469e4bb72a2a701eeb9", "stUSDS")
+    }
+
     fn unmeasured_vault() -> Token {
         token("0x0000000000000000000000000000000000004626", "vault")
     }
@@ -379,6 +393,8 @@ mod test {
     #[rstest]
     #[case::deposit(speth(), weth(), speth(), 85_000)]
     #[case::redeem(speth(), speth(), weth(), 70_000)]
+    #[case::stusds_deposit(stusds(), weth(), stusds(), 161_000)]
+    #[case::stusds_redeem(stusds(), stusds(), weth(), 222_000)]
     #[case::unmeasured_deposit(unmeasured_vault(), weth(), unmeasured_vault(), 160_000)]
     #[case::unmeasured_redeem(unmeasured_vault(), unmeasured_vault(), weth(), 160_000)]
     fn test_swap_gas_is_the_vaults_measurement(
