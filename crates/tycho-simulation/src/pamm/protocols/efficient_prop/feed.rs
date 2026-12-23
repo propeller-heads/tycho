@@ -5741,6 +5741,19 @@ mod tests {
             assert_eq!(polled(&source).await, ids([1, 2]));
         }
 
+        /// A pool slow on two polls with one it answered between them is slow for the first time on
+        /// each: it is not left out for a pause.
+        #[tokio::test]
+        async fn a_pool_slow_again_once_it_answered_is_not_left_out_for_a_pause() {
+            let (node, source) = two_pools(Chain::Base).await;
+            for _ in 0..2 {
+                node.lock().unwrap().hung_doors = vec![2];
+                assert_eq!(polled(&source).await, ids([1]));
+                node.lock().unwrap().hung_doors.clear();
+                assert_eq!(polled(&source).await, ids([1, 2]));
+            }
+        }
+
         /// A pool whose doors' request the node refuses at once, as a rate limit does, holds up no
         /// other: it costs each such poll its own listing alone, and is asked again on the next.
         #[rstest]
