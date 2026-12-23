@@ -20,7 +20,8 @@
 //! calls `swap(tokenIn, tokenOut, amountIn, 0, receiver, block.timestamp)`. The door takes push
 //! payment (it sends the input on to the listing's pool and calls the front's paid entry), a
 //! `minAmountOut` of zero is accepted (the router enforces the user's), and a fill is all or
-//! nothing.
+//! nothing. The `pool_address` static attribute names the pool that pays the door's fills (see
+//! [Fills between polls](#fills-between-polls)).
 //!
 //! # Finding the doors
 //!
@@ -68,10 +69,11 @@
 //! a maker's bucket only refills. Each size is sampled in the same pinned call at the block, and
 //! under a block override (`eth_call`'s fourth parameter) at the last block before the book's life
 //! ends, keeping the least, and a size refused at either is not quoted. A SESSION listing's closed
-//! phase and a tied listing, whose quotes may rise and fall within a life, are not served (see
-//! below). A listing reading a guarded source, whose quotes rise once its lane's hold ends, is
-//! sampled through the hold as well (see below), and a listing that reads a price print is also
-//! asked, in the same call, at the last block of each second of the life (see below).
+//! phase holds each level to a band that only widens as its print ages, so a quote there does not
+//! fall with the clock (see below). A tied listing, whose quotes may rise and fall within a life,
+//! is not served (see below). A listing reading a guarded source, whose quotes rise once its lane's
+//! hold ends, is sampled through the hold as well (see below), and a listing that reads a price
+//! print is also asked, in the same call, at the last block of each second of the life (see below).
 //!
 //! Those blocks are found on the front's own clock, read as the front reads it: on Base it counts
 //! 200 ms a block from an anchor; where that count leaves the block's second, it reads the BaseTime
@@ -153,20 +155,29 @@
 //! Ethereum](#on-ethereum). A listing of mode 3, which also routes what its pool's custody holds,
 //! is not served.
 //!
-//! A SESSION listing with a closed phase is not served: one whose session word (record word 13 of
-//! the front's storage, read with its settings at the read's block) holds a nonzero `closedAfter`,
-//! or whose session word the node does not answer. Once its print is `closedAfter` old, the front
-//! prices the word's levels within a band that eases as the print ages, a step each whole second
-//! of its age, so the door's quote is not monotone in the clock: between two blocks sampled it may
-//! dip below the read and the life's end alike. And the gap in which the door refuses every size,
-//! between the print's lapse and the closed phase, may be shorter than a second. A SESSION listing
-//! with no closed phase reads its print as a PRINT listing does, and is served as one.
+//! A SESSION listing is served in both of its phases. While its print is fresh it fills as a PRINT
+//! listing does. In its closed phase, as over a night or a weekend, the front fills on the old
+//! print again: the maker's word prices the fill, held to a band around that print that widens with
+//! the print's age up to a ceiling, and each side has a size cap of its own. The closed phase
+//! begins once the print is past its source's window and `closedAfter` old (seconds, bits 0-15 of
+//! the session word: record word 13 of the front's storage, read with its settings at the read's
+//! block). Between the phases the door refuses every size, so the side has no quote. A listing is
+//! left out where the node does not answer its session word, and where a nonzero `closedAfter` is
+//! less than two seconds over the listing's maximum print age: the feed samples a print's life once
+//! a second, and a shorter gap could pass between two asks. A new print ends the closed phase. A
+//! route priced in it then fills on that print, and may be paid less than quoted or be refused. A
+//! SESSION listing with a zero `closedAfter` has no closed phase and is served as a PRINT listing.
 //!
-//! A tied listing (its settings word's scopes) is not served either: it walks its maker's ladder
-//! from its print rather than its word. It is read from the record at the read's block. Nor is a
-//! listing of an asset-module pair (`doorView`'s pair word bit 15: a stock token), whose every
-//! quote and fill runs its module's checks and the token's own code: what those cost, neither gas
-//! figure holds.
+//! A tied listing (its settings word's scopes) is not served: it walks its maker's ladder from its
+//! print rather than its word. It is read from the record at the read's block.
+//!
+//! A listing of a tokenized stock (an asset-module pair, `doorView`'s pair word bit 15) is served
+//! as any other. The front asks the pair's asset module inside every quote and every fill. The
+//! module refuses while the listing is halted or latched, while the token's issuer has paused it,
+//! and around a change of the token's multiplier, as at a split. While the listing's print is fresh
+//! it also refuses outside the trading sessions the listing allows, and after a price jump its
+//! operator has not acknowledged. The door then refuses every size, and a poll reads no quote. Any
+//! of these can come between a quote and its fill, which then reverts at the cost of its gas.
 //!
 //! A listing reading a print from a guarded source is served, sampled through its lane's hold. A
 //! guarded source (its registration's guard bit, which the listing's copy of its live source,
@@ -208,18 +219,20 @@
 //!
 //! A listing that reads a price print (its fence kind PRINT or SESSION, read from its settings
 //! word) fills only while the front takes that print: past the print's source window or the
-//! listing's maximum age the door refuses every size. A book is served only as far as the print it
-//! read lives, no later print assumed. So in the same call as its samples, under block overrides,
-//! each side of such a listing is asked whether the door still fills its smallest and its largest
-//! sampled size at the last block of each second of the life between the read's block and its last;
-//! the samples at the life's end ask it there. The front refuses every size while it refuses the
-//! print, so a fill of either size at an ask shows the print taken there, and where the door
-//! refuses both at an ask the print's life ends within the book's. One size refused at an ask
-//! while the other fills is refused for a reason of its own (the least fill under the listing's
-//! minimum as the print moves): the side is served without that size. A node that refuses or
-//! ignores the overrides cannot show the print's life, so there every side reading a print is left
-//! out. A listing served reads its print as a PRINT listing does, which refuses it from its lapse
-//! on, so the asks find a lapse within the life.
+//! listing's maximum age the door refuses every size, a SESSION listing's until its closed phase
+//! begins. A book is served only as far as the print it read is taken, no later print assumed. So
+//! in the same call as its samples, under block overrides, each side of such a listing is asked
+//! whether the door still fills its smallest and its largest sampled size at the last block of each
+//! second of the life between the read's block and its last; the samples at the life's end ask it
+//! there. The front refuses every size while it refuses the print, so a fill of either size at an
+//! ask shows the print taken there, and where the door refuses both at an ask the print's life ends
+//! within the book's. One size refused at an ask while the other fills is refused for a reason of
+//! its own (the least fill under the listing's minimum as the print moves): the side is served
+//! without that size. A node that refuses or ignores the overrides cannot show the print's life, so
+//! there every side reading a print is left out. A PRINT listing refuses its print from its lapse
+//! on, and a SESSION listing served refuses every size for at least two seconds between its phases,
+//! so the asks find a lapse within the life. The side's life ends there, even where a closed phase
+//! begins later within the book's.
 //!
 //! A side whose print lapses within the book's life gets a life of its own, ending with its print
 //! (or with its word, where that runs out first).
@@ -260,11 +273,14 @@
 //! than its input. The door fills an input whole or refuses it, so no slippage saves that route:
 //! sent direct it reverts, and through the fallback router it trades on the pool the solver named.
 //!
-//! Two listings of one pool share its custody: each door's samples reach the whole of what the
-//! pool holds of the token it pays, and no book shows the other's claim on it. A route that fills
-//! both near their largest sizes in one transaction (a WETH/USDC and a cbBTC/USDC listing whose
-//! bids both pay the pool's USDC, say) has its second fill refused by the pool, and reverts. The
-//! books carry no pool to group them by.
+//! Listings of one pool share what it holds and what it can borrow. Each has a book of its own
+//! whose samples reach what the pool can pay, and no book shows another's claim on it. Each
+//! component names the pool in its `pool_address` static attribute. Use one book per pool in a
+//! route, or leave room for the others: after one fill (of a WETH/USDC listing, say) a second fill
+//! from the same pool (of a cbBTC/USDC listing whose bid pays the same USDC) can be refused, which
+//! reverts the route, or pay less than quoted, down to the route's minimum. Two pools that borrow
+//! at one lender market share that market's cash in the same way, and no attribute names the
+//! market.
 //!
 //! # Gas
 //!
@@ -276,7 +292,8 @@
 //! the pool needs no change here. The fills are measured through `PropAMMExecutor` on Ethereum and
 //! BNB Chain, net of their refund. One may cost more: from a pool's own tokens up to about 76,000
 //! above its figure was measured, through Morpho Blue about 213,000 and through Venus about
-//! 1,119,000, and a pool's safety hooks add their own. A swap through the fallback router is
+//! 1,119,000. A pool's safety hooks add their own. A tokenized stock's fills are charged the same
+//! figures, and its asset module's checks add their own too. A swap through the fallback router is
 //! charged that path's figure (see [On Ethereum](#on-ethereum)).
 //!
 //! Each book carries two more figures, as static attributes. [`GAS_LIMIT_ADDITION_ATTRIBUTE`] is
@@ -322,10 +339,10 @@
 //! A door's answer is an `eth_call`'s: the node's run of the call on the head block's state,
 //! under the next block's number and second and the state maps' storage. So a poll asks the doors
 //! only where one of those has changed since the last poll that sampled them: where the head's
-//! hash and number, the next block's number and second, the whole state override sent, the
-//! front's implementation and every listing taken (its `doorView` answer, its record's settings
-//! and live-source words, its desk word and its pair's words at the head) are the same, it
-//! publishes that poll's samples again. The head's hash stands for all the state the doors read
+//! hash and number, the next block's number and second, the front's implementation, every listing
+//! taken (its `doorView` answer, its record's settings and live-source words, its desk word and its
+//! pair's words at the head) and the state override of them all are the same, it publishes that
+//! poll's samples again. The head's hash stands for all the state the doors read
 //! that the poll does not: the pools' custody and pause, a credit listing's lender, the tokens'
 //! balances, the price contracts' code. Each poll reads the node's latest header first, and every
 //! request after it names its block by that header's hash and by no number (EIP-1898, the block
@@ -446,7 +463,9 @@
 //! CREATE3 child at the live source's id): without it the door would be read on the latest block's
 //! print, not the one the next block's fill reads. Its backup source is not read: the fill reads
 //! the live source alone, and a backup's price contract is neither taken nor in the way of a
-//! listing whose live source it is. A
+//! listing whose live source it is. A SESSION listing's closed phase asks for the same write: where
+//! no answer writes its price contract, as while its source posts nothing, it is not served there.
+//! A
 //! listing's slots are taken from its answer alone, never some from one URL and some from
 //! another, and a listing that would take a slot an earlier listing took from another answer is
 //! not served, while the earlier one is: listings sharing a desk contract, each with its own pair
@@ -501,23 +520,19 @@
 //! over their end, so that few sizes between its two runs go unquoted. Every sample is still the
 //! door's own answer beside the front's plan in one batch: the first asks only choose the sizes.
 //!
-//! A route borrows or repays inside the swap, which moves what some listings of its pool fill after
-//! it in the same transaction. Each listing is a book of its own, so a credit listing is served its
-//! custody sizes alone where another door sampled in the poll on its pool has a credit mode of its
-//! own or trades either of the credit listing's tokens: a route pays out what the pool holds of
-//! one, borrows the rest of it, and supplies the other or withdraws it. Beside listings that trade
-//! neither it keeps its route. All of a pool's listings still share its custody: the largest sizes
-//! of two books that pay out one token can exceed it together, as on any pool that several
-//! components trade.
+//! A credit listing keeps its routed sizes beside the other listings of its pool. A route borrows
+//! or repays inside the swap: it pays out what the pool holds of one token, borrows the rest of it,
+//! and supplies the other or withdraws it. That moves what the pool's other listings fill after it
+//! in the same transaction, which no book shows (see [Fills between polls](#fills-between-polls)).
 //!
-//! Its custody sizes alone are served too where its pool's lenders do not show that its route fills
-//! what it previews. The pool is asked for them beside every sample (`venueCount()` and
+//! A credit listing is served its custody sizes alone where its pool's lenders do not show that its
+//! route fills what it previews. The pool is asked for them beside every sample (`venueCount()` and
 //! `venueInfo(uint8)`), and the route is quoted only where they are at most eight and all answer
 //! whole, one at least that takes either of the listing's tokens and lends the other is live,
-//! neither fenced off nor in bad debt, no such one is Moolah's (Lista, kind 3), which gives no
-//! loan under a least size, so a route that borrows less reverts after a good quote, and no two of
-//! them lend to one of the pool's credit pairs: the pool then borrows from one of the two by the
-//! size, and the door may refuse a size between two it fills.
+//! neither fenced off nor in bad debt, no such one is Moolah's (Lista, kind 3), which gives no loan
+//! under a least size, so a route that borrows less reverts after a good quote, and no two of them
+//! lend to one of the pool's credit pairs: the pool then borrows from one of the two by the size,
+//! and the door may refuse a size between two it fills.
 //!
 //! A size sampled inside custody fills through the route where another fill of the block takes the
 //! pool's balance first (the front routes what custody cannot pay), at several times the gas it was
@@ -731,6 +746,10 @@ pub(crate) const PROTOCOL_TYPE: &str = "efficient_prop_listing";
 
 /// Static attribute naming the listing door a swap goes to, which the encoder packs into the swap.
 pub const PAMM_ADDRESS_ATTRIBUTE: &str = "pamm_address";
+
+/// Static attribute naming the pool the listing fills from. Listings of one pool share what it
+/// holds and what it can borrow, so the largest sizes of their books do not add up.
+pub const POOL_ADDRESS_ATTRIBUTE: &str = "pool_address";
 
 /// Static attribute holding the listing's taker tip cap, wei per gas above the base fee,
 /// big-endian: a swap sent with a higher priority fee reverts. Absent where the listing has no cap.

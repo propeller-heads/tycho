@@ -36,8 +36,8 @@ use crate::{
             walk::SideWalk,
             EfficientPropDeployment, ASK_VALID_UNTIL_MS_ATTRIBUTE, BID_VALID_UNTIL_MS_ATTRIBUTE,
             EXPECTED_GAS_ATTRIBUTE, FALLBACK_PROTOCOL_SYSTEM, GAS_LIMIT_ADDITION_ATTRIBUTE,
-            PAMM_ADDRESS_ATTRIBUTE, PROTOCOL_SYSTEM, PROTOCOL_TYPE, TIP_CAP_WEI_ATTRIBUTE,
-            VALID_FROM_BLOCK_ATTRIBUTE,
+            PAMM_ADDRESS_ATTRIBUTE, POOL_ADDRESS_ATTRIBUTE, PROTOCOL_SYSTEM, PROTOCOL_TYPE,
+            TIP_CAP_WEI_ATTRIBUTE, VALID_FROM_BLOCK_ATTRIBUTE,
         },
         read_guard::ReadGuard,
     },
@@ -237,8 +237,10 @@ impl EfficientPropFeedBuilder {
     ///
     /// A listing's two tokens can do the same: their code runs inside the fill and can tell it
     /// from a quote in the same ways, and the feed does not screen them. It serves the listings
-    /// between the tokens the book configuration names, whatever their code. Name only tokens
-    /// whose code cannot change and moves exactly the amounts asked.
+    /// between the tokens the book configuration names, whatever their code. Name only tokens whose
+    /// code cannot change and moves exactly the amounts asked. A tokenized stock takes trust in its
+    /// issuer, who can pause the token and change its multiplier: its asset module then refuses
+    /// every fill (see the module doc of `efficient_prop`).
     pub fn approved_price_sources(mut self, sources: impl IntoIterator<Item = u32>) -> Self {
         self.price_sources = sources.into_iter().collect();
         self
@@ -951,7 +953,10 @@ impl EfficientPropBookAssembler {
             );
             book.component
                 .static_attributes
-                .insert(PAMM_ADDRESS_ATTRIBUTE.to_string(), state.door.clone());
+                .extend([
+                    (PAMM_ADDRESS_ATTRIBUTE.to_string(), state.door.clone()),
+                    (POOL_ADDRESS_ATTRIBUTE.to_string(), Bytes::from(door.pool.to_vec())),
+                ]);
             if let Some(cap) = door.tip_cap_wei {
                 book.component.static_attributes.insert(
                     TIP_CAP_WEI_ATTRIBUTE.to_string(),
@@ -9436,6 +9441,7 @@ mod tests {
                 doors: vec![DoorRead {
                     listing: 1,
                     door: door_of(1),
+                    pool: own_pool(1),
                     base: weth_address(),
                     quote: usdc_address(),
                     bid,

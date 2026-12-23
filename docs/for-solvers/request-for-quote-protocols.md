@@ -402,7 +402,7 @@ The builder refuses a negative or non-finite `min_tvl_usd` and a `with_approved_
 
 Two lists narrow what the feed serves, and restrict nothing when left empty: the `implementations` of an `EfficientPropDeployment` given to `with_deployment` names the front implementations you accept, and a front on another ends the feed; `approved_price_sources` names the price sources a listing may read.
 
-The feed always skips tokenized-stock pairs, listings of credit mode 3, SESSION listings with a closed phase, tied listings, and pools whose compliance hook screens who swaps. On Ethereum and BNB Chain it also skips listings that read a guarded price source, or one that keeps its price at another address than its own, and on BNB Chain those whose tip cap is under the node's gas price.
+The feed always skips listings of credit mode 3, tied listings, SESSION listings whose two phases stand less than two seconds apart (see the note on closed markets below), and pools whose compliance hook screens who swaps. On Ethereum and BNB Chain it also skips listings that read a guarded price source, or one that keeps its price at another address than its own, and SESSION listings in their closed phase where no state map writes their price contract. On BNB Chain it also skips those whose tip cap is under the node's gas price.
 
 Tycho configures `PropAMMExecutor` on Ethereum (`0xc196f22d69d41A2B1DbF6ef8d28C09bc2CA4E4fa`) and Base (`0xF30f4c985fCA63913f421F78058031FA6514eF7f`). BNB Chain, Arbitrum, and Robinhood await its deployment and their `executor_addresses.json` entries: until then Tycho simulates those books without encoding swaps.
 {% endhint %}
@@ -424,9 +424,22 @@ A listing door never takes part of an input. If you send more than the listing h
 
 A listing door used as a later hop receives whatever the previous hop pays. If that hop pays more than you planned, the amount can exceed what the listing has left. Size such a hop below the limit by at least the positive slippage you expect. Size it above the smallest size the book quotes by at least the negative slippage you expect, since the door refuses less than the listing's minimum.
 
-Listings of one pool share what it holds. Two books that pay out the same token can together show more than the pool can pay, and the second fill then reverts your route.
+Listings of one pool share what the pool holds and what it can borrow. Each listing has its own book, and no book shows another's claim on the pool. The `pool_address` static attribute names the pool. Use one book per pool in a route, or leave room for the others: a second fill can revert your route, or pay less than quoted, down to your route's minimum. This holds for two listings of the same pair too: do not split a swap across them. Two pools that borrow at the same lender market share that market's cash in the same way.
 
 A pool can have safety hooks, which every fill runs. The pool asks each for a limit inside the view the quote rests on, so a tripped hook makes the door quote nothing, and so does a pause of the pool. One exception: where the pool owes a token at its lender, a credit-mode listing still quotes fills that repay it. A fill can still revert after a good quote: a hook trips, or other fills use up its limit, after the read, a hook refuses a fill its own view allows, or a stopped pool refuses a repayment priced too far from the print. Each such fill costs you a reverted transaction, never funds.
+{% endhint %}
+
+{% hint style="warning" %}
+**Efficient PropAMM: tokenized stocks and closed markets**
+
+The feed serves a listing of a tokenized stock like any other. The front checks the stock inside every quote and every fill, so plan for a listing that stops or reprices:
+
+* **A stock can stop between quote and fill.** The door refuses every size during a trading halt, after a price jump that the listing's operator has not acknowledged, around a split or another change of the token's multiplier, and while the issuer pauses the token. If one of these comes after the quote, your swap reverts and you pay its gas.
+* **Quotes are wider while the market is closed.** A SESSION listing with a closed phase fills on the last print through nights and weekends. For that time its operator sets a least spread and a size cap for each side, so expect wider quotes and smaller sizes. Any other listing that reads a print has no quote once the print is too old.
+* **Between the two phases there is no quote.** From the moment the last print grows too old until the closed phase begins, the door refuses every size and the side has no quote.
+* **The first new print ends the closed phase.** A swap you priced before it can pay less than quoted, down to your route's minimum, or revert.
+* **The same gas figures apply.** The simulator charges a stock's fill one of the fixed figures below, which is at or below what the fill costs.
+* **Name the stock in your token list.** The feed skips a listing whose tokens you did not name, and a default token load can leave a stock out: it takes tokens of quality 100 that traded in the last days or weeks.
 {% endhint %}
 
 {% hint style="warning" %}
@@ -448,7 +461,7 @@ The feed quotes past the pool's own tokens only where the pool has an open lende
 
 * **Some sizes in between are not quoted.** The largest size read from the pool's own tokens and the smallest read through its lender are usually about 1% apart, and more where the price falls steeply over the depth. For a size between them, `get_amount_out` returns an error with the smaller fill attached.
 * **Another fill can come first.** If it takes the pool's own tokens before your swap lands, your swap goes through the lender at more gas, or reverts if the listing's credit path is off. If it repays the debt your swap would have repaid, the door can refuse the size (`NotEnoughDepth`) and your swap reverts.
-* **Lista's Moolah market refuses small loans.** The feed quotes a pool that borrows there from its own tokens only. It does the same for a pool that may borrow from two lenders on one pair, since the door can refuse a size between two it fills. It does the same for a listing when another listing of its pool trades one of its tokens or has a credit mode, since a fill of one through the lender moves what the other fills.
+* **Lista's Moolah market refuses small loans.** The feed quotes a pool that borrows there from its own tokens only. It does the same for a pool that may borrow from two lenders on one pair, since the door can refuse a size between two it fills.
 {% endhint %}
 
 {% hint style="warning" %}

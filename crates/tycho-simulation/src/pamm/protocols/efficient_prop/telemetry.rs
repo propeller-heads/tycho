@@ -31,9 +31,9 @@ pub(super) const LISTINGS_COVERED: &str = "efficient_prop_listings_covered_total
 /// front's slot map names for an approved desk that the poll's read leaves out, on a chain whose
 /// builders land makers' updates. A listing no approved desk has held is not looked for, so not
 /// counted. The reasons follow the read's order: what the first request rules out
-/// (`desk_not_approved`, `asset_module`, `credit_mode`, `tip_cap_under_floor`), a token the feed
-/// was not given (`unknown_token`), then the next block's state (`no_entry` is a maker that sent no
-/// update for the block; the others up to `other_answer` say an update came and could not be used),
+/// (`desk_not_approved`, `credit_mode`, `tip_cap_under_floor`), a token the feed was not given
+/// (`unknown_token`), then the next block's state (`no_entry` is a maker that sent no update for
+/// the block; the others up to `other_answer` say an update came and could not be used),
 /// then `not_opened`. Each is counted where the read finds it, so a poll that fails later has
 /// counted those it found, and a poll that finds no state map for the next block (see
 /// `no_state_map` on [`POLLS`]) counts what its first request rules out and no more. Base, Arbitrum
@@ -124,8 +124,6 @@ pub(super) enum NotCovered {
     /// Its maker's desk contract is not approved: it was bound to another desk since the approved
     /// one whose word names it, or that desk was dropped from the approved ones.
     DeskNotApproved,
-    /// It trades a stock token, which its pool settles through an asset module.
-    AssetModule,
     /// Its credit mode is 3, which sends every size through the pool's credit route, or one past
     /// the three the front knows.
     CreditMode,
@@ -157,11 +155,11 @@ pub(super) enum NotCovered {
     /// See [`NotTaken::OtherAnswer`].
     OtherAnswer,
     /// A state answer covers it, and the read holds no door of it: it has no door yet, its door
-    /// does not answer as this front's, its record rules it out (a price source not approved,
-    /// a tied listing, a session with a closed phase, a word of it unread), or its pool is not
-    /// one to quote it on (a code version not read here, a compliance hook that screens swaps, a
-    /// view of either that did not answer whole), or its pool's doors were not read, on a poll
-    /// that did not fail for it.
+    /// does not answer as this front's, its record rules it out (a price source not approved, a
+    /// tied listing, a SESSION listing whose two phases stand less than two seconds apart, a word
+    /// of it unread), or its pool is not one to quote it on (a code version not read here, a
+    /// compliance hook that screens swaps, a view of either that did not answer whole), or its
+    /// pool's doors were not read, on a poll that did not fail for it.
     NotOpened,
 }
 
@@ -187,7 +185,6 @@ impl NotCovered {
     pub(super) fn why(self) -> &'static str {
         match self {
             Self::DeskNotApproved => "its desk contract is not approved",
-            Self::AssetModule => "it trades a stock token, settled through an asset module",
             Self::CreditMode => "its credit mode is not served",
             Self::TipCapUnderFloor => "it caps the tip under the floor",
             Self::UnknownToken => "one of its tokens is not in the feed's",

@@ -140,9 +140,6 @@ const SESSION_WORD: u8 = 13;
 /// the front writes only from these, and a source's registration is never edited.
 pub(super) const SOURCES_WORD: u8 = 10;
 
-/// The pair word's bit set on an asset-module pair (`PropAMMWords.PAIR_ASSET`).
-const PAIR_ASSET_BIT: usize = 15;
-
 /// Milliseconds per block of the front's clock in its block-count mode (`PropAMMClock.BLOCK_MS`).
 const BLOCK_MS: u64 = 200;
 
@@ -359,6 +356,8 @@ pub(super) struct CreditRead {
 pub(super) struct DoorRead {
     pub listing: u32,
     pub door: Address,
+    /// The pool the listing fills from.
+    pub pool: Address,
     pub base: Address,
     pub quote: Address,
     /// Selling base for quote, in increasing size: at each, the least the door quoted at the read
@@ -415,8 +414,9 @@ pub(super) struct DoorsRead {
     /// end is behind the chain's.
     pub head_ms: Option<u64>,
     /// On a chain whose builders land makers' updates, where doors were sampled, the block they
-    /// were sampled for and the overrides they were asked under: the next block at the first
-    /// time it was sampled at, as its block override set it, and the state map's override.
+    /// were sampled for, at the first time it was sampled at, as its block override set it, and
+    /// the state override of every listing the read took from the state maps. Each pool's doors
+    /// were asked under their own listings' part of it.
     pub priced: Option<Arc<PricedBlock>>,
 }
 
@@ -526,9 +526,8 @@ struct OpenDoor {
     /// Whether it has a credit mode: its sizes are then classified by the path the front's plan
     /// takes.
     credit: bool,
-    /// The pool whose custody pays its fills: a credit listing sharing it with another door
-    /// sampled that its route could move is served only the sizes the custody fills (see
-    /// [`DoorsReader::sample_next_block`]).
+    /// The pool whose custody pays its fills: its views are asked beside the door's samples
+    /// ([`pool_views`]), and the book names it in `pool_address`.
     pool: Address,
 }
 
@@ -2752,13 +2751,6 @@ impl DoorsReader {
                 left_out(NotCovered::DeskNotApproved);
                 continue;
             }
-            // A stock token's fill runs its asset module's rules, which read the token itself: no
-            // figure measured holds one.
-            if view.pairWord.bit(PAIR_ASSET_BIT) {
-                debug!(listing = id, "skipping listing of a stock token");
-                left_out(NotCovered::AssetModule);
-                continue;
-            }
             // A credit listing fills an input past its pool's custody whole through the pool's own
             // preview, which may pay less than a smaller input and costs other gas: each of its
             // sizes is tagged by the path the front's own plan gives it at every moment sampled.
@@ -2817,13 +2809,13 @@ impl DoorsReader {
     }
 
     /// The second request: the front's implementation and each listing's settings, session, source
-    /// and live-source words at the block, which of `listings` have a door of this
-    /// front's, its base, and the most each side fills, with what a credit listing's pool pays of
-    /// its own tokens on each. A SESSION listing with a closed phase, or
-    /// whose session word the node did not answer, is left out (see the module doc of
-    /// `efficient_prop`); so is a listing reading a print bound to a source not approved, or whose
-    /// source word is unread, a tied listing, and one reading a print whose live source's copy is
-    /// unread. A listing reading a print from a guarded source keeps that source's lane.
+    /// and live-source words at the block, which of `listings` have a door of this front's, its
+    /// base, and the most each side fills, with what a credit listing's pool pays of its own tokens
+    /// on each. A SESSION listing whose session word the node did not answer, or whose two phases
+    /// stand less than two seconds apart, is left out (see the module doc of `efficient_prop`); so
+    /// is a listing reading a print bound to a source not approved, or whose source word is unread,
+    /// a tied listing, and one reading a print whose live source's copy is unread. A listing
+    /// reading a print from a guarded source keeps that source's lane.
     ///
     /// On a chain whose builders land makers' updates, `next` is the next block's clock and the
     /// state override of the listings it serves (see [`Self::take_next_block`]): the doors are
@@ -2990,19 +2982,24 @@ impl DoorsReader {
             let guarded_lane = price
                 .filter(|price| prints && price.bit(GUARD_BIT))
                 .map(|price| Address::from_word(B256::from(price)));
-            // A SESSION listing with a closed phase, or whose session word is unread, is not
-            // served: in the closed phase the band eases as the print ages while the word's levels
-            // tighten, so no few samples bound what the door quotes over a book's life, and the
-            // gap between the phases may be shorter than a second.
-            let closed_after = session
+            // A SESSION listing is served in both its phases (see the module doc of
+            // `efficient_prop`), and left out where its session word is unread or its closed phase
+            // begins less than two seconds after its print's maximum age: the door refuses every
+            // size between the phases, and the asks of the print's life, one a second, could miss a
+            // shorter gap.
+            let closed_after_s = session
                 .as_ref()
                 .ok()
                 .map(|session| field(*session, 0, 16));
-            if field(settings, 228, 2) == FENCE_SESSION && closed_after != Some(0) {
+            let max_age_ms = field(settings, 48, 16);
+            if field(settings, 228, 2) == FENCE_SESSION &&
+                closed_after_s.is_none_or(|after| after != 0 && after * 1000 < max_age_ms + 2000)
+            {
                 debug!(
                     listing = listing.id,
-                    closed_after_s = ?closed_after,
-                    "skipping SESSION listing with a closed phase, or whose session word is unread"
+                    ?closed_after_s,
+                    max_age_ms,
+                    "skipping SESSION listing: session word unread, or phases under 2 s apart"
                 );
                 continue;
             }
@@ -3124,17 +3121,17 @@ impl DoorsReader {
     ///
     /// A listing that reads a price print (its fence kind PRINT or SESSION) fills only while the
     /// front takes that print, and no later print is assumed: past the print's window or the
-    /// listing's maximum age the door refuses every size. A SESSION listing with a closed phase,
-    /// where the door fills again once the print is old enough and its quote is not monotone in the
-    /// clock, is not read (see [`Self::open_doors`]); every listing sampled refuses its print from
-    /// its lapse on. On such a listing each side is also asked, at the last block of each second of
-    /// the life between the read's block and its last ([`FrontClock::seconds_until`]), whether the
-    /// door still fills its smallest and its largest size; the life's end asks it too. The front
-    /// refuses every size while it refuses the print, so a door that fills either size at an ask
-    /// took the print there, and where it refuses both at an ask the print's life ends within the
-    /// book's. A size refused at an ask within the side's life while the other fills is refused for
-    /// a reason of its own (the least fill under the listing's minimum as the print moves), and is
-    /// not quoted. These asks share one group a second with every other side reading a print.
+    /// listing's maximum age the door refuses every size. A SESSION listing fills on the old print
+    /// again in its closed phase, which on every one sampled begins at least two seconds later (see
+    /// [`Self::open_doors`]); its quote does not fall with the clock there. On a listing reading a
+    /// print each side is also asked, at the last block of each second of the life between the
+    /// read's block and its last ([`FrontClock::seconds_until`]), whether the door still fills its
+    /// smallest and its largest size; the life's end asks it too. The front refuses every size
+    /// while it refuses the print, so a door that fills either size at an ask took the print there,
+    /// and where it refuses both at an ask the print's life ends within the book's. A size refused
+    /// at an ask within the side's life while the other fills is refused for a reason of its own
+    /// (the least fill under the listing's minimum as the print moves), and is not quoted. These
+    /// asks share one group a second with every other side reading a print.
     ///
     /// A side whose print lapses within the book's life gets a life of its own: a fourth request
     /// asks every size of it at the last ask the print lived through and at each block between
@@ -3578,7 +3575,7 @@ impl DoorsReader {
                 (samples, route_from, holds, side_until_ms)
             };
             let views = pools.next().unwrap_or_default();
-            let Ok(route_gas) = self.pool_to_quote(door, views, doors) else {
+            let Ok(route_gas) = self.pool_to_quote(door, views) else {
                 continue;
             };
             let (bid, bid_route_from, bid_holds, bid_until_ms) = take(2 * d);
@@ -3588,6 +3585,7 @@ impl DoorsReader {
             reads.push(DoorRead {
                 listing: door.listing,
                 door: door.door,
+                pool: door.pool,
                 base: door.base,
                 quote: door.quote,
                 bid,
@@ -3789,7 +3787,7 @@ impl DoorsReader {
             else {
                 break;
             };
-            let Ok(route_gas) = self.pool_to_quote(door, views, doors) else {
+            let Ok(route_gas) = self.pool_to_quote(door, views) else {
                 continue;
             };
             let (bid, bid_route_from) = custody_run(bid, bid_route_from, route_gas.is_none());
@@ -3797,6 +3795,7 @@ impl DoorsReader {
             reads.push(DoorRead {
                 listing: door.listing,
                 door: door.door,
+                pool: door.pool,
                 base: door.base,
                 quote: door.quote,
                 bid,
@@ -3823,20 +3822,19 @@ impl DoorsReader {
 
     /// What a routed size of `door`, whose listing is quoted, is charged, from `views`, the pool's
     /// answers beside the door's samples ([`pool_views`]). `None` where it is served the sizes its
-    /// pool's custody fills and no other: on a credit listing whose route the pool's lenders do not
-    /// let be quoted ([`routable`]), or could move another of `doors`
-    /// ([`its_route_moves_another`]). Fails, with the reason logged, where the listing is not
-    /// quoted on that pool ([`quotable_pool`]): it is left out of this read, and no other is.
+    /// pool's custody fills and no other: on a listing with no credit mode, and on a credit listing
+    /// whose route the pool's lenders do not let be quoted ([`routable`]). Fails, with the reason
+    /// logged, where the listing is not quoted on that pool ([`quotable_pool`]): it is left out of
+    /// this read, and no other is.
     fn pool_to_quote(
         &self,
         door: &OpenDoor,
         views: &[Call3Result],
-        doors: &[OpenDoor],
     ) -> Result<Option<u64>, &'static str> {
         quotable_pool(views, &self.pool_versions).inspect_err(|reason| {
             debug!(listing = door.listing, pool = %door.pool, reason, "skipping listing");
         })?;
-        Ok(routable(views, door.indices).filter(|_| !its_route_moves_another(door, doors)))
+        Ok(routable(views, door.indices))
     }
 
     /// The front's plan for each of `sizes` on one side of a credit listing's `door`, the bid
@@ -3965,8 +3963,7 @@ impl DoorsReader {
 
     /// How far each side of each of `doors` reaches, the bid then the ask, at the next block
     /// `target` under `state`, or at `block` itself where neither is given (a chain whose words
-    /// stand in storage): zero for every side but a credit listing's that may route (on a pool none
-    /// of whose other doors here its route could move, see [`its_route_moves_another`]).
+    /// stand in storage): zero for every side but a credit listing's.
     ///
     /// The door's most-fillable read answers a credit listing with what its pool's custody fills
     /// unless the pool's own preview fills the whole of the maker's depth (`quoteFillable` in
@@ -3986,7 +3983,7 @@ impl DoorsReader {
         let asked: Vec<_> = doors
             .iter()
             .enumerate()
-            .filter(|(_, door)| door.credit && !its_route_moves_another(door, doors))
+            .filter(|(_, door)| door.credit)
             .flat_map(|(d, door)| {
                 [true, false].map(|bid| {
                     let probes = reach_probes(if bid { &door.bid } else { &door.ask });
@@ -4984,20 +4981,6 @@ fn stepped(samples: Vec<(U256, Option<(U256, FillPath)>)>) -> (Samples, Option<U
         })
         .collect();
     (samples, route_from)
-}
-
-/// Whether another of `doors` on the credit listing `door`'s pool could be moved by its route: one
-/// with a credit mode of its own, or one trading either of `door`'s tokens, since a route pays out
-/// what the pool holds of one, borrows the rest of it, and supplies the other or withdraws it. Each
-/// listing is served as a book of its own, and a route changes what such a one fills in the same
-/// transaction, so `door`'s routed sizes are then not served.
-fn its_route_moves_another(door: &OpenDoor, doors: &[OpenDoor]) -> bool {
-    let tokens = [door.base, door.quote];
-    doors.iter().any(|other| {
-        other.listing != door.listing &&
-            other.pool == door.pool &&
-            (other.credit || tokens.contains(&other.base) || tokens.contains(&other.quote))
-    })
 }
 
 /// A side's samples and its least routed size, or where `custody_only`, its custody run alone:
