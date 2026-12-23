@@ -775,12 +775,8 @@ impl EfficientPropBookSource {
         if now > timestamp.saturating_add(MAX_READ_LAG_SECS) {
             return Err(lagging(now, read.block_number, read.timestamp));
         }
-        // A builder chain's poll that found no map for the next block serves nothing: its block
-        // is the node's latest, which may lag a block served before, and is not counted as read.
-        if read.answered_at_block {
-            self.read_guard
-                .check_block_order(read.block_number)?;
-        }
+        self.read_guard
+            .check_block_order(read.block_number)?;
         if self.clock_behind(&read, now_ms) {
             read.doors.clear();
             read.outcome = PollOutcome::ClockBehind;
@@ -6551,12 +6547,17 @@ mod tests {
         }
 
         /// A load-balanced pair of nodes, one a block behind the other, after a served poll: the
-        /// newer node's poll serves the map for its next block, and the older node's, answered a
-        /// lagging URL's map for its own next block within the lag allowance, fails as a rollback,
-        /// so a block older than one served is never published. The listing carries, so the older
-        /// map's book would otherwise still be live, through the block after its own.
+        /// newer node's poll serves the map for its next block, and the older node's fails as a
+        /// rollback. Answered a lagging URL's map for its own next block within the lag allowance,
+        /// it would publish a block older than one served, still live since the listing carries;
+        /// answered the newer map, which is not for its next block, no book over the ones served.
+        #[rstest]
+        #[case::answered_its_own_next_blocks_map(next_map(&[(1, true)]))]
+        #[case::answered_the_newer_map(newer_map())]
         #[tokio::test]
-        async fn a_lagging_node_after_a_served_poll_fails_the_poll() {
+        async fn a_lagging_node_after_a_served_poll_fails_the_poll(
+            #[case] answered: serde_json::Value,
+        ) {
             let listing = FakeListing { carry: true, ..FakeListing::ethereum(1) };
             let now = (ETHEREUM_NEXT_TIME + 1) * 1000;
             let newer = FakeNode {
@@ -6569,10 +6570,8 @@ mod tests {
             let older = FakeNode::ethereum(vec![listing.clone()])
                 .spawn()
                 .await;
-            let ahead =
-                spawn_state_server(state_map(ETHEREUM_BLOCK + 2, ETHEREUM_SLOT + 1, &[(1, true)]))
-                    .await;
-            let behind = spawn_state_server(next_map(&[(1, true)])).await;
+            let ahead = spawn_state_server(newer_map()).await;
+            let behind = spawn_state_server(answered).await;
             let primary = ethereum_source(&newer.url(), vec![ahead.url()], now);
             assert_eq!(
                 primary
@@ -6594,6 +6593,11 @@ mod tests {
                     .contains("older than block"),
                 "{error}"
             );
+        }
+
+        /// The map for the block after the next.
+        fn newer_map() -> serde_json::Value {
+            state_map(ETHEREUM_BLOCK + 2, ETHEREUM_SLOT + 1, &[(1, true)])
         }
 
         /// A node stopped at its latest block while the state URL follows the chain: ten minutes
@@ -8829,7 +8833,6 @@ mod tests {
                 lead_ms: 0,
                 block_lives: false,
                 head_ms: None,
-                answered_at_block: true,
                 outcome: PollOutcome::Sampled,
                 priced: None,
                 doors: vec![DoorRead {

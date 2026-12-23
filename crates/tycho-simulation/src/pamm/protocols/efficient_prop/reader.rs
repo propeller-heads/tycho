@@ -390,11 +390,6 @@ pub(super) struct DoorsRead {
     /// where its listing carries, the one after: every side quoting is then served only until its
     /// own life's end less the landing allowance, and `until_ms` is the latest of those lives.
     pub block_lives: bool,
-    /// Whether the read was answered at `block_number`, which no later read may fall behind.
-    /// False where a builder chain's poll found no state map for the next block and served
-    /// nothing: its `block_number` is then the node's latest, which may be behind a block an
-    /// earlier poll served, and the read neither fails against that block nor raises it.
-    pub answered_at_block: bool,
     /// How the read ended, as its poll is counted where it publishes.
     pub outcome: PollOutcome,
     /// The milliseconds of the head the sides are timed from, where the chain names them and
@@ -1569,7 +1564,6 @@ impl DoorsReader {
                 lead_ms,
                 doors: Vec::new(),
                 block_lives: false,
-                answered_at_block: true,
                 outcome: PollOutcome::Sampled,
                 head_ms: None,
                 priced: None,
@@ -1603,7 +1597,6 @@ impl DoorsReader {
             lead_ms,
             doors,
             block_lives: false,
-            answered_at_block: true,
             outcome: PollOutcome::Sampled,
             head_ms: None,
             priced: None,
@@ -1623,8 +1616,8 @@ impl DoorsReader {
     /// the node's latest, at the slot right after its (its time 12 s after the latest block's), is
     /// used: a map at or behind it is for a block already made, one further ahead was made on state
     /// the node has not seen, and one at a later slot would be sampled at a time the block does not
-    /// land at. Where no map is used, the read serves nothing, and its block, the node's latest, is
-    /// not counted as read: neither a map far ahead nor a state URL ahead of the node fails or
+    /// land at. Where no map is used, the read serves nothing, and its block is still the one after
+    /// the node's latest: neither a map far ahead nor a state URL ahead of the node fails or
     /// holds back a later poll. A listing is served only where one answer writes its quote's stamp
     /// slot with a stamp the next block fills, and each price contract it reads (see
     /// [`Self::take_next_block`]). Each side is sampled at the next block and, where its listing
@@ -1680,13 +1673,12 @@ impl DoorsReader {
             return Err(lagging(started, head.number, head.timestamp));
         }
         let mut read = DoorsRead {
-            block_number: head.number,
+            block_number: head.number.saturating_add(1),
             timestamp: head.timestamp.max(started),
             until_ms: head.ms.saturating_add(1),
             lead_ms: 0,
             doors: Vec::new(),
             block_lives: true,
-            answered_at_block: false,
             outcome: PollOutcome::NoStateMap,
             head_ms: None,
             priced: None,
@@ -1708,8 +1700,6 @@ impl DoorsReader {
         }
         let clock = head.at_block(next.number, next.time);
         read.outcome = PollOutcome::Sampled;
-        read.answered_at_block = true;
-        read.block_number = next.number;
         read.timestamp = next.time;
         read.until_ms = clock.ms.saturating_add(1);
         let block = BlockId::number(head.number);
