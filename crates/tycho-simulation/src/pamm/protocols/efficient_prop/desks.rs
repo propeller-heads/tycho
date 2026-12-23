@@ -107,7 +107,8 @@ pub(super) struct ApprovedDesks {
 
 impl ApprovedDesks {
     /// The desks `fixed` and, where `url` is given, the list it answers for chain `chain_id`,
-    /// each read given `timeout` and ruling until it is `max_age` old.
+    /// each read given `timeout` and ruling until it is `max_age` old. Refuses a `max_age` under
+    /// twice [`READ_EVERY`], with which a list that answers could stop ruling between two reads.
     pub(super) fn new(
         fixed: BTreeSet<Address>,
         url: Option<Url>,
@@ -117,6 +118,13 @@ impl ApprovedDesks {
     ) -> Result<Self, FeedError> {
         let remote = url
             .map(|url| {
+                if max_age < 2 * READ_EVERY {
+                    return Err(FeedError::InvalidInput(format!(
+                        "Efficient PropAMM desk list's largest age must be at least {:?}, not \
+                         {max_age:?}",
+                        2 * READ_EVERY
+                    )));
+                }
                 // A redirect is not followed: the URL answers for itself, or the read fails.
                 let client = Client::builder()
                     .timeout(timeout)
@@ -125,7 +133,7 @@ impl ApprovedDesks {
                     .map_err(|e| {
                         FeedError::InvalidInput(format!("Efficient PropAMM desk list client: {e}"))
                     })?;
-                Ok::<_, FeedError>(Arc::new(Remote {
+                Ok(Arc::new(Remote {
                     client,
                     url,
                     chain_id,

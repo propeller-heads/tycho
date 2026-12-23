@@ -285,8 +285,10 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// How old the read of [`Self::with_approved_desks_url`]'s list may be while the list rules.
-    /// Ten minutes by default.
+    /// How old the read of [`Self::with_approved_desks_url`]'s list may be while the list rules:
+    /// ten minutes by default, and 30 s, two reads, at the least, under which the feed does not
+    /// build. It bounds how long a list rules while its URL fails. While the URL answers, a desk
+    /// the list drops leaves with the next read, whatever this is.
     pub fn with_approved_desks_max_age(mut self, max_age: Duration) -> Self {
         self.approved_desks_max_age = max_age;
         self
@@ -476,12 +478,13 @@ impl EfficientPropFeedBuilder {
     /// Fails for a chain other than Ethereum, Base, BNB Chain, Arbitrum and Robinhood, for Ethereum
     /// or BNB Chain without a state URL or another with one, for an RPC URL, a state URL or a desk
     /// list URL that is not one, for a state URL or a desk list URL that is neither https nor http
-    /// to a loopback host, for a front, factory or implementation that is not an address or is the
-    /// zero address, for a pool code version that cannot be read as 5, for a feed config that never
-    /// withdraws a snapshot, for a number of sizes outside 1 to 64, and for the fallback router off
-    /// Ethereum or on a front its figures were not measured on. The node's chain is checked on
-    /// every poll, which fails fatally when the node serves another one the front stands on; where
-    /// no front stands there, each poll fails and is retried.
+    /// to a loopback host, for a desk list's largest age under 30 s, for a front, factory or
+    /// implementation that is not an address or is the zero address, for a pool code version that
+    /// cannot be read as 5, for a feed config that never withdraws a snapshot, for a number of
+    /// sizes outside 1 to 64, and for the fallback router off Ethereum or on a front its figures
+    /// were not measured on. The node's chain is checked on every poll, which fails fatally when
+    /// the node serves another one the front stands on; where no front stands there, each poll
+    /// fails and is retried.
     pub fn build(self) -> Result<EfficientPropFeed, FeedError> {
         telemetry::init();
         let chain = self.book_config.chain;
@@ -4718,6 +4721,12 @@ mod tests {
             ..EfficientPropFeedBuilder::default_feed_config(Chain::Base)
         }),
         "set max_snapshot_age"
+    )]
+    #[case::a_desk_list_ruling_for_under_two_reads(
+        |builder: EfficientPropFeedBuilder| builder
+            .with_approved_desks_url("https://desks")
+            .with_approved_desks_max_age(Duration::from_millis(29_999)),
+        "desk list's largest age"
     )]
     fn the_builder_refuses_what_it_cannot_run(
         #[case] change: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
