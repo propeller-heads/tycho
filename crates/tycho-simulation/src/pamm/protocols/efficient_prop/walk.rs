@@ -189,7 +189,7 @@ impl SideWalk {
         board: U256,
         step_base_ppm: u64,
     ) -> Option<Self> {
-        if !STEP_BASES_PPM.contains(&step_base_ppm) || quote.mantissa == 0 {
+        if quote.mantissa == 0 {
             return None;
         }
         // the board unit counts the token the side pays: the quote's on the bid (pair word bits
@@ -205,7 +205,7 @@ impl SideWalk {
             return None;
         }
         let (total, paid, _) = place(quote.high, bid, word_bits(board, 52, FILLED_BITS));
-        Some(Self {
+        let walk = Self {
             bid,
             anchor,
             offset_ppm: if bid { quote.bid_offset_ppm } else { quote.ask_offset_ppm },
@@ -213,7 +213,14 @@ impl SideWalk {
             cursor: U256::from(paid).checked_mul(unit)?,
             high: quote.high,
             step_base_ppm,
-        })
+        };
+        walk.in_range().then_some(walk)
+    }
+
+    /// Whether its step base is one of the four a listing may have and its offset is under the
+    /// whole price, so that no level's discount passes a `u64`.
+    pub(super) fn in_range(&self) -> bool {
+        STEP_BASES_PPM.contains(&self.step_base_ppm) && self.offset_ppm < PPM
     }
 
     /// A level's output per input base unit at discount `discount_ppm` off the anchor, scaled:

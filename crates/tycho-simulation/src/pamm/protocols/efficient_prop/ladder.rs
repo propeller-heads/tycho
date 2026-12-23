@@ -118,10 +118,16 @@ impl Ladder {
         Ok(Self { points, chords, route_from, walk: None })
     }
 
-    /// The ladder quoting `walk` between its samples: fails where it routes, has no sample, or
-    /// `walk` does not take some sample's input whole for exactly the door's output there, and the
-    /// ladder is then left to its chords.
+    /// The ladder quoting `walk` between its samples: fails where no listing has the walk's step
+    /// base or offset, the ladder routes or has no sample, or `walk` does not take some sample's
+    /// input whole for exactly the door's output there, and the ladder is then left to its chords.
     pub(super) fn with_walk(mut self, walk: SideWalk) -> Result<Self, String> {
+        if !walk.in_range() {
+            return Err(format!(
+                "no listing has a step base of {} ppm and an offset of {} ppm",
+                walk.step_base_ppm, walk.offset_ppm
+            ));
+        }
         if self.route_from.is_some() || self.points.is_empty() {
             return Err("a side that routes, or quoted nothing, is not walked".into());
         }
@@ -803,7 +809,8 @@ mod tests {
     }
 
     /// A walk that pays other than the door at any sample is not kept, nor on a side that routes,
-    /// and a ladder read back holds its walk to its samples again.
+    /// and a ladder read back holds its walk to its samples again, and to a listing's step bases
+    /// and a side's offset.
     #[test]
     fn a_walk_is_kept_only_where_it_pays_every_sample() {
         let off_by_one = vec![(eighth(2), U256::from(3_277_685_137u64))];
@@ -820,9 +827,20 @@ mod tests {
             .unwrap();
         let json = serde_json::to_value(&walked).unwrap();
         assert_eq!(serde_json::from_value::<Ladder>(json.clone()).unwrap(), walked);
-        let mut tampered = json;
+        let mut tampered = json.clone();
         // 3,277,685,137: a unit over what the walk pays
         tampered["points"][0][1] = serde_json::json!("0xc35d8191");
         assert!(serde_json::from_value::<Ladder>(tampered).is_err());
+        for (field, value) in [("step_base_ppm", 1u64 << 62), ("offset_ppm", u64::MAX)] {
+            let mut crafted = json.clone();
+            crafted["walk"][field] = serde_json::json!(value);
+            let error = serde_json::from_value::<Ladder>(crafted).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&value.to_string()),
+                "{error}"
+            );
+        }
     }
 }
