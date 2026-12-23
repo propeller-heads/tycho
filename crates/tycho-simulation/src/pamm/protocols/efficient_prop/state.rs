@@ -431,10 +431,11 @@ impl EfficientPropState {
         Self { bid: empty(), ask: empty(), ..self.clone() }
     }
 
-    /// Finds the largest integer `amount_in` in `[lo, hi]` whose quote clears
+    /// Searches `[lo, hi]` for the largest integer `amount_in` whose quote clears
     /// `amount_out * limit_den >= amount_in * limit_num`, using monotone snap-down and tooth-peak
-    /// bisection so integer-floor sawtooth troughs neither cause false misses nor stop early on an
-    /// interior tooth edge.
+    /// bisection against the sawtooth the integer floor makes of the output. What it returns
+    /// always clears. Where the limit is within rounding of the side's own price, it can fall
+    /// short of the largest that clears, or be `None` though one does.
     fn find_largest_clearing_in_span(
         &self,
         lo: &BigUint,
@@ -492,15 +493,19 @@ impl EfficientPropState {
         let lo_out = lo_quote.amount.clone();
         let mut best =
             if clears(lo, &lo_quote.amount) { Some((lo.clone(), lo_quote)) } else { None };
-        if best.is_none() && lo_out == upper_quote.amount {
+        // A span's average price is highest at one of its ends. The upper one misses, so nothing
+        // clears where the lower one pays as little or misses by more than its output's rounding.
+        if best.is_none() &&
+            (lo_out == upper_quote.amount || (&lo_out + &one) * limit_den < lo * limit_num)
+        {
             return Ok(None);
         }
 
         // Tooth-peak bisection decouples `best` from `[search_lo, search_hi]`: when `mid` falls in
-        // a floor trough whose tooth peak `snap(y(mid))` clears, we record that peak and advance
-        // `search_lo` so higher clearing teeth are not discarded.
+        // a floor trough whose tooth peak `snap(y(mid))` clears, we record that peak and go on
+        // searching above `mid`.
         let mut search_lo = lo.clone();
-        let mut search_hi = upper.clone();
+        let mut search_hi = upper;
         while &search_hi - &search_lo > one {
             let mid = (&search_lo + &search_hi) / 2u32;
             let mid_quote = self.get_amount_out(mid.clone(), token_in, token_out)?;
@@ -531,46 +536,9 @@ impl EfficientPropState {
             }
         }
 
-        self.probe_higher_teeth(&mut best, (lo, &upper), lo_out, tokens, limit)?;
         Ok(best.map(|(amount_in, quote)| {
             PoolSwap::new(amount_in, quote.amount, quote.new_state, None)
         }))
-    }
-
-    /// Probes the next few tooth peaks above `best` (or `lo_out`) within `[lo, upper]` to recover
-    /// any sub-2-wei floor/ceil resonance right at the continuous crossing.
-    fn probe_higher_teeth(
-        &self,
-        best: &mut Option<(BigUint, GetAmountOutResult)>,
-        bounds: (&BigUint, &BigUint),
-        lo_out: BigUint,
-        tokens: (&Token, &Token),
-        limit: (&BigUint, &BigUint),
-    ) -> Result<(), SimulationError> {
-        let (lo, upper) = bounds;
-        let (token_in, token_out) = tokens;
-        let (limit_num, limit_den) = limit;
-        let base_out = best
-            .as_ref()
-            .map_or(lo_out, |(_, quote)| quote.amount.clone());
-        let mut last_tested = best
-            .as_ref()
-            .map_or(BigUint::ZERO, |(amount_in, _)| amount_in.clone());
-        for step in 1u32..=16 {
-            let cand = ((&base_out + BigUint::from(step)) * limit_den) / limit_num;
-            if &cand > upper {
-                break;
-            }
-            if &cand < lo || cand <= last_tested {
-                continue;
-            }
-            last_tested = cand.clone();
-            let cand_quote = self.get_amount_out(cand.clone(), token_in, token_out)?;
-            if &cand_quote.amount * limit_den >= &cand * limit_num {
-                record_best(best, cand, cand_quote);
-            }
-        }
-        Ok(())
     }
 }
 
@@ -654,6 +622,8 @@ impl ProtocolSim for EfficientPropState {
             &token_out.address,
         )?;
         self.ensure_quotable(direction, Instant::now())?;
+        #[cfg(test)]
+        tests::QUOTES.set(tests::QUOTES.get() + 1);
         if amount_in.bits() > 256 {
             return Err(SimulationError::InvalidInput("amount exceeds uint256".into(), None));
         }
@@ -722,6 +692,10 @@ impl ProtocolSim for EfficientPropState {
         ))
     }
 
+    /// The largest trade the search finds that clears a trade-price limit within the amounts asked
+    /// for. Every answer clears the limit. Where the limit is within rounding of the side's own
+    /// price, the answer can fall short of the largest trade that clears, or be none though one
+    /// does.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         let token_in = params.token_in();
         let token_out = params.token_out();
@@ -777,9 +751,9 @@ impl ProtocolSim for EfficientPropState {
                 None,
             ));
         }
-        // Walk quotable rung spans in descending order so the first clearing trade is the largest
-        // clearing trade, a side whose limit clears returns it in O(1), and credit-route gaps are
-        // never probed.
+        // From the largest sizes down, so that a trade found in one span is larger than any in the
+        // spans below it, a side whose limit clears is answered in one quote, and credit-route
+        // gaps are never probed.
         for (span_lo, span_hi) in side.quotable_spans().into_iter().rev() {
             let span_lo = u256_to_biguint(span_lo);
             let span_hi = u256_to_biguint(span_hi);
@@ -822,13 +796,22 @@ impl ProtocolSim for EfficientPropState {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use num_traits::ToPrimitive;
     use rstest::rstest;
 
     use super::*;
-    use crate::pamm::protocols::efficient_prop::test_support::{
-        usdc, weth, weth_usdc_credit_state, weth_usdc_state,
+    use crate::pamm::protocols::efficient_prop::{
+        reader::sizes,
+        test_support::{usdc, weth, weth_usdc_credit_state, weth_usdc_state},
+        walk::SideWalk,
     };
+
+    thread_local! {
+        /// How many quotes this test's thread has asked of a state.
+        pub(super) static QUOTES: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn amount(value: u64) -> BigUint {
         BigUint::from(value)
@@ -1636,6 +1619,52 @@ mod tests {
             matches!(pool_target, Err(SimulationError::InvalidInput(_, None))),
             "{pool_target:?}"
         );
+    }
+
+    /// A limit past every price of a side is told after at most four quotes a stretch, none of
+    /// them bisected: a bid of 300,000 USDC at 3,000 USDC a WETH, its first level 100 ppm under
+    /// that and 16 more 20 ppm apart, sampled as the feed samples it.
+    #[rstest]
+    #[case::at_the_mid(3_000_000_000)]
+    #[case::a_basis_point_over(3_000_300_000)]
+    #[case::ten_percent_over(3_300_000_000)]
+    fn a_limit_nothing_clears_is_told_in_a_few_quotes(#[case] usdc_per_weth: u128) {
+        let walk = SideWalk {
+            bid: true,
+            anchor: U256::from(3_000_000_000u64) * U256::from(10u8).pow(U256::from(18u8)),
+            offset_ppm: 100,
+            total: U256::from(300_000_000_000u64),
+            cursor: U256::ZERO,
+            // the first tier a quarter of the total, 16 rungs, a step of 20 ppm
+            high: ((1 << 7) | (15 << 3) | 4) << 26,
+            step_base_ppm: 10,
+        };
+        let ends = walk.level_ends();
+        let mut inputs = sizes(*ends.last().unwrap(), 12, U256::from(300_000_000_000_000u64));
+        inputs.extend(ends);
+        inputs.sort_unstable();
+        inputs.dedup();
+        let points: Vec<_> = inputs
+            .into_iter()
+            .map(|input| (input, walk.walk(input).unwrap().1))
+            .collect();
+        let mut state = weth_usdc_state();
+        state.bid = Ladder::new(points, None)
+            .unwrap()
+            .with_walk(walk)
+            .unwrap();
+        let stretches = state.bid.quotable_spans().len();
+        QUOTES.set(0);
+
+        let swap = state.query_pool_swap(&QueryPoolSwapParams::new(
+            weth(),
+            usdc(),
+            trade_limit(usdc_per_weth, 1_000_000_000_000_000_000, None, None),
+        ));
+
+        assert!(matches!(swap, Err(SimulationError::InvalidInput(_, None))), "{swap:?}");
+        let quotes = QUOTES.get();
+        assert!(quotes <= 4 * stretches, "{quotes} quotes over {stretches} stretches");
     }
 
     /// A flat 18-decimal-to-8-decimal ladder whose endpoints both land in integer-floor sawtooth
