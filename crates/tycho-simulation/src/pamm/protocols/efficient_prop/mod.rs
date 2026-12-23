@@ -17,9 +17,9 @@
 //! door in its `pamm_address` static attribute, which tycho-execution's generic
 //! `PropAMMSwapEncoder` packs for `PropAMMExecutor`: the router sends the input to the door, then
 //! calls `swap(tokenIn, tokenOut, amountIn, 0, receiver, block.timestamp)`. The door takes push
-//! payment (the front pulls the input from the door under a standing grant the door set at its
-//! creation), a `minAmountOut` of zero is accepted (the router enforces the user's), and a fill is
-//! all or nothing.
+//! payment (it sends the input on to the listing's pool and calls the front's paid entry), a
+//! `minAmountOut` of zero is accepted (the router enforces the user's), and a fill is all or
+//! nothing.
 //!
 //! # Finding the doors
 //!
@@ -287,15 +287,16 @@
 //!
 //! A door's quote and fill read the transaction's priority fee (gas price less basefee). The feed
 //! quotes with no gas price, so at no tip. A listing prices the same at any tip under its cap,
-//! unless a source it reads tells the fill from the quote (see Pricing). But every listing on Base
-//! has a taker tip cap: the front lets a listing's word stand only while it has one, and refuses a
-//! swap sent with a priority fee above it (`TipCapped`), the whole route reverting. The cap is the
-//! listing's own setting, which its operator may change, and the sender's priority fee is chosen
-//! after the route is priced, so the books cannot hold a route to it. Each book instead carries its
-//! listing's cap at the read, in wei per gas, in the
+//! unless a source it reads tells the fill from the quote (see Pricing). But every listing on
+//! Base, Arbitrum and Robinhood has a taker tip cap: the front lets a listing's word stand only
+//! while it has one, and refuses a swap sent with a priority fee above it (`TipCapped`), the whole
+//! route reverting. The cap is the listing's own setting, which its operator may change, and the
+//! sender's priority fee is chosen after the route is priced, so the books cannot hold a route to
+//! it. Each book instead carries its listing's cap at the read, in wei per gas, in the
 //! [`TIP_CAP_WEI_ATTRIBUTE`] static attribute (absent for a listing with none): a solver that
-//! routes through a door must send at or under it. A caller that always sends above some priority
-//! fee leaves out the listings that would refuse it with
+//! routes through a door must send at or under it. On Arbitrum a listing door also refuses any swap
+//! run inside a retryable ticket's redeem, at any tip. A caller that always sends above some
+//! priority fee leaves out the listings that would refuse it with
 //! [`EfficientPropFeedBuilder::min_tip_cap_wei`] (0 by default, none left out).
 //!
 //! # On Ethereum

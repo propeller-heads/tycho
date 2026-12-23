@@ -5,7 +5,7 @@ Some venues price off the chain. Instead of pool state Tycho reads from the chai
 Two kinds share that shape, and the difference shows at execution:
 
 * **RFQ market makers** — Aqua0, Bebop, Euclid, Hashflow, Liquorice and Native. The streamed book prices **indicatively**, for simulation; at encoding time the maker signs a **binding** quote, firm for a few seconds (longer for Aqua0, see below), and may decline the trade.
-* **Off-chain-priced pAMMs** — Metric, ElFomoFi, Hanji, BaiBai and LiquidFi. The book prices a pool you execute against directly: there is no quote to request and nothing to sign. The ElFomoFi, Hanji, BaiBai and LiquidFi feeds read their books from the chain over JSON-RPC rather than from a venue API, so they need an RPC node of the chain and no credentials.
+* **Off-chain-priced pAMMs** — Metric, ElFomoFi, Hanji, BaiBai, LiquidFi and Efficient PropAMM. The book prices a pool you execute against directly: there is no quote to request and nothing to sign. The ElFomoFi, Hanji, BaiBai, LiquidFi and Efficient PropAMM feeds read their books from the chain over JSON-RPC rather than from a venue API, so they need an RPC node of the chain and no credentials.
 
 | Protocol    | Kind | Simulation Time | Credentials | Chains                                            | Protocol system  |
 |-------------|------|-----------------|-------------|---------------------------------------------------|------------------|
@@ -20,6 +20,7 @@ Two kinds share that shape, and the difference shows at execution:
 | `hanji`     | pAMM | -               | None        | Base                                              | `pamm:hanji`     |
 | `baibai`    | pAMM | -               | None        | Base                                              | `pamm:baibai`    |
 | `liquidfi`  | pAMM | -               | None        | BSC, Base                                         | `pamm:liquidfi`  |
+| `efficient_prop` | pAMM | -          | None        | Ethereum, BSC, Base, Arbitrum, Robinhood; no books until you approve a maker | `pamm:efficient_prop` |
 
 A feed runs wherever its venue prices, which is what the table lists. Settling a swap against one additionally needs a Tycho executor for that venue on that chain; `config/executor_addresses.json` in tycho-execution lists the deployments.
 
@@ -102,7 +103,7 @@ To get token information from Tycho Indexer RPC please use [load\_all\_tokens](s
 
 ### Book feeds
 
-Each venue has its own feed type (`Aqua0Feed`, `BebopFeed`, `EuclidFeed`, `HashflowFeed`, `LiquoriceFeed`, `NativeFeed`, `MetricFeed`, `ElfomofiFeed`, `HanjiFeed`, `BaibaiFeed`, `LiquidfiFeed`), built from a shared `BookFeedConfig` plus provider-specific credentials and options. Every feed implements the `SnapshotFeed` trait — a live price feed that publishes the provider's latest complete set of books, or withdraws when nothing is servable (before the first set arrives, and after one goes stale). You read it through `BookFeedStreams`, which owns the channels and the feed tasks: each feed runs in its own task and hands you the newest set through a watch channel, so falling behind costs you skipped snapshots rather than a stalled venue connection. Binding quotes are not part of the feed — for the RFQ venues, the states it emits request them at encoding time through their embedded client.
+Each venue has its own feed type (`Aqua0Feed`, `BebopFeed`, `EuclidFeed`, `HashflowFeed`, `LiquoriceFeed`, `NativeFeed`, `MetricFeed`, `ElfomofiFeed`, `HanjiFeed`, `BaibaiFeed`, `LiquidfiFeed`, `EfficientPropFeed`), built from a shared `BookFeedConfig` plus provider-specific credentials and options. Every feed implements the `SnapshotFeed` trait — a live price feed that publishes the provider's latest complete set of books, or withdraws when nothing is servable (before the first set arrives, and after one goes stale). You read it through `BookFeedStreams`, which owns the channels and the feed tasks: each feed runs in its own task and hands you the newest set through a watch channel, so falling behind costs you skipped snapshots rather than a stalled venue connection. Binding quotes are not part of the feed — for the RFQ venues, the states it emits request them at encoding time through their embedded client.
 
 Example setup for Bebop:
 
@@ -372,13 +373,13 @@ The priority-fee values above were measured on Base at block 64,740,000. `PropVa
 {% hint style="warning" %}
 **Efficient PropAMM: approved makers, settings and gas**
 
-Anyone can reserve a listing and post quotes to it. The feed serves a listing only when you approve its maker's desk contract through `EfficientPropFeedBuilder::with_approved_desks` or `with_approved_desks_url` (`{"chainId": 1, "updatedAt": <Unix seconds>, "desks": ["0x…"]}`). A fresh remote list replaces the static desk set for up to ten minutes. A feed built without either serves no books, and an unreadable remote list adds no desks.
+Anyone can reserve a listing and post quotes to it. The feed serves a listing only when you approve its maker's desk contract through `EfficientPropFeedBuilder::with_approved_desks` or `with_approved_desks_url` (`{"chainId": 1, "updatedAt": <Unix seconds>, "desks": ["0x…"]}`). A fresh remote list replaces the static desk set for up to ten minutes; after that your own set rules, less every desk the list left out. A feed built without either serves no books, and an unreadable remote list adds no desks.
 
 Approving a desk means trusting the pools it binds to. A pool's operator can change its hook or price source after a delay. A fill may then revert, at the cost of its gas, or pay less than quoted, never less than the taker's minimum.
 
-A new pool, pair, lender, price source or safety hook, and an upgrade of a front, need no change on your side. Two things do:
+A new pool, pair, lender, price source or safety hook, and an upgrade of a front that keeps its storage layout and views, need no change on your side. Two things do:
 
-* **A new maker:** approve its desk contract, on each chain by itself: the same address can be another party's desk on another chain. If you also run the [price level stream](price-level-stream.md) with `auto_detect`, pass the desk contract to `deny_pamm` there: it takes no swap.
+* **A new maker:** approve its desk contract, on each chain by itself: the same address can be another party's desk on another chain. If you also run the [price level stream](price-level-stream.md) with `auto_detect`, pass the desk contract to `deny_pamm` there: it takes no swap. Pass it every door over these listings that the stream carries too, or it offers the same liquidity a second time. `with_known_pamms` denies one desk contract (`0x7b5e145257ecb84aa35c748b9941df564750a1d0`) and one door (`0xbb19377f3481b3c47ac946f9ecb339a60895d2c6`) by itself: on a stream built without it, deny those two as well.
 * **A later version of the pool contract:** the feed serves pools of version 5. Name a later version with `pool_versions_read_as_5` where it keeps version 5's views and swap interface; otherwise it needs a new release of the crate.
 
 The feed runs on Ethereum, BNB Chain, Base, Arbitrum and Robinhood. The front and its listing-door factory have one address on every chain, which the feed knows, so you set the chain in the book configuration, an RPC URL of that chain and your approved desks:
@@ -394,7 +395,7 @@ let feed = EfficientPropFeedBuilder::new(book_config, rpc_url)
 
 Two lists narrow what the feed serves, and restrict nothing when left empty: the `implementations` of an `EfficientPropDeployment` given to `with_deployment` names the front implementations you accept, and a front on another ends the feed; `approved_price_sources` names the price sources a listing may read.
 
-The feed always skips tokenized-stock pairs, listings of credit mode 3, and pools whose compliance hook screens who swaps.
+The feed always skips tokenized-stock pairs, listings of credit mode 3, SESSION listings with a closed phase, tied listings, and pools whose compliance hook screens who swaps. On Ethereum and BNB Chain it also skips listings that read a guarded price source, and on BNB Chain those whose tip cap is under the node's gas price.
 
 Tycho configures `PropAMMExecutor` on Ethereum (`0xc196f22d69d41A2B1DbF6ef8d28C09bc2CA4E4fa`) and Base (`0xF30f4c985fCA63913f421F78058031FA6514eF7f`). BNB Chain, Arbitrum, and Robinhood await its deployment and their `executor_addresses.json` entries: until then Tycho simulates those books without encoding swaps.
 {% endhint %}
@@ -402,9 +403,9 @@ Tycho configures `PropAMMExecutor` on Ethereum (`0xc196f22d69d41A2B1DbF6ef8d28C0
 {% hint style="warning" %}
 **Efficient PropAMM: taker tip cap**
 
-Each listing door reverts any swap whose priority fee (gas price minus base fee) exceeds the listing's taker tip cap. The listing's operator controls that cap and can raise or lower it between blocks, while you choose the priority fee after pricing the route.
+Each listing door reverts any swap whose priority fee (gas price minus base fee) exceeds the listing's taker tip cap. The listing's operator controls that cap and can lower it at once, and raise it after the pool's delay, while you choose the priority fee after pricing the route.
 
-Each book reports the listing's cap at the read in the `tip_cap_wei` static attribute (wei per gas) and omits the attribute when the listing sets no cap. Submit routes through listing doors at or below the lowest cap on the route. If your solver always bids above a floor priority fee, pass it to `EfficientPropFeedBuilder::min_tip_cap_wei` to drop listings with lower caps.
+Each book reports the listing's cap at the read in the `tip_cap_wei` static attribute (wei per gas) and omits the attribute when the listing sets no cap. Submit routes through listing doors at or below the lowest cap on the route. On Arbitrum a listing door also refuses any swap run inside a retryable ticket's redeem, at any tip. If your solver always bids above a floor priority fee, pass it to `EfficientPropFeedBuilder::min_tip_cap_wei` to drop listings with lower caps.
 {% endhint %}
 
 {% hint style="warning" %}
@@ -429,7 +430,7 @@ A credit-mode listing fills sizes past its pool's own tokens through the pool's 
 | the pool pays from its own tokens | 96,744 | +70,426 |
 | goes through the pool's lender | 477,872 | +154,720 on Morpho Blue, +1,741,363 on Venus |
 
-Each figure is the least first fill in a fresh block measured of its kind, after refunds, so no swap is charged more than such a fill costs. One exception: where a pool's guardian has shut its direct lane, every size of a credit-mode listing goes through the pool's own swap and is charged the second figure, even one the pool's own tokens cover. Safety hooks are not in them: with one to three of them, a fill from the pool's own tokens cost 274,879 to 509,612. No fill was measured on Base, Arbitrum or Robinhood: in the contracts' own tests, the same kind of fill costs 7,000 to 8,000 more gas on the build those chains run.
+Each figure is the least first fill in a fresh block measured of its kind, after refunds, so no swap is charged more than such a fill costs. One exception: where a pool's operator or guardian has shut its direct lane, every size of a credit-mode listing goes through the pool's own swap and is charged the second figure, even one the pool's own tokens cover. Safety hooks are not in them: with one to three of them, a fill from the pool's own tokens cost 274,879 to 509,612. No fill was measured on Base, Arbitrum or Robinhood: in the contracts' own tests, the same kind of fill costs 7,000 to 8,000 more gas on the build those chains run.
 
 **Never size a gas limit from those figures.** A fill uses its refund before the transaction ends, and each nested call holds back 1/64 of the gas it is given. Every book names what one swap adds to a transaction's gas limit in the static attribute `gas_limit_addition`: 3,500,000, the dearest fill measured (2,305,335 before refunds) and half of it. A book whose swaps all cost the same also reports that figure as `expected_gas`; a credit-mode listing omits it. Neither attribute covers your fallback pool.
 

@@ -216,7 +216,7 @@ impl EfficientPropFeedBuilder {
     /// covers its sources. The source's code runs inside the quote and again inside the fill, and
     /// it can tell the two apart: by what the call reads of its transaction and block, and by
     /// state the fill has already changed when the source runs. On this route the front holds its
-    /// lock through the fill, and the input is already at the door. A source that tells them apart
+    /// lock through the fill, and the input is already at the pool. A source that tells them apart
     /// can fill a real transaction for less than the book quoted, down to the route's minimum
     /// output. To serve checked sources alone, name those whose code cannot change and whose
     /// answer comes from their own stored prices and the clock alone: a listing is then served
@@ -250,9 +250,10 @@ impl EfficientPropFeedBuilder {
     /// [`Self::with_approved_desks_url`], serves nothing.
     ///
     /// Approve a desk on each chain by itself. A desk contract's address follows from its desk's id
-    /// alone, and each front gives the ids in the order its desks are opened, so the address of a
-    /// maker's desk on one chain may be another party's on the next. Name it there once the front
-    /// answers the maker's own cold key for that id: the low 160 bits of `deskOf`'s first word.
+    /// and the front's desk code, and each front gives the ids in the order its desks are opened,
+    /// so the address of a maker's desk on one chain may be another party's on the next, or
+    /// nobody's. Name it there once the front answers the maker's own cold key for that id: the low
+    /// 160 bits of `deskOf`'s first word.
     pub fn with_approved_desks(mut self, desks: impl IntoIterator<Item = Bytes>) -> Self {
         self.approved_desks = desks.into_iter().collect();
         self
@@ -409,7 +410,9 @@ impl EfficientPropFeedBuilder {
     /// wait for the slowest pool, but no longer than half the request timeout, nor than half a
     /// block on BNB Chain: a pool that takes longer is left out of that poll, and from the second
     /// time in a row for ten times as long. Makers whose books must not wait for one another's can
-    /// each be given a feed of their own, by a builder each with its own approved desks.
+    /// each be given a feed of their own, by a builder each with its own approved desks, added
+    /// under a label of its own. Desks that hold listings of one pool belong in one feed: only
+    /// there does a credit listing give up a route that moves what the pool's other listings fill.
     ///
     /// One listing reading no print makes 12 calls a poll, 8 `eth_getStorageAt` and 4 `eth_call`,
     /// which run 64 door quotes of about 70k to 110k gas each: at 250 ms, 48 calls and 256 quotes a
