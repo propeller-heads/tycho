@@ -620,12 +620,12 @@ impl NextBlockReader {
     }
 
     /// Asks every URL for its map at once, and keeps each map in the configured order of its URL.
-    /// Once one URL has answered with a map carrying an entry, the others have the cadence's merge
-    /// window ([`Cadence::merge_window`]) more to answer: a map with no entry does not start the
-    /// window, so a fast empty answer does not cut off a slower one carrying the updates, which
-    /// has until its request times out. An answer that is not a map with a block
-    /// number and a slot on the beacon grid is left out, and so is an entry that does not parse;
-    /// the read fails only where no URL answers with a map.
+    /// Once one URL has answered with a map carrying an entry, every entry of it readable, the
+    /// others have the cadence's merge window ([`Cadence::merge_window`]) more to answer: a map
+    /// that covers no listing does not start the window, so it does not cut off a slower one
+    /// carrying the updates, which has until its request times out. An answer that is not a map
+    /// with a block number and a slot on the beacon grid is left out, and so is an entry that does
+    /// not parse; the read fails only where no URL answers with a map.
     pub(super) async fn read(&self) -> Result<StateMaps, FeedError> {
         let mut pending: FuturesUnordered<_> = self
             .urls
@@ -648,7 +648,7 @@ impl NextBlockReader {
             };
             match answer {
                 Ok(map) => {
-                    if !map.accounts.is_empty() {
+                    if !map.malformed && !map.accounts.is_empty() {
                         window.get_or_insert_with(|| {
                             tokio::time::Instant::now() + self.cadence.merge_window()
                         });
@@ -854,9 +854,12 @@ fn given(value: Option<&str>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pamm::protocols::efficient_prop::{
-        slots::DeskHead,
-        test_support::{quote_word, FIRM_BASE, QUOTE_BASE, VECTOR_WORDS},
+    use crate::{
+        pamm::protocols::efficient_prop::{
+            slots::DeskHead,
+            test_support::{quote_word, FIRM_BASE, QUOTE_BASE, VECTOR_WORDS},
+        },
+        snapshot_feed::http::test_support::{spawn_http_server, MockHttpServer, MockResponse},
     };
 
     /// The head the tests' maps are for the block after, and its time, a slot before slot 1,000's.
@@ -1246,7 +1249,6 @@ mod tests {
     /// the read that long and no more: the other URL's map is served.
     #[tokio::test]
     async fn a_large_or_a_hung_answer_does_not_hold_the_read() {
-        use crate::snapshot_feed::http::test_support::{spawn_http_server, MockResponse};
         let answer =
             |value: Value| serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": value });
         let good = map(HEAD + 1, &[("desk", Address::repeat_byte(1), 1)]);
@@ -1279,7 +1281,6 @@ mod tests {
     /// A redirect is not followed: it is a failed read, and the server it names gets no request.
     #[tokio::test]
     async fn a_redirected_state_url_is_a_failed_read() {
-        use crate::snapshot_feed::http::test_support::spawn_http_server;
         let good = map(HEAD + 1, &[("desk", Address::repeat_byte(1), 1)]);
         let good = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": good }).to_string();
         let target = spawn_http_server(move |_| Some(("200 OK", good.clone()))).await;
@@ -1300,9 +1301,56 @@ mod tests {
         assert_eq!(target.request_count(), 0);
     }
 
+    /// A `/state` server answering `map` after `delay`.
+    async fn state_server(map: &Value, delay: Duration) -> MockHttpServer {
+        let body = result(map);
+        spawn_http_server(move |_| {
+            Some(MockResponse { status: "200 OK", body: body.clone(), delay })
+        })
+        .await
+    }
+
+    /// A JSON-RPC answer whose result is `map`.
+    fn result(map: &Value) -> String {
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": map }).to_string()
+    }
+
+    /// A map for the block after the head that writes a listing's word, and has an entry beside it
+    /// that cannot be read.
+    fn malformed_map() -> Value {
+        let mut map = map(NEXT, &[("desk", DESK, 1)]);
+        map["other"] = malformed_entries().remove(0);
+        map
+    }
+
+    /// The most a read in the tests below may take: none waits for it.
+    const LONG: Duration = Duration::from_secs(20);
+
+    fn reader_of(servers: &[&MockHttpServer]) -> NextBlockReader {
+        let urls = servers
+            .iter()
+            .map(|server| Url::parse(&server.url()).unwrap())
+            .collect();
+        NextBlockReader::new(urls, LONG).unwrap()
+    }
+
+    /// A map with an entry that cannot be read covers no listing, so however soon it answers it
+    /// does not cut off a slower one carrying the updates.
+    #[tokio::test]
+    async fn a_malformed_map_does_not_cut_off_a_slower_one() {
+        let malformed = state_server(&malformed_map(), Duration::ZERO).await;
+        let slower = state_server(&map(NEXT, &[("desk", DESK, 1)]), 2 * MERGE_WINDOW).await;
+
+        let maps = reader_of(&[&malformed, &slower])
+            .read()
+            .await
+            .unwrap();
+
+        assert_eq!(maps.0.len(), 2);
+    }
+
     /// A `/state` URL that answers only after the tests are over.
-    async fn hung_state_server() -> crate::snapshot_feed::http::test_support::MockHttpServer {
-        use crate::snapshot_feed::http::test_support::{spawn_http_server, MockResponse};
+    async fn hung_state_server() -> MockHttpServer {
         spawn_http_server(|_| {
             Some(MockResponse {
                 status: "200 OK",
@@ -1320,7 +1368,6 @@ mod tests {
         timeout: Duration,
         beside: bool,
     ) -> (bool, Duration) {
-        use crate::snapshot_feed::http::test_support::spawn_http_server;
         let good = map(HEAD + 1, &[("desk", Address::repeat_byte(1), 1)]);
         let good = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": good }).to_string();
         let good = spawn_http_server(move |_| Some(("200 OK", good.clone()))).await;
