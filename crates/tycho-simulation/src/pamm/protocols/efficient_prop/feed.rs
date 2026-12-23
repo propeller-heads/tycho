@@ -1394,6 +1394,42 @@ mod tests {
         BigUint::from(value) * BigUint::from(10u64).pow(15)
     }
 
+    /// The front's walk of a maker's quote reaches the book: a side of a listing that reads no
+    /// print quotes it between its samples, from where the side's board word stands, so 200 USDC
+    /// buys what the ladder suite's ask pays for them past its first tier, to the unit (`walk.rs`).
+    /// Three others quote the chords of their samples, which pay less: a listing that reads a
+    /// print, whose fence may hold its levels back, one with a credit mode, whose route may take
+    /// over at any size, and one whose door pays a unit less than the walk.
+    #[rstest]
+    #[case::reading_no_print(FENCE_WORD, 0, 0, true)]
+    #[case::reading_a_print(FENCE_PRINT, 0, 0, false)]
+    #[case::with_a_credit_mode(FENCE_WORD, 2, 0, false)]
+    #[case::a_door_a_unit_under_the_walk(FENCE_WORD, 0, 1, false)]
+    #[tokio::test]
+    async fn a_side_quotes_the_fronts_walk_where_its_door_pays_it(
+        #[case] fence: u64,
+        #[case] credit_mode: u8,
+        #[case] door_under: u64,
+        #[case] walked: bool,
+    ) {
+        let listing = FakeListing { fence, credit_mode, ..FakeListing::walked(1, door_under) };
+
+        let books = books(FakeNode::new(vec![listing])).await;
+
+        let state = state_of(&books, 1);
+        let bought = state
+            .get_amount_out(BigUint::from(200_000_000u64), &usdc(), &weth())
+            .unwrap()
+            .amount;
+        let paid = BigUint::from(79_988_002_114_136_391u64);
+        assert!(if walked { bought == paid } else { bought < paid }, "{bought}");
+        for direction in [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase] {
+            let side = state.side(direction);
+            let chords = Ladder::new(side.points().to_vec(), None).unwrap();
+            assert_eq!(*side != chords, walked, "{direction:?}: {side:?}");
+        }
+    }
+
     /// The fallback router's figures were measured through Ethereum's router alone, so a feed on
     /// Base refuses it.
     #[test]

@@ -40,6 +40,7 @@ use crate::{
             LANE_KINDCall, LISTINGCall, Timing, IMPLEMENTATION_SLOT, POOL_VERSION,
         },
         state::EfficientPropState,
+        walk::{Quote, SideWalk},
         EfficientPropDeployment,
     },
     snapshot_feed::http::test_support::{
@@ -332,6 +333,9 @@ pub(super) struct FakeSide {
     /// pool's preview does not fill the maker's whole depth. A probe it fills whole is answered
     /// whole.
     pub custody_most: Option<U256>,
+    /// Where set, the front's walk of the side, which the door pays in place of the price, less
+    /// so many base units at every size.
+    pub walk: Option<(SideWalk, u64)>,
 }
 
 impl FakeSide {
@@ -345,6 +349,7 @@ impl FakeSide {
             rungs: Vec::new(),
             credit_route: None,
             custody_most: None,
+            walk: None,
         }
     }
 
@@ -358,6 +363,7 @@ impl FakeSide {
             rungs: Vec::new(),
             credit_route: None,
             custody_most: None,
+            walk: None,
         }
     }
 
@@ -370,6 +376,7 @@ impl FakeSide {
             rungs: Vec::new(),
             credit_route: None,
             custody_most: None,
+            walk: None,
         }
     }
 
@@ -405,6 +412,10 @@ impl FakeSide {
     pub(super) fn quote_discounted(&self, amount_in: U256, discount: u64) -> Option<U256> {
         if self.max_in.is_zero() || amount_in < self.min_in || amount_in > self.max_in {
             return None;
+        }
+        if let Some((walk, under)) = &self.walk {
+            let (taken, out) = walk.walk(amount_in)?;
+            return (taken == amount_in).then(|| out - U256::from(*under));
         }
         let ppm = u(1_000_000);
         let kept = ppm - U256::from(discount);
@@ -449,6 +460,22 @@ impl FakeSide {
         }
         Some((fill, self.quote(fill)?))
     }
+}
+
+/// What a listing's record holds of its maker's quote beside its times. All zero by default: with
+/// no step base, the reader walks no side of it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FakeQuote {
+    /// The pair word's price-unit and board exponents.
+    pub pair_word: U256,
+    /// The standing word's price and offsets.
+    pub word: U256,
+    /// The quote's high half, `doorView`'s first depth word.
+    pub high: U256,
+    /// The step base, ppm, `doorView`'s `stepPpm`.
+    pub step_ppm: u8,
+    /// Each side's board word, the bid's first: record words 8 and 9.
+    pub boards: [U256; 2],
 }
 
 /// How the fake door's quotes move with its clock, a device of the tests: it takes a discount,
@@ -730,6 +757,8 @@ pub(super) struct FakeListing {
     pub quote_gas: u64,
     /// What the front's `doorView` of it costs the node, gas.
     pub view_gas: u64,
+    /// Its maker's quote as its record holds it.
+    pub quoted: FakeQuote,
 }
 
 /// Listing `id`'s own pool in the fixtures.
@@ -794,6 +823,43 @@ impl FakeListing {
             carried_until_ms: None,
             quote_gas: 110_000,
             view_gas: 60_000,
+            quoted: FakeQuote::default(),
+        }
+    }
+
+    /// A WETH/USDC listing whose door pays the front's walk of its maker's quote, less
+    /// `door_under` base units at every size. The quote is the ladder suite's, at 2,500 USDC a
+    /// WETH (`walk.rs`): the bid of its step bases, nothing of it paid yet, and the ask of its
+    /// split, paid to its first tier's end.
+    pub(super) fn walked(id: u32, door_under: u64) -> Self {
+        let quoted = FakeQuote {
+            pair_word: (U256::from(12u8) << 96usize) |
+                (U256::from(12u8) << 112usize) |
+                (U256::from(4u8) << 120usize),
+            word: (U256::from((2_500_000_000_000_000u64 >> 26) << 26) << 8usize) |
+                (U256::from(100u8) << 136usize) |
+                (U256::from(100u8) << 152usize),
+            high: U256::from(0x16_e800_0d40u64 | 0x8600_01a8_0000),
+            step_ppm: 10,
+            boards: [U256::ZERO, U256::from(81_920u64) << 52usize],
+        };
+        let walked = |bid: bool, side: FakeSide| {
+            let walk = SideWalk::of(
+                &Quote::of_view(quoted.word, quoted.high),
+                bid,
+                quoted.pair_word,
+                quoted.boards[usize::from(!bid)],
+                u64::from(quoted.step_ppm),
+            )
+            .unwrap();
+            let max_in = *walk.level_ends().last().unwrap();
+            FakeSide { max_in, walk: Some((walk, door_under)), ..side }
+        };
+        Self {
+            bid: walked(true, FakeSide::weth_bid()),
+            ask: walked(false, FakeSide::weth_ask()),
+            quoted,
+            ..Self::weth_usdc(id)
         }
     }
 
@@ -823,9 +889,9 @@ impl FakeListing {
         U256::from(self.min_fill & 0x3ffff) * U256::from(10u8).pow(U256::from(self.min_fill >> 18))
     }
 
-    /// The listing's `doorView`: its tokens, a pool, and its standing word's maker time and life.
-    /// It states no step base, so the reader walks no side of it: the fake door prices its own way,
-    /// and the book quotes its samples and their chords.
+    /// The listing's `doorView`: its tokens, a pool, its standing word's maker time and life, and
+    /// its quote. Where that states no step base the reader walks no side of it: the fake door
+    /// prices its own way, and the book quotes its samples and their chords.
     fn door_view(&self) -> DoorView {
         let (token0, token1) = self.tokens();
         let word = (U256::from(self.maker_ms) << 72) | (U256::from(self.life_s) << 120);
@@ -834,7 +900,7 @@ impl FakeListing {
         let pair_word = if self.base == token0 { U256::from(1u16 << 8) } else { U256::ZERO } |
             if self.asset_module { U256::from(1u16 << 15) } else { U256::ZERO };
         DoorView {
-            pairWord: pair_word,
+            pairWord: pair_word | self.quoted.pair_word,
             token0,
             token1,
             pool: self.pool,
@@ -842,7 +908,9 @@ impl FakeListing {
             quoteIndex: self
                 .quote_index
                 .unwrap_or(if self.base_index == 0 { 1 } else { 0 }),
-            word,
+            word: word | self.quoted.word,
+            depth: [self.quoted.high, U256::ZERO, U256::ZERO, U256::ZERO],
+            stepPpm: self.quoted.step_ppm,
             creditMode: self.credit_mode,
             tipCap: self.tip_cap,
             confMul: self.conf_mul,
@@ -1757,12 +1825,11 @@ impl FakeNode {
                         Some(listing.settings())
                     } else if slot == record_word_slot(listing.id, 13) {
                         Some(U256::from(listing.closed_after_s))
-                    } else if [8, 9]
+                    } else if let Some(side) = [8, 9]
                         .iter()
-                        .any(|&word| slot == record_word_slot(listing.id, word))
+                        .position(|&word| slot == record_word_slot(listing.id, word))
                     {
-                        // each side's board word: nothing paid yet
-                        Some(U256::ZERO)
+                        Some(listing.quoted.boards[side])
                     } else if slot == record_word_slot(listing.id, 2) {
                         // The live source's copy: its lane (on a chain whose builders land
                         // makers' updates, the primary's id, whose price contract the front
