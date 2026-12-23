@@ -161,6 +161,12 @@ Spot: New `Attribute { name: "..." }` strings: grep the simulation crate for eac
 Applies: substreams, rust, rust-test · look first at lines matching `attribute|attr|get\(|name|static`
 Checked by: repo-script `attribute-has-consumer`
 
+### contract-paired-attributes-travel-together
+When the simulation needs one attribute whenever another changes (a custodian and its allowance, a pool and its fee tier), the indexing package emits both in every transaction that changes either, and a filter that skips values equal to the stored one never applies to a reset, a seed or a re-read.
+Why: The simulation rejects the half update as a missing attribute, which the stream decoder turns into a fatal error, and the unchanged case (zero stays zero) is exactly the one no range run reaches.
+Spot: A `before == after` skip in map_protocol_changes over values that can be re-read or reset; a delta_transition arm returning `MissingAttribute` when one attribute arrives without its partner; tests that only cover a changing value.
+Applies: substreams, rust, rust-test · look first at lines matching `before|after|unchanged|skip|MissingAttribute|reset|seed`
+
 ### contract-emit-decomposed-values
 The indexer emits decomposed, semantically named values rather than raw packed storage words, so the storage layout stays inside the indexing package.
 Why: Raw words push the packing rule and slot layout to every consumer, duplicate the unpacking on both sides, and turn an upgrade that relocates slots into a cross-layer change.
