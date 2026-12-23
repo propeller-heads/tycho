@@ -261,7 +261,12 @@ impl Remote {
                     desks: Some(Arc::new(desks)),
                 });
             }
-            Err(error) => warn!(%error, "Efficient PropAMM desk list not read"),
+            Err(error) => warn!(
+                %error,
+                last_read_secs_ago = ?held.list.as_ref().map(|list| now.abs_diff(list.read_at)),
+                max_age_secs = self.max_age_secs,
+                "Efficient PropAMM desk list not read"
+            ),
         }
     }
 
@@ -299,7 +304,8 @@ impl Remote {
         }
         if list.desks.len() > MAX_DESKS || list.desks.contains(&Address::ZERO) {
             return Err(FeedError::Parsing(format!(
-                "Efficient PropAMM desk list names {} desks, over {MAX_DESKS} or the zero address",
+                "Efficient PropAMM desk list names {} desks: more than {MAX_DESKS}, or the zero \
+                 address among them",
                 list.desks.len()
             )));
         }
@@ -391,7 +397,7 @@ mod tests {
     }
 
     /// A read beside a later poll warns inside the span of the feed that asked for it, which names
-    /// whose list was not read.
+    /// whose list was not read, and tells how old the list held is.
     #[tokio::test]
     async fn a_later_reads_warning_names_its_feed() {
         let logs = Logs::default();
@@ -418,6 +424,7 @@ mod tests {
             .find(|line| line.contains("desk list not read"))
             .unwrap();
         assert!(warning.contains(r#"snapshot_feed{provider="test"}"#), "{warning}");
+        assert!(warning.contains("last_read_secs_ago=Some(15) max_age_secs=600"), "{warning}");
     }
 
     /// A panic while the list's state is held leaves it readable: the next poll takes it as it
