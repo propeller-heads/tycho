@@ -54,3 +54,25 @@ tests:
         creation_tx: "0xf2ef0937e73cd33b15afcfa737c3bbf34fb2f48985dc562e4dfd69555804f39f"
         skip_simulation: false
         skip_execution: false
+  # USDT/USDC on the DualYieldHook (0x8be8…), whose liquidity comes from the pool vault's bucket
+  # table, not the pool manager.
+  # - 139613381: `registerPool` initializes the pool; no buckets yet.
+  # - 139613422: the owner seeds the table ([-31, 30)); later deposits raise its L.
+  # - 139658507: the first swap.
+  # The stop block is a few thousand blocks after it.
+  - name: test_usdt_usdc_dual_yield_pool
+    start_block: 139613300
+    stop_block: 139665000
+    expected_components:
+      - id: "0xaa9f3a8807a34484c456ed157e5258ab6b9b4d371e77087172105a32e7f2bba8"
+        tokens:
+          - "0x55d398326f99059ff775485246999027b3197955" # USDT
+          - "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d" # USDC
+        static_attributes:
+          key_lp_fee: "0x01"
+          tick_spacing: "0x01"
+          hooks: "0x8be8c1ee2a0a401e89d681c4db05da60e49f2bac"
+          hook_address: "0x8be8c1ee2a0a401e89d681c4db05da60e49f2bac"
+        creation_tx: "0xf79a40fca91011b646609e8d541aef69b4cf103003437296813897c91884e017"
+        skip_simulation: false
+        skip_execution: false

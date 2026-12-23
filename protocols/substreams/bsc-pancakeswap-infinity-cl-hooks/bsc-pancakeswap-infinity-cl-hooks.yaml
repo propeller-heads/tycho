@@ -1,7 +1,7 @@
 specVersion: v0.1.0
 package:
   name: "bsc_pancakeswap_infinity_cl_hooks"
-  version: v0.1.1
+  version: v0.2.0
   url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/bsc-pancakeswap-infinity-cl-hooks"
 
 protobuf:
@@ -24,11 +24,13 @@ binaries:
     type: wasm/rust-v1
     file: ../target/wasm32-unknown-unknown/release/bsc_pancakeswap_infinity_cl_hooks.wasm
 
-# The CL package's module graph with its pool creation swapped for CLAlphaHook pools, and three
-# modules that track the hook's per-pool start time. Every module without "alpha" in its name is
-# the CL package's handler, re-exported by this wasm.
+# The CL package's module graph with its pool creation swapped for hook pools: CLAlphaHook pools
+# (the "alpha" modules, which track the hook's per-pool start time) and DualYieldHook pools (the
+# "dual_yield" modules, which derive ticks, liquidity and balances from the pool vault's bucket
+# table). Every other module is the CL package's handler, re-exported by this wasm; DualYieldHook
+# pools never enter its `store_pools`, so its liquidity modules leave them alone.
 # initialBlock 58349512 is the BNB block the first CLAlphaHook was deployed in; no CLAlphaHook
-# pool can be older.
+# pool can be older. 138486170 is the block the DualYieldHook was deployed in.
 modules:
   - name: store_alpha_start_times
     kind: store
@@ -68,12 +70,53 @@ modules:
     output:
       type: proto:tycho.evm.v1.BlockEntityChanges
 
-  - name: map_alpha_entity_changes
+  - name: map_dual_yield_pools_created
+    kind: map
+    initialBlock: 138486170
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:tycho.evm.v1.BlockEntityChanges
+
+  - name: store_dual_yield_pools
+    kind: store
+    initialBlock: 138486170
+    updatePolicy: append
+    valueType: string
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+
+  - name: store_dual_yield_state
+    kind: store
+    initialBlock: 138486170
+    updatePolicy: set
+    valueType: bytes
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_dual_yield_pools
+
+  - name: map_dual_yield_changes
+    kind: map
+    initialBlock: 138486170
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_dual_yield_pools
+      - store: store_dual_yield_state
+    output:
+      type: proto:tycho.evm.v1.BlockEntityChanges
+
+  - name: map_hook_entity_changes
     kind: map
     initialBlock: 58349512
     inputs:
       - map: map_alpha_pools_created
       - map: map_alpha_start_updates
+      - map: map_dual_yield_pools_created
+      - map: map_dual_yield_changes
     output:
       type: proto:tycho.evm.v1.BlockEntityChanges
 
@@ -158,7 +201,7 @@ modules:
     initialBlock: 58349512
     inputs:
       - source: sf.ethereum.type.v2.Block
-      - map: map_alpha_entity_changes
+      - map: map_hook_entity_changes
       - map: map_events
       - map: map_balance_changes
       - store: store_pools_balances
@@ -180,3 +223,8 @@ params:
   # CLPoolManager and Vault on BNB, without 0x prefix like the CL manifests.
   map_alpha_pools_created: "pool_manager=a0FfB9c1CE1Fe56963B0321B32E7A0302114058b&vault=238a358808379702088667322f80aC48bAd5e6c4&hooks=9a9b5331ce8d74b2b721291d57de696e878353fd,72e09ebd9b24f47730b651889a4ed984cba53d90,b0baa371b899950b4ef6a27c21baf5ef7c434d0f,b0bb171d333569cfd28a37f5c5dddaaa90ad46af"
   map_events: "a0FfB9c1CE1Fe56963B0321B32E7A0302114058b"
+  # DualYieldHook on BNB, verified on BscScan, with the CLPoolManager and Vault it serves.
+  map_dual_yield_pools_created: "pool_manager=a0FfB9c1CE1Fe56963B0321B32E7A0302114058b&vault=238a358808379702088667322f80aC48bAd5e6c4&hook=8BE8c1eE2a0A401e89d681c4Db05DA60e49F2BAC"
+  store_dual_yield_pools: "hook=8BE8c1eE2a0A401e89d681c4Db05DA60e49F2BAC"
+  store_dual_yield_state: "pool_manager=a0FfB9c1CE1Fe56963B0321B32E7A0302114058b&hook=8BE8c1eE2a0A401e89d681c4Db05DA60e49F2BAC"
+  map_dual_yield_changes: "pool_manager=a0FfB9c1CE1Fe56963B0321B32E7A0302114058b&hook=8BE8c1eE2a0A401e89d681c4Db05DA60e49F2BAC"

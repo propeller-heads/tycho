@@ -542,13 +542,14 @@ dependencies = [
 
 [[package]]
 name = "bsc-pancakeswap-infinity-cl-hooks"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base-pancakeswap-infinity-cl",
  "ethabi 18.0.0",
  "getrandom 0.2.17",
  "hex",
+ "num-bigint",
  "pancakeswap-infinity-substreams",
  "rstest",
  "serde",
