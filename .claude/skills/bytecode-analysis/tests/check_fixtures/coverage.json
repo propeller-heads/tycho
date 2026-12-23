@@ -1,0 +1,92 @@
+{
+  "chain": "base",
+  "protocol_system": "example_system",
+  "passed": true,
+  "traces": 4,
+  "harness_contracts": {
+    "0xf1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1": "router",
+    "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1": "executor"
+  },
+  "code": {
+    "0xf1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1": "0x5b00",
+    "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1": "0x6112345600",
+    "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1": "0x60aa60bb015b00",
+    "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2": "0x60cc60dd015b00",
+    "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1": "0x6001600250",
+    "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2": "0x6003600450",
+    "0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1": "0x7f111111111111111111111111111111111111111111111111111111111111111100"
+  },
+  "frames": [
+    { "code": "0xf1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", "key": "0xaabbccdd", "count": 4 },
+    { "code": "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", "key": "0x01020304", "count": 4 },
+    { "code": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "key": "0x1a019e37", "count": 2 },
+    { "code": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2", "key": "0x1a019e37", "count": 1 },
+    { "code": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2", "key": "0x2e1a7d4d", "count": 1 },
+    { "code": "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", "key": "0xa9059cbb", "count": 3 },
+    { "code": "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", "key": "0x70a08231", "count": 2 },
+    { "code": "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2", "key": "0xa9059cbb", "count": 1 },
+    { "code": "0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "key": "0xf36089ec", "count": 3 }
+  ],
+  "edges": [
+    { "code": "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", "key": "0x01020304", "pc": 10, "edge": "taken", "count": 3 },
+    { "code": "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", "key": "0x01020304", "pc": 10, "edge": "fallthrough", "count": 1 },
+    { "code": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "key": "0x1a019e37", "pc": 100, "edge": "taken", "count": 2 },
+    { "code": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "key": "0x1a019e37", "pc": 200, "edge": "fallthrough", "count": 2 },
+    { "code": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "key": "0x1a019e37", "pc": 300, "edge": "taken", "count": 2 },
+    { "code": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "key": "0x1a019e37", "pc": 400, "edge": "taken", "count": 2 },
+    { "code": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2", "key": "0x1a019e37", "pc": 100, "edge": "taken", "count": 1 },
+    { "code": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2", "key": "0x2e1a7d4d", "pc": 400, "edge": "fallthrough", "count": 1 }
+  ],
+  "reads": [
+    { "code": "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", "storage": "0xf1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+      "key": "0x01020304", "pc": 20, "op": "TLOAD",
+      "slot": "0x0000000000000000000000000000000000000000000000000000000000000005", "count": 4 },
+    { "code": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "storage": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "key": "0x1a019e37", "pc": 150, "op": "SLOAD",
+      "slot": "0x0000000000000000000000000000000000000000000000000000000000000001", "count": 2 },
+    { "code": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "storage": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "key": "0x1a019e37", "pc": 160, "op": "SLOAD",
+      "slot": "0xede09c36c1fd41848cc7766f2cdb9b1ba2099d4c465b4ef3f186c727fefb4bec", "count": 2 },
+    { "code": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2", "storage": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+      "key": "0x2e1a7d4d", "pc": 160, "op": "SLOAD",
+      "slot": "0x99502680fae4fa7c4ef7899754adce16eb61510c00c60887346df0372a71ed73", "count": 1 },
+    { "code": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "storage": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "key": "0x1a019e37", "pc": 170, "op": "SLOAD",
+      "slot": "0x0000000000000000000000000000000000000000000000000000000000000007", "count": 2 },
+    { "code": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "storage": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "key": "0x1a019e37", "pc": 180, "op": "SLOAD",
+      "slot": "0xcb37e4152537dacb785f96475d335c430bcf23e24d74c60f818d699e5c546150", "count": 2 },
+    { "code": "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", "storage": "0xf1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+      "key": "0x01020304", "pc": 30, "op": "TLOAD",
+      "slot": "0x0000000000000000000000000000000000000000000000000000000000000006", "count": 4 }
+  ],
+  "calls": [
+    { "code": "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", "key": "0x01020304", "pc": 50, "op": "CALL",
+      "target": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "selector": "0x1a019e37", "count": 2 },
+    { "code": "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", "key": "0x01020304", "pc": 50, "op": "CALL",
+      "target": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2", "selector": "0x1a019e37", "count": 1 },
+    { "code": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "key": "0x1a019e37", "pc": 500, "op": "STATICCALL",
+      "target": "0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "selector": "0xf36089ec", "count": 3 },
+    { "code": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "key": "0x1a019e37", "pc": 600, "op": "CALL",
+      "target": "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", "selector": "0xa9059cbb", "count": 2 },
+    { "code": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2", "key": "0x2e1a7d4d", "pc": 600, "op": "CALL",
+      "target": "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2", "selector": "0xa9059cbb", "count": 1 }
+  ],
+  "hashes": [
+    { "hash": "0xede09c36c1fd41848cc7766f2cdb9b1ba2099d4c465b4ef3f186c727fefb4bec",
+      "input": "0x000000000000000000000000c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c10000000000000000000000000000000000000000000000000000000000000002" },
+    { "hash": "0x99502680fae4fa7c4ef7899754adce16eb61510c00c60887346df0372a71ed73",
+      "input": "0x000000000000000000000000c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c20000000000000000000000000000000000000000000000000000000000000002" },
+    { "hash": "0x79edfd45d85daa94b4ff300deb4c784c75baf8e0731441b4d26787183afd821d",
+      "input": "0x000000000000000000000000c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c10000000000000000000000000000000000000000000000000000000000000003" },
+    { "hash": "0xcb37e4152537dacb785f96475d335c430bcf23e24d74c60f818d699e5c54614f",
+      "input": "0x000000000000000000000000000000000000000000000000000000000000000779edfd45d85daa94b4ff300deb4c784c75baf8e0731441b4d26787183afd821d" },
+    { "hash": "0x036b6384b5eca791c62761152d0c79bb0604c104a5fb6f4eb0703f3154bb3db0",
+      "input": "0x0000000000000000000000000000000000000000000000000000000000000005" }
+  ],
+  "attributes": ["fee", "pocket"],
+  "indexed_contracts": [
+    "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "contract": {
+    "chain": "base",
+    "address": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "block": 1000,
+    "skeleton": "0xc36335eb4d8a2306c63e20809ffb2c01291a86f23fddbd73ffede63b2ed9323e",
+    "gigahorse": { "commit": "1b06cef82f0a29790e87f576eba6d6d793170d70", "mode": "default", "context_depth": 20 },
+    "partial": [],
+    "ruled_out": { "0x1a019e37": 3, "0x2e1a7d4d": 1 },
+    "unreferenced_unreachable_blocks": [],
+    "diagnostics": []
+  },
+  "entrypoints": { "0x1a019e37": "swap(uint256)", "0x2e1a7d4d": "withdraw(uint256)" },
+  "branches": [
+    { "pc": 100, "kind": "guard", "reverts_on": "fallthrough", "panic": false,
+      "reason": "Pool/zero-amount",
+      "feasible": { "0x1a019e37": ["taken", "fallthrough"] },
+      "dominated_by": [] },
+    { "pc": 200, "kind": "guard", "reverts_on": "taken", "panic": true,
+      "feasible": { "0x1a019e37": ["taken", "fallthrough"] },
+      "dominated_by": [100] },
+    { "pc": 300, "kind": "guard", "reverts_on": "fallthrough", "panic": false,
+      "reason": "Pool/amount-too-low",
+      "feasible": { "0x1a019e37": ["taken", "fallthrough"] },
+      "dominated_by": [100] },
+    { "pc": 400, "kind": "fork",
+      "feasible": { "0x1a019e37": ["taken"], "0x2e1a7d4d": ["fallthrough"] },
+      "dominated_by": [] }
+  ],
+  "reads": [
+    { "id": "read:slot(0x1)[0:19]", "kind": "slot",
+      "sites": [ { "pc": 150, "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
+      "writers": [ { "selector": "0x03fa0d0b", "guard": "CALLER == slot(0x0)[0:19]" } ] },
+    { "id": "read:mapping(0x2)", "kind": "mapping", "keys": ["address"],
+      "sites": [ { "pc": 160, "op": "SLOAD", "entrypoints": ["0x1a019e37", "0x2e1a7d4d"] } ],
+      "writers": [ { "selector": "0x1a019e37", "guard": null } ] },
+    { "id": "read:mapping(mapping(0x3))+1", "kind": "mapping", "keys": ["address", null],
+      "sites": [ { "pc": 180, "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
+      "writers": [ { "selector": "other", "guard": null },
+                   { "selector": "empty", "guard": "CALLER == 0xf1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1" } ] },
+    { "id": "read:slot(0x7)", "kind": "slot",
+      "sites": [ { "pc": 170, "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
+      "writers": [] }
+  ],
+  "calls": [
+    { "id": "call:500", "pc": 500, "op": "STATICCALL", "entrypoints": ["0x1a019e37"],
+      "target": "0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "selector": "0xf36089ec",
+      "signature": "getConversionRate()", "arguments": [] },
+    { "id": "call:600", "pc": 600, "op": "CALL", "entrypoints": ["0x1a019e37", "0x2e1a7d4d"],
+      "target": null, "selector": "0xa9059cbb", "signature": "transfer(address,uint256)", "arguments": [],
+      "variants": [
+        { "site": 520, "entrypoints": ["0x1a019e37"], "target": null,
+          "selector": "0xa9059cbb", "signature": "transfer(address,uint256)",
+          "arguments": [null, "read:mapping(0x2)"] },
+        { "site": 540, "entrypoints": ["0x2e1a7d4d"], "target": "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+          "selector": "0xa9059cbb", "signature": "transfer(address,uint256)",
+          "arguments": [] },
+        { "site": null, "entrypoints": ["0x1a019e37"], "target": null,
+          "selector": "0xa9059cbb", "signature": "transfer(address,uint256)",
+          "arguments": [] }
+      ] }
+  ],
+  "env": [
+    { "id": "env:CALLER@140", "pc": 140, "op": "CALLER", "entrypoints": ["0x1a019e37"],
+      "flows_to": ["call:600 argument 1"] }
+  ]
+}

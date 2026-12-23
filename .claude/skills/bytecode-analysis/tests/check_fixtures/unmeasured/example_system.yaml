@@ -1,0 +1,49 @@
+code:
+  - name: executor
+    skeleton: "0x3937935f7dd581e89fd215d7fdfd237d057ffc92d9a4f3d0525a197b0e6461f7"
+    analysed_at: { chain: base, address: "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1" }
+    entrypoints: ["0x01020304"]
+    decisions:
+      - item: read:unmodelled@20
+        constant: true
+      - item: call:50
+        accepted: the encoder only ever passes a pool of the component
+      - item: call:60
+        accepted: callback path that the encoder never selects
+      - item: read:transient.array(0x5, 4)
+        accepted: scratch values that the executor writes before it reads them
+      - item: writer:transient.array(0x5, 4)/0x01020304
+        accepted: written and read within the same swap
+  - name: pool
+    skeleton: "0xc36335eb4d8a2306c63e20809ffb2c01291a86f23fddbd73ffede63b2ed9323e"
+    analysed_at: { chain: base, address: "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1" }
+    entrypoints: ["0x1a019e37", "0x2e1a7d4d"]
+    decisions:
+      - item: branch:100/fallthrough
+        accepted: the simulation rejects a zero amount before a swap is encoded
+      - item: branch:300/fallthrough
+        dominated: 100
+      - item: read:slot(0x1)[0:19]
+        accepted: indexed as the attribute pocket
+      - item: read:mapping(0x2)
+        accepted: the balances are indexed as storage
+      - item: read:slot(0x7)
+        constant: true
+      - item: call:500
+        accepted: the oracle returns a fixed rate
+      - item: call:600
+        accepted: transfers of the traded tokens
+      - item: read:mapping(mapping(0x3))+1
+        accepted: an allowance that only a withdrawal spends
+      - item: writer:mapping(mapping(0x3))+1/empty
+        accepted: only the router sends a call without input
+      - item: writer:mapping(mapping(0x3))+1/other
+        accepted: reached by no selector that the indexer has to follow
+      - item: env:CALLER@140
+        accepted: the caller is the router, which holds the input tokens
+      - item: writer:slot(0x1)[0:19]/0x03fa0d0b
+        accepted: indexed from the event the setter emits
+      - item: writer:mapping(0x2)/0x1a019e37
+        accepted: the swap writes the balances, which the indexer tracks as storage
+excluded:
+  - { chain: base, address: "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", reason: traded token }
