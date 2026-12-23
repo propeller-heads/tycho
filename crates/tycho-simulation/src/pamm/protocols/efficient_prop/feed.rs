@@ -316,7 +316,8 @@ impl EfficientPropFeedBuilder {
     /// The USD stablecoins a book's liquidity is valued in, replacing the default set (the chain's
     /// curated ones, and USD1 on BNB Chain): a listing quoted in one is valued at its notional, one
     /// quoted in another token through a listing that trades that token, or its own base, for one.
-    /// A listing none of them values clears only a zero `min_tvl_usd`.
+    /// A listing none of them values is of no known worth and served whatever `min_tvl_usd` is: it
+    /// is an approved desk's, as every listing served is.
     pub fn usd_quote_tokens(mut self, usd_quote_tokens: HashSet<Bytes>) -> Self {
         self.usd_quote_tokens = usd_quote_tokens;
         self
@@ -903,16 +904,8 @@ impl EfficientPropBookAssembler {
                     self.book_config
                         .clears_min_tvl(notional * usd_per_quote, &component_id)
                 }
-                // Of no known worth: only a floor of zero asks for none.
-                None if self.book_config.min_tvl_usd <= 0.0 => true,
-                None => {
-                    debug!(
-                        %component_id,
-                        "skipping listing, no listing prices its quote token or its base in a USD \
-                         quote token"
-                    );
-                    false
-                }
+                // Of no known worth, and an approved desk's: no floor is held against it.
+                None => true,
             };
             if !clears_min_tvl {
                 continue;
@@ -4015,61 +4008,66 @@ mod tests {
         assert!(books.is_empty());
     }
 
-    /// A floor above zero that every listing with a value clears: the test cbBTC, sold at WETH's
-    /// raw price, is worth millionths of a cent.
-    fn least_floor() -> BookFeedConfig {
-        BookFeedConfig { min_tvl_usd: 1e-9, ..book_config() }
+    /// The books one poll publishes at a floor of `min_tvl_usd` of a WETH/cbBTC listing and, where
+    /// `beside` is one, of that listing.
+    async fn books_at_a_floor(min_tvl_usd: f64, beside: Option<FakeListing>) -> BTreeSet<String> {
+        let mut listings =
+            vec![FakeListing { quote: cbbtc_address(), ..FakeListing::weth_usdc(1) }];
+        listings.extend(beside);
+        let config = BookFeedConfig { min_tvl_usd, ..book_config() };
+        let books = fetch(FakeNode::new(listings), config)
+            .await
+            .unwrap();
+        ids_of(&books)
     }
 
-    /// A book is valued in USD through its quote token: USDC at par, cbBTC through a listing
-    /// that sells it for USDC. One with no such listing has no value: it is published at a floor
-    /// of zero, which asks for none, and left out at any above.
+    /// A book is valued in USD through its quote token, USDC at par and cbBTC through a listing
+    /// that sells it for USDC, and one worth less than the floor is left out. One with no such
+    /// listing beside it is of no known worth, and served whatever the floor.
     #[tokio::test]
-    async fn a_book_needs_a_usd_value_to_clear_the_floor() {
-        let mut weth_cbbtc = FakeListing::weth_usdc(1);
-        weth_cbbtc.quote = cbbtc_address();
-        let alone = || FakeNode::new(vec![weth_cbbtc.clone()]);
+    async fn a_book_of_known_worth_must_clear_the_floor() {
+        let cbbtc_usdc = FakeListing { base: cbbtc_address(), ..FakeListing::weth_usdc(2) };
+        // The test cbBTC, sold at WETH's raw price, is worth millionths of a cent.
+        for (min_tvl_usd, alone, priced) in [(0.0, 1, 2), (1e-9, 1, 2), (1e12, 1, 0)] {
+            assert_eq!(
+                books_at_a_floor(min_tvl_usd, None)
+                    .await
+                    .len(),
+                alone,
+                "alone at a floor of {min_tvl_usd}"
+            );
+            assert_eq!(
+                books_at_a_floor(min_tvl_usd, Some(cbbtc_usdc.clone()))
+                    .await
+                    .len(),
+                priced,
+                "priced at a floor of {min_tvl_usd}"
+            );
+        }
+    }
 
-        assert_eq!(books(alone()).await.len(), 1);
-        assert!(fetch(alone(), least_floor())
-            .await
-            .unwrap()
-            .is_empty());
+    /// A listing that sells cbBTC for USDC values it with its ask where its bid fills nothing: at a
+    /// floor over the worth of both, a WETH/cbBTC book beside it is left out with it.
+    #[tokio::test]
+    async fn a_book_is_valued_through_a_listing_that_quotes_one_side_only() {
+        let ask_only = FakeListing {
+            base: cbbtc_address(),
+            bid: FakeSide::closed(),
+            ..FakeListing::weth_usdc(2)
+        };
 
-        let mut cbbtc_usdc = FakeListing::weth_usdc(2);
-        cbbtc_usdc.base = cbbtc_address();
-        let priced = FakeNode::new(vec![weth_cbbtc.clone(), cbbtc_usdc]);
         assert_eq!(
-            fetch(priced, least_floor())
+            books_at_a_floor(1e-9, Some(ask_only.clone()))
                 .await
-                .unwrap()
                 .len(),
             2
         );
-
-        let mut config = book_config();
-        config.min_tvl_usd = 1e12;
-        let books = fetch(FakeNode::new(vec![FakeListing::weth_usdc(1)]), config)
-            .await
-            .unwrap();
-        assert!(books.is_empty());
-    }
-
-    /// A listing that sells cbBTC for USDC values it with its ask where its bid fills nothing, so
-    /// a maker who stops buying cbBTC does not take another listing's WETH/cbBTC book down.
-    #[tokio::test]
-    async fn a_book_is_valued_through_a_listing_that_quotes_one_side_only() {
-        let mut weth_cbbtc = FakeListing::weth_usdc(1);
-        weth_cbbtc.quote = cbbtc_address();
-        let mut ask_only = FakeListing::weth_usdc(2);
-        ask_only.base = cbbtc_address();
-        ask_only.bid = FakeSide::closed();
-
-        let books = fetch(FakeNode::new(vec![weth_cbbtc, ask_only]), least_floor())
-            .await
-            .unwrap();
-
-        assert_eq!(books.len(), 2);
+        assert_eq!(
+            books_at_a_floor(1e12, Some(ask_only))
+                .await
+                .len(),
+            0
+        );
     }
 
     /// Anyone can reserve listing ids on the front. An approved desk's listing behind two hundred
@@ -6328,12 +6326,14 @@ mod tests {
         }
 
         /// A listing quoted in a token no listing sells for a USD quote token is priced through
-        /// its own base where another listing sells that for one, and served; with no listing
-        /// pricing its base either, it is served at a floor of zero alone.
+        /// its own base where another listing sells that for one, and held to the floor: each of
+        /// the two here is worth about 6,000 USD. With no listing pricing its base either, it is of
+        /// no known worth and served whatever the floor.
         #[rstest]
         #[case::its_base_priced_beside_it(true, 1.0, 2)]
-        #[case::alone(false, 1.0, 0)]
-        #[case::alone_at_a_floor_of_zero(false, 0.0, 1)]
+        #[case::its_base_priced_beside_it_under_the_floor(true, 10_000.0, 0)]
+        #[case::alone(false, 1.0, 1)]
+        #[case::alone_at_that_floor(false, 10_000.0, 1)]
         #[tokio::test]
         async fn a_listing_quoted_in_an_unpriced_token_is_priced_through_its_base(
             #[case] beside: bool,
@@ -6377,7 +6377,7 @@ mod tests {
             let books = source.fetch().await.unwrap().books;
 
             assert_eq!(books.len(), served);
-            if beside {
+            if served > 0 {
                 let bid = samples(state_for(&books, &unpriced), SwapDirection::BaseToQuote);
                 assert_eq!(bid, door_quotes(&unpriced, &bid, true, ETHEREUM_NEXT_TIME));
             }
