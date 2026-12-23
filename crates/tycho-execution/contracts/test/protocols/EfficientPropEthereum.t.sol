@@ -40,12 +40,12 @@ interface IEfficientPropDoor {
 /// `EFFICIENT_PROP_ETH_BASE_IN` and `EFFICIENT_PROP_ETH_QUOTE_IN`
 /// are the amounts sold each way, at or above the listing's least fill.
 /// `EFFICIENT_PROP_ETH_SELL_GAS` and `EFFICIENT_PROP_ETH_BUY_GAS` are the
-/// figures, or, where they are not set, the placeholders
-/// `SELL_BASE_PRINT_SWAP_GAS` and `BUY_BASE_PRINT_SWAP_GAS` below, which come
-/// from an earlier build. tycho-simulation charges no listing its own: every
-/// fill is charged the least measured of its kind (`OWN_TOKENS_GAS` and
-/// `ROUTE_GAS` in its `efficient_prop/state.rs`). What a routed fill spends
-/// follows its pool's state: `EFFICIENT_PROP_ETH_SELL_OVER` and
+/// figures, or, where they are not set, `SELL_BASE_PRINT_SWAP_GAS` and
+/// `BUY_BASE_PRINT_SWAP_GAS` below. tycho-simulation charges no listing its
+/// own: every fill is charged its kind's figure, under the least measured
+/// (`OWN_TOKENS_GAS` and `ROUTE_GAS` in its `efficient_prop/state.rs`). What
+/// a routed fill spends follows its pool's state:
+/// `EFFICIENT_PROP_ETH_SELL_OVER` and
 /// `EFFICIENT_PROP_ETH_BUY_OVER` widen the band above the figure for it. With
 /// `EFFICIENT_PROP_ETH_NO_UPDATE` true, the latest block carries no update of
 /// that quote contract: the door then quotes nothing and every fill reverts
@@ -57,10 +57,10 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
     address constant EXECUTOR = 0xc196f22d69d41A2B1DbF6ef8d28C09bc2CA4E4fa;
     /// The charges a fill selling the door's base and one buying it are held
     /// to where `EFFICIENT_PROP_ETH_SELL_GAS` and `EFFICIENT_PROP_ETH_BUY_GAS`
-    /// are not set. They are placeholders from an earlier build, not figures
-    /// measured on the deployed front.
-    uint256 constant SELL_BASE_PRINT_SWAP_GAS = 105_899;
-    uint256 constant BUY_BASE_PRINT_SWAP_GAS = 106_520;
+    /// are not set: the least measured at Ethereum block 26,685,860 on a
+    /// listing that reads a price print and has no credit mode.
+    uint256 constant SELL_BASE_PRINT_SWAP_GAS = 109_596;
+    uint256 constant BUY_BASE_PRINT_SWAP_GAS = 107_457;
     /// How far a fill's gas may fall under the charge and its refund. Each
     /// charge is the
     /// least first fill seen across runs in real transactions, where
