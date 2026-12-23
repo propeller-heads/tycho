@@ -5,8 +5,12 @@ protocol_type_names:
 module_name: "map_protocol_changes"
 skip_balance_check: true
 initialized_accounts:
-# These tests are skipped because they require some specific testing logic (see comment in 2_store_tick_spacing_fee.rs)
-# Else we would need to index over 10M blocks, which would take days.
+# No test runs. Creating a pool reads the default fee of its tick spacing, which the package only
+# knows from the factory's TickSpacingEnabled event, so a range must cover both. The factory enabled
+# five spacings at its deployment (block 9386540) and spacing 10 at block 20599438, which no pool
+# used as of December 2026. The nearest pool is the one below, 545053 blocks after its spacing's
+# event. A test that starts at a pool's creation needs the fees stored beforehand (see
+# 2_store_tick_spacing_fee.rs).
 tests: []
 
   # - name: test_weth_usdc

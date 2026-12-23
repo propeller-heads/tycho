@@ -22,40 +22,41 @@ tests:
         static_attributes:
           fee: "0x1e"
         creation_tx: "0x5e01ae1522722340871708a3c55e1395dda647a57767781230317319fa36ea7b"
-  # The first Uniswap V2 pair with real liquidity, created at the start of the package's range
-  # (initialBlock 10008300), then funded and traded in the blocks after.
-  - name: test_usdc_weth_pool
-    start_block: 10008355
-    stop_block: 10008455
+  # The router needs opcodes of the Cancun upgrade (block 19426587), so every range is past it. The
+  # first pairs of these tokens are older, so the tests below use later ones.
+  # USDC has 6 decimals.
+  - name: test_tru_usdc_pool
+    start_block: 22522564
+    stop_block: 22522574
     expected_components:
-      - id: "0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc"
+      - id: "0xeb76255659672a9bc19b77074b1cb1f4aa2a05b1"
         tokens:
+          - "0x8a92fddee980c69f1f21cb859b1c0a154b79bb21"
           - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
-          - "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
         static_attributes:
           fee: "0x1e"
-        creation_tx: "0xd07cbde817318492092cc7a27b3064a69bd893c01cb593d6029683ffd290ab3a"
+        creation_tx: "0x404374145d3131acd7793e3d5019699c5f8ed268ce88f90166973b4a206a6247"
   # USDT's transfer returns no value, which the router's transfer handling must tolerate.
-  - name: test_weth_usdt_pool
-    start_block: 10093341
-    stop_block: 10093441
+  - name: test_eetn_usdt_pool
+    start_block: 20662575
+    stop_block: 20662585
     expected_components:
-      - id: "0x0d4a11d5eeaac28ec3f61d100daf4d40471f1852"
+      - id: "0x587efd3fd80c825d642887853e25c34e6b479526"
         tokens:
-          - "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+          - "0x74efd06e318012cb89266f1af03a0520f694a674"
           - "0xdac17f958d2ee523a2206206994597c13d831ec7"
         static_attributes:
           fee: "0x1e"
-        creation_tx: "0xe64069acd123ec94b8a3316378183ba8bf42b40979df3b0bb57b0e7b9e47ef38"
-  # WBTC has 8 decimals, against 18 for WETH.
-  - name: test_wbtc_weth_pool
-    start_block: 10091097
-    stop_block: 10091197
+        creation_tx: "0x53a65390a8edf70813fbed2245dcb4d37a29e9b3b21cd4e6a958c64dd9a2ccc9"
+  # WBTC has 8 decimals.
+  - name: test_wbtc_zik_pool
+    start_block: 20422668
+    stop_block: 20422678
     expected_components:
-      - id: "0xbb2b8038a1640196fbe3e38816f3e67cba72d940"
+      - id: "0x0f742873e253671ecf321717140cfed701efe7b1"
         tokens:
           - "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
-          - "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+          - "0xd4419c2d3daa986dc30444fa333a846be44fd1eb"
         static_attributes:
           fee: "0x1e"
-        creation_tx: "0x7578a3b32f0c884422126d606098d164eca40d0e51bae3d997bb993cc1646b13"
+        creation_tx: "0xde727b624ba0ae8732d2d338bf364d52dab2de2ff0b91d2e06a15fa7887d7a09"

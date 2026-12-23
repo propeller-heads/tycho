@@ -109,8 +109,8 @@ pub struct FluidV1 {
     sync_time: u64,
     pool_reserve0: U256,
     pool_reserve1: U256,
-    /// Tycho's pause flag, set by Fluid's swap-and-arbitrage pause or by the indexer. A paused
-    /// pool reverts every swap, so it quotes nothing.
+    /// Tycho's pause flag, set by Fluid's swap-and-arbitrage pause. A paused pool reverts every
+    /// swap, so it quotes nothing.
     #[serde(default)]
     paused: bool,
     /// What Fluid Liquidity's checks and the dex's oracle check read, decoded from dex and
@@ -3013,7 +3013,8 @@ mod test {
 
     #[rstest]
     #[case::fluid_pause(&[1], true)]
-    #[case::indexer_tracing_error(&[2], true)]
+    #[case::indexer_tracing_error(&[2], false)]
+    #[case::indexer_metadata_error(&[3], false)]
     #[case::zero(&[0], false)]
     #[case::empty(&[], false)]
     fn test_delta_transition_sets_paused(#[case] value: &[u8], #[case] expected: bool) {

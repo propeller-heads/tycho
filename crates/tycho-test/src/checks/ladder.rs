@@ -630,8 +630,26 @@ fn ladder_component(
         // the zero-limit skip, so a direction the venue does not trade is not
         // required to have a price either. `spot_price(base, quote)` is what one `base` costs in
         // `quote`, so this direction is priced with `token_out` as the base.
+        // Some states instead take the token sold as the base, and refuse the documented order for
+        // a venue that does not trade the reverse (Lido's stETH -> ETH), so either order counts as
+        // a price until #2007 settles on one.
         let spot_price = state
             .spot_price(token_out, token_in)
+            .or_else(|documented| {
+                state
+                    .spot_price(token_in, token_out)
+                    .inspect(|price| {
+                        info!(
+                            "[{}] Priced only with the token sold as the base: {}/{}: {price:?}",
+                            id, token_in.symbol, token_out.symbol
+                        );
+                    })
+                    .map(|price| 1.0 / price)
+                    .map_err(|sold_is_base| {
+                        warn!("[{id}] No price with the token sold as the base either: {sold_is_base}");
+                        documented
+                    })
+            })
             .into_diagnostic()
             .wrap_err(format!(
                 "Error calculating spot price for Pool {id:?} for in token: {}, and out token: {}",
@@ -979,6 +997,7 @@ pub fn judge_limits(
 mod tests {
     use std::{any::Any, str::FromStr};
 
+    use rstest::rstest;
     use tycho_simulation::{
         evm::protocol::uniswap_v2::state::UniswapV2State,
         tycho_common::{
@@ -1526,6 +1545,8 @@ mod tests {
     struct RefusesBToA {
         pool: UniswapV2State,
         a: Bytes,
+        /// Whether `spot_price` takes the token sold as `base`, rather than the token bought.
+        sold_is_base: bool,
     }
 
     impl RefusesBToA {
@@ -1541,8 +1562,9 @@ mod tests {
         }
 
         fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
-            // Buying A with B is the trade B -> A.
-            if base.address == self.a {
+            // The trade B -> A buys A and sells B.
+            let bought = if self.sold_is_base { quote } else { base };
+            if bought.address == self.a {
                 return Err(Self::refused());
             }
             self.pool.spot_price(base, quote)
@@ -1603,8 +1625,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_direction_that_trades_is_priced_although_its_reverse_is_refused() {
+    #[rstest]
+    #[case::bought_is_base(false)]
+    #[case::sold_is_base(true)]
+    fn a_direction_that_trades_is_priced_although_its_reverse_is_refused(
+        #[case] sold_is_base: bool,
+    ) {
         let (update, components) = mixed_case_pool();
         let id = "0xAbCd000000000000000000000000000000000001";
         let pool = update.states[id]
@@ -1613,7 +1639,7 @@ mod tests {
             .unwrap()
             .clone();
         let a = Bytes::from_str("0x00000000000000000000000000000000000000a1").unwrap();
-        let state: Box<dyn ProtocolSim> = Box::new(RefusesBToA { pool, a });
+        let state: Box<dyn ProtocolSim> = Box::new(RefusesBToA { pool, a, sold_is_base });
         let update = Update::new(1, HashMap::from([(id.to_string(), state)]), components.clone());
 
         // Execution is skipped: the ladder runs in simulation only.

@@ -4,6 +4,7 @@ import "../TychoRouterTestSetup.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {
     ALICE,
+    BSC_USDT,
     BSC_WBNB,
     Constants,
     DAI_ADDR,
@@ -443,8 +444,6 @@ contract RingSwapV2ExecutorBscTest is TestUtils {
         0xEeE400Eabfba8F60f4e6B351D8577394BeB972CD;
     address internal constant BSC_RING_WBNB_USDT_PAIR =
         0x653Cd6B4F72585647aC9F7086550CA7E5C8E8a4c;
-    address internal constant BSC_USDT =
-        0x55d398326f99059fF775485246999027B3197955;
     address internal constant BSC_FW_WBNB =
         0x7f0172b75d3823D8aF04feE3A3f6a14aBD68EFE1;
     address internal constant BSC_FW_USDT =

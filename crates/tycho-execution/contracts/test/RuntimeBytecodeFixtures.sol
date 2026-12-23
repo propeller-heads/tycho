@@ -80,10 +80,10 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         // profile's (foundry.toml), not the deployment's, so the bytecode is not the deployed one.
         // Listed by fixture name.
         _executor("AeroBasic", "base", "aero_basic");
+        _executor("AerodromeV1", "base", "aerodrome_v1");
         // The constructor reads the entrypoint's quote token, deployed after Base's pinned block.
         _executor("Baibai", "base", "pamm:baibai", 53_545_000);
         _executor("BalancerV2", "ethereum", "vm:balancer_v2");
-        _executor("BalancerV3", "ethereum", "vm:balancer_v3");
         _executor("Biconomy", "base", "biconomy");
         _executor("Curve", "ethereum", "vm:curve");
         // One per chain: the factory is a constructor immutable.
@@ -101,6 +101,7 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         _executor("Hanji", "base", "pamm:hanji");
         _executor("Kipseli", "base", "pamm:kipseli");
         _executor("LidoV4", "ethereum", "lido_v4");
+        _executor("Liquidfi", "bsc", "pamm:liquidfi");
         _executor("LiquidityParty", "ethereum", "vm:liquidityparty");
         _executor("LunarBase", "base", "lunarbase");
         _executor("MaverickV2", "ethereum", "vm:maverick_v2");

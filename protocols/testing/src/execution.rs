@@ -22,8 +22,8 @@ const UNISWAP_V4_BYTECODE_JSON: &str = include_str!("../fixtures/UniswapV4.runti
 const UNISWAP_V4_ANGSTROM_BYTECODE_JSON: &str =
     include_str!("../fixtures/UniswapV4Angstrom.runtime.json");
 const AERO_BASIC_BYTECODE_JSON: &str = include_str!("../fixtures/AeroBasic.runtime.json");
+const AERODROME_V1_BYTECODE_JSON: &str = include_str!("../fixtures/AerodromeV1.runtime.json");
 const BALANCER_V2_BYTECODE_JSON: &str = include_str!("../fixtures/BalancerV2.runtime.json");
-const BALANCER_V3_BYTECODE_JSON: &str = include_str!("../fixtures/BalancerV3.runtime.json");
 const CURVE_BYTECODE_JSON: &str = include_str!("../fixtures/Curve.runtime.json");
 const DODO_AMM_V2_ARBITRUM_BYTECODE_JSON: &str =
     include_str!("../fixtures/DodoAmmV2Arbitrum.runtime.json");
@@ -60,10 +60,13 @@ static EXECUTOR_MAPPING: LazyLock<HashMap<&'static str, &'static str>> = LazyLoc
     let mut map = HashMap::new();
     map.insert("uniswap_v2", UNISWAP_V2_BYTECODE_JSON);
     map.insert("sushiswap", UNISWAP_V2_BYTECODE_JSON);
+    map.insert("sushiswap_v2", UNISWAP_V2_BYTECODE_JSON);
     map.insert("ring_swap_v2", RING_SWAP_V2_BYTECODE_JSON);
     map.insert("pancakeswap_v2", UNISWAP_V2_BYTECODE_JSON);
     map.insert("uniswap_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("pancakeswap_v3", UNISWAP_V3_BYTECODE_JSON);
+    map.insert("sushiswap_v3", UNISWAP_V3_BYTECODE_JSON);
+    map.insert("robinswap_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("gigadex_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("swaphood_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("kleos_v3", UNISWAP_V3_BYTECODE_JSON);
@@ -76,7 +79,6 @@ static EXECUTOR_MAPPING: LazyLock<HashMap<&'static str, &'static str>> = LazyLoc
     // desired hook bytecode
     map.insert("uniswap_v4_hooks", UNISWAP_V4_ANGSTROM_BYTECODE_JSON);
     map.insert("vm:balancer_v2", BALANCER_V2_BYTECODE_JSON);
-    map.insert("vm:balancer_v3", BALANCER_V3_BYTECODE_JSON);
     map.insert("vm:curve", CURVE_BYTECODE_JSON);
     map.insert("dollarstore", DOLLARSTORE_BYTECODE_JSON);
     map.insert("vm:fermiswap", FERMISWAP_BYTECODE_JSON);
@@ -88,6 +90,7 @@ static EXECUTOR_MAPPING: LazyLock<HashMap<&'static str, &'static str>> = LazyLoc
     map.insert("biconomy", BICONOMY_BYTECODE_JSON);
     map.insert("sky", SKY_BYTECODE_JSON);
     map.insert("aerodrome_slipstreams", SLIPSTREAMS_BYTECODE_JSON);
+    map.insert("aerodrome_v1", AERODROME_V1_BYTECODE_JSON);
     map.insert("aero_basic", AERO_BASIC_BYTECODE_JSON);
     map.insert("aero_cl", SLIPSTREAMS_BYTECODE_JSON);
     map.insert("lido_v4", LIDO_V4_BYTECODE_JSON);

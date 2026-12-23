@@ -7,8 +7,7 @@ use crate::encoding::{
     evm::{
         constants::ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM,
         swap_encoder::{
-            elfomofi::{encode_tokens, ELFOMOFI_CHAINS},
-            fallback::FallbackSwap,
+            elfomofi::ELFOMOFI_CHAINS, fallback::FallbackSwap, token_pair::encode_token_pair,
         },
     },
     models::{EncodingContext, Swap},
@@ -58,7 +57,8 @@ impl SwapEncoder for ElfomofiFallbackSwapEncoder {
                 self.chain
             )));
         }
-        let mut data = encode_tokens(swap, self.chain, ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM)?;
+        let mut data =
+            encode_token_pair(swap, self.chain, ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, "ElFomoFi")?;
         data.extend(fallback.encode()?);
         Ok(data)
     }

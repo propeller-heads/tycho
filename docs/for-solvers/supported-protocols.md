@@ -10,7 +10,6 @@ Tycho supports these protocols:
 <tr><td><code>aerodrome_slipstreams</code></td><td>Native (<code>AerodromeSlipstreamsState</code>)</td><td>-</td><td>Base</td><td>Dynamic-fee pools untouched so far in the execution block quote the worse of the initial and dynamic fee, so the quote never overstates the output. If your submission path lands the swap first in the block, opt in per registration: <code>exchange_with_decoder_context</code> with <code>DecoderContext::new().assume_first_in_block(true)</code>.</td></tr>
 <tr><td><code>aerodrome_v1</code></td><td>Native (<code>AerodromeV1State</code>)</td><td>3 μs</td><td>Base</td><td></td></tr>
 <tr><td><code>vm:balancer_v2</code></td><td>VM (<code>EVMPoolState</code>)<br>[DCI indexed]</td><td>500 μs</td><td>Ethereum</td><td>Some pools are unsupported. Use <code>balancer_v2_pool_filter</code> to drop them.</td></tr>
-<tr><td><code>vm:balancer_v3</code></td><td>Hybrid (<code>BalancerV3State</code>)<br>[DCI indexed]</td><td>-</td><td>Ethereum</td><td>Supports only weighted, stable and reCLAMM pools. The decoder rejects pools with a swap hook and Gyro, QuantAMM and LBP pools.</td></tr>
 <tr><td><code>vm:curve</code></td><td>Hybrid (<code>CurveState</code>)<br>[DCI indexed]</td><td>30 μs</td><td>Ethereum</td><td>Use <code>curve_filter</code>. It excludes pools with rate-bearing or rebasing coins, unless an allowlist trusts the rate source of each such coin: its oracle rate provider, its ERC4626 vault, or, for rebasing coins, the pool itself. An allowlist entry must give the same rate to a quote as to a swap, and DCI must index every storage slot that the rate read touches.<br>Curve fetches some contract code from a node when it decodes a pool. Set the <code>RPC_URL</code> environment variable.</td></tr>
 <tr><td><code>ekubo_v2</code></td><td>Native (<code>EkuboState</code>)</td><td>1.5 μs</td><td>Ethereum</td><td></td></tr>
 <tr><td><code>ekubo_v3</code></td><td>Native (<code>EkuboV3State</code>)</td><td>9 μs</td><td>Ethereum, Base, BSC, Robinhood, Elysium</td><td>Some extensions are unsupported. Use <code>ekubo_v3_extension_filter</code> to drop their pools.</td></tr>
@@ -83,7 +82,6 @@ fn register_exchanges(
                 .exchange::<FluidV1>("fluid_v1", tvl_filter.clone(), Some(fluid_v1_paused_pools_filter))
                 .exchange::<ERC4626State>("erc4626", tvl_filter.clone(), Some(erc4626_filter))
                 .exchange::<RocketpoolState>("rocketpool", tvl_filter.clone(), None)
-                .exchange::<BalancerV3State>("vm:balancer_v3", tvl_filter.clone(), None)
                 .exchange::<EVMPoolState<PreCachedDB>>("vm:liquidityparty", tvl_filter.clone(), Some(liquidityparty_killed_pools_filter))
                 .exchange::<RingSwapV2State>("ring_swap_v2", tvl_filter.clone(), None)
                 .exchange::<SkyState>("sky", tvl_filter.clone(), None)
