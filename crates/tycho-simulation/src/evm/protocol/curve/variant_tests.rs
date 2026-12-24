@@ -146,9 +146,8 @@ fn meta_with_virtual_price() -> Fixture {
     fixture(raw, 0, 1)
 }
 
-/// A CryptoSwap pool with `fee` as both its mid and out fee. A pool with a fee keeps it in the
-/// balances of a balance-only swap update, so its post-swap price rises and no target below spot
-/// is reachable.
+/// A CryptoSwap pool with `fee` as both its mid and out fee. The target-price queries refuse a
+/// target below spot when `fee` is not zero.
 fn two_crypto(variant: CurveVariant, amp: u64, fee: u64) -> Fixture {
     let raw = RawPoolState {
         variant,
@@ -344,7 +343,7 @@ fn test_query_supply_to_price_target_above_spot(#[case] pool: Fixture) {
 #[case::two_crypto_stable(two_crypto(CurveVariant::TwoCryptoStable, 25_000, 3_000_000))]
 #[case::tri_crypto_v1(tri_crypto(CurveVariant::TriCryptoV1, 3_000_000))]
 #[case::tri_crypto_ng(tri_crypto(CurveVariant::TriCryptoNG, 3_000_000))]
-fn test_query_supply_to_price_crypto_with_fee_below_limit(#[case] pool: Fixture) {
+fn test_query_supply_to_price_refuses_crypto_pool_with_fee(#[case] pool: Fixture) {
     assert_eq!(pool.query_supply(0.999), None);
 }
 

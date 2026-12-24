@@ -29,8 +29,9 @@ use crate::{
                 policy::CurvePolicy,
                 pool_memo::{Fraction, PoolMemo},
                 swap_to_price::{
-                    check_coins, crypto_exchange, stable_invariant, swap_to_price_crypto, Exchange,
-                    NormalizedStablePool, SwapToPriceError, TargetBand, TargetPriceSwap,
+                    charges_fee, check_coins, crypto_exchange, stable_invariant,
+                    swap_to_price_crypto, Exchange, NormalizedStablePool, SwapToPriceError,
+                    TargetBand, TargetPriceSwap,
                 },
                 vm,
             },
@@ -330,6 +331,17 @@ impl CurveState {
         let i = self.coin_index(&token_in.address)?;
         let j = self.coin_index(&token_out.address)?;
         if target.numerator.bits() > 256 || target.denominator.bits() > 256 {
+            // The numerical search would answer from a post-swap price that is not exact.
+            if charges_fee(&self.pool) {
+                return Err(SimulationError::InvalidInput(
+                    format!(
+                        "{err} for curve pool {pool}",
+                        err = SwapToPriceError::PostSwapPriceNotModelled,
+                        pool = self.pool_address
+                    ),
+                    None,
+                ));
+            }
             return Ok(None);
         }
         let target_num = biguint_to_uint(&target.numerator)?;
@@ -370,7 +382,10 @@ impl CurveState {
                 ),
                 None,
             )),
-            Err(err @ SwapToPriceError::InvalidInput(_)) => Err(SimulationError::InvalidInput(
+            Err(
+                err @ (SwapToPriceError::InvalidInput(_) |
+                SwapToPriceError::PostSwapPriceNotModelled),
+            ) => Err(SimulationError::InvalidInput(
                 format!("{err} for curve pool {pool}", pool = self.pool_address),
                 None,
             )),
@@ -654,6 +669,7 @@ impl ProtocolSim for CurveState {
             Err(
                 SwapToPriceError::TargetAboveSpot |
                 SwapToPriceError::TargetBelowLimit |
+                SwapToPriceError::PostSwapPriceNotModelled |
                 SwapToPriceError::InvalidInput(_),
             ) => Ok(None),
             Err(SwapToPriceError::UnsupportedVariant | SwapToPriceError::MathFailed) => self
@@ -1289,20 +1305,26 @@ mod tests {
         }
     }
 
-    /// A CryptoSwap pool with a fee rejects every target below spot: `get_amount_out` keeps the
-    /// stored `D` (no `tweak_price` port), so the price after selling the whole balance is above
-    /// the target.
-    #[test]
-    fn test_crypto_variant_target_below_limit() {
+    /// `get_amount_out` keeps the stored `D` and `price_scale` (no `tweak_price` port), so the
+    /// price that a swap leaves in a CryptoSwap pool with a fee is not known exactly.
+    #[rstest]
+    #[case::native_target(0)]
+    #[case::target_wider_than_u256(256)]
+    fn test_query_pool_swap_refuses_crypto_pool_with_fee(#[case] shift: u32) {
         let (state, token_in, token_out) = two_crypto_ng_state();
-        let (params, _) = spot_target_params(&state, &token_in, &token_out, 0.995);
+        let spot = state
+            .spot_price(&token_in, &token_out)
+            .expect("spot price");
+        let target = to_price(spot * 0.995, &token_in, &token_out);
+        let target = Price::new(target.numerator << shift, target.denominator << shift);
+        let params = target_price_params(&token_in, &token_out, target, TOLERANCE);
 
         let result = state.query_pool_swap(&params);
 
         let Err(SimulationError::InvalidInput(msg, _)) = result else {
             panic!("expected InvalidInput, got {result:?}");
         };
-        assert!(msg.contains("below reachable limit"), "unexpected message: {msg}");
+        assert!(msg.contains("price after a swap is not modelled"), "unexpected message: {msg}");
     }
 
     #[test]
