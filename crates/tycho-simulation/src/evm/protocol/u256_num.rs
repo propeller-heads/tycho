@@ -124,20 +124,22 @@ pub fn biguint_to_uint<const BITS: usize, const LIMBS: usize>(
     })
 }
 
+pub(crate) fn bytes_slice_to_u256(bytes: &[u8]) -> U256 {
+    if let Ok(exact) = <[u8; 32]>::try_from(bytes) {
+        return U256::from_be_bytes(exact);
+    }
+    let mut padded_bytes = [0u8; 32];
+    let start = 32 - bytes.len().min(32);
+    padded_bytes[start..].copy_from_slice(&bytes[bytes.len().saturating_sub(32)..]);
+    U256::from_be_bytes(padded_bytes)
+}
+
 #[expect(
     clippy::needless_pass_by_value,
     reason = "public API; taking the bytes by reference is a breaking change"
 )]
 pub fn bytes_to_u256(bytes: Bytes) -> U256 {
-    // Ensure the input is exactly 32 bytes
-    let mut padded_bytes = [0u8; 32];
-
-    // Copy the input bytes into the padded array from the right
-    let start = 32 - bytes.len().min(32);
-    padded_bytes[start..].copy_from_slice(&bytes[bytes.len().saturating_sub(32)..]);
-
-    // Convert the padded byte array into U256
-    U256::from_be_slice(&padded_bytes)
+    bytes_slice_to_u256(bytes.as_ref())
 }
 
 pub fn map_slots_to_u256(
@@ -145,7 +147,7 @@ pub fn map_slots_to_u256(
 ) -> HashMap<U256, U256> {
     slots
         .into_iter()
-        .map(|(k, v)| (bytes_to_u256(k.into()), bytes_to_u256(v.into())))
+        .map(|(k, v)| (bytes_slice_to_u256(k.as_ref()), bytes_slice_to_u256(v.as_ref())))
         .collect()
 }
 
@@ -211,5 +213,28 @@ mod test {
             biguint_to_uint::<{ U256::BITS }, { U256::LIMBS }>(&two_pow_256),
             Err(SimulationError::InvalidInput(..))
         ));
+    }
+
+    #[test]
+    fn test_bytes_slice_to_u256_matches_bytes_to_u256() {
+        let cases: &[Vec<u8>] = &[
+            vec![],
+            vec![0x01],
+            vec![0x12, 0x34, 0x56],
+            [0xab; 32].to_vec(),
+            (0u8..32).collect(),
+            [0xff, 0xee, 0xdd]
+                .into_iter()
+                .chain(0u8..32)
+                .collect(),
+        ];
+
+        for raw in cases {
+            let from_slice = bytes_slice_to_u256(raw);
+            let from_bytes = bytes_to_u256(Bytes::copy_from_slice(raw));
+            assert_eq!(from_slice, from_bytes);
+        }
+        assert_eq!(bytes_slice_to_u256(&[]), U256::ZERO);
+        assert_eq!(bytes_slice_to_u256(&[0x01, 0x00]), U256::from(256u64));
     }
 }

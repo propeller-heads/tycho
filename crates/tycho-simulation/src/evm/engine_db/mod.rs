@@ -65,7 +65,7 @@ where
 
 #[expect(
     clippy::needless_pass_by_value,
-    reason = "public API; taking &PreCachedDB and &HashMap is a breaking change"
+    reason = "public API; taking &PreCachedDB is a breaking change"
 )]
 pub fn update_engine(
     db: PreCachedDB,
@@ -74,32 +74,53 @@ pub fn update_engine(
     account_updates: HashMap<Address, AccountUpdate>,
 ) -> Result<Vec<AccountUpdate>, PreCachedDBError> {
     if let Some(block) = block {
-        let mut vm_updates: Vec<AccountUpdate> = Vec::new();
-
-        for account_update in account_updates.values() {
-            vm_updates.push(account_update.clone());
-        }
-
-        if let Some(vm_storage_values) = vm_storage {
-            for vm_storage_values in vm_storage_values.values() {
-                // ResponseAccount objects to AccountUpdate objects as required by the update method
-                vm_updates.push(AccountUpdate {
-                    address: vm_storage_values.address,
-                    chain: vm_storage_values.chain,
-                    slots: vm_storage_values.slots.clone(),
-                    balance: Some(vm_storage_values.native_balance),
-                    code: Some(vm_storage_values.code.clone()),
-                    change: ChangeType::Creation,
-                });
-            }
-        }
-
+        let vm_updates = collect_engine_updates(vm_storage, account_updates);
         if !vm_updates.is_empty() {
             db.update(vm_updates.clone(), Some(block))?;
         }
-
         Ok(vm_updates)
     } else {
         Ok(vec![])
     }
+}
+
+pub(crate) fn apply_engine_updates(
+    db: &PreCachedDB,
+    block: Option<BlockHeader>,
+    vm_storage: Option<HashMap<Address, ResponseAccount>>,
+    account_updates: HashMap<Address, AccountUpdate>,
+) -> Result<(), PreCachedDBError> {
+    if let Some(block) = block {
+        let vm_updates = collect_engine_updates(vm_storage, account_updates);
+        if !vm_updates.is_empty() {
+            db.update(vm_updates, Some(block))?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_engine_updates(
+    vm_storage: Option<HashMap<Address, ResponseAccount>>,
+    account_updates: HashMap<Address, AccountUpdate>,
+) -> Vec<AccountUpdate> {
+    let mut vm_updates = Vec::with_capacity(
+        account_updates.len() +
+            vm_storage
+                .as_ref()
+                .map_or(0, HashMap::len),
+    );
+    vm_updates.extend(account_updates.into_values());
+    if let Some(vm_storage) = vm_storage {
+        for account in vm_storage.into_values() {
+            vm_updates.push(AccountUpdate {
+                address: account.address,
+                chain: account.chain,
+                slots: account.slots,
+                balance: Some(account.native_balance),
+                code: Some(account.code),
+                change: ChangeType::Creation,
+            });
+        }
+    }
+    vm_updates
 }

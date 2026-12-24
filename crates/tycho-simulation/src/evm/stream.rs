@@ -958,10 +958,12 @@ impl ProtocolStreamBuilder {
                     if let Err(e) = advance_tx.send(msg.clone()) {
                         warn!(error = %e, "Pending block processor is gone; block not forwarded");
                     }
-                    decoder.decode(&msg).await.map_err(|e| {
+                    let res = decoder.decode(&msg).await.map_err(|e| {
                         debug!(msg=?msg, "Decode error: {}", e);
                         e
-                    })
+                    });
+                    drop_feed_message(msg);
+                    res
                 }
             }
         }));
@@ -1001,16 +1003,35 @@ impl ProtocolStreamBuilder {
             move |msg| {
                 let decoder = decoder.clone();
                 async move {
-                    decoder.decode(&msg).await.map_err(|e| {
+                    let res = decoder.decode(&msg).await.map_err(|e| {
                         debug!(msg=?msg, "Decode error: {}", e);
                         e
-                    })
+                    });
+                    drop_feed_message(msg);
+                    res
                 }
             }
         }));
         let stream = inject_native_wrapper(stream, chain);
         Ok(stream)
     }
+}
+
+/// Drops `msg` on a blocking thread when it carries `vm_storage` snapshots so
+/// freeing large contract storage maps (e.g. Uniswap V4 `PoolManager`) does not
+/// stall the stream or Tokio worker threads.
+fn drop_feed_message(msg: FeedMessage<BlockHeader>) {
+    let has_vm_storage = msg
+        .state_msgs
+        .values()
+        .any(|m| !m.snapshots.get_vm_storage().is_empty());
+    if has_vm_storage {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || drop(msg));
+            return;
+        }
+    }
+    drop(msg);
 }
 
 /// Wraps a decoded protocol stream to inject a `NativeWrapperState` component
