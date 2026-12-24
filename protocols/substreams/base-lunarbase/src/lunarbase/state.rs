@@ -10,6 +10,8 @@ pub mod attrs {
     pub const MAX_PUNISHMENT_X24: &str = "max_punishment_x24";
     pub const BLOCK_DELAY: &str = "block_delay";
     pub const PAUSED: &str = "paused";
+    pub const TWAP_GUARD_ENABLED: &str = "twap_guard_enabled";
+    pub const TWAP_THRESHOLD_PPM: &str = "twap_threshold_ppm";
 }
 
 pub fn attribute(name: &'static str, value: Vec<u8>) -> tycho::Attribute {

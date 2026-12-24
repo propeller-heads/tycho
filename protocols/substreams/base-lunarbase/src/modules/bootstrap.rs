@@ -58,7 +58,7 @@ impl BootstrapState {
 }
 
 // Fixed wire width, followed by the Solidity value width.
-const SCHEMA: [(&str, usize, u64); 9] = [
+const SCHEMA: [(&str, usize, u64); 11] = [
     (attrs::ANCHOR_PRICE_X96, 20, 160),
     (attrs::FEE_ASK_X24, 4, 24),
     (attrs::FEE_BID_X24, 4, 24),
@@ -68,6 +68,8 @@ const SCHEMA: [(&str, usize, u64); 9] = [
     (attrs::MAX_PUNISHMENT_X24, 4, 24),
     (attrs::BLOCK_DELAY, 8, 48),
     (attrs::PAUSED, 1, 1),
+    (attrs::TWAP_GUARD_ENABLED, 1, 1),
+    (attrs::TWAP_THRESHOLD_PPM, 4, 32),
 ];
 
 pub fn parse_snapshots(

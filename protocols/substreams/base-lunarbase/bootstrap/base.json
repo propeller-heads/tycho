@@ -3,6 +3,7 @@
   "pool": "0x0000efc4ec03a7c47d3a38a9be7ff1d52dd01b99",
   "quote_caller": "0xaba5b53b03eafad1c5fc8bd5fc765fc85bb3de67",
   "provenance": {
+    "twap_guard": "twap_guard_enabled and twap_threshold_ppm come from guard slot 0x3bf4445d3b122585696962966a4b4a362ad9b24f7e61362e4aff8c184eac0302 (reference token bits 0-159, window uint32 bits 160-191, tolerance uint32 bits 192-223, ppm bits 224-255), read with eth_getStorageAt at the snapshot block. The whole slot was zero, so the guard was off.",
     "rpc_endpoint": "https://base-rpc.publicnode.com",
     "source": "Observed JSON-RPC responses from block-pinned eth_call, eth_getStorageAt, eth_getBlockByNumber and eth_getLogs.",
     "canonicality_check": "Parent block hash was re-read after collection and matched; bootstrap header parentHash matched the snapshot block hash.",
@@ -26,7 +27,9 @@
       "reserve_y": "0x00000000000000000000000568b2386d",
       "max_punishment_x24": "0x00027100",
       "block_delay": "0x0000000000000003",
-      "paused": "0x00"
+      "paused": "0x00",
+      "twap_guard_enabled": "0x00",
+      "twap_threshold_ppm": "0x00000000"
     }
   },
   "observed_quotes": [
