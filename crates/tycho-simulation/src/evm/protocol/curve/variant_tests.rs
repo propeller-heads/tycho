@@ -29,10 +29,8 @@ const WAD: u128 = 1_000_000_000_000_000_000;
 const TARGET_SCALE: f64 = 1e40;
 /// The band that `query_supply_to_price` solves a StableSwap pool to.
 const STABLE_BAND: f64 = 1e-11;
-/// The most that a zero-fee CryptoSwap pool lands above the target. Its numerical spot price
-/// carries noise of about 1e-6, so the solver often ends on its nearest point above the target
-/// instead of inside the 1e-9 band.
-const CRYPTO_BAND: f64 = 1e-5;
+/// The band that `query_supply_to_price` solves a CryptoSwap pool without a fee to.
+const CRYPTO_BAND: f64 = 1e-9;
 /// The narrowest band a pool with a dynamic fee can land in.
 const DYNAMIC_FEE_BAND: f64 = 3e-10;
 /// Slack for the f64 spot price that the tests compare with.
@@ -424,13 +422,14 @@ fn test_query_pool_swap_native_stableswap(
 #[case::two_crypto_ng(two_crypto(CurveVariant::TwoCryptoNG, 5_400_000_000, 0))]
 #[case::tri_crypto_ng(tri_crypto(CurveVariant::TriCryptoNG, 0))]
 fn test_query_pool_swap_native_cryptoswap(#[case] pool: Fixture) {
+    let tolerance = 1e-6;
     let (numerator, denominator, target) = pool.target(0.999);
     let params = QueryPoolSwapParams::new(
         pool.token_in.clone(),
         pool.token_out.clone(),
         SwapConstraint::PoolTargetPrice {
             target: price_of(numerator, denominator),
-            tolerance: 1e-6,
+            tolerance,
             min_amount_in: None,
             max_amount_in: None,
         },
@@ -449,7 +448,7 @@ fn test_query_pool_swap_native_cryptoswap(#[case] pool: Fixture) {
         .new_state()
         .spot_price(&pool.token_in, &pool.token_out)
         .unwrap();
-    assert_in_band(price, target, CRYPTO_BAND);
+    assert_in_band(price, target, tolerance);
     assert!(swap.amount_in().to_f64().unwrap() > 0.0);
 }
 

@@ -6,7 +6,9 @@
 
 use alloy_primitives::U256;
 
-use super::crypto_price::{coin_scales, normalize, price_from_slopes, stableswap_slopes};
+use super::crypto_price::{
+    balance_on_invariant, coin_scales, normalize, price_from_slopes, stableswap_slopes,
+};
 use crate::evm::protocol::curve::math::core::twocrypto_stable::get_y;
 
 pub const WAD: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
@@ -208,7 +210,7 @@ pub fn spot_price(
     let scales = coin_scales(precisions, &[price_scale])?;
     let mut xp = normalize(balances, &scales)?;
     // A swap prices against the invariant, not against the stored balance of coin `j`.
-    xp[j] = get_y(i, j, xp[i], &xp, d, ann)?;
+    xp[j] = balance_on_invariant(xp[j], get_y(i, j, xp[i], &xp, d, ann)?)?;
     let slopes = stableswap_slopes(&xp, d, ann, i, j)?;
     let fee = crypto_fee(&xp, mid_fee, out_fee, fee_gamma)?;
     price_from_slopes(slopes, &scales, fee, i, j)

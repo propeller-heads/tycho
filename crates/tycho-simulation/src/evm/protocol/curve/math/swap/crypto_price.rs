@@ -30,6 +30,18 @@ pub fn normalize<const N: usize>(balances: &[U256; N], scales: &[U256; N]) -> Op
     Some(xp)
 }
 
+/// Returns `solved`, the balance of the coin bought that puts the pool on its invariant, or `None`
+/// when the pool holds less of that coin.
+///
+/// A pool holds less when its stored `D` is out of date: `A` or `gamma` ramped and no exchange has
+/// recomputed `D` since. Small swaps then fail, so the pool has no price for them. Rounding puts
+/// the solved balance of a healthy pool up to about 2e-8 above the stored one, so 1e-6 is let
+/// through.
+pub fn balance_on_invariant(stored: U256, solved: U256) -> Option<U256> {
+    let rounding = stored / U256::from(1_000_000u64);
+    (solved <= stored.checked_add(rounding)?).then_some(solved)
+}
+
 /// `D * dF/dx_k` of the CryptoSwap invariant `F`, up to a factor common to all coins and scaled by
 /// 1e18, for coins `i` and `j`. `xp` must lie on the invariant.
 ///

@@ -100,6 +100,7 @@ fn cases() -> Vec<Case> {
                 (0, 1, 1000000000, 3400365),
                 (0, 2, 100000000, 49984385670138041),
                 (1, 0, 1000000, 288769439),
+                (1, 2, 1000000, 144911084527751359),
                 (2, 0, 10000000000000000, 19864433),
                 (2, 1, 100000000000000000, 682788),
             ],
@@ -321,5 +322,69 @@ fn test_spot_price_is_the_limit_of_the_swap_price() {
             let error = f(num) / f(den) / expected - 1.0;
             assert!(error.abs() < 1e-6, "{name} {i}->{j}: relative error {error:e}");
         }
+    }
+}
+
+/// One pool of each CryptoSwap variant.
+fn one_pool_per_variant() -> Vec<(&'static str, Pool)> {
+    let mut mainnet = cases().into_iter();
+    let tricrypto_v1 = mainnet.next().expect("tricrypto2");
+    let tricrypto_ng = mainnet.next().expect("TricryptoUSDC");
+    vec![
+        ("tricrypto_v1", tricrypto_v1.pool),
+        ("tricrypto_ng", tricrypto_ng.pool),
+        ("twocrypto_v1", two_crypto("v1")),
+        ("twocrypto_ng", two_crypto("ng")),
+        ("twocrypto_stable", two_crypto("stable")),
+    ]
+}
+
+/// A swap in the simulation leaves its fee in the balances and keeps `D`, so the pool holds more
+/// than its invariant asks for.
+#[test]
+fn test_spot_price_ignores_a_surplus_of_the_coin_bought() {
+    for (name, pool) in one_pool_per_variant() {
+        let mut surplus = pool.clone();
+        surplus
+            .set_balance(1, pool.balances()[1] * U256::from(1001) / U256::from(1000))
+            .expect("balance");
+
+        assert!(pool.spot_price(0, 1).is_some(), "{name}");
+        assert_eq!(surplus.spot_price(0, 1), pool.spot_price(0, 1), "{name}");
+    }
+}
+
+#[test]
+fn test_spot_price_when_the_coin_bought_is_short_of_the_invariant() {
+    for (name, pool) in one_pool_per_variant() {
+        let mut short = pool.clone();
+        short
+            .set_balance(1, pool.balances()[1] * U256::from(999) / U256::from(1000))
+            .expect("balance");
+
+        assert_eq!(short.spot_price(0, 1), None, "{name}");
+    }
+}
+
+/// `0x7163e1d13793cd8a5d967567f0a0529af0079be9` at block 26702232: `A` and `gamma` ramped after the
+/// last exchange, so the stored `D` is out of date and `get_dy` reverts up to 1/200 of the balance.
+#[test]
+fn test_spot_price_of_mainnet_pool_with_stale_d() {
+    let pool = Pool::TwoCryptoNG {
+        balances: [u("414666668033605733121535"), u("380256568906406558435362")],
+        precisions: [U256::from(1u64); 2],
+        price_scale: u("254488161013088893"),
+        d: u("416273303711608447183631"),
+        ann: U256::from(4_000_000u64),
+        gamma: U256::from(1_990_000_000_000_000u64),
+        mid_fee: U256::from(15_000_000u64),
+        out_fee: U256::from(40_000_000u64),
+        fee_gamma: U256::from(5_000_000_000_000_000u64),
+    };
+
+    for (i, j) in [(0, 1), (1, 0)] {
+        let small = pool.balances()[i] / U256::from(200u64);
+        assert_eq!(pool.get_amount_out(i, j, small), None, "{i}->{j}");
+        assert_eq!(pool.spot_price(i, j), None, "{i}->{j}");
     }
 }

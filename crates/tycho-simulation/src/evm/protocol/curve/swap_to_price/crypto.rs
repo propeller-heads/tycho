@@ -275,6 +275,7 @@ mod tests {
     #[case::two_crypto_stable(two_crypto("stable", Some(0)))]
     #[case::tri_crypto_v1(tri_crypto("v1", Some(0)))]
     #[case::tri_crypto_ng(tri_crypto("ng", Some(0)))]
+    #[case::pool_with_fee(two_crypto("ng", None))]
     fn test_swap_to_price_crypto_target_above_spot(#[case] pool: Pool) {
         let result = solve(&pool, target(&pool, 1.001));
 
@@ -288,6 +289,21 @@ mod tests {
     #[case::tri_crypto_v1(tri_crypto("v1", None))]
     #[case::tri_crypto_ng(tri_crypto("ng", None))]
     fn test_swap_to_price_crypto_refuses_pool_with_fee(#[case] pool: Pool) {
+        let result = solve(&pool, target(&pool, 0.999));
+
+        assert_eq!(result, Err(SwapToPriceError::PostSwapPriceNotModelled));
+    }
+
+    #[rstest]
+    #[case::only_mid_fee(MAINNET_MID_FEE, 0)]
+    #[case::only_out_fee(0, MAINNET_OUT_FEE)]
+    fn test_swap_to_price_crypto_refuses_pool_with_one_fee(#[case] mid: u64, #[case] out: u64) {
+        let mut pool = two_crypto("ng", Some(0));
+        let Pool::TwoCryptoNG { mid_fee, out_fee, .. } = &mut pool else {
+            panic!("two_crypto(\"ng\") builds a TwoCryptoNG pool");
+        };
+        (*mid_fee, *out_fee) = (U256::from(mid), U256::from(out));
+
         let result = solve(&pool, target(&pool, 0.999));
 
         assert_eq!(result, Err(SwapToPriceError::PostSwapPriceNotModelled));
@@ -312,9 +328,10 @@ mod tests {
         assert_eq!(swap.amount_in, pool.balances()[0]);
     }
 
-    #[test]
-    fn test_swap_to_price_crypto_target_equal_to_spot() {
-        let pool = two_crypto("ng", Some(0));
+    #[rstest]
+    #[case::zero_fee(two_crypto("ng", Some(0)))]
+    #[case::pool_with_fee(two_crypto("ng", None))]
+    fn test_swap_to_price_crypto_target_equal_to_spot(#[case] pool: Pool) {
         let spot = pool.spot_price(0, 1).unwrap();
 
         let swap = solve(&pool, spot).expect("equal target");
