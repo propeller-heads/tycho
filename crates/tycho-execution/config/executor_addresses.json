@@ -71,6 +71,7 @@
     "subsidy": "0xD17dDe2936E24eaCB7076F23cefF36fC165c9FAE",
     "pamm:elfomofi": "0xEE8CA3a76893AC92b5484340Bbf4f04bbBFB7263",
     "fallback:pamm:elfomofi": "0xeD09cE134Fe6cfdC710F6aa81FeF585FEDf562A3",
+    "pamm:liquidfi": "0x7740Fb2c89ce5413289A2a27254b79A8372672BF",
     "vm:curve": "0xb14E1D35301261c6C2Ca1E5fB62cdf6c0b3fC51e"
   },
   "unichain": {
@@ -113,7 +114,8 @@
     "fallback:rfq:native": "0x2F3331bcC7a97c3cE155A0D473bF8909E43CAc79",
     "subsidy": "0xBCF7EcE8e2ea5c43e47B42bD3503db5620b1aB85",
     "pamm:elfomofi": "0x95eCf81b22068ee921f5D9e45049e19B8f27116F",
-    "fallback:pamm:elfomofi": "0x8F62df0F01EA989df35701c9E4D3b11B8CE6E2a5"
+    "fallback:pamm:elfomofi": "0x8F62df0F01EA989df35701c9E4D3b11B8CE6E2a5",
+    "pamm:liquidfi": "0x48D85Ef2DdD45083c75307cC4DB8da7746BC632C"
   },
   "polygon": {
     "uniswap_v2": "0xb9f140F4f8d674c453b3Ee00646189452a74E10c",
