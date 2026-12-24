@@ -11,7 +11,8 @@ parameters differ in kind, not only in value:
   no `centerPrice` and are not listed.
 - `map_initialized_components`' `deploy_tx` is the transaction that deployed the first resolver,
   in which the two pools created before it are emitted.
-- `map_protocol_changes`' `resolver_calls` makes the module read each pool's state itself.
+- `resolver_calls`, on `map_dex_deployed` and `map_protocol_changes`, makes the module read each
+  pool's state itself.
 
 The Arbitrum indexer runs without DCI: Arbitrum nodes do not serve the full storage snapshots DCI
 takes of the Liquidity layer. With `resolver_calls` set, `map_protocol_changes` reads every pool
@@ -36,4 +37,5 @@ Liquidity in its local VM. The module reads every pool on blocks at or after
 
 A pool whose resolver call reverts is left out and keeps the state it last had. With
 `resolver_calls` set, the module emits no contract storage, no entrypoints and no block storage
-changes.
+changes, and its components list no contracts: the indexer refuses a component linked to an
+account it does not hold.

@@ -47,6 +47,23 @@ pub struct DeploymentParameters {
 }
 
 impl DeploymentParameters {
+    /// The contracts a pool's state lives in, for DCI to trace and the indexer to link.
+    ///
+    /// None with `resolver_calls`: the module emits no contract state there, and the indexer
+    /// refuses a component linked to an account it does not hold.
+    fn pool_contracts(&self, resolver: Address, dex: &[u8]) -> Vec<Vec<u8>> {
+        if self.resolver_calls.is_some() {
+            return vec![];
+        }
+        vec![
+            self.liquidity_contract
+                .as_bytes()
+                .to_vec(),
+            resolver.as_bytes().to_vec(),
+            dex.to_vec(),
+        ]
+    }
+
     fn get_reserves_resolver(&self, block_number: u64) -> Address {
         for (deploy_block, address) in self.resolvers.iter() {
             if block_number > *deploy_block {
@@ -178,14 +195,7 @@ fn get_new_dexes(
                         coerce_native_address(event.supply_token.clone()),
                         coerce_native_address(event.borrow_token.clone()),
                     ],
-                    contracts: vec![
-                        params
-                            .liquidity_contract
-                            .as_bytes()
-                            .to_vec(),
-                        resolver_address.as_bytes().to_vec(),
-                        event.dex.clone(),
-                    ],
+                    contracts: params.pool_contracts(resolver_address, &event.dex),
                     static_att: vec![
                         Attribute {
                             name: "reserves_resolver_address".to_string(),
@@ -402,28 +412,28 @@ fn map_protocol_changes(
                 .iter()
                 .for_each(|component| {
                     builder.add_protocol_component(component);
-                    let calldata = hex::decode("bd964d38000000000000000000000000")
-                        .expect("above literal should be safe to decode")
-                        .into_iter()
-                        .chain(component.contracts[2].clone())
-                        .collect();
-
-                    let reserves_resolver = component
-                        .static_att
-                        .iter()
-                        .find(|attr| attr.name == "reserves_resolver_address")
-                        .expect("component has 'reserves_resolver_address' attribute")
-                        .value
-                        .clone();
-
-                    // create an entrypoint for each component
-                    let (entrypoint, params) = create_entrypoint(
-                        reserves_resolver,
-                        "getPoolReservesAdjusted(address)".to_string(),
-                        component.id.clone(),
-                        TraceData::Rpc(RpcTraceData { caller: None, calldata }),
-                    );
                     if !calls_resolver {
+                        let calldata = hex::decode("bd964d38000000000000000000000000")
+                            .expect("above literal should be safe to decode")
+                            .into_iter()
+                            .chain(component.contracts[2].clone())
+                            .collect();
+
+                        let reserves_resolver = component
+                            .static_att
+                            .iter()
+                            .find(|attr| attr.name == "reserves_resolver_address")
+                            .expect("component has 'reserves_resolver_address' attribute")
+                            .value
+                            .clone();
+
+                        // create an entrypoint for each component
+                        let (entrypoint, params) = create_entrypoint(
+                            reserves_resolver,
+                            "getPoolReservesAdjusted(address)".to_string(),
+                            component.id.clone(),
+                            TraceData::Rpc(RpcTraceData { caller: None, calldata }),
+                        );
                         builder.add_entrypoint(&entrypoint);
                         builder.add_entrypoint_params(&params);
                     }
@@ -666,6 +676,42 @@ mod test {
         "0x8710039d5de6840ede452a85672b32270a709ae2",
         "0x1d3e52a11b98ed2aab7eb0bfe1cbb6525233204d",
     ];
+
+    fn arbitrum_params(resolver_calls: Option<ResolverCalls>) -> DeploymentParameters {
+        DeploymentParameters {
+            liquidity_contract: Address::from_slice(LIQUIDITY_CONTRACT_ADDRESS),
+            factory_address: Address::from_str("0x91716C4EDA1Fb55e84Bf8b4c7085f84285c19085")
+                .unwrap(),
+            resolvers: vec![],
+            tvl_query_frequency: 14400,
+            tvl_query_start_block: 293225939,
+            resolver_calls,
+        }
+    }
+
+    #[test]
+    fn pool_contracts_list_liquidity_resolver_and_dex_for_dci() {
+        let resolver = Address::from_str("0x05bd8269a20c472b148246de20e6852091bf16ff").unwrap();
+        let dex = hex!("d0810e5cf08dcde266ecebef40cad806c7768d72");
+
+        let contracts = arbitrum_params(None).pool_contracts(resolver, &dex);
+
+        assert_eq!(
+            contracts,
+            vec![LIQUIDITY_CONTRACT_ADDRESS.to_vec(), resolver.as_bytes().to_vec(), dex.to_vec()]
+        );
+    }
+
+    #[test]
+    fn pool_contracts_are_empty_when_the_module_reads_pools_itself() {
+        let resolver = Address::from_str("0x05bd8269a20c472b148246de20e6852091bf16ff").unwrap();
+        let dex = hex!("d0810e5cf08dcde266ecebef40cad806c7768d72");
+        let calls = ResolverCalls { start_block: 535300000, refresh_blocks: 240 };
+
+        assert!(arbitrum_params(Some(calls))
+            .pool_contracts(resolver, &dex)
+            .is_empty());
+    }
 
     #[test]
     fn test_show_encoded_deployment_params() {
