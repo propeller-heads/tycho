@@ -327,7 +327,7 @@ impl CurveState {
     ///
     /// Returns [`SimulationError::InvalidInput`] for a target the pool cannot reach, and for a
     /// CryptoSwap pool with a fee when the target is below spot or does not fit in U256: the price
-    /// after a swap on such a pool is not modelled.
+    /// after a swap on such a pool is not modelled. A pool without a spot price gives `None`.
     fn swap_to_target_price(
         &self,
         token_in: &Token,
@@ -623,7 +623,9 @@ impl ProtocolSim for CurveState {
     /// numerical search.
     ///
     /// A CryptoSwap pool with a fee returns [`SimulationError::InvalidInput`] for a pool target
-    /// price below spot, because the price after a swap on it is not modelled.
+    /// price below spot, because the price after a swap on it is not modelled. A pool without a
+    /// spot price returns [`SimulationError::RecoverableError`] for any pool target price that fits
+    /// in U256.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         match params.swap_constraint() {
             SwapConstraint::TradeLimitPrice { .. } => {
@@ -647,7 +649,8 @@ impl ProtocolSim for CurveState {
     /// Returns the input and output amounts that move the pool's price to the target, or `None`
     /// when the target is above spot, below the pool's limit, or needs no swap or pays no output.
     /// Also returns `None` for every target of a CryptoSwap pool with a fee, reachable or not,
-    /// because the price after a swap on it is not modelled.
+    /// because the price after a swap on it is not modelled. A pool without a spot price returns
+    /// [`SimulationError::RecoverableError`] instead.
     ///
     /// The post-swap price lies in `[target, target * (1 + w)]`, where `w` is 1e-11 for a
     /// StableSwap pool and 3e-10 at least for a pool with a dynamic fee. A CryptoSwap pool
@@ -1338,6 +1341,39 @@ mod tests {
             panic!("expected InvalidInput, got {result:?}");
         };
         assert!(msg.contains("price after a swap is not modelled"), "unexpected message: {msg}");
+    }
+
+    #[test]
+    fn test_target_price_queries_of_crypto_pool_without_spot_price() {
+        let (mut state, token_in, token_out) = two_crypto_ng_state();
+        let spot = state
+            .spot_price(&token_in, &token_out)
+            .expect("spot price");
+        let target = to_price(spot * 0.995, &token_in, &token_out);
+        // The pool holds 1% less of the coin bought than `D` asks for, as after a ramp.
+        let short = state.pool.balances()[1] * U256::from(99) / U256::from(100);
+        state
+            .pool
+            .set_balance(1, short)
+            .expect("balance");
+        state.memo = PoolMemo::default();
+        let limbs = |value: &BigUint| {
+            *biguint_to_uint::<256, 4>(value)
+                .expect("fits in U256")
+                .as_limbs()
+        };
+
+        let supply = state.query_supply_to_price(
+            &token_in,
+            &token_out,
+            limbs(&target.numerator),
+            limbs(&target.denominator),
+        );
+        let swap =
+            state.query_pool_swap(&target_price_params(&token_in, &token_out, target, TOLERANCE));
+
+        assert!(matches!(supply, Err(SimulationError::RecoverableError(_))), "{supply:?}");
+        assert!(matches!(swap, Err(SimulationError::RecoverableError(_))), "{swap:?}");
     }
 
     #[test]

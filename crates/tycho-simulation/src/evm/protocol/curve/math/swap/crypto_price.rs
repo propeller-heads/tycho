@@ -33,10 +33,15 @@ pub fn normalize<const N: usize>(balances: &[U256; N], scales: &[U256; N]) -> Op
 /// Returns `solved`, the balance of the coin bought that puts the pool on its invariant, or `None`
 /// when the pool holds less of that coin.
 ///
-/// A pool holds less when its stored `D` is out of date: `A` or `gamma` ramped and no exchange has
-/// recomputed `D` since. Small swaps then fail, so the pool has no price for them. Rounding puts
-/// the solved balance of a healthy pool up to about 2e-8 above the stored one, so 1e-6 is let
-/// through.
+/// A pool holds less when its stored `D` is out of date: `A` or `gamma` is ramping, or ramped, and
+/// no exchange has stored a new `D` since. `get_amount_out` finds no output for a small swap then,
+/// so there is no price either. The contract may still trade: every version recomputes `D` during
+/// a ramp, and some do so at the first exchange after it. This code does not.
+///
+/// A shortfall of up to 1e-6 of the stored balance counts as rounding. Of the funded mainnet
+/// CryptoSwap pools at block 26702711, the largest shortfall of a pool with a current `D` was
+/// 8.1e-9 (`0x8c6ed02dc829fb6e60408ea693872f41e8b6db96`). Shortfalls from an out-of-date `D`
+/// started at 7.8e-5, except in one dust pool.
 pub fn balance_on_invariant(stored: U256, solved: U256) -> Option<U256> {
     let rounding = stored / U256::from(1_000_000u64);
     (solved <= stored.checked_add(rounding)?).then_some(solved)
@@ -135,4 +140,24 @@ pub fn price_from_slopes<const N: usize>(
         return None;
     }
     Some((numerator, denominator))
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// The shortfall is in units of 1e-24 of the stored balance.
+    #[rstest]
+    #[case::largest_of_a_current_pool(8_100_000_000_000_000, true)]
+    #[case::at_the_limit(1_000_000_000_000_000_000, true)]
+    #[case::past_the_limit(1_000_000_000_000_000_001, false)]
+    #[case::smallest_of_a_stale_pool(78_000_000_000_000_000_000, false)]
+    fn test_balance_on_invariant_shortfall(#[case] shortfall: u128, #[case] accepted: bool) {
+        let stored = U256::from(10u64).pow(U256::from(24u64));
+        let solved = stored + U256::from(shortfall);
+
+        assert_eq!(balance_on_invariant(stored, solved), accepted.then_some(solved));
+    }
 }
