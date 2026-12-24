@@ -1211,7 +1211,10 @@ impl TestRunner {
             let undecoded = undecoded_components(&test.expected_components, update.states.keys());
             ensure!(
                 undecoded.is_empty(),
-                "Expected components failed to decode, see the StateDecodingFailure warnings: {}",
+                "Expected components are missing from the decoded update. Either decoding failed (see \
+                 the StateDecodingFailure warnings), or the protocol's filter dropped them (see the \
+                 'Filtering out' debug logs of tycho_simulation::evm::protocol::filters) and they \
+                 need a skip_simulation reason: {}",
                 undecoded.join(", ")
             );
             Ok(update)
