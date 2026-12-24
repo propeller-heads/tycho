@@ -1,3 +1,59 @@
+## [0.580.0](https://github.com/propeller-heads/tycho/compare/0.579.0...0.580.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **common:** BlockTiming's fields, and expected_interval's return,
+are BlockInterval, not Duration; build one with BlockInterval::new or
+Duration::try_into, read it with get().
+ChainConfigError::InvalidBlockInterval is a tuple variant holding the
+interval. A block interval must be from 1 µs to 1 h (was whole
+milliseconds from 1 ms to 1 day). Chain config files reject unknown
+keys under native, wrapped_native, default_tvl_thresholds and at the
+top level.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+* **common:** a chain config file's chain entries replace
+`block_time_secs` with `block_timing`, and an entry with an unknown
+field fails to load. Every deployed file with a custom chain needs
+this edit before the upgrade:
+
+    # before
+    block_time_secs: 1
+    # after
+    block_timing:
+      type: minimum         # or exact, slotted; or variable, with average_ms
+      interval_ms: 1000
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+### Features
+
+* **client:** name the header a round advanced to ([dd5f918](https://github.com/propeller-heads/tycho/commit/dd5f9189fc0eb9d7e0c83e15d77fbc3ba6f99a49))
+* **common:** describe each chain's block timing ([a3f5378](https://github.com/propeller-heads/tycho/commit/a3f53789561e1bfd8d443b2686b3cf6427be7bbd))
+* **common:** make every BlockTiming interval valid by construction ([f346bb6](https://github.com/propeller-heads/tycho/commit/f346bb6686daba1fcd9f9aaa3950b22a24c13c83))
+* **simulation:** project the execution block by the chain's timing ([6a5b9b4](https://github.com/propeller-heads/tycho/commit/6a5b9b40a77730a78561ea297069d019678c066b))
+* **simulation:** report the execution block and test next-block swaps in it ([d8eb48c](https://github.com/propeller-heads/tycho/commit/d8eb48cef15ac0569f75c8d43d0264ca792844f6))
+* **simulation:** warn once about a stale block interval ([5bc9f5c](https://github.com/propeller-heads/tycho/commit/5bc9f5c313b046bf664d902f27da11a0230449e5))
+* **test:** name only the timestamp of the next block ([7dc68ef](https://github.com/propeller-heads/tycho/commit/7dc68ef67cd03aef571ec3a36cded72b71a6ee14))
+
+
+### Bug Fixes
+
+* **client:** rank a sealed block above its partials in a round ([dd0e012](https://github.com/propeller-heads/tycho/commit/dd0e0127a18ce03bcca535ee193d3a38b62a4901))
+* **common:** name rejected block intervals, source every chain timing ([ffd6658](https://github.com/propeller-heads/tycho/commit/ffd6658e2472fbff169e0ee311988f4d76ef45f8))
+* **simulation:** address the fourth review of the execution block ([1c5c9e9](https://github.com/propeller-heads/tycho/commit/1c5c9e9f1c3790f781f79f8268019c09268bedb0))
+* **simulation:** address the second review of the execution block ([78c3526](https://github.com/propeller-heads/tycho/commit/78c3526cb845f349543c4d444deed722e8121275))
+* **simulation:** address the third review of the execution block ([1274353](https://github.com/propeller-heads/tycho/commit/1274353e4cc5b8878b1d13e234c24f38ce3f5532))
+* **simulation:** end a measured run at a header no rate explains ([a44f089](https://github.com/propeller-heads/tycho/commit/a44f089615a1d68890781cccc47ecbd8090f1762))
+* **simulation:** find skipped slots in constant time ([30fd72e](https://github.com/propeller-heads/tycho/commit/30fd72e3cfec4b91f8dddf0c4c2e3b5c0dce45ba))
+* **simulation:** keep the execution block in a round nothing advanced ([ab03834](https://github.com/propeller-heads/tycho/commit/ab0383442ac276a0696b7b0a616080d49a9b4563))
+* **simulation:** measure the execution block's timestamp from the stream ([6001535](https://github.com/propeller-heads/tycho/commit/6001535816b4f69cc3c75c2f4f3cf6b725ab2637))
+* **simulation:** pin the no-Ready round, carry the execution timestamp ([36911af](https://github.com/propeller-heads/tycho/commit/36911af7484375113f622a775ff07e37e45a2e04))
+* **simulation:** require synchronizer states in decoded feed messages ([16f26b9](https://github.com/propeller-heads/tycho/commit/16f26b91cfaac9c98c0cc6950fc06ab7b26bf617))
+* **simulation:** restore the phase when a header does not extend the window ([3c34b85](https://github.com/propeller-heads/tycho/commit/3c34b856dfbf8e327a1fde890559272dd6159fbd))
+* **simulation:** skip updates no block matches, state the speed-up case ([23955ab](https://github.com/propeller-heads/tycho/commit/23955ab84e6cd5794194c726bc547c197f257ca5))
+
 ## [0.579.0](https://github.com/propeller-heads/tycho/compare/0.578.0...0.579.0) (2026-12-24)
 
 
