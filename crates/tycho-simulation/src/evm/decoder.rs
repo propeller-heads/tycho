@@ -170,8 +170,9 @@ where
     /// States already being emitted are advanced in place. Stored states absent from this
     /// message are advanced in place under the write guard and cloned into `updated_states`
     /// only when their quoting behavior changed — so an idle block-sensitive pool costs one
-    /// virtual call per message and zero clones, and consumers are only told about pools whose
-    /// quotes actually moved. Stored states of failed or removed components are left untouched,
+    /// `apply_block` call per message (which may itself run the VM, as `erc4626`'s re-read of
+    /// the vault does) and no clone, and consumers are only told about pools whose quotes
+    /// actually moved. Stored states of failed or removed components are left untouched,
     /// so a component the consumer was told is gone is never re-emitted.
     fn refresh_execution_block<C>(
         updated_states: &mut HashMap<String, Box<dyn ProtocolSim>>,

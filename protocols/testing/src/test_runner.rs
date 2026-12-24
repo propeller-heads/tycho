@@ -550,7 +550,7 @@ impl TestRunner {
 
         // Use tycho-indexer's Index command which handles both continuous syncing and RPC server
         let tycho_runner = self
-            .tycho_runner(initialized_accounts)
+            .tycho_runner(initialized_accounts, config.dci_blacklist_addresses.clone())
             .await?;
 
         let spkg_path_for_index = spkg_path.clone();
@@ -955,9 +955,9 @@ impl TestRunner {
                 .flatten()
                 .map(InitializedAccount::indexer_spec)
                 .collect();
-            let tycho_runner = self
-                .runtime
-                .block_on(self.tycho_runner(initialized_accounts))?;
+            let tycho_runner = self.runtime.block_on(
+                self.tycho_runner(initialized_accounts, config.dci_blacklist_addresses.clone()),
+            )?;
             let mut checks = Checks::new(config.harness, &test.name);
             if self.reuse_last_sync {
                 info!("Skipping indexing and using existent DB")
@@ -1436,7 +1436,11 @@ impl TestRunner {
             .into_diagnostic()
     }
 
-    async fn tycho_runner(&self, initialized_accounts: Vec<String>) -> miette::Result<TychoRunner> {
+    async fn tycho_runner(
+        &self,
+        initialized_accounts: Vec<String>,
+        dci_blacklist_addresses: Vec<Address>,
+    ) -> miette::Result<TychoRunner> {
         if !self.reuse_last_sync {
             self.empty_database()
                 .await
@@ -1447,6 +1451,7 @@ impl TestRunner {
             self.db_url.to_string(),
             self.tycho_server_port,
             initialized_accounts,
+            dci_blacklist_addresses,
         ))
     }
 
