@@ -39,6 +39,7 @@ const MAVERICK_V2_BYTECODE_JSON: &str = include_str!("../fixtures/MaverickV2.run
 const EKUBO_V3_BYTECODE_JSON: &str = include_str!("../fixtures/EkuboV3.runtime.json");
 const EKUBO_V3_ROBINHOOD_BYTECODE_JSON: &str =
     include_str!("../fixtures/EkuboV3Robinhood.runtime.json");
+const ERC4626_BYTECODE_JSON: &str = include_str!("../fixtures/ERC4626.runtime.json");
 const UNISWAP_V4_ROBINHOOD_BYTECODE_JSON: &str =
     include_str!("../fixtures/UniswapV4Robinhood.runtime.json");
 const UNISWAP_V4_ELYSIUM_BYTECODE_JSON: &str =
@@ -47,6 +48,7 @@ const FLUIDV1_BYTECODE_JSON: &str = include_str!("../fixtures/FluidV1.runtime.js
 const LIQUIDITYPARTY_BYTECODE_JSON: &str = include_str!("../fixtures/LiquidityParty.runtime.json");
 const BICONOMY_BYTECODE_JSON: &str = include_str!("../fixtures/Biconomy.runtime.json");
 const LUNARBASE_BYTECODE_JSON: &str = include_str!("../fixtures/LunarBase.runtime.json");
+const ROCKETPOOL_BYTECODE_JSON: &str = include_str!("../fixtures/Rocketpool.runtime.json");
 const SKY_BYTECODE_JSON: &str = include_str!("../fixtures/Sky.runtime.json");
 const SLIPSTREAMS_BYTECODE_JSON: &str = include_str!("../fixtures/Slipstreams.runtime.json");
 const LIDO_V4_BYTECODE_JSON: &str = include_str!("../fixtures/LidoV4.runtime.json");
@@ -84,10 +86,12 @@ static EXECUTOR_MAPPING: LazyLock<HashMap<&'static str, &'static str>> = LazyLoc
     map.insert("vm:fermiswap", FERMISWAP_BYTECODE_JSON);
     map.insert("vm:maverick_v2", MAVERICK_V2_BYTECODE_JSON);
     map.insert("ekubo_v3", EKUBO_V3_BYTECODE_JSON);
+    map.insert("erc4626", ERC4626_BYTECODE_JSON);
     map.insert("fluid_v1", FLUIDV1_BYTECODE_JSON);
     map.insert("vm:liquidityparty", LIQUIDITYPARTY_BYTECODE_JSON);
     map.insert("lunarbase", LUNARBASE_BYTECODE_JSON);
     map.insert("biconomy", BICONOMY_BYTECODE_JSON);
+    map.insert("rocketpool", ROCKETPOOL_BYTECODE_JSON);
     map.insert("sky", SKY_BYTECODE_JSON);
     map.insert("aerodrome_slipstreams", SLIPSTREAMS_BYTECODE_JSON);
     map.insert("aerodrome_v1", AERODROME_V1_BYTECODE_JSON);

@@ -541,6 +541,73 @@
         "type": "prometheus",
         "uid": "P4169E866C3094E38"
       },
+      "description": "Next-block swaps not simulated because their update is priced for another block than the one after it, by protocol. A round with no Ready synchronizer does this; a steady count means the next-block protocols go untested.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 7,
+        "x": 17,
+        "y": 9
+      },
+      "id": 83,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "pluginVersion": "10.4.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "P4169E866C3094E38"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "sum by (protocol) (increase(tycho_integration_next_block_swaps_unpriced_total{namespace=\"$Namespace\", container=~\".*$Chain.*\"}[$__range]))",
+          "instant": true,
+          "legendFormat": "{{protocol}}",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Unpriced next-block swaps",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "P4169E866C3094E38"
+      },
       "description": "Current number of pools (components) being streamed per protocol.",
       "fieldConfig": {
         "defaults": {
@@ -2666,7 +2733,7 @@
     {
       "type": "table",
       "title": "Not-run reasons by protocol",
-      "description": "Probe checks that did not run over the range, and why (limit_probes::NotRun, whose docs say what each means): book_venue, next_block, not_executable, no_declaration, zero_limit, zero_amount, execution_cap, quote_failed, at_limit_failed, at_limit_not_executed, encoding, storage_slot, rpc, router, harness, batch_failed, execution_disabled, no_result, and unrecorded, a bug in the probes.",
+      "description": "Probe checks that did not run over the range, and why (limit_probes::NotRun, whose docs say what each means): book_venue, next_block, no_declaration, zero_limit, zero_amount, execution_cap, quote_failed, at_limit_failed, at_limit_not_executed, encoding, storage_slot, rpc, router, harness, batch_failed, execution_disabled, no_result, and unrecorded, a bug in the probes.",
       "datasource": {
         "type": "prometheus",
         "uid": "P4169E866C3094E38"

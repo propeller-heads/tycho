@@ -10,9 +10,7 @@ use alloy::primitives::{Address, U256};
 use thiserror::Error;
 use tokio::sync::{watch, RwLock, RwLockReadGuard};
 use tracing::{debug, error, info, warn};
-use tycho_client::feed::{
-    synchronizer::ComponentWithState, BlockHeader, FeedMessage, HeaderLike, SynchronizerState,
-};
+use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader, FeedMessage, HeaderLike};
 use tycho_common::{
     dto::{ChangeType, ProtocolStateDelta},
     models::{blockchain::BlockAggregatedChanges, token::Token, Chain},
@@ -32,6 +30,7 @@ use {
 use crate::{
     evm::{
         engine_db::{update_engine, SHARED_TYCHO_DB},
+        execution_block::ExecutionBlockProjector,
         override_stream::{OverrideSnapshot, StateOverrideProvider},
         protocol::{
             utils::bytes_to_address,
@@ -52,7 +51,6 @@ pub enum StreamDecodeError {
     Fatal(String),
 }
 
-#[derive(Default)]
 struct DecoderState {
     tokens: HashMap<Bytes, Token>,
     states: HashMap<String, Box<dyn ProtocolSim>>,
@@ -65,8 +63,25 @@ struct DecoderState {
     // again TODO: handle more gracefully inside tycho-client. We could fetch the snapshot and
     // try to decode it again.
     failed_components: HashSet<String>,
-    // The block number of the last confirmed block decoded via `decode()`.
-    current_block_number: u64,
+    // Projects the block quotes decoded from a header are expected to execute in.
+    projector: ExecutionBlockProjector,
+    // The block `decode` last priced block-sensitive states for.
+    execution_block: Option<BlockContext>,
+}
+
+impl DecoderState {
+    fn new(chain: Chain) -> Self {
+        Self {
+            tokens: HashMap::new(),
+            states: HashMap::new(),
+            components: HashMap::new(),
+            contracts_map: HashMap::new(),
+            proxy_token_addresses: HashMap::new(),
+            failed_components: HashSet::new(),
+            projector: ExecutionBlockProjector::new(chain),
+            execution_block: None,
+        }
+    }
 }
 
 type DecodeFut =
@@ -112,9 +127,6 @@ where
     /// Protocol systems to publish an exchange's components under, keyed by exchange. Decoding
     /// is unaffected: states still decode with the exchange's registered decoder.
     component_labels: HashMap<String, String>,
-    /// Seconds between blocks, used to project a confirmed block header onto the next block when
-    /// deriving the execution block for block-sensitive states.
-    block_time_secs: u64,
     /// Chain every component this decoder handles lives on. Stamped into each registered
     /// [`DecoderContext`] so chain-specific decoders cannot be pointed at the wrong chain.
     chain: Chain,
@@ -140,7 +152,7 @@ where
     /// Panics if `chain` is a custom chain with no registered config.
     pub fn new(chain: Chain) -> Self {
         Self {
-            state: Arc::new(RwLock::new(DecoderState::default())),
+            state: Arc::new(RwLock::new(DecoderState::new(chain))),
             skip_state_decode_failures: false,
             min_token_quality: 100,
             registry: HashMap::new(),
@@ -148,20 +160,7 @@ where
             protocols_skip_unknown_tokens: HashSet::new(),
             override_providers: HashMap::new(),
             component_labels: HashMap::new(),
-            block_time_secs: chain.block_time_secs(),
             chain,
-        }
-    }
-
-    /// The block a quote produced from `header` is expected to execute in.
-    ///
-    /// A partial header describes a block that is still open, so a quote can still
-    /// land in it. A confirmed header describes a closed block, so the quote targets the next one.
-    fn execution_block(&self, header: &BlockHeader) -> BlockContext {
-        if header.partial_block_index.is_some() {
-            BlockContext::new(header.number, header.timestamp)
-        } else {
-            BlockContext::new(header.number + 1, header.timestamp + self.block_time_secs)
         }
     }
 
@@ -170,8 +169,9 @@ where
     /// States already being emitted are advanced in place. Stored states absent from this
     /// message are advanced in place under the write guard and cloned into `updated_states`
     /// only when their quoting behavior changed — so an idle block-sensitive pool costs one
-    /// virtual call per message and zero clones, and consumers are only told about pools whose
-    /// quotes actually moved. Stored states of failed or removed components are left untouched,
+    /// `apply_block` call per message (which may itself run the VM, as `erc4626`'s re-read of
+    /// the vault does) and no clone, and consumers are only told about pools whose quotes
+    /// actually moved. Stored states of failed or removed components are left untouched,
     /// so a component the consumer was told is gone is never re-emitted.
     fn refresh_execution_block<C>(
         updated_states: &mut HashMap<String, Box<dyn ProtocolSim>>,
@@ -394,53 +394,36 @@ where
             .all(|predicate| predicate(snapshot))
     }
 
-    /// Picks the header of the block that `msg` advances the decoder to.
-    ///
-    /// A message can hold blocks from several heights: a stream that is behind the others, such
-    /// as one replaying an extractor that is still syncing, sends older blocks next to the newest
-    /// one. Only Ready streams hold the block the round reached, and they can still differ: one
-    /// can send a partial block while another sends a revert. Among them the deepest revert
-    /// wins, and otherwise the highest block and partial index, the same rule the block
-    /// synchronizer advances its history by. A message with no Ready stream uses its newest
-    /// header.
-    fn round_header(msg: &FeedMessage<H>) -> Option<&H> {
-        let ready = msg
-            .state_msgs
-            .iter()
-            .filter_map(|(name, state_msg)| {
-                let Some(SynchronizerState::Ready(block)) = msg.sync_states.get(name) else {
-                    return None;
-                };
-                Some((block, &state_msg.header))
-            });
-        ready
-            .clone()
-            .filter(|(block, _)| block.revert)
-            .min_by_key(|(block, _)| block.number)
-            .or_else(|| ready.max_by_key(|(block, _)| (block.number, block.partial_block_index)))
-            .map(|(_, header)| header)
-            .or_else(|| {
-                msg.state_msgs
-                    .values()
-                    .map(|state_msg| &state_msg.header)
-                    .max_by_key(|header| {
-                        (*header)
-                            .clone()
-                            .block_number_or_timestamp()
-                    })
-            })
-    }
-
     /// Decodes a `FeedMessage` into a `BlockUpdate` containing the updated states of protocol
     /// components
     ///
-    /// Fails with [`StreamDecodeError::Fatal`] when `msg.state_msgs` is empty: the update takes its
-    /// block from them.
+    /// The round advances the chain to the header of a synchronizer `msg.sync_states` lists as
+    /// Ready ([`FeedMessage::new_tip`]), and the update's [`Update::execution_block`] is the
+    /// block after a sealed header, or the open block of a partial one.
+    ///
+    /// A message without a Ready synchronizer is a round that advanced nothing. Its update
+    /// carries the lagging extractors' changes, each from its own block, and names the header
+    /// [`FeedMessage::leading_header`] ranks first. It prices them for the previous execution
+    /// block, and before the first round with a Ready synchronizer for none. A message built
+    /// outside a stream lists its extractor as Ready at the message's header.
+    ///
+    /// Fails with [`StreamDecodeError::Fatal`] when `msg.sync_states` is empty, which
+    /// tycho-client's `BlockSynchronizer` never sends: it starts only with at least one
+    /// synchronizer and lists every one in each round, ended ones included. Fails too when the
+    /// round advanced nothing and no message's header carries a block, so the update has no block
+    /// to name.
     ///
     /// A snapshot decodes only through the decoder registered for its protocol system. A snapshot
     /// of a protocol with none registered fails with [`StreamDecodeError::Fatal`], or is dropped
     /// with a warning under `skip_state_decode_failures`.
     pub async fn decode(&self, msg: &FeedMessage<H>) -> Result<Update, StreamDecodeError> {
+        if msg.sync_states.is_empty() {
+            return Err(StreamDecodeError::Fatal(
+                "the message lists no synchronizer state: list each extractor as Ready at its \
+                 message's header"
+                    .into(),
+            ));
+        }
         // stores all states updated in this tick/msg
         let mut updated_states = HashMap::new();
         let mut new_pairs = HashMap::new();
@@ -448,10 +431,17 @@ where
         let mut contracts_map = HashMap::new();
         let mut msg_failed_components = HashSet::new();
 
-        let header = Self::round_header(msg)
-            .ok_or_else(|| StreamDecodeError::Fatal("Missing block!".into()))?
-            .clone();
-
+        // The block the client advanced the chain to. A round that advanced none carries only
+        // the messages of extractors behind the others: it takes the header the same rule picks
+        // among them, and does not move the execution block.
+        let new_tip = msg.new_tip();
+        let header = new_tip
+            .or_else(|| msg.leading_header())
+            .ok_or_else(|| {
+                StreamDecodeError::Fatal(
+                    "the round advanced nothing and no message's header carries a block".into(),
+                )
+            })?;
         let block_number = header
             .clone()
             .block_number_or_timestamp();
@@ -1132,23 +1122,24 @@ where
                 .contains(id)
         });
 
-        if let Some(header) = current_block.as_ref() {
-            let execution_block = self.execution_block(header);
+        let execution_block = new_tip
+            .and(current_block.as_ref())
+            .map_or(state_guard.execution_block, |tip| Some(state_guard.projector.project(tip)));
+        state_guard.execution_block = execution_block;
+        if let Some(execution_block) = &execution_block {
             let decoder_state = &mut *state_guard;
             Self::refresh_execution_block(
                 &mut updated_states,
                 &mut decoder_state.states,
                 &decoder_state.failed_components,
                 &removed_pairs,
-                &execution_block,
+                execution_block,
             );
         }
 
         state_guard
             .states
             .extend(updated_states.clone());
-
-        state_guard.current_block_number = block_number;
 
         // Add new components to persistent state
         for (id, component) in new_pairs.iter() {
@@ -1174,7 +1165,8 @@ where
         Ok(Update::new(block_number, updated_states, new_pairs)
             .set_is_partial(is_partial)
             .set_removed_pairs(removed_pairs)
-            .set_sync_states(msg.sync_states.clone()))
+            .set_sync_states(msg.sync_states.clone())
+            .set_execution_block(execution_block))
     }
 
     /// Applies pending deltas from one or more `TxDeltaIndexer`s against the current confirmed
@@ -1241,17 +1233,20 @@ where
         }
 
         // `header` is the block being built, so it already *is* the execution block — unlike
-        // `decode`, there is nothing to project forward here. Only the delta-applied clones need
-        // advancing: this path is read-only, and the stored states were already advanced to this
-        // block by `decode()` on the confirmed stream.
-        if let Some(header) = current_block.as_ref() {
-            let execution_block = BlockContext::new(header.number, header.timestamp);
+        // `decode`, there is nothing to project forward here. Only the delta-applied clones are
+        // advanced: this path is read-only. The stored states stay at the block `decode()`
+        // projected from the confirmed stream, whose timestamp can differ from this header's.
+        let execution_block = current_block
+            .as_ref()
+            .map(|header| BlockContext::new(header.number, header.timestamp));
+        if let Some(execution_block) = &execution_block {
             for state in updated_states.values_mut() {
-                state.apply_block(&execution_block);
+                state.apply_block(execution_block);
             }
         }
 
-        Ok(Update::new(block_number, updated_states, HashMap::new()))
+        Ok(Update::new(block_number, updated_states, HashMap::new())
+            .set_execution_block(execution_block))
     }
 
     /// Sets one extractor's account deltas as overrides on each pool that has the extractor's
@@ -1607,24 +1602,18 @@ mod tests {
     use alloy::primitives::{address, aliases::U112};
     use mockall::predicate::*;
     use rstest::*;
-    use tycho_client::feed::BlockHeader;
+    use tycho_client::feed::{BlockHeader, SynchronizerState};
     use tycho_common::{models::Chain, Bytes};
 
     use super::*;
 
-    fn header_at(number: u64, timestamp: u64, partial: Option<u32>) -> BlockHeader {
-        BlockHeader {
-            hash: Bytes::from([0u8; 32]),
-            number,
-            parent_hash: Bytes::from([0u8; 32]),
-            revert: false,
-            timestamp,
-            partial_block_index: partial,
-        }
-    }
-
     /// A block-sensitive state whose execution timestamp we can read back.
     fn block_sensitive_state() -> Box<dyn ProtocolSim> {
+        block_sensitive_state_observed_at(500)
+    }
+
+    /// [`block_sensitive_state`] with its one observation at `observed_at`.
+    fn block_sensitive_state_observed_at(observed_at: u32) -> Box<dyn ProtocolSim> {
         use crate::evm::protocol::{
             aerodrome_slipstreams::state::AerodromeSlipstreamsState,
             utils::{
@@ -1645,7 +1634,11 @@ mod tests {
                 1,
                 0,
                 vec![TickInfo::new(-120, 0).unwrap(), TickInfo::new(120, 0).unwrap()],
-                vec![Observation { block_timestamp: 500, initialized: true, ..Default::default() }],
+                vec![Observation {
+                    block_timestamp: observed_at,
+                    initialized: true,
+                    ..Default::default()
+                }],
                 DynamicFeeConfig::new(2700, 30_000, 0, true, 750),
             )
             .expect("state should build")
@@ -1653,26 +1646,6 @@ mod tests {
             // under the worst-case default a flat-fee pool never flips.
             .with_position_assumption(crate::protocol::models::BlockPositionAssumption::First),
         )
-    }
-
-    #[test]
-    fn confirmed_header_targets_the_next_block() {
-        let decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Base);
-
-        let execution_block = decoder.execution_block(&header_at(100, 1_000, None));
-
-        assert_eq!(execution_block.number(), 101);
-        assert_eq!(execution_block.timestamp(), 1_000 + Chain::Base.block_time_secs());
-    }
-
-    #[test]
-    fn partial_header_targets_the_block_that_is_still_open() {
-        let decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Ethereum);
-
-        let execution_block = decoder.execution_block(&header_at(100, 1_000, Some(3)));
-
-        assert_eq!(execution_block.number(), 100);
-        assert_eq!(execution_block.timestamp(), 1_000);
     }
 
     #[test]
@@ -1867,6 +1840,273 @@ mod tests {
         assert_eq!(component.protocol_system, "fallback:uniswap_v2");
         assert_eq!(component.id.to_string(), *id);
         assert!(update.states.contains_key(id));
+    }
+
+    /// The delta round of `uniswap_v2` at block 21_284_148, with a second extractor whose
+    /// message carries `lagging` and whose synchronizer is Delayed at it.
+    fn round_with_a_lagging_extractor(lagging: BlockHeader) -> FeedMessage<BlockHeader> {
+        let mut msg = load_test_msg("uniswap_v2_delta");
+        let mut lagging_msg = msg
+            .state_msgs
+            .values()
+            .next()
+            .expect("the delta carries one extractor's message")
+            .clone();
+        lagging_msg.header = lagging.clone();
+        lagging_msg.deltas = None;
+        lagging_msg.snapshots = Default::default();
+        lagging_msg.removed_components = Default::default();
+        msg.state_msgs
+            .insert("lagging_extractor".to_owned(), lagging_msg);
+        msg.sync_states
+            .insert("lagging_extractor".to_owned(), SynchronizerState::Delayed(lagging));
+        msg
+    }
+
+    /// A round in which `uniswap_v2` delivered nothing and is Delayed at block 21_284_148, and
+    /// only a lagging extractor sends its block 21_284_146.
+    fn round_without_a_ready_extractor() -> FeedMessage<BlockHeader> {
+        let mut msg = round_with_a_lagging_extractor(BlockHeader {
+            number: 21_284_146,
+            timestamp: 1_732_771_811,
+            ..Default::default()
+        });
+        let delta = msg
+            .state_msgs
+            .remove("uniswap_v2")
+            .expect("the delta's extractor");
+        msg.sync_states
+            .insert("uniswap_v2".to_owned(), SynchronizerState::Delayed(delta.header));
+        msg
+    }
+
+    #[tokio::test]
+    async fn test_decode_keeps_the_execution_block_in_a_round_without_a_ready_extractor() {
+        let decoder = setup_decoder(true).await;
+        decoder
+            .decode(&load_test_msg("uniswap_v2_snapshot"))
+            .await
+            .expect("decode failure");
+        decoder
+            .decode(&load_test_msg("uniswap_v2_delta"))
+            .await
+            .expect("decode failure");
+
+        let update = decoder
+            .decode(&round_without_a_ready_extractor())
+            .await
+            .expect("decode failure");
+
+        // The update names the lagging block, and keeps the delta's projection: 12 s after block
+        // 21_284_148 at 1_732_771_835.
+        assert_eq!(update.block_number, 21_284_146);
+        assert_eq!(update.execution_block, Some(BlockContext::new(21_284_149, 1_732_771_847)));
+    }
+
+    /// The delta round again, one block on: `uniswap_v2` Ready at block 21_284_149, which Ethereum
+    /// makes 12 s after block 21_284_148.
+    fn next_ready_round() -> FeedMessage<BlockHeader> {
+        let mut msg = load_test_msg("uniswap_v2_delta");
+        let header =
+            BlockHeader { number: 21_284_149, timestamp: 1_732_771_847, ..Default::default() };
+        msg.state_msgs
+            .get_mut("uniswap_v2")
+            .expect("the delta's extractor")
+            .header = header.clone();
+        msg.sync_states
+            .insert("uniswap_v2".to_owned(), SynchronizerState::Ready(header));
+        msg
+    }
+
+    #[test]
+    fn test_decode_leaves_the_projector_alone_in_a_round_without_a_ready_extractor() {
+        use metrics_util::debugging::DebuggingRecorder;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime builds");
+        // `with_local_recorder` takes a sync closure, so the decoder runs on a runtime inside it.
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let decoder = setup_decoder(true).await;
+                for msg in [
+                    load_test_msg("uniswap_v2_snapshot"),
+                    load_test_msg("uniswap_v2_delta"),
+                    round_without_a_ready_extractor(),
+                    next_ready_round(),
+                ] {
+                    decoder
+                        .decode(&msg)
+                        .await
+                        .expect("decode failure");
+                }
+            })
+        });
+
+        // The delta's projection of block 21_284_149 at 1_732_771_847 is scored against the next
+        // Ready header, which names that block at that time. Had the lagging block 21_284_146
+        // been projected, the projection would name block 21_284_147 and go unscored.
+        assert_eq!(
+            crate::evm::execution_block::projection_counts(&snapshotter),
+            vec![
+                ("chain=ethereum,outcome=early".to_owned(), 0),
+                ("chain=ethereum,outcome=exact".to_owned(), 1),
+                ("chain=ethereum,outcome=late".to_owned(), 0),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_decode_prices_states_for_the_kept_execution_block() {
+        let decoder = setup_decoder(true).await;
+        for msg in [load_test_msg("uniswap_v2_snapshot"), load_test_msg("uniswap_v2_delta")] {
+            decoder
+                .decode(&msg)
+                .await
+                .expect("decode failure");
+        }
+        // A state the round has not priced yet, observed and last priced at 1_732_771_823, the
+        // time of block 21_284_147 after the lagging header.
+        decoder
+            .state
+            .write()
+            .await
+            .states
+            .insert("block-sensitive".to_owned(), {
+                let mut state = block_sensitive_state_observed_at(1_732_771_823);
+                state.apply_block(&BlockContext::new(21_284_147, 1_732_771_823));
+                state
+            });
+
+        let update = decoder
+            .decode(&round_without_a_ready_extractor())
+            .await
+            .expect("decode failure");
+
+        // Priced for the kept block 21_284_149 at 1_732_771_847, 24 s after the pool's
+        // observation, the fee is the initial 750 pips. Priced for block 21_284_147, at the
+        // observation's own second, it would not be.
+        let state = update
+            .states
+            .get("block-sensitive")
+            .expect("the state is priced for the kept block and emitted");
+        assert_eq!(state.fee(), 750.0 / 1_000_000.0);
+    }
+
+    #[tokio::test]
+    async fn test_decode_rejects_a_round_that_advanced_nothing_and_names_no_block() {
+        let decoder = setup_decoder(true).await;
+        let mut msg = load_test_msg("uniswap_v2_delta");
+        let delta = msg
+            .state_msgs
+            .remove("uniswap_v2")
+            .expect("the delta's extractor");
+        msg.sync_states
+            .insert("uniswap_v2".to_owned(), SynchronizerState::Delayed(delta.header));
+
+        let error = decoder
+            .decode(&msg)
+            .await
+            .expect_err("a round without a Ready synchronizer or a message");
+
+        assert_eq!(
+            error.to_string(),
+            "the round advanced nothing and no message's header carries a block"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_decode_rejects_a_message_without_synchronizer_states() {
+        let decoder = setup_decoder(true).await;
+        let mut msg = load_test_msg("uniswap_v2_delta");
+        msg.sync_states.clear();
+
+        let error = decoder
+            .decode(&msg)
+            .await
+            .expect_err("a message without synchronizer states");
+
+        assert_eq!(
+            error.to_string(),
+            "the message lists no synchronizer state: list each extractor as Ready at its \
+             message's header"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_decode_reports_no_execution_block_before_a_ready_extractor() {
+        let decoder = setup_decoder(true).await;
+
+        let update = decoder
+            .decode(&round_without_a_ready_extractor())
+            .await
+            .expect("decode failure");
+
+        assert_eq!(update.execution_block, None);
+    }
+
+    #[tokio::test]
+    async fn test_decode_takes_the_revert_over_a_lagging_extractors_newer_header() {
+        let decoder = setup_decoder(true).await;
+        decoder
+            .decode(&load_test_msg("uniswap_v2_snapshot"))
+            .await
+            .expect("decode failure");
+        // `uniswap_v2` reverts to block 21_284_147, while the lagging extractor still sends block
+        // 21_284_148 of the abandoned fork.
+        let mut msg = round_with_a_lagging_extractor(BlockHeader {
+            number: 21_284_148,
+            timestamp: 1_732_771_835,
+            ..Default::default()
+        });
+        let revert = BlockHeader {
+            number: 21_284_147,
+            timestamp: 1_732_771_823,
+            revert: true,
+            ..Default::default()
+        };
+        msg.state_msgs
+            .get_mut("uniswap_v2")
+            .expect("the delta's extractor")
+            .header = revert.clone();
+        msg.sync_states
+            .insert("uniswap_v2".to_owned(), SynchronizerState::Ready(revert));
+
+        let update = decoder
+            .decode(&msg)
+            .await
+            .expect("decode failure");
+
+        assert_eq!(update.block_number, 21_284_147);
+        assert_eq!(update.execution_block, Some(BlockContext::new(21_284_148, 1_732_771_835)));
+    }
+
+    #[tokio::test]
+    async fn test_decode_projects_the_ready_block_over_a_lagging_revert() {
+        let decoder = setup_decoder(true).await;
+        decoder
+            .decode(&load_test_msg("uniswap_v2_snapshot"))
+            .await
+            .expect("decode failure");
+        // `uniswap_v2` is Ready at block 21_284_148, while the lagging extractor replays a revert
+        // to block 21_284_146.
+        let msg = round_with_a_lagging_extractor(BlockHeader {
+            number: 21_284_146,
+            timestamp: 1_732_771_811,
+            revert: true,
+            ..Default::default()
+        });
+
+        let update = decoder
+            .decode(&msg)
+            .await
+            .expect("decode failure");
+
+        assert_eq!(update.block_number, 21_284_148);
+        assert_eq!(update.execution_block, Some(BlockContext::new(21_284_149, 1_732_771_847)));
     }
 
     #[tokio::test]
@@ -2323,6 +2563,19 @@ mod tests {
         assert!(update.states.contains_key(pool_id));
     }
 
+    #[tokio::test]
+    async fn test_apply_deltas_ephemeral_reports_the_pending_block_as_the_execution_block() {
+        let decoder = setup_decoder(true).await;
+        let header = BlockHeader { number: 10, timestamp: 1_000, ..Default::default() };
+
+        let update = decoder
+            .apply_deltas_ephemeral(&HashMap::new(), header)
+            .await
+            .unwrap();
+
+        assert_eq!(update.execution_block, Some(BlockContext::new(10, 1_000)));
+    }
+
     /// When an extractor writes an account linked to a pool of another protocol system, or to a
     /// pool with no component, the decoder neither clones the pool nor sets overrides on it.
     #[rstest]
@@ -2543,11 +2796,12 @@ mod tests {
             entrypoints: Vec::new(),
         };
 
+        let header = BlockHeader { number: 1, timestamp: 1_000, ..Default::default() };
         FeedMessage {
             state_msgs: HashMap::from([(
                 "uniswap_v4_hooks".to_string(),
                 StateSyncMessage {
-                    header: header_at(1, 1_000, None),
+                    header: header.clone(),
                     snapshots: Snapshot {
                         states: HashMap::from([(id.to_string(), snapshot)]),
                         vm_storage: HashMap::new(),
@@ -2556,7 +2810,10 @@ mod tests {
                     removed_components: HashMap::new(),
                 },
             )]),
-            sync_states: HashMap::new(),
+            sync_states: HashMap::from([(
+                "uniswap_v4_hooks".to_string(),
+                SynchronizerState::Ready(header),
+            )]),
         }
     }
 
@@ -2668,7 +2925,10 @@ mod tests {
                     removed_components: HashMap::new(),
                 },
             )]),
-            sync_states: HashMap::new(),
+            sync_states: HashMap::from([(
+                "uniswap_v4_hooks".to_string(),
+                SynchronizerState::Ready(pons_fixture::header()),
+            )]),
         }
     }
 
@@ -2800,6 +3060,10 @@ mod tests {
         assert!(decoder.admits("y", &component_with_id("a")));
     }
 
+    fn header_at(number: u64, timestamp: u64) -> BlockHeader {
+        BlockHeader { number, timestamp, ..Default::default() }
+    }
+
     /// A message with one empty state message per entry, each at its own header and sync state.
     fn round_msg(entries: &[(&str, BlockHeader, SynchronizerState)]) -> FeedMessage<BlockHeader> {
         use tycho_client::feed::synchronizer::{Snapshot, StateSyncMessage};
@@ -2848,8 +3112,8 @@ mod tests {
     /// must not set the block of the update.
     #[tokio::test]
     async fn test_decode_with_stream_behind_tip() {
-        let tip = header_at(2_000, 24_000, None);
-        let behind = header_at(1_000, 12_000, None);
+        let tip = header_at(2_000, 24_000);
+        let behind = header_at(1_000, 12_000);
 
         let blocks = decoded_blocks(&[
             ("uniswap_v2", tip.clone(), SynchronizerState::Ready(tip)),
@@ -2860,27 +3124,11 @@ mod tests {
         assert_eq!(blocks, HashSet::from([2_000]));
     }
 
-    /// After a revert, a Ready stream's header names the block the chain went back to. A stream
-    /// that has not seen the revert yet can hold a higher block, which must not win.
-    #[tokio::test]
-    async fn test_decode_revert_with_delayed_stream_above_it() {
-        let revert = BlockHeader { revert: true, ..header_at(98, 1_176, None) };
-        let delayed = header_at(99, 1_188, None);
-
-        let blocks = decoded_blocks(&[
-            ("uniswap_v2", revert.clone(), SynchronizerState::Ready(revert)),
-            ("ekubo_v3", delayed.clone(), SynchronizerState::Delayed(delayed)),
-        ])
-        .await;
-
-        assert_eq!(blocks, HashSet::from([98]));
-    }
-
     /// With no Ready stream, the update takes the newest header in the message.
     #[tokio::test]
     async fn test_decode_without_ready_stream() {
-        let newer = header_at(2_000, 24_000, None);
-        let older = header_at(1_000, 12_000, None);
+        let newer = header_at(2_000, 24_000);
+        let older = header_at(1_000, 12_000);
 
         let blocks = decoded_blocks(&[
             ("uniswap_v2", newer.clone(), SynchronizerState::Delayed(newer)),
@@ -2891,27 +3139,11 @@ mod tests {
         assert_eq!(blocks, HashSet::from([2_000]));
     }
 
-    /// Ready streams on partials of the same block: the highest partial index sets the block.
-    #[test]
-    fn test_round_header_ready_partials() {
-        let lower = header_at(101, 1_212, Some(1));
-        let higher = BlockHeader { hash: Bytes::from([1u8; 32]), ..header_at(101, 1_212, Some(2)) };
-
-        // Each message has its own `HashMap` seed, so the iteration order of its streams varies.
-        for _ in 0..20 {
-            let msg = round_msg(&[
-                ("uniswap_v2", lower.clone(), SynchronizerState::Ready(lower.clone())),
-                ("ekubo_v3", higher.clone(), SynchronizerState::Ready(higher.clone())),
-            ]);
-            assert_eq!(TychoStreamDecoder::<BlockHeader>::round_header(&msg), Some(&higher));
-        }
-    }
-
     /// A Ready stream's revert wins over another Ready stream's new block.
     #[tokio::test]
     async fn test_decode_ready_revert_and_new_block() {
-        let revert = BlockHeader { revert: true, ..header_at(98, 1_176, None) };
-        let next = header_at(101, 1_212, None);
+        let revert = BlockHeader { revert: true, ..header_at(98, 1_176) };
+        let next = header_at(101, 1_212);
 
         let blocks = decoded_blocks(&[
             ("uniswap_v2", revert.clone(), SynchronizerState::Ready(revert)),
@@ -2925,8 +3157,8 @@ mod tests {
     /// Ready streams reverting to different blocks: the deepest revert sets the block.
     #[tokio::test]
     async fn test_decode_ready_reverts_of_different_depths() {
-        let deep = BlockHeader { revert: true, ..header_at(97, 1_164, None) };
-        let shallow = BlockHeader { revert: true, ..header_at(99, 1_188, None) };
+        let deep = BlockHeader { revert: true, ..header_at(97, 1_164) };
+        let shallow = BlockHeader { revert: true, ..header_at(99, 1_188) };
 
         let blocks = decoded_blocks(&[
             ("uniswap_v2", shallow.clone(), SynchronizerState::Ready(shallow)),

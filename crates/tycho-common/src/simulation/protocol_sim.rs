@@ -1,6 +1,7 @@
 use std::{any::Any, collections::HashMap, fmt, sync::Arc};
 
 use num_bigint::BigUint;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     dto::ProtocolStateDelta,
@@ -22,7 +23,7 @@ use crate::{
 /// view of block `N` is submitted for block `N` itself. Protocols whose pricing
 /// depends on the execution block — Aerodrome Slipstream's initial-vs-dynamic fee branch, for
 /// instance — resolve it from this type rather than from the block they last observed.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct BlockContext {
     number: u64,

@@ -4075,7 +4075,14 @@ mod test {
             .times(1)
             .returning(|_| Ok(Block::default()));
         let mut extractor = create_extractor(gw).await;
-        extractor.chain_state = ChainState::new(chrono::Local::now().naive_utc(), estimate, 1);
+        extractor.chain_state = ChainState::new(
+            chrono::Local::now().naive_utc(),
+            estimate,
+            tycho_common::models::chain_config::BlockInterval::new(std::time::Duration::from_secs(
+                1,
+            ))
+            .unwrap(),
+        );
         extractor
     }
 

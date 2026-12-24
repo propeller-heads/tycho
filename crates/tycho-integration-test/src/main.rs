@@ -37,7 +37,6 @@ use tycho_execution::encoding::evm::{
 };
 use tycho_simulation::{
     book::{decode_swap_directions, SWAP_DIRECTIONS_ATTRIBUTE},
-    evm::protocol::cowamm::constants::PROTOCOL_SYSTEM as COWAMM_PROTOCOL_SYSTEM,
     price_level_stream::state::PriceLevelStreamState,
     protocol::models::ProtocolComponent,
     rfq::protocols::hashflow::state::{HashflowAllPairsState, HashflowState},
@@ -1097,7 +1096,7 @@ async fn process_update(
         .map_err(|e| miette!("Failed to acquire read lock on token prices: {e}"))?
         .clone();
 
-    let block = match &update.payload {
+    let (block, next_block) = match &update.payload {
         StreamUpdatePayload::Protocol(protocol_update) => {
             // Update state cache before block alignment check
             let update_seq = {
@@ -1142,6 +1141,25 @@ async fn process_update(
                 metrics::record_protocol_update_sampled_out();
                 return Ok(());
             }
+
+            // A full block's states are priced for the block after it. A round that advanced
+            // nothing names a lagging block while its states stay priced for an earlier
+            // projection, so no block's state matches the next-block protocols' quotes.
+            let next_block = match protocol_update.execution_block {
+                _ if protocol_update.is_partial => NextBlockPricing::NotFullBlock,
+                Some(block) if block.number() == update_block_number + 1 => {
+                    NextBlockPricing::At(block.timestamp())
+                }
+                execution_block => {
+                    info!(
+                        update_block_number,
+                        ?execution_block,
+                        "Update is priced for another block than the next, skipping its \
+                         next-block swaps."
+                    );
+                    NextBlockPricing::Unpriced
+                }
+            };
 
             let poll_interval = Duration::from_millis(cli.rpc_poll_interval_ms);
 
@@ -1245,7 +1263,7 @@ async fn process_update(
                 stats.record_block_processed(protocol_update.block_number);
             }
 
-            block
+            (block, next_block)
         }
         StreamUpdatePayload::Book { .. } => {
             // Book updates: fetch latest block without alignment checks
@@ -1258,7 +1276,7 @@ async fn process_update(
                 .ok()
                 .flatten()
             {
-                Some(b) => Arc::new(b),
+                Some(b) => (Arc::new(b), NextBlockPricing::NotFullBlock),
                 None => {
                     warn!("Failed to retrieve latest block, continuing to next message...");
                     return Ok(());
@@ -1283,7 +1301,7 @@ async fn process_update(
                             .expect("Failed to get write lock for statistics (record block)");
                         stats.record_block_processed(target_block);
                     }
-                    Arc::new(b)
+                    (Arc::new(b), NextBlockPricing::NotFullBlock)
                 }
                 None => {
                     metrics::record_price_level_target_block_miss();
@@ -1487,14 +1505,11 @@ async fn process_update(
         .clone()
         .into_iter()
         .partition(|(_, info)| simulates_before_block(&info.protocol_system));
-    let full_block_update = match &update.payload {
-        StreamUpdatePayload::Protocol(protocol_update) => !protocol_update.is_partial,
-        StreamUpdatePayload::Book { .. } | StreamUpdatePayload::PriceLevelStream(_) => false,
-    };
-    let (next_block, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
+    let (next_block_swaps, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
         .into_iter()
         .partition(|(_, info)| {
-            full_block_update && executes_in_next_block(chain, &info.protocol_system)
+            next_block != NextBlockPricing::NotFullBlock &&
+                executes_in_next_block(chain, &info.protocol_system)
         });
     record_swaps_without_simulation_overrides(&before_block);
     // A batch that fails ends the update: the probes of the batches before it are judged, and
@@ -1515,17 +1530,25 @@ async fn process_update(
         .map_err(|(e, _, _)| batch_failed(e, &results))?;
         results.extend(batch);
     }
-    if !next_block.is_empty() {
-        let batch = simulate_swap_transaction_next_block(
-            &rpc_tools,
-            next_block,
-            &block,
-            router_overwrites_data.clone(),
-            chain.block_time_secs(),
-        )
-        .await
-        .map_err(|(e, _, _)| batch_failed(e, &results))?;
-        results.extend(batch);
+    match next_block {
+        NextBlockPricing::At(timestamp) if !next_block_swaps.is_empty() => {
+            let batch = simulate_swap_transaction_next_block(
+                &rpc_tools,
+                next_block_swaps,
+                &block,
+                router_overwrites_data.clone(),
+                timestamp,
+            )
+            .await
+            .map_err(|(e, _, _)| batch_failed(e, &results))?;
+            results.extend(batch);
+        }
+        NextBlockPricing::Unpriced => {
+            for info in next_block_swaps.values() {
+                metrics::record_next_block_swap_unpriced(&info.protocol_system);
+            }
+        }
+        NextBlockPricing::At(_) | NextBlockPricing::NotFullBlock => {}
     }
     if !after_block.is_empty() {
         let batch =
@@ -2002,11 +2025,6 @@ async fn process_state(
             continue;
         }
 
-        if component.protocol_system == COWAMM_PROTOCOL_SYSTEM {
-            debug!("CowAMM protocol system is not supported for execution");
-            continue;
-        }
-
         // Simulate execution amount out against the RPC
         let (solution, transaction) = match encode_swap(
             &component,
@@ -2044,15 +2062,12 @@ async fn process_state(
 }
 
 /// Why a strict protocol's swaps cannot be probed, if they cannot: a price level venue quotes a
-/// block not built yet, a next-block protocol's quote moves with the block it executes in, and
-/// CoWAMM is not executed at all.
+/// block not built yet, and a next-block protocol's quote moves with the block it executes in.
 fn unprobeable(chain: Chain, protocol_system: &str) -> Option<NotRun> {
     if simulates_before_block(protocol_system) {
         Some(NotRun::BookVenue)
     } else if executes_in_next_block(chain, protocol_system) {
         Some(NotRun::NextBlock)
-    } else if protocol_system == COWAMM_PROTOCOL_SYSTEM {
-        Some(NotRun::NotExecutable)
     } else {
         None
     }
@@ -2341,8 +2356,8 @@ fn simulates_before_block(protocol_system: &str) -> bool {
 /// (`unprobeable`), and its limits are strict. Out of the list, the simulation can refuse a feed
 /// within about one block of `max_staleness` that execution still accepts, which skips a swap but
 /// never fails one.
-const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
-    ["aerodrome_slipstreams", "biconomy", "etherfi", "lido_v4", "lunarbase"];
+const NEXT_BLOCK_PROTOCOLS: [&str; 6] =
+    ["aerodrome_slipstreams", "biconomy", "erc4626", "etherfi", "lido_v4", "lunarbase"];
 
 /// Protocol systems that execute in the next block on one chain only. A protocol whose state
 /// implements `apply_block` on every chain, and whose pools carry no VM hooks, belongs in
@@ -2351,6 +2366,19 @@ const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
 /// the native handlers registered for Elysium in `hook_handler_creator.rs`, whose quotes depend on
 /// the block timestamp. Revisit the entry when either changes.
 const NEXT_BLOCK_CHAIN_PROTOCOLS: [(Chain, &str); 1] = [(Chain::Elysium, "uniswap_v4_hooks")];
+
+/// The block a full block's update prices its next-block protocols' states for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextBlockPricing {
+    /// A partial block's update, a book update or a price level update: no swap runs in the
+    /// next block.
+    NotFullBlock,
+    /// The block after the update's, at this timestamp.
+    At(u64),
+    /// A block other than the one after the update's: no block's state matches their quotes,
+    /// so their swaps are skipped.
+    Unpriced,
+}
 
 /// Whether a swap of `protocol_system` from a full block's update is simulated in the next block's
 /// context, the block its quote priced.
@@ -2565,6 +2593,7 @@ mod tests {
     #[case::aerodrome_slipstreams(Chain::Ethereum, "aerodrome_slipstreams", true)]
     #[case::biconomy(Chain::Ethereum, "biconomy", true)]
     #[case::dollarstore(Chain::Ethereum, "dollarstore", false)]
+    #[case::erc4626(Chain::Ethereum, "erc4626", true)]
     #[case::etherfi(Chain::Ethereum, "etherfi", true)]
     #[case::lido_v4(Chain::Ethereum, "lido_v4", true)]
     #[case::lunarbase(Chain::Ethereum, "lunarbase", true)]

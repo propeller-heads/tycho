@@ -28,7 +28,7 @@ use tycho_simulation::{
     protocol::models::{DecoderContext, ProtocolComponent as ProtocolComponentModel, Update},
     tycho_client::feed::{
         synchronizer::{Snapshot, StateSyncMessage},
-        BlockHeader, FeedMessage,
+        BlockHeader, FeedMessage, SynchronizerState,
     },
     tycho_common::{
         models::{
@@ -552,7 +552,7 @@ impl TestRunner {
 
         // Use tycho-indexer's Index command which handles both continuous syncing and RPC server
         let tycho_runner = self
-            .tycho_runner(initialized_accounts)
+            .tycho_runner(initialized_accounts, config.dci_blacklist_addresses.clone())
             .await?;
 
         let spkg_path_for_index = spkg_path.clone();
@@ -957,9 +957,9 @@ impl TestRunner {
                 .flatten()
                 .map(InitializedAccount::indexer_spec)
                 .collect();
-            let tycho_runner = self
-                .runtime
-                .block_on(self.tycho_runner(initialized_accounts))?;
+            let tycho_runner = self.runtime.block_on(
+                self.tycho_runner(initialized_accounts, config.dci_blacklist_addresses.clone()),
+            )?;
             let mut checks = Checks::new(config.harness, &test.name);
             if self.reuse_last_sync {
                 info!("Skipping indexing and using existent DB")
@@ -1073,7 +1073,7 @@ impl TestRunner {
                     )
                     .wrap_err("Failed to get block header")?;
                 let fetched =
-                    self.fetch_from_tycho_rpc(&config.protocol_system, expected_ids, block)?;
+                    self.fetch_from_tycho_rpc(&config.protocol_system, &expected_ids, block)?;
                 Ok((header, fetched))
             })?
         else {
@@ -1109,7 +1109,7 @@ impl TestRunner {
                     .iter()
                     .filter_map(|token| all_tokens.get(token).cloned())
                     .collect();
-                (component.id.clone(), tokens)
+                (component.id.to_lowercase(), tokens)
             })
             .collect();
 
@@ -1438,7 +1438,11 @@ impl TestRunner {
             .into_diagnostic()
     }
 
-    async fn tycho_runner(&self, initialized_accounts: Vec<String>) -> miette::Result<TychoRunner> {
+    async fn tycho_runner(
+        &self,
+        initialized_accounts: Vec<String>,
+        dci_blacklist_addresses: Vec<Address>,
+    ) -> miette::Result<TychoRunner> {
         if !self.reuse_last_sync {
             self.empty_database()
                 .await
@@ -1449,6 +1453,7 @@ impl TestRunner {
             self.db_url.to_string(),
             self.tycho_server_port,
             initialized_accounts,
+            dci_blacklist_addresses,
         ))
     }
 
@@ -1535,7 +1540,7 @@ impl TestRunner {
     fn fetch_from_tycho_rpc(
         &self,
         protocol_system: &str,
-        expected_component_ids: Vec<String>,
+        expected_component_ids: &[String],
         block: u64,
     ) -> miette::Result<(Vec<ProtocolComponent>, Snapshot, HashMap<Bytes, Token>)> {
         info!("Fetching protocol data from Tycho at block {block}...");
@@ -1555,35 +1560,32 @@ impl TestRunner {
             .into_diagnostic()
             .wrap_err("Failed to get protocol components")?;
 
-        // If no expected component IDs are provided, use all components from the protocol
-        let expected_component_ids = if expected_component_ids.is_empty() {
-            protocol_components
-                .iter()
-                .map(|c| c.id.to_lowercase())
-                .collect::<Vec<String>>()
-        } else {
-            expected_component_ids
-        };
+        // Keyed by the ids as indexed: the entry points and the snapshot are requested by these
+        // keys, and the server matches them exactly. Some packages index a checksummed
+        // address.
+        let components_by_id: HashMap<String, ProtocolComponent> = protocol_components
+            .iter()
+            .filter(|c| {
+                expected_component_ids.is_empty() ||
+                    expected_component_ids.contains(&c.id.to_lowercase())
+            })
+            .map(|c| (c.id.clone(), c.clone()))
+            .collect();
 
         let traced_entry_points = self
             .runtime
-            .block_on(tycho_client.get_traced_entry_points(
-                protocol_system,
-                expected_component_ids.clone(),
-                chain,
-            ))
+            .block_on(
+                tycho_client.get_traced_entry_points(
+                    protocol_system,
+                    components_by_id
+                        .keys()
+                        .cloned()
+                        .collect(),
+                    chain,
+                ),
+            )
             .into_diagnostic()
             .wrap_err("Failed to get trace points")?;
-
-        // Create a map of component IDs to components for easy lookup
-        let mut components_by_id: HashMap<String, ProtocolComponent> = protocol_components
-            .clone()
-            .into_iter()
-            .map(|c| (c.id.to_lowercase(), c))
-            .collect();
-        if !expected_component_ids.is_empty() {
-            components_by_id.retain(|id, _| expected_component_ids.contains(id))
-        };
 
         let contract_ids: Vec<Bytes> = protocol_components
             .clone()
@@ -1658,17 +1660,18 @@ impl TestRunner {
         let decoder = protocol_stream_builder.get_decoder();
         initialize_hook_handlers().into_diagnostic()?;
 
+        let header = BlockHeader {
+            hash: (*block.hash()).into(),
+            number: block.number(),
+            parent_hash: Bytes::default(),
+            revert: false,
+            timestamp: block.header.timestamp,
+            partial_block_index: None,
+        };
         let state_msgs: HashMap<String, StateSyncMessage<BlockHeader>> = HashMap::from([(
             String::from(protocol_system),
             StateSyncMessage {
-                header: BlockHeader {
-                    hash: (*block.hash()).into(),
-                    number: block.number(),
-                    parent_hash: Bytes::default(),
-                    revert: false,
-                    timestamp: block.header.timestamp,
-                    partial_block_index: None,
-                },
+                header: header.clone(),
                 snapshots: snapshot,
                 deltas: None,
                 removed_components: HashMap::new(),
@@ -1678,7 +1681,11 @@ impl TestRunner {
         self.runtime
             .block_on(decoder.set_tokens(all_tokens));
 
-        let message: FeedMessage = FeedMessage { state_msgs, sync_states: Default::default() };
+        // The snapshot's extractor is Ready at its block, as a stream's would be: the round
+        // advances the chain to it.
+        let sync_states =
+            HashMap::from([(String::from(protocol_system), SynchronizerState::Ready(header))]);
+        let message: FeedMessage = FeedMessage { state_msgs, sync_states };
 
         let block_msg = self
             .runtime

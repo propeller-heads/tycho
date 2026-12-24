@@ -855,8 +855,8 @@ impl ProtocolStreamBuilder {
     /// Registers `provider` as the live override source for `protocol_system`.
     ///
     /// Explicit registrations take precedence over the built-in default registry, so this is how
-    /// you swap a venue (e.g. `vm:bopamm`) onto a different provider. Registering the same provider
-    /// for several protocols is cheap — it is shared via `Arc`, not duplicated.
+    /// you swap a venue (e.g. `vm:fermiswap`) onto a different provider. Registering the same
+    /// provider for several protocols is cheap — it is shared via `Arc`, not duplicated.
     pub fn with_override_provider(
         mut self,
         protocol_system: impl Into<String>,
