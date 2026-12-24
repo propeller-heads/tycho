@@ -1,3 +1,24 @@
+## [0.579.0](https://github.com/propeller-heads/tycho/compare/0.578.0...0.579.0) (2026-12-24)
+
+
+### Features
+
+* **erc4626:** index stUSDS with per-vault getter entrypoints ([eb0175d](https://github.com/propeller-heads/tycho/commit/eb0175ddeeee675058c62b2f73ca6313a2d85ed1))
+* **erc4626:** trace the Spark and sUSDS rate getters ([4e70a7e](https://github.com/propeller-heads/tycho/commit/4e70a7eadcca33cd87edabe34e02737a68522b00))
+* **testing:** run the indexer with the package's DCI blacklist ([5ebaba4](https://github.com/propeller-heads/tycho/commit/5ebaba41bc745d58531b08b50bbc5f27ad6f8b69))
+
+
+### Bug Fixes
+
+* **erc4626:** give stUSDS its own swap gas ([ee21037](https://github.com/propeller-heads/tycho/commit/ee2103792175dee3f019f9e68ed5ca1d33ccdacd))
+* **erc4626:** read the redeem limit from maxRedeem ([721094e](https://github.com/propeller-heads/tycho/commit/721094e3f510367263a3fa24599fd5c30b7594ec))
+* **erc4626:** read vaults at the block a quote executes in ([d0a9e6e](https://github.com/propeller-heads/tycho/commit/d0a9e6e7000c12889bc61fbd39299f5c7a871023))
+* **erc4626:** recover from a failed vault read in delta_transition too ([871914d](https://github.com/propeller-heads/tycho/commit/871914d72dd6185f28b8da350623a3e081ceaa36))
+* **erc4626:** refuse quotes above maxDeposit and maxRedeem ([2352c42](https://github.com/propeller-heads/tycho/commit/2352c4230d94e41e84e02704642616dc1a878b6f))
+* **erc4626:** refuse zero-amount swaps ([573e574](https://github.com/propeller-heads/tycho/commit/573e574b00cc8e92c5601e861c46f996980ddaec))
+* **erc4626:** reject unknown keys in the vault params ([c148431](https://github.com/propeller-heads/tycho/commit/c148431c4f3ef8a10fa28aedddf1fa525491bace))
+* **testing:** decode and execute erc4626 in protocol testing ([9b88a7b](https://github.com/propeller-heads/tycho/commit/9b88a7b0291add513529a425649d7f04bfbc9184))
+
 ## [0.578.0](https://github.com/propeller-heads/tycho/compare/0.577.0...0.578.0) (2026-12-23)
 
 
