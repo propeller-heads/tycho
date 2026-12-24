@@ -1,3 +1,4 @@
+mod crypto_price;
 pub mod stableswap_alend;
 pub mod stableswap_meta;
 pub mod stableswap_ng;

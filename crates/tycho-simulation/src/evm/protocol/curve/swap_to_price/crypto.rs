@@ -27,6 +27,12 @@ pub(in crate::evm::protocol::curve) fn crypto_exchange(
     Some(Exchange { amount_out: amount, balances })
 }
 
+/// Whether a swap on the CryptoSwap pool can pay a fee.
+pub(in crate::evm::protocol::curve) fn charges_fee(pool: &Pool) -> bool {
+    pool.crypto_fees()
+        .is_some_and(|(mid_fee, out_fee, _)| !mid_fee.is_zero() || !out_fee.is_zero())
+}
+
 /// Returns the exchange for `dx` and the spot price of the pool after it.
 fn priced_after(pool: &Pool, i: usize, j: usize, dx: U256) -> Option<PricedExchange> {
     let exchange = crypto_exchange(pool, i, j, dx)?;
@@ -63,6 +69,7 @@ fn upper_probe(pool: &Pool, i: usize, j: usize) -> Option<UpperProbe> {
 ///
 /// Returns [`SwapToPriceError::InvalidInput`] for equal or out-of-range coin indices,
 /// [`SwapToPriceError::TargetAboveSpot`] when the target exceeds the spot price,
+/// [`SwapToPriceError::PostSwapPriceNotModelled`] for a target below spot in a pool with a fee,
 /// [`SwapToPriceError::TargetBelowLimit`] when the price after selling the whole balance of coin
 /// `i` is still above the band, and [`SwapToPriceError::MathFailed`] when the pool math fails.
 pub(in crate::evm::protocol::curve) fn swap_to_price_crypto(
@@ -86,6 +93,9 @@ pub(in crate::evm::protocol::curve) fn swap_to_price_crypto(
             return Ok(TargetPriceSwap { amount_in: U256::ZERO, exchange });
         }
         std::cmp::Ordering::Greater => {}
+    }
+    if charges_fee(pool) {
+        return Err(SwapToPriceError::PostSwapPriceNotModelled);
     }
     let upper = memo
         .upper_probe(|| upper_probe(pool, i, j))
@@ -265,6 +275,7 @@ mod tests {
     #[case::two_crypto_stable(two_crypto("stable", Some(0)))]
     #[case::tri_crypto_v1(tri_crypto("v1", Some(0)))]
     #[case::tri_crypto_ng(tri_crypto("ng", Some(0)))]
+    #[case::pool_with_fee(two_crypto("ng", None))]
     fn test_swap_to_price_crypto_target_above_spot(#[case] pool: Pool) {
         let result = solve(&pool, target(&pool, 1.001));
 
@@ -277,8 +288,32 @@ mod tests {
     #[case::two_crypto_stable(two_crypto("stable", None))]
     #[case::tri_crypto_v1(tri_crypto("v1", None))]
     #[case::tri_crypto_ng(tri_crypto("ng", None))]
-    fn test_swap_to_price_crypto_target_below_limit(#[case] pool: Pool) {
+    fn test_swap_to_price_crypto_refuses_pool_with_fee(#[case] pool: Pool) {
         let result = solve(&pool, target(&pool, 0.999));
+
+        assert_eq!(result, Err(SwapToPriceError::PostSwapPriceNotModelled));
+    }
+
+    #[rstest]
+    #[case::only_mid_fee(MAINNET_MID_FEE, 0)]
+    #[case::only_out_fee(0, MAINNET_OUT_FEE)]
+    fn test_swap_to_price_crypto_refuses_pool_with_one_fee(#[case] mid: u64, #[case] out: u64) {
+        let mut pool = two_crypto("ng", Some(0));
+        let Pool::TwoCryptoNG { mid_fee, out_fee, .. } = &mut pool else {
+            panic!("two_crypto(\"ng\") builds a TwoCryptoNG pool");
+        };
+        (*mid_fee, *out_fee) = (U256::from(mid), U256::from(out));
+
+        let result = solve(&pool, target(&pool, 0.999));
+
+        assert_eq!(result, Err(SwapToPriceError::PostSwapPriceNotModelled));
+    }
+
+    #[test]
+    fn test_swap_to_price_crypto_target_below_limit() {
+        let pool = two_crypto("ng", Some(0));
+
+        let result = solve(&pool, target(&pool, 0.01));
 
         assert_eq!(result, Err(SwapToPriceError::TargetBelowLimit));
     }
@@ -293,9 +328,10 @@ mod tests {
         assert_eq!(swap.amount_in, pool.balances()[0]);
     }
 
-    #[test]
-    fn test_swap_to_price_crypto_target_equal_to_spot() {
-        let pool = two_crypto("ng", Some(0));
+    #[rstest]
+    #[case::zero_fee(two_crypto("ng", Some(0)))]
+    #[case::pool_with_fee(two_crypto("ng", None))]
+    fn test_swap_to_price_crypto_target_equal_to_spot(#[case] pool: Pool) {
         let spot = pool.spot_price(0, 1).unwrap();
 
         let swap = solve(&pool, spot).expect("equal target");
@@ -316,12 +352,12 @@ mod tests {
 
     #[test]
     fn test_swap_to_price_crypto_memoizes_the_upper_probe() {
-        let pool = two_crypto("ng", None);
+        let pool = two_crypto("ng", Some(0));
         let memo = PairMemo::default();
         let target = target(&pool, 0.999);
         let band = TargetBand::new(target.0, target.1, 1e-9).unwrap();
 
-        swap_to_price_crypto(&pool, 0, 1, band, &memo).unwrap_err();
+        swap_to_price_crypto(&pool, 0, 1, band, &memo).expect("a zero-fee pool reaches the target");
 
         let probe = memo
             .upper_probe(|| None)

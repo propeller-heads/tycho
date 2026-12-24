@@ -2,6 +2,9 @@
 
 use alloy_primitives::U256;
 
+use super::crypto_price::{
+    balance_on_invariant, coin_scales, cryptoswap_slopes, normalize, price_from_slopes,
+};
 use crate::evm::protocol::curve::math::core::tricrypto_v1::{
     crypto_fee, newton_y_3, FEE_DENOMINATOR, WAD,
 };
@@ -192,7 +195,7 @@ pub fn get_amount_in(
 }
 
 /// Spot price dy/dx including fee, returned as (numerator, denominator).
-/// Numerical: compute get_amount_out with a small dx for marginal price.
+/// Analytical: from implicit differentiation of the invariant (see [`super::crypto_price`]).
 pub fn spot_price(
     balances: &[U256; 3],
     precisions: &[U256; 3],
@@ -206,22 +209,16 @@ pub fn spot_price(
     i: usize,
     j: usize,
 ) -> Option<(U256, U256)> {
-    let dx = U256::from(1_000_000_000_000_000u64); // 10^15 = 0.001 tokens for 18-dec
-    let dy = get_amount_out(
-        balances,
-        precisions,
-        price_scale,
-        d,
-        ann,
-        gamma,
-        mid_fee,
-        out_fee,
-        fee_gamma,
-        i,
-        j,
-        dx,
-    )?;
-    Some((dy, dx))
+    if i >= 3 || j >= 3 || i == j {
+        return None;
+    }
+    let scales = coin_scales(precisions, price_scale)?;
+    let mut xp = normalize(balances, &scales)?;
+    // A swap prices against the invariant, not against the stored balance of coin `j`.
+    xp[j] = balance_on_invariant(xp[j], newton_y_3(ann, gamma, xp, d, j)?)?;
+    let slopes = cryptoswap_slopes(&xp, d, ann, gamma, i, j)?;
+    let fee = crypto_fee(&xp, mid_fee, out_fee, fee_gamma)?;
+    price_from_slopes(slopes, &scales, fee, i, j)
 }
 
 #[cfg(test)]

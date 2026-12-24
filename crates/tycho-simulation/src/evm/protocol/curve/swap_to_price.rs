@@ -15,7 +15,7 @@ use std::{
 
 use alloy_primitives::{U256, U512};
 
-pub(super) use self::crypto::{crypto_exchange, swap_to_price_crypto};
+pub(super) use self::crypto::{charges_fee, crypto_exchange, swap_to_price_crypto};
 use self::estimate::PriceEstimator;
 use crate::evm::{
     protocol::{
@@ -57,6 +57,11 @@ pub enum SwapToPriceError {
     /// Selling the largest input that the search tries does not lower the price to the target.
     #[error("target price is below the pool's reachable limit")]
     TargetBelowLimit,
+    /// The pool is a CryptoSwap pool with a fee. After a swap the contract updates `D` and
+    /// `price_scale` from the fee it earned (`tweak_price`), which this solver does not model, so
+    /// it cannot tell which swap leaves the pool at the target.
+    #[error("the price after a swap is not modelled for a CryptoSwap pool with a fee")]
+    PostSwapPriceNotModelled,
     /// The pool math overflowed or failed, or the search ended outside the tolerance band.
     #[error("pool math failed or the search did not reach the tolerance band")]
     MathFailed,
