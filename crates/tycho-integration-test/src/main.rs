@@ -1096,7 +1096,7 @@ async fn process_update(
         .map_err(|e| miette!("Failed to acquire read lock on token prices: {e}"))?
         .clone();
 
-    let block = match &update.payload {
+    let (block, next_block) = match &update.payload {
         StreamUpdatePayload::Protocol(protocol_update) => {
             // Update state cache before block alignment check
             let update_seq = {
@@ -1141,6 +1141,25 @@ async fn process_update(
                 metrics::record_protocol_update_sampled_out();
                 return Ok(());
             }
+
+            // A full block's states are priced for the block after it. A round that advanced
+            // nothing names a lagging block while its states stay priced for an earlier
+            // projection, so no block's state matches the next-block protocols' quotes.
+            let next_block = match protocol_update.execution_block {
+                _ if protocol_update.is_partial => NextBlockPricing::NotFullBlock,
+                Some(block) if block.number() == update_block_number + 1 => {
+                    NextBlockPricing::At(block.timestamp())
+                }
+                execution_block => {
+                    info!(
+                        update_block_number,
+                        ?execution_block,
+                        "Update is priced for another block than the next, skipping its \
+                         next-block swaps."
+                    );
+                    NextBlockPricing::Unpriced
+                }
+            };
 
             let poll_interval = Duration::from_millis(cli.rpc_poll_interval_ms);
 
@@ -1244,7 +1263,7 @@ async fn process_update(
                 stats.record_block_processed(protocol_update.block_number);
             }
 
-            block
+            (block, next_block)
         }
         StreamUpdatePayload::Book { .. } => {
             // Book updates: fetch latest block without alignment checks
@@ -1257,7 +1276,7 @@ async fn process_update(
                 .ok()
                 .flatten()
             {
-                Some(b) => Arc::new(b),
+                Some(b) => (Arc::new(b), NextBlockPricing::NotFullBlock),
                 None => {
                     warn!("Failed to retrieve latest block, continuing to next message...");
                     return Ok(());
@@ -1282,7 +1301,7 @@ async fn process_update(
                             .expect("Failed to get write lock for statistics (record block)");
                         stats.record_block_processed(target_block);
                     }
-                    Arc::new(b)
+                    (Arc::new(b), NextBlockPricing::NotFullBlock)
                 }
                 None => {
                     metrics::record_price_level_target_block_miss();
@@ -1486,14 +1505,11 @@ async fn process_update(
         .clone()
         .into_iter()
         .partition(|(_, info)| simulates_before_block(&info.protocol_system));
-    let full_block_update = match &update.payload {
-        StreamUpdatePayload::Protocol(protocol_update) => !protocol_update.is_partial,
-        StreamUpdatePayload::Book { .. } | StreamUpdatePayload::PriceLevelStream(_) => false,
-    };
-    let (next_block, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
+    let (next_block_swaps, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
         .into_iter()
         .partition(|(_, info)| {
-            full_block_update && executes_in_next_block(chain, &info.protocol_system)
+            next_block != NextBlockPricing::NotFullBlock &&
+                executes_in_next_block(chain, &info.protocol_system)
         });
     record_swaps_without_simulation_overrides(&before_block);
     // A batch that fails ends the update: the probes of the batches before it are judged, and
@@ -1514,17 +1530,25 @@ async fn process_update(
         .map_err(|(e, _, _)| batch_failed(e, &results))?;
         results.extend(batch);
     }
-    if !next_block.is_empty() {
-        let batch = simulate_swap_transaction_next_block(
-            &rpc_tools,
-            next_block,
-            &block,
-            router_overwrites_data.clone(),
-            next_block_secs(chain),
-        )
-        .await
-        .map_err(|(e, _, _)| batch_failed(e, &results))?;
-        results.extend(batch);
+    match next_block {
+        NextBlockPricing::At(timestamp) if !next_block_swaps.is_empty() => {
+            let batch = simulate_swap_transaction_next_block(
+                &rpc_tools,
+                next_block_swaps,
+                &block,
+                router_overwrites_data.clone(),
+                timestamp,
+            )
+            .await
+            .map_err(|(e, _, _)| batch_failed(e, &results))?;
+            results.extend(batch);
+        }
+        NextBlockPricing::Unpriced => {
+            for info in next_block_swaps.values() {
+                metrics::record_next_block_swap_unpriced(&info.protocol_system);
+            }
+        }
+        NextBlockPricing::At(_) | NextBlockPricing::NotFullBlock => {}
     }
     if !after_block.is_empty() {
         let batch =
@@ -2343,14 +2367,17 @@ const NEXT_BLOCK_PROTOCOLS: [&str; 6] =
 /// the block timestamp. Revisit the entry when either changes.
 const NEXT_BLOCK_CHAIN_PROTOCOLS: [(Chain, &str); 1] = [(Chain::Elysium, "uniswap_v4_hooks")];
 
-/// Whole seconds from a block to the next one, as the decoder projects it: the chain's expected
-/// block interval, rounded up.
-fn next_block_secs(chain: Chain) -> u64 {
-    let interval = chain
-        .block_timing()
-        .expected_interval()
-        .get();
-    interval.as_secs() + u64::from(interval.subsec_nanos() > 0)
+/// The block a full block's update prices its next-block protocols' states for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextBlockPricing {
+    /// A partial block's update, a book update or a price level update: no swap runs in the
+    /// next block.
+    NotFullBlock,
+    /// The block after the update's, at this timestamp.
+    At(u64),
+    /// A block other than the one after the update's: no block's state matches their quotes,
+    /// so their swaps are skipped.
+    Unpriced,
 }
 
 /// Whether a swap of `protocol_system` from a full block's update is simulated in the next block's
