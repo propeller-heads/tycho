@@ -10,7 +10,7 @@ code:
     entrypoints: ["0x1a019e37", "0x2e1a7d4d"]
     decisions:
       - item: branch:300/fallthrough
-        dominated: 200
+        tracked: storage
       - item: read:slot(0x1)[0:19]
         constant: true
       - item: call:600

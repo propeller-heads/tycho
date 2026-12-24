@@ -86,7 +86,7 @@ Read the result in this order:
      it, do not decide around it.
    - An **open item** closes, in this order of preference: by a test case that executes it (the
      reverting edge of a guard is executed by a case the harness expects to fail); by a decision
-     the check verifies (`dominated`, `tracked`, `constant`, `target`); by `accepted` with a
+     the check verifies (`tracked`, `constant`, `target`); by `accepted` with a
      reason. An `accepted` decision and an `excluded` entry are shown to the person like a
      relaxed test.
 

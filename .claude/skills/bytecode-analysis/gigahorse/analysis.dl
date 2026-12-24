@@ -59,10 +59,6 @@ List_GuardRevertTarget(PC_NUMBER(pc), target) :- ListedBranch(pc), RevertTarget(
 List_GuardReasonWord(PC_NUMBER(pc), target, offset, val) :-
   ListedBranch(pc), GuardReasonWord(pc, target, offset, val).
 
-.decl List_DominatedBy(pc: number, guard: number)
-.output List_DominatedBy
-List_DominatedBy(PC_NUMBER(pc), PC_NUMBER(guard)) :- DominatedBy(pc, guard).
-
 // ---------------------------------------------------------- storage reads
 
 .decl List_ReadSite(id: symbol, kind: symbol, pc: number, op: symbol, key: symbol)

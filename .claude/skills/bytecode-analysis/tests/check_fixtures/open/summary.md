@@ -7,7 +7,7 @@
 
 - skeleton `0x3937935f7dd581e89fd215d7fdfd237d057ffc92d9a4f3d0525a197b0e6461f7`, analysed at base `0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1`
 - executed at `0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1`
-- branch edges: 2 feasible, 2 executed, 0 panic-exempt, 0 dominated, 0 accepted, 0 open, 0 ruled out by a constant
+- branch edges: 2 feasible, 2 executed, 0 panic-exempt, 0 accepted, 0 open, 0 ruled out by a constant
 - reads: 0 decided, 2 open
 - calls: 0 decided, 2 open
 - env: 0 decided, 0 open
@@ -25,7 +25,7 @@
 
 - skeleton `0xc36335eb4d8a2306c63e20809ffb2c01291a86f23fddbd73ffede63b2ed9323e`, analysed at base `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`
 - executed at `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`, `0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2`
-- branch edges: 8 feasible, 5 executed, 1 panic-exempt, 0 dominated, 0 accepted, 2 open, 4 ruled out by a constant
+- branch edges: 8 feasible, 5 executed, 1 panic-exempt, 0 accepted, 2 open, 4 ruled out by a constant
 - reads: 0 decided, 4 open
 - calls: 0 decided, 2 open
 - env: 1 decided, 0 open
@@ -34,7 +34,7 @@
 ### Open
 
 - `branch:100/fallthrough` (guard, reverts on fallthrough with `Pool/zero-amount`): closes with a traced call that executes it or `accepted: <reason>`
-- `branch:300/fallthrough` (guard, reverts on fallthrough with `Pool/amount-too-low`): `dominated: 200` fails: the guards dominating this branch are 100
+- `branch:300/fallthrough` (guard, reverts on fallthrough with `Pool/amount-too-low`): `tracked` does not apply; an item of kind `branch` takes `accepted`
 - `read:mapping(0x2)` (mapping keyed by address, read at pc 160, written by `0x1a019e37`): closes with `tracked: attribute:<name>`, `tracked: storage` or `accepted: <reason>`
   - traced mapping keys, as slot[key]: `0x2[0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1]`, `0x2[0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2]`
 - `read:mapping(mapping(0x3))+1` (mapping keyed by address then unknown, read at pc 180, written by `empty`, `other`): closes with `tracked: attribute:<name>`, `tracked: storage` or `accepted: <reason>`

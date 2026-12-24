@@ -1,6 +1,5 @@
 // Branch records: for every JUMPI reached under a listed entry key its
-// feasible edges, whether one edge always reverts (a guard) and why, and the
-// guards every path to it has to pass.
+// feasible edges, and whether one edge always reverts (a guard) and why.
 //
 // A pc can have several statements, because the decompiler clones blocks into
 // the contexts it inlines them into. A fact about a pc holds for all of its
@@ -144,94 +143,5 @@ GuardReasonWord(pc, n0, offset, val) :-
   RevertTarget(pc, n0), RegionRevertsOnce(n0), RevertRegion(n0, b), ErrorStringBase(b, base),
   ErrorStringWord(base, offset, val).
 
-// ---------------------------------------------------------- dominating guards
-// A guard dominates a block when no path from the first block reaches the
-// block without crossing the surviving edge of the guard. Paths are those of
-// a scope: one entry key, or all listed keys together ("listed"). The scope
-// of all listed keys has every path each of them has, so a guard that
-// dominates there lies on every path of every listed key; a guard that
-// dominates only on the per-key graphs is not found.
-
-.decl ScopeKey(scope: symbol, key: symbol)
-ScopeKey("listed", k) :- Listed(k).
-ScopeKey(k, k) :- Key(k).
-
-.decl ScopeReach(scope: symbol, b: Block)
-ScopeReach(sc, b) :- ScopeKey(sc, k), Reach(k, b).
-
-.decl ScopeDynCall(scope: symbol, b: Block)
-ScopeDynCall(sc, b) :- ScopeKey(sc, k), ReachDynCall(k, b).
-
-// Successors inside the function, by the kind of edge.
-.decl ScopeEdge(scope: symbol, b: Block, n: Block, edge: symbol)
-ScopeEdge(sc, b, n, "plain") :- ScopeReach(sc, b), PlainEdge(b, n).
-ScopeEdge(sc, b, n, "plain") :- ScopeDynCall(sc, b), LocalBlockEdge(b, n).
-ScopeEdge(sc, b, n, "taken") :- ScopeKey(sc, k), CondMayBeNonZero(k, b), TakenEdge(b, n).
-ScopeEdge(sc, b, n, "taken") :-
-  ScopeKey(sc, k), CondMayBeNonZero(k, b), JumpiBlock(b, _, _), ConstantTargetEdge(b, n).
-ScopeEdge(sc, b, n, "plain") :- ScopeReach(sc, b), !JumpiBlock(b, _, _), ConstantTargetEdge(b, n).
-ScopeEdge(sc, b, n, "fallthrough") :- ScopeKey(sc, k), CondMayBeZero(k, b), FallEdge(b, n).
-
-.decl ScopeCall(scope: symbol, b: Block, en: Block)
-ScopeCall(sc, b, en) :- ScopeReach(sc, b), CallGraphEdge(b, fn), FnEntry(fn, en).
-ScopeCall(sc, b, en) :-
-  ScopeDynCall(sc, b), FnEntry(fn, en), !IsPublicFunction(fn), !DispatcherFn(fn).
-
-.decl ScopeCallReturn(scope: symbol, b: Block, fn: Function, n: Block)
-ScopeCallReturn(sc, b, fn, n) :-
-  ScopeReach(sc, b), FunctionCallReturn(b, fn, n), ScopeKey(sc, k), FnMayReturn(k, fn).
-
-// The edge of a guard statement that does not revert.
-.decl SurvivingEdge(guard: symbol, b: Block, edge: symbol)
-SurvivingEdge(pc, b, "fallthrough") :- Guard(pc, "taken"), BranchStmt(_, b, pc).
-SurvivingEdge(pc, b, "taken") :- Guard(pc, "fallthrough"), BranchStmt(_, b, pc).
-
-// The guards whose dominance is computed in a scope.
-.decl ScopeGuard(scope: symbol, guard: symbol)
-ScopeGuard("listed", pc) :- SurvivingEdge(pc, b, _), ScopeReach("listed", b).
-
-// Functions whose passage can depend on the guard: they hold a statement of
-// it or call such a function.
-.decl GuardInside(guard: symbol, fn: Function)
-GuardInside(g, fn) :- ScopeGuard(_, g), SurvivingEdge(g, b, _), InFunction(b, fn).
-GuardInside(g, fn) :- GuardInside(g, callee), CallGraphEdge(b, callee), InFunction(b, fn).
-GuardInside(g, fn) :-
-  GuardInside(g, other), ConstantTargetEdge(b, n), InFunction(n, other), InFunction(b, fn).
-
-// From the entry of fn, block b is reached without crossing a surviving edge
-// of the guard.
-.decl AvoidsInside(scope: symbol, guard: symbol, fn: Function, b: Block)
-.decl ReturnsAvoiding(scope: symbol, guard: symbol, fn: Function)
-
-AvoidsInside(sc, g, fn, en) :- ScopeGuard(sc, g), GuardInside(g, fn), FnEntry(fn, en).
-AvoidsInside(sc, g, fn, n) :-
-  AvoidsInside(sc, g, fn, b), ScopeEdge(sc, b, n, edge), InFunction(n, fn),
-  !SurvivingEdge(g, b, edge).
-AvoidsInside(sc, g, fn, n) :-
-  AvoidsInside(sc, g, fn, b), ScopeCallReturn(sc, b, callee, n), ReturnsAvoiding(sc, g, callee).
-
-ReturnsAvoiding(sc, g, fn) :- ScopeGuard(sc, g), IsFunction(fn), !GuardInside(g, fn).
-ReturnsAvoiding(sc, g, fn) :- AvoidsInside(sc, g, fn, x), ReturnBlock(x, fn).
-ReturnsAvoiding(sc, g, fn) :- ScopeGuard(sc, g), GuardInside(g, fn), !HasReturnBlock(fn).
-// A function left by a jump into another one returns from there; what that
-// path crosses is not followed, so it counts as avoiding the guard.
-ReturnsAvoiding(sc, g, fn) :-
-  ScopeGuard(sc, g), GuardInside(g, fn), ConstantTargetEdge(b, n), InFunction(b, fn),
-  InFunction(n, other), fn != other.
-
-// From the first block, block b is reached without crossing a surviving edge
-// of the guard.
-.decl Avoids(scope: symbol, guard: symbol, b: Block)
-Avoids(sc, g, b) :- ScopeGuard(sc, g), GlobalEntryBlock(b).
-Avoids(sc, g, n) :- Avoids(sc, g, b), ScopeEdge(sc, b, n, edge), !SurvivingEdge(g, b, edge).
-Avoids(sc, g, en) :- Avoids(sc, g, b), ScopeCall(sc, b, en).
-Avoids(sc, g, n) :- Avoids(sc, g, b), ScopeCallReturn(sc, b, fn, n), ReturnsAvoiding(sc, g, fn).
-
-.decl ReachedAvoiding(guard: symbol, pc: symbol)
-ReachedAvoiding(g, pc) :- Avoids("listed", g, b), BranchStmt(_, b, pc).
-
 .decl ListedBranch(pc: symbol)
 ListedBranch(pc) :- BranchEdge(pc, _, _).
-
-.decl DominatedBy(pc: symbol, guard: symbol)
-DominatedBy(pc, g) :- ListedBranch(pc), ScopeGuard("listed", g), pc != g, !ReachedAvoiding(g, pc).

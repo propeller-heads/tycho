@@ -166,22 +166,6 @@ class Psm3Swap(unittest.TestCase):
         self.assertEqual(sorted(set(pcs) - recorded), [4690, 4947])
         self.assertEqual(len(pcs), 43)
 
-    def test_dominating_guards(self):
-        # swapExactIn checks amountIn, then the receiver, then computes the quote, then checks
-        # amountOut, then transfers: each check is passed on every path to the later ones.
-        branch = {b["pc"]: b for b in self.listed["branches"]}
-        amount_in, = guards_with_reason(self.listed, SWAP_EXACT_IN)["PSM3/invalid-amountIn"]
-        receiver, = guards_with_reason(self.listed, SWAP_EXACT_IN)["PSM3/invalid-receiver"]
-        amount_out, = guards_with_reason(self.listed, SWAP_EXACT_IN)["PSM3/amountOut-too-low"]
-        transfer, = guards_with_reason(self.listed, SWAP_EXACT_IN)["SafeERC20/transfer-failed"]
-        self.assertNotIn(receiver, branch[amount_in]["dominated_by"])
-        self.assertIn(amount_in, branch[receiver]["dominated_by"])
-        self.assertLessEqual({amount_in, receiver}, set(branch[amount_out]["dominated_by"]))
-        self.assertLessEqual({amount_in, receiver, amount_out}, set(branch[transfer]["dominated_by"]))
-        # The quote's invalid-asset jumps are alternatives of one another, not a chain.
-        for pc in guards_with_reason(self.listed, SWAP_EXACT_IN)["PSM3/invalid-asset"]:
-            self.assertNotIn(amount_out, branch[pc]["dominated_by"])
-
 
 @needs_image
 class Psm3OtherFunctions(unittest.TestCase):
@@ -495,7 +479,6 @@ class Join(unittest.TestCase):
         "List_GuardRevertTarget": "30\t0x1f\n30\t0x1fB0x9\n20\t0x15\n",
         "List_GuardReasonWord": "30\t0x1f\t36\t0x2\n30\t0x1f\t68\t0x6e6f" + "00" * 30 + "\n"
                                 "30\t0x1fB0x9\t36\t0x2\n30\t0x1fB0x9\t68\t0x6e6f" + "00" * 30 + "\n",
-        "List_DominatedBy": "30\t20\n",
         "Partial_NoPublicFunctions": "",
         "Partial_ReferencedUnreachableBlock": "700\n",
         "Partial_LostEdge": "block 0x2144b8\n1200\n34\n",
@@ -555,11 +538,11 @@ class Join(unittest.TestCase):
             },
             "entrypoints": {"0xaaaaaaaa": "foo(uint256)", "empty": None},
             "branches": [
-                {"pc": 10, "kind": "fork", "feasible": {"0xaaaaaaaa": ["fallthrough"]}, "dominated_by": []},
+                {"pc": 10, "kind": "fork", "feasible": {"0xaaaaaaaa": ["fallthrough"]}},
                 {"pc": 20, "kind": "guard", "reverts_on": "fallthrough", "panic": True,
-                 "feasible": {"empty": ["taken"]}, "dominated_by": []},
+                 "feasible": {"empty": ["taken"]}},
                 {"pc": 30, "kind": "guard", "reverts_on": "taken", "panic": False, "reason": "no",
-                 "feasible": {"0xaaaaaaaa": ["taken", "fallthrough"], "empty": ["taken"]}, "dominated_by": [20]},
+                 "feasible": {"0xaaaaaaaa": ["taken", "fallthrough"], "empty": ["taken"]}},
             ],
             "reads": [
                 {"id": "read:mapping(mapping(0x2))", "kind": "mapping", "keys": ["address", None],

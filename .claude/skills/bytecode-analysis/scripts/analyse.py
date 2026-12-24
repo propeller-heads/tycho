@@ -274,9 +274,6 @@ def branches(relations: Relations) -> list[dict]:
         feasible[int(pc)][key].add(edge)
     reverts_on = {int(pc): edge for pc, edge in relations.rows("List_Guard")}
     panics = {int(pc) for pc, in relations.rows("List_PanicGuard")}
-    dominated_by = collections.defaultdict(set)
-    for pc, guard in relations.rows("List_DominatedBy"):
-        dominated_by[int(pc)].add(int(guard))
 
     # A guard has one reverting edge per copy the decompiler made of it. The reason is given when
     # all of them revert with the same string.
@@ -299,7 +296,6 @@ def branches(relations: Relations) -> list[dict]:
             record["kind"] = "fork"
         record["feasible"] = {key: [edge for edge in EDGES if edge in feasible[pc][key]]
                               for key in sorted(feasible[pc], key=key_order)}
-        record["dominated_by"] = sorted(dominated_by[pc])
         records.append(record)
     return records
 

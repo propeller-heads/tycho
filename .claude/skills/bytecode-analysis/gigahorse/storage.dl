@@ -209,14 +209,80 @@ CallerCheckStmt(s, pc, cat(op, cat(" == ", text))) :-
   (EQ(_, caller, other, eq) ; EQ(_, other, caller, eq)),
   CallerOperand(caller, op), ComparedWith(other, text).
 
-// Every copy of the guard has to be a caller check: its dominance is that of
-// all copies together.
+// Every copy of the guard has to be a caller check: the paths that avoid it are
+// those that avoid all copies together.
 .decl CallerCheck(pc: symbol, text: symbol)
 CallerCheck(pc, text) :-
   CallerCheckStmt(_, pc, text),
   0 = count : { BranchStmt(s, _, pc), !CallerCheckStmt(s, pc, _) }.
 
-ScopeGuard(k, pc) :- Key(k), CallerCheck(pc, _), SurvivingEdge(pc, b, _), Reach(k, b).
+// ------------------------------------------- caller checks on every path
+// A writing statement is guarded by a caller check when no path from the first
+// block reaches it without crossing the surviving edge of the check. Paths are
+// those of one entry key.
+
+// Successors inside the function, by the kind of edge.
+.decl KeyEdge(key: symbol, b: Block, n: Block, edge: symbol)
+KeyEdge(k, b, n, "plain") :- Reach(k, b), PlainEdge(b, n).
+KeyEdge(k, b, n, "plain") :- ReachDynCall(k, b), LocalBlockEdge(b, n).
+KeyEdge(k, b, n, "plain") :- Reach(k, b), !JumpiBlock(b, _, _), ConstantTargetEdge(b, n).
+KeyEdge(k, b, n, "taken") :- CondMayBeNonZero(k, b), TakenEdge(b, n).
+KeyEdge(k, b, n, "taken") :-
+  CondMayBeNonZero(k, b), JumpiBlock(b, _, _), ConstantTargetEdge(b, n).
+KeyEdge(k, b, n, "fallthrough") :- CondMayBeZero(k, b), FallEdge(b, n).
+
+.decl KeyCall(key: symbol, b: Block, en: Block)
+KeyCall(k, b, en) :- Reach(k, b), CallGraphEdge(b, fn), FnEntry(fn, en).
+KeyCall(k, b, en) :-
+  ReachDynCall(k, b), FnEntry(fn, en), !IsPublicFunction(fn), !DispatcherFn(fn).
+
+.decl KeyCallReturn(key: symbol, b: Block, fn: Function, n: Block)
+KeyCallReturn(k, b, fn, n) :- Reach(k, b), FunctionCallReturn(b, fn, n), FnMayReturn(k, fn).
+
+// The edge of a caller check that does not revert.
+.decl SurvivingEdge(check: symbol, b: Block, edge: symbol)
+SurvivingEdge(pc, b, "fallthrough") :- CallerCheck(pc, _), Guard(pc, "taken"), BranchStmt(_, b, pc).
+SurvivingEdge(pc, b, "taken") :- CallerCheck(pc, _), Guard(pc, "fallthrough"), BranchStmt(_, b, pc).
+
+.decl KeyCheck(key: symbol, check: symbol)
+KeyCheck(k, pc) :- SurvivingEdge(pc, b, _), Reach(k, b).
+
+// Functions whose passage can depend on the check: they hold a statement of
+// it or call such a function.
+.decl CheckInside(check: symbol, fn: Function)
+CheckInside(c, fn) :- SurvivingEdge(c, b, _), InFunction(b, fn).
+CheckInside(c, fn) :- CheckInside(c, callee), CallGraphEdge(b, callee), InFunction(b, fn).
+CheckInside(c, fn) :-
+  CheckInside(c, other), ConstantTargetEdge(b, n), InFunction(n, other), InFunction(b, fn).
+
+// From the entry of fn, block b is reached without crossing a surviving edge
+// of the check.
+.decl AvoidsInside(key: symbol, check: symbol, fn: Function, b: Block)
+.decl ReturnsAvoiding(key: symbol, check: symbol, fn: Function)
+
+AvoidsInside(k, c, fn, en) :- KeyCheck(k, c), CheckInside(c, fn), FnEntry(fn, en).
+AvoidsInside(k, c, fn, n) :-
+  AvoidsInside(k, c, fn, b), KeyEdge(k, b, n, edge), InFunction(n, fn),
+  !SurvivingEdge(c, b, edge).
+AvoidsInside(k, c, fn, n) :-
+  AvoidsInside(k, c, fn, b), KeyCallReturn(k, b, callee, n), ReturnsAvoiding(k, c, callee).
+
+ReturnsAvoiding(k, c, fn) :- KeyCheck(k, c), IsFunction(fn), !CheckInside(c, fn).
+ReturnsAvoiding(k, c, fn) :- AvoidsInside(k, c, fn, x), ReturnBlock(x, fn).
+ReturnsAvoiding(k, c, fn) :- KeyCheck(k, c), CheckInside(c, fn), !HasReturnBlock(fn).
+// A function left by a jump into another one returns from there; what that
+// path crosses is not followed, so it counts as avoiding the check.
+ReturnsAvoiding(k, c, fn) :-
+  KeyCheck(k, c), CheckInside(c, fn), ConstantTargetEdge(b, n), InFunction(b, fn),
+  InFunction(n, other), fn != other.
+
+// From the first block, block b is reached without crossing a surviving edge
+// of the check.
+.decl Avoids(key: symbol, check: symbol, b: Block)
+Avoids(k, c, b) :- KeyCheck(k, c), GlobalEntryBlock(b).
+Avoids(k, c, n) :- Avoids(k, c, b), KeyEdge(k, b, n, edge), !SurvivingEdge(c, b, edge).
+Avoids(k, c, en) :- Avoids(k, c, b), KeyCall(k, b, en).
+Avoids(k, c, n) :- Avoids(k, c, b), KeyCallReturn(k, b, fn, n), ReturnsAvoiding(k, c, fn).
 
 .decl WriteAvoidsCheck(key: symbol, check: symbol, pc: symbol)
 WriteAvoidsCheck(k, check, pc) :-
@@ -225,4 +291,4 @@ WriteAvoidsCheck(k, check, pc) :-
 // The caller checks every path to a writing statement passes under the key.
 .decl WriterStoreCheck(id: symbol, key: symbol, pc: symbol, check: symbol)
 WriterStoreCheck(id, k, pc, check) :-
-  WriterStore(id, k, pc), ScopeGuard(k, check), CallerCheck(check, _), !WriteAvoidsCheck(k, check, pc).
+  WriterStore(id, k, pc), KeyCheck(k, check), !WriteAvoidsCheck(k, check, pc).

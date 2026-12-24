@@ -13,8 +13,7 @@
   "entrypoints": { "0x01020304": "swap(uint256,bytes)" },
   "branches": [
     { "pc": 10, "kind": "fork",
-      "feasible": { "0x01020304": ["taken", "fallthrough"] },
-      "dominated_by": [] }
+      "feasible": { "0x01020304": ["taken", "fallthrough"] } }
   ],
   "reads": [
     { "id": "read:transient.array(0x5, 4)", "kind": "array", "keys": [null],

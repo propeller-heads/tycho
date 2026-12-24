@@ -14,18 +14,14 @@
   "branches": [
     { "pc": 100, "kind": "guard", "reverts_on": "fallthrough", "panic": false,
       "reason": "Pool/zero-amount",
-      "feasible": { "0x1a019e37": ["taken", "fallthrough"] },
-      "dominated_by": [] },
+      "feasible": { "0x1a019e37": ["taken", "fallthrough"] } },
     { "pc": 200, "kind": "guard", "reverts_on": "taken", "panic": true,
-      "feasible": { "0x1a019e37": ["taken", "fallthrough"] },
-      "dominated_by": [100] },
+      "feasible": { "0x1a019e37": ["taken", "fallthrough"] } },
     { "pc": 300, "kind": "guard", "reverts_on": "fallthrough", "panic": false,
       "reason": "Pool/amount-too-low",
-      "feasible": { "0x1a019e37": ["taken", "fallthrough"] },
-      "dominated_by": [100] },
+      "feasible": { "0x1a019e37": ["taken", "fallthrough"] } },
     { "pc": 400, "kind": "fork",
-      "feasible": { "0x1a019e37": ["taken"], "0x2e1a7d4d": ["fallthrough"] },
-      "dominated_by": [] }
+      "feasible": { "0x1a019e37": ["taken"], "0x2e1a7d4d": ["fallthrough"] } }
   ],
   "reads": [
     { "id": "read:slot(0x1)[0:19]", "kind": "slot",

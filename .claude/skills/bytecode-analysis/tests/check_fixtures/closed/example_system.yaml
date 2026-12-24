@@ -22,7 +22,7 @@ code:
       - item: branch:100/fallthrough
         accepted: the simulation rejects a zero amount before a swap is encoded
       - item: branch:300/fallthrough
-        dominated: 100
+        accepted: the executor passes a minimum of zero
       - item: read:slot(0x1)[0:19]
         tracked: attribute:pocket
       - item: read:mapping(0x2)

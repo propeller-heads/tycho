@@ -186,7 +186,7 @@ class SummaryTest(CheckCase):
         self.edit(POOL_LIST, change)
         code, out, _ = self.check()
         self.assertEqual(code, 0)
-        self.assertIn("- branch edges: 8 feasible, 5 executed, 1 panic-exempt, 1 dominated, 1 accepted, 0 open, "
+        self.assertIn("- branch edges: 8 feasible, 5 executed, 1 panic-exempt, 2 accepted, 0 open, "
                       "13 ruled out by a constant", out.splitlines())
 
     def test_unknown_fields_of_a_list_are_ignored(self):
@@ -392,16 +392,6 @@ class BranchDecisionTest(CheckCase):
         self.assert_open_item("- `branch:400/fallthrough` (fork): closes with a traced call that executes it or "
                               "`accepted: <reason>`")
 
-    def test_dominated_by_a_guard_that_does_not_dominate(self):
-        self.declare("dominated: 100", "dominated: 200")
-        self.assert_open_item("- `branch:300/fallthrough` (guard, reverts on fallthrough with `Pool/amount-too-low`): "
-                              "`dominated: 200` fails: the guards dominating this branch are 100")
-
-    def test_open_branch_names_the_guards_that_would_close_it(self):
-        self.declare("      - item: branch:300/fallthrough\n        dominated: 100\n", "")
-        self.assert_open_item("- `branch:300/fallthrough` (guard, reverts on fallthrough with `Pool/amount-too-low`): "
-                              "closes with a traced call that executes it, `dominated: 100` or `accepted: <reason>`")
-
     def test_accepted_without_text(self):
         self.declare("accepted: the simulation rejects a zero amount before a swap is encoded", 'accepted: " "')
         self.assert_open_item("- `branch:100/fallthrough` (guard, reverts on fallthrough with `Pool/zero-amount`): "
@@ -438,14 +428,14 @@ class BranchDecisionTest(CheckCase):
         self.assertIn("- `branch:10/taken`: the decision names an item that does not exist", out.splitlines())
 
     def test_second_decision_for_an_item(self):
-        self.declare("      - item: branch:300/fallthrough\n        dominated: 100\n",
-                     "      - item: branch:300/fallthrough\n        dominated: 100\n"
+        self.declare("      - item: branch:300/fallthrough\n        accepted: the executor passes a minimum of zero\n",
+                     "      - item: branch:300/fallthrough\n        accepted: the executor passes a minimum of zero\n"
                      "      - item: branch:300/fallthrough\n        accepted: twice\n")
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         lines = out.splitlines()
         self.assertIn("- `branch:300/fallthrough`: a second decision for the same item", lines)
-        self.assertIn("- branch edges: 8 feasible, 5 executed, 1 panic-exempt, 1 dominated, 1 accepted, 0 open, 4 ruled out by a constant", lines)
+        self.assertIn("- branch edges: 8 feasible, 5 executed, 1 panic-exempt, 2 accepted, 0 open, 4 ruled out by a constant", lines)
 
 
 class ReadDecisionTest(CheckCase):
@@ -693,9 +683,9 @@ class DecisionShapeTest(CheckCase):
         self.declare(self.ACCEPTED, "        constant: true\n")
         self.assert_open_item(self.ENV + "`constant` does not apply; an item of kind `env` takes `accepted`")
 
-    def test_dominated_on_a_read(self):
-        self.declare("tracked: storage", "dominated: 100")
-        self.assert_open_item("- `read:mapping(0x2)` (mapping keyed by address, read at pc 160, written by `0x1a019e37`): `dominated` "
+    def test_target_on_a_read(self):
+        self.declare("tracked: storage", "target: excluded")
+        self.assert_open_item("- `read:mapping(0x2)` (mapping keyed by address, read at pc 160, written by `0x1a019e37`): `target` "
                               "does not apply; an item of kind `read` takes `tracked`, `constant` or `accepted`")
 
     def test_undecided_writer(self):
@@ -745,29 +735,29 @@ class CoverageRequirementTest(CheckCase):
             f"- `call:600` (CALL at pc 600, `transfer(address,uint256)`): `target: excluded` {needs_a_run}",
         ):
             self.assertIn(line, lines)
-        self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 1 dominated, 1 accepted, 0 open, 5 not measured, 4 ruled out by a constant",
+        self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 2 accepted, 0 open, 5 not measured, 4 ruled out by a constant",
                       lines)
 
     def test_undecided_items_other_than_branches_are_open_without_a_run(self):
         self.use_declaration("unmeasured")
         self.declare("      - item: read:slot(0x7)\n        constant: true\n", "")
-        self.declare("      - item: branch:300/fallthrough\n        dominated: 100\n", "")
+        self.declare("      - item: branch:300/fallthrough\n        accepted: the executor passes a minimum of zero\n", "")
         code, out, _ = self.check(coverage=False, repo=self.make_repo("without-test", "other_system"))
         self.assertEqual(code, 1)
         lines = out.splitlines()
         self.assertIn("- result: open (0 alarms, 1 open item, 0 decision problems)", lines)
         self.assertIn("- `read:slot(0x7)` (slot, read at pc 170, no writers): closes with `constant: true` or "
                       "`accepted: <reason>`", lines)
-        self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 0 dominated, 1 accepted, 0 open, 6 not measured, 4 ruled out by a constant",
+        self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 1 accepted, 0 open, 6 not measured, 4 ruled out by a constant",
                       lines)
 
     def test_failing_branch_decision_is_open_without_a_run(self):
         self.use_declaration("unmeasured")
-        self.declare("dominated: 100", "dominated: 200")
+        self.declare("accepted: the executor passes a minimum of zero", "constant: true")
         code, out, _ = self.check(coverage=False, repo=self.make_repo("without-test", "other_system"))
         self.assertEqual(code, 1)
         self.assertIn("- `branch:300/fallthrough` (guard, reverts on fallthrough with `Pool/amount-too-low`): "
-                      "`dominated: 200` fails: the guards dominating this branch are 100", out.splitlines())
+                      "`constant` does not apply; an item of kind `branch` takes `accepted`", out.splitlines())
 
     def test_coverage_file_of_a_failed_run(self):
         def change(data):
@@ -884,10 +874,10 @@ class InputFormatTest(CheckCase):
 
     def test_missing_field_in_a_list(self):
         def change(data):
-            del data["branches"][2]["dominated_by"]
+            del data["branches"][2]["feasible"]
 
         self.edit(POOL_LIST, change)
-        self.assert_input_error(f"{self.dir}/{POOL_LIST}: branches[2].dominated_by: missing")
+        self.assert_input_error(f"{self.dir}/{POOL_LIST}: branches[2].feasible: missing")
 
     def test_edge_name_in_a_list(self):
         def change(data):

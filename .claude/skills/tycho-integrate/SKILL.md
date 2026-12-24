@@ -180,7 +180,7 @@ Show the person each hit, with its reason. A hit that only carries out what they
    with `--coverage`, write the static lists again with the entry keys the run entered, and write
    `protocols/testing/bytecode/<protocol_system>.yaml`. Close what
    `check.py` leaves open in this order: a test case that executes the edge (a guard's reverting
-   edge is executed by a case the harness expects to fail), a `dominated`, `tracked`, `constant`
+   edge is executed by a case the harness expects to fail), a `tracked`, `constant`
    or `target` decision where its mechanical check holds, and `accepted` with a reason only for
    what is left. Then spawn a fresh subagent with the check's summary, the lists and SPEC.md, and
    ask it to refute each `accepted` reason and each exclusion with evidence; a refuted one goes

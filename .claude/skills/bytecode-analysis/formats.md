@@ -39,11 +39,9 @@ what the given entry keys can reach in one contract.
   "branches": [
     { "pc": 2329, "kind": "guard", "reverts_on": "fallthrough", "panic": false,
       "reason": "PSM3/invalid-amountIn",
-      "feasible": { "0x1a019e37": ["taken", "fallthrough"] },
-      "dominated_by": [] },
+      "feasible": { "0x1a019e37": ["taken", "fallthrough"] } },
     { "pc": 5709, "kind": "fork",
-      "feasible": { "0x1a019e37": ["taken", "fallthrough"] },
-      "dominated_by": [2329] }
+      "feasible": { "0x1a019e37": ["taken", "fallthrough"] } }
   ],
   "reads": [
     { "id": "read:slot(0x1)[0:19]", "kind": "slot",
@@ -113,10 +111,7 @@ what the given entry keys can reach in one contract.
   edges the analysis could not rule out. `kind` is `guard` when exactly one edge always reverts
   (`reverts_on`), with the decoded revert string in `reason` when there is one and `panic` set for
   a compiler-inserted `Panic(uint256)`; otherwise `fork`. `reason` is given when the reverting
-  edge ends in a single revert whose `Error(string)` is a constant of the code. `dominated_by`
-  lists the guards whose surviving edge lies on every path from every listed entry key to this
-  JUMPI; it is computed on the paths of all listed keys together and can miss a guard, it does
-  not name one that a path avoids.
+  edge ends in a single revert whose `Error(string)` is a constant of the code.
 - `reads` holds one entry per storage construct read (SLOAD or TLOAD) from an entry key. A
   construct is a variable of the storage layout, and `id` names it, stable across runs of the
   same skeleton: `slot(0x1)` is the variable that fills slot 1, `slot(0x1)[0:19]` bytes 0 to 19
@@ -239,8 +234,8 @@ code:
     decisions:
       - item: branch:7777/taken
         accepted: the executor encodes the call with abi.encodeCall
-      - item: branch:4947/fallthrough
-        dominated: 4395
+      - item: branch:4947/taken
+        accepted: the executor encodes only the PSM's own three tokens
       - item: read:slot(0x1)[0:19]
         tracked: attribute:pocket
       - item: read:slot(0x7)
@@ -264,7 +259,7 @@ Items and the decisions that close them:
 
 | Item | Closed without a decision when | Decisions |
 |---|---|---|
-| `branch:<pc>/<edge>`, for every feasible edge | a traced call executed the edge, or it is the reverting edge of a panic guard | `dominated: <pc of a guard>` (the guard must be in the branch's `dominated_by`), `accepted: <reason>` |
+| `branch:<pc>/<edge>`, for every feasible edge | a traced call executed the edge, or it is the reverting edge of a panic guard | `accepted: <reason>` |
 | `read:…` | never | `tracked: attribute:<name>` (the name must be in the coverage file's `attributes`), `tracked: storage` (every account that executed the read must be in `indexed_contracts`), `constant: true` (the read must have no writers), `accepted: <reason>` |
 | `call:<pc>` | never | `target: <name of a code entry>` or `target: excluded` (every target the traced calls reached from this site, and the constant target when there is one, must be that entry's skeleton or an excluded address), `accepted: <reason>` |
 | `env:<op>@<pc>` | never | `accepted: <reason>` |

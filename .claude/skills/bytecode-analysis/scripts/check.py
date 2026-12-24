@@ -64,9 +64,9 @@ MAPPING_SLOT_INPUT = 64  # bytes hashed for the slot of a mapping value: the key
 SHOWN_MAPPING_KEYS = 3
 EXECUTOR_ROLE = "executor"
 EXCLUDED_TARGET = "excluded"
-DECISION_KEYS = ("dominated", "accepted", "tracked", "constant", "target")
+DECISION_KEYS = ("accepted", "tracked", "constant", "target")
 DECISION_KEYS_OF = {
-    "branch": ("dominated", "accepted"),
+    "branch": ("accepted",),
     "read": ("tracked", "constant", "accepted"),
     "call": ("target", "accepted"),
     "env": ("accepted",),
@@ -276,7 +276,6 @@ class Branch:
     panic: bool
     reason: str | None
     feasible: dict[str, list[str]]
-    dominated_by: list[int]
 
 
 @dataclass
@@ -397,7 +396,6 @@ def load_list(path: Path) -> ListFile:
             panic=is_guard and panic is not None and panic.flag(),
             reason=reason.text() if reason else None,
             feasible=feasible,
-            dominated_by=[pc.integer() for pc in b.at("dominated_by").each()],
         ))
 
     reads = []
@@ -731,9 +729,9 @@ class Item:
     about: str
     # The list record the item stands for: a Branch, Read, Call or Env, and for a writer the Read it writes.
     record: object
-    # One of executed, panic, dominated, accepted, decided, unmeasured; empty while the item is open.
+    # One of executed, panic, accepted, decided, unmeasured; empty while the item is open.
     closed: str = ""
-    # The accepted reason, the dominating guard, or why the item's decision fails.
+    # The accepted reason, or why the item's decision fails.
     note: str = ""
 
 
@@ -855,12 +853,6 @@ def apply_decision(item: Item, decision: Decision, declaration: Declaration, cov
             item.closed, item.note = "accepted", value.strip()
             return
         failure = "`accepted` needs the reason as non-empty text"
-    elif key == "dominated":
-        if value in item.record.dominated_by and not isinstance(value, bool):
-            item.closed, item.note = "dominated", str(value)
-            return
-        guards = ", ".join(str(pc) for pc in item.record.dominated_by) or "none"
-        failure = f"{shown} fails: the guards dominating this branch are {guards}"
     elif key == "constant":
         if value is not True:
             failure = f"{shown} fails: the value must be `true`"
@@ -928,7 +920,7 @@ def closing(item: Item, traced: Traced | None) -> str:
     measured = traced is not None
     options = []
     if item.kind == "branch":
-        options = ["a traced call that executes it", *(f"`dominated: {pc}`" for pc in item.record.dominated_by)]
+        options = ["a traced call that executes it"]
     elif item.kind == "read":
         options = ["`tracked: attribute:<name>`", "`tracked: storage`"] if measured else []
         if not item.record.writers:
@@ -997,10 +989,10 @@ def render_entry(entry: CodeEntry, found: ListFile, result: EntryResult, coverag
     if measured:
         lines.append(f"- executed at {ticks(traced.addresses)}" if traced.addresses else "- not executed in the run")
 
-    branch = [f"{result.count('branch', '', *'executed panic dominated accepted unmeasured'.split())} feasible"]
+    branch = [f"{result.count('branch', '', *'executed panic accepted unmeasured'.split())} feasible"]
     if measured:
         branch.append(f"{result.count('branch', 'executed')} executed")
-    branch += [f"{result.count('branch', 'panic')} panic-exempt", f"{result.count('branch', 'dominated')} dominated",
+    branch += [f"{result.count('branch', 'panic')} panic-exempt",
                f"{result.count('branch', 'accepted')} accepted", f"{result.count('branch', '')} open"]
     if not measured:
         branch.append(f"{result.count('branch', 'unmeasured')} not measured")
@@ -1028,12 +1020,6 @@ def render_entry(entry: CodeEntry, found: ListFile, result: EntryResult, coverag
                      for i in result.items if not i.closed])
     section("Decision problems", result.problems)
     section("Accepted", [f"`{i.id}` ({i.about}): {i.note}{detail(i)}" for i in result.items if i.closed == "accepted"])
-    reasons = {b.pc: b.reason for b in found.branches}
-    section("Dominated", [
-        f"`{i.id}` ({i.about}): dominated by the guard at pc {i.note}"
-        + (f", which reverts with `{reasons[int(i.note)]}`" if reasons.get(int(i.note)) else "")
-        for i in result.items if i.closed == "dominated"
-    ])
     section("Not measured, for information", [f"`{i.id}` ({i.about})" for i in result.items if i.closed == "unmeasured"])
     return lines
 
