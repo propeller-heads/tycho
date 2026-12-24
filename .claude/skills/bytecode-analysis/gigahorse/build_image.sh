@@ -12,7 +12,7 @@ set -euo pipefail
 
 REPOSITORY=https://github.com/nevillegrech/gigahorse-toolchain
 COMMIT=1b06cef82f0a29790e87f576eba6d6d793170d70
-IMAGE=tycho-gigahorse:1b06cef
+IMAGE=tycho-gigahorse:${COMMIT:0:7}
 
 sources=$(mktemp -d)
 trap 'rm -rf "$sources"' EXIT
