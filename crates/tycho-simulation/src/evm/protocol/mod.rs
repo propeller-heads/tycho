@@ -4,7 +4,6 @@ pub mod aerodrome_v1;
 pub mod biconomy;
 pub mod checkable;
 mod clmm;
-pub mod cowamm;
 mod cpmm;
 pub mod curve;
 pub mod dodo_amm_v2;

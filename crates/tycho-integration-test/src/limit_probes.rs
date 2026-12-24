@@ -323,8 +323,6 @@ pub enum NotRun {
     BookVenue,
     /// A next-block protocol: its quote moves with the block it executes in.
     NextBlock,
-    /// CoWAMM, which is not executed.
-    NotExecutable,
     /// The package declares no limit for the direction.
     NoDeclaration,
     /// `get_limits` reports a zero max input.

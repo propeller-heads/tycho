@@ -1,3 +1,60 @@
+## [0.578.0](https://github.com/propeller-heads/tycho/compare/0.577.0...0.578.0) (2026-12-23)
+
+
+### Features
+
+* remove the BopAMM integration ([77e108a](https://github.com/propeller-heads/tycho/commit/77e108a18dcb9b96a529cf55888e021043c5c0f1))
+* remove the CoW AMM integration ([4bbf0da](https://github.com/propeller-heads/tycho/commit/4bbf0da025537b0d818effe768a7053a96cec218))
+
+
+### Bug Fixes
+
+* **simulation:** fill a dollarstore PoolTargetPrice target below par ([e9b94a7](https://github.com/propeller-heads/tycho/commit/e9b94a7ae452bc6d2a19c89367c76543978c190a))
+* **simulation:** fill a sky PoolTargetPrice target below the flat price ([204b63d](https://github.com/propeller-heads/tycho/commit/204b63d3d5bf93f0f40a61da0d3b75df86350110))
+
+## [0.577.0](https://github.com/propeller-heads/tycho/compare/0.576.0...0.577.0) (2026-12-23)
+
+
+### Features
+
+* **execution:** switch to new executor on Polygon ([3d02b6e](https://github.com/propeller-heads/tycho/commit/3d02b6e302b43220bfeb78ef15d228e2595db0b1))
+* **execution:** switch to new executors ([7160383](https://github.com/propeller-heads/tycho/commit/7160383686cf633db7b8059f7228d2bc7c1077bb))
+
+## [0.576.0](https://github.com/propeller-heads/tycho/compare/0.575.2...0.576.0) (2026-12-23)
+
+
+### Features
+
+* **execution:** charge gas only for transfers the router makes ([6c0c6da](https://github.com/propeller-heads/tycho/commit/6c0c6da85683f9fb768ca73bcdcbfb41f648976f))
+
+
+### Bug Fixes
+
+* **simulation:** measure the native wrapper's gas on each chain ([bb16695](https://github.com/propeller-heads/tycho/commit/bb166951bce535a4e76fa7503422e221ce59717a))
+* **simulation:** name the chains without a measured wrap ([1b82292](https://github.com/propeller-heads/tycho/commit/1b8229266b7b6c03964318e5d1f44ed225bd5e93))
+* **simulation:** price the native wrapper's gas from measured swaps ([e3ab6e1](https://github.com/propeller-heads/tycho/commit/e3ab6e1b626024caa385e934c033995f561232ba))
+
+## [0.575.2](https://github.com/propeller-heads/tycho/compare/0.575.1...0.575.2) (2026-12-23)
+
+
+### Performance Improvements
+
+* **indexer:** stop copying tracked slots on every DCI block ([354a1c7](https://github.com/propeller-heads/tycho/commit/354a1c7418199b27990d4c30a843fd81426ca6ae))
+
+## [0.575.1](https://github.com/propeller-heads/tycho/compare/0.575.0...0.575.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **ramses-v3:** follow pool balances through token transfers ([81e49b1](https://github.com/propeller-heads/tycho/commit/81e49b199643967add7034c1c7d62bac2175de07))
+
+## [0.575.0](https://github.com/propeller-heads/tycho/compare/0.574.3...0.575.0) (2026-12-23)
+
+
+### Features
+
+* **simulation:** remove Balancer V3 ([d18f8ff](https://github.com/propeller-heads/tycho/commit/d18f8ffa0d2dc89b6f20663a72f00449e406bb35))
+
 ## [0.574.3](https://github.com/propeller-heads/tycho/compare/0.574.2...0.574.3) (2026-12-22)
 
 
