@@ -85,7 +85,7 @@ from pathlib import Path
 from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from skeleton import parse_hex, skeleton  # noqa: E402
+from skeleton import code_hash, constants, parse_hex, skeleton  # noqa: E402
 
 GIGAHORSE_COMMIT = "1b06cef82f0a29790e87f576eba6d6d793170d70"
 IMAGE = f"tycho-gigahorse:{GIGAHORSE_COMMIT[:7]}"
@@ -452,7 +452,7 @@ def main() -> None:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--code", type=Path)
     keys = parser.add_mutually_exclusive_group(required=True)
-    keys.add_argument("--entry", nargs="+", metavar="KEY")
+    keys.add_argument("--entry", nargs="+", action="extend", metavar="KEY")
     keys.add_argument("--all-public", action="store_true")
     args = parser.parse_args()
 
@@ -479,7 +479,9 @@ def main() -> None:
         # Read by gigahorse/reach.dl, which names this path.
         (run_dir / "entry_keys.facts").write_text("".join(f"{key}\n" for key in requested or ["all-public"]))
         relations_dir, gigahorse, partial = decompile(run_dir)
-        contract = {"chain": args.chain, "address": address, "block": block, "skeleton": skeleton(code),
+        contract = {"chain": args.chain, "address": address, "block": block, "code_hash": code_hash(code),
+                    "skeleton": skeleton(code),
+                    "constants": {pc: "0x" + value.hex() for pc, value in constants(code).items()},
                     "gigahorse": gigahorse, "partial": partial}
         result = list_file(Relations(relations_dir), contract)
 

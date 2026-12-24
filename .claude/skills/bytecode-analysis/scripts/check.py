@@ -5,23 +5,26 @@
 # ///
 """Check a protocol system's bytecode declaration against the list files and the coverage files.
 
-Reads the files `formats.md` defines: the committed declaration, one list file per declared code
-entry and chain (written by `analyse.py`) and, for every chain the protocol system has a harness
+Reads the files `formats.md` defines: the committed declaration, one list file per version of
+the declared code (written by `analyse.py`) and, for every chain the protocol system has a harness
 test file for, the coverage file of a range run. Prints a Markdown summary to stdout that can be
 pasted into a pull request description.
 
-Each chain is checked with its own lists and its own run. Contracts that share a skeleton can
-differ in their embedded constants, so what a run executed on one chain closes nothing on another.
-The chains share the decisions of a code entry, whose conditions have to hold on each of them.
+Contracts that share a skeleton are the same code with other 32-byte constants, and each set of
+constants is a version. On one chain the versions of a code entry are checked together: what any
+of them can do has to be executed on one of them or decided. Every chain is checked on its own,
+what a run executed closes nothing on another chain. The decisions of a code entry apply on every
+chain, and their conditions have to hold on each of them.
 
 The checks, in order:
 
-1. The inputs agree: every code entry has a list file per chain with the same skeleton and entry
-   keys, every list file belongs to a code entry, entry names and skeletons are unique.
+1. The inputs agree: every list file has the skeleton and the entry keys of a code entry, every
+   code entry has a list file, entry names and skeletons are unique.
 2. A coverage file is required for every chain of a harness test file of the protocol system
    (`<repo>/protocols/substreams/*/integration_test*.tycho.yaml`).
-3. Every coverage file is of a passed run of this protocol system, one per chain.
-4. Alarms: what a run executed and the lists of its chain do not allow.
+3. Every coverage file is of a passed run of this protocol system, one per chain, and every
+   version of declared code it executed has a list file of that chain.
+4. Alarms: what a run executed and the list of that version does not allow.
 5. Every item of the lists is closed by the run or by a decision whose condition holds, and every
    decision names an item that is open without it on at least one chain.
 
@@ -39,6 +42,8 @@ fit together; 2 a usage error or a malformed input file.
 
 import argparse
 import collections
+import dataclasses
+import itertools
 import json
 import re
 import sys
@@ -49,7 +54,7 @@ from typing import NoReturn
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from skeleton import skeleton  # noqa: E402
+from skeleton import code_hash, skeleton  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[4]
 HARNESS_TESTS = "protocols/substreams/*/integration_test*.tycho.yaml"
@@ -216,8 +221,6 @@ class Decision:
 class CodeEntry:
     name: str
     skeleton: str
-    # Per chain, the address whose list file describes the code there.
-    analysed_at: dict[str, str]
     entrypoints: list[str]
     decisions: list[Decision]
 
@@ -234,9 +237,6 @@ class Declaration:
     code: list[CodeEntry]
     excluded: list[Excluded]
 
-    def on(self, chain: str) -> list[CodeEntry]:
-        return [entry for entry in self.code if chain in entry.analysed_at]
-
     def excluded_on(self, chain: str) -> set[str]:
         return {e.address for e in self.excluded if e.chain == chain}
 
@@ -252,10 +252,7 @@ def load_declaration(path: Path) -> Declaration:
 
     code = []
     for entry in root.at("code").each():
-        entry.only("name", "skeleton", "analysed_at", "entrypoints", "decisions")
-        analysed_at = entry.at("analysed_at")
-        if not analysed_at.pairs():
-            analysed_at.fail("expected at least one chain with an address")
+        entry.only("name", "skeleton", "entrypoints", "decisions")
         decisions = []
         for decision in entry.at("decisions").each():
             item = decision.at("item").text()
@@ -263,7 +260,6 @@ def load_declaration(path: Path) -> Declaration:
         code.append(CodeEntry(
             name=entry.at("name").text(),
             skeleton=entry.at("skeleton").hash(),
-            analysed_at={chain: address.address() for chain, address in analysed_at.pairs()},
             entrypoints=[key.entry_key() for key in entry.at("entrypoints").each()],
             decisions=decisions,
         ))
@@ -314,14 +310,15 @@ class Read:
 class CallShape:
     """What the code fixes of a call: the fields a call record and each of its variants share."""
 
-    target: str | None
+    # The address called when it is a constant; several when versions of the code differ in it.
+    targets: list[str]
     selector: str | None
     signature: str | None
     # Per 32-byte word of the input after the selector, the id of the read the word is, or None.
     arguments: list[str | None]
 
     def describe(self) -> str:
-        parts = [f"constant target `{self.target}`"] if self.target else []
+        parts = [f"constant target {ticks(self.targets, ' or ')}"] if self.targets else []
         if self.signature:
             parts.append(f"`{self.signature}`")
         elif self.selector:
@@ -344,8 +341,8 @@ class Call:
     variants: list[tuple[int | None, CallShape]]
 
     def constant_targets(self) -> list[str]:
-        targets = [shape.target for shape in (self.shape, *(shape for _, shape in self.variants)) if shape.target]
-        return sorted(set(targets))
+        return sorted({target for shape in (self.shape, *(shape for _, shape in self.variants))
+                       for target in shape.targets})
 
 
 @dataclass
@@ -360,10 +357,12 @@ class Env:
 class ListFile:
     chain: str
     address: str
+    code_hash: str
     skeleton: str
+    # The operand of every PUSH32, by pc: what contracts with one skeleton can differ in.
+    constants: dict[int, int]
     partial: list[str]
     diagnostics: list[str]
-    ruled_out: dict[str, int]
     unreferenced_unreachable_blocks: list[int]
     entrypoints: list[str]
     branches: list[Branch]
@@ -451,11 +450,11 @@ def load_list(path: Path) -> ListFile:
     return ListFile(
         chain=contract.at("chain").text(),
         address=contract.at("address").address(),
+        code_hash=contract.at("code_hash").hash(),
         skeleton=contract.at("skeleton").hash(),
+        constants={int(pc): value.word() for pc, value in contract.at("constants").pairs()},
         partial=[reason.text() for reason in contract.at("partial").each()],
         diagnostics=[d.text() for d in contract.at("diagnostics").each()],
-        ruled_out={View(path, f"contract.ruled_out.{key}", key).entry_key(): count.integer()
-                   for key, count in contract.at("ruled_out").pairs()},
         unreferenced_unreachable_blocks=[pc.integer() for pc in contract.at("unreferenced_unreachable_blocks").each()],
         entrypoints=entrypoints,
         branches=branches,
@@ -468,10 +467,93 @@ def load_list(path: Path) -> ListFile:
 def call_shape(record: View) -> CallShape:
     target, selector, signature = record.find("target"), record.find("selector"), record.find("signature")
     return CallShape(
-        target=target.address() if target else None,
+        targets=[target.address()] if target else [],
         selector=selector.selector() if selector else None,
         signature=signature.text() if signature else None,
         arguments=[None if a.value is None else a.text() for a in record.at("arguments").each()],
+    )
+
+
+# --------------------------------------------------------------------- the versions of one code
+
+
+def agreed(values: list):
+    """The value all versions have, None when they differ."""
+    return values[0] if all(value == values[0] for value in values) else None
+
+
+def grouped(records, key) -> list[list]:
+    groups = collections.defaultdict(list)
+    for record in records:
+        groups[key(record)].append(record)
+    return list(groups.values())
+
+
+def union(lists) -> list:
+    return list(dict.fromkeys(value for values in lists for value in values))
+
+
+def merge_versions(versions: list[ListFile]) -> ListFile:
+    """What any version can do, as one list: the versions share every pc and differ in constants."""
+    if len(versions) == 1:
+        return versions[0]
+    return dataclasses.replace(
+        versions[0],
+        partial=union(v.partial for v in versions),
+        diagnostics=union(v.diagnostics for v in versions),
+        unreferenced_unreachable_blocks=union(v.unreferenced_unreachable_blocks for v in versions),
+        branches=[merge_branch(same) for same in grouped((b for v in versions for b in v.branches), lambda b: b.pc)],
+        reads=[merge_read(same) for same in grouped((r for v in versions for r in v.reads), lambda r: r.id)],
+        calls=[merge_call(same) for same in grouped((c for v in versions for c in v.calls), lambda c: c.id)],
+        env=[dataclasses.replace(same[0], flows_to=union(e.flows_to for e in same))
+             for same in grouped((e for v in versions for e in v.env), lambda e: e.id)],
+    )
+
+
+def merge_branch(same: list[Branch]) -> Branch:
+    reverts_on = agreed([b.reverts_on for b in same])
+    return Branch(
+        pc=same[0].pc,
+        # A guard in one version only is no guard: its other edge does not always revert.
+        kind="guard" if reverts_on else "fork",
+        reverts_on=reverts_on,
+        panic=reverts_on is not None and all(b.panic for b in same),
+        reason=agreed([b.reason for b in same]) if reverts_on else None,
+        feasible={key: [edge for edge in EDGES if any(edge in b.feasible.get(key, []) for b in same)]
+                  for key in union(b.feasible for b in same)},
+    )
+
+
+def merge_read(same: list[Read]) -> Read:
+    writers = []
+    for by_selector in grouped((w for r in same for w in r.writers), lambda w: w.selector):
+        guards = union([w.guard] for w in by_selector)
+        writers.append(Writer(by_selector[0].selector, None if None in guards else " or ".join(guards)))
+    return dataclasses.replace(
+        same[0],
+        keys=merge_words([r.keys for r in same]),
+        sites=[Site(sites[0].pc, union(s.entrypoints for s in sites))
+               for sites in grouped((s for r in same for s in r.sites), lambda s: s.pc)],
+        writers=writers,
+    )
+
+
+def merge_words(same: list[list[str | None]]) -> list[str | None]:
+    return [agreed(list(words)) for words in itertools.zip_longest(*same)]
+
+
+def merge_shape(same: list[CallShape]) -> CallShape:
+    return CallShape(targets=sorted(union(s.targets for s in same)), selector=agreed([s.selector for s in same]),
+                     signature=agreed([s.signature for s in same]), arguments=merge_words([s.arguments for s in same]))
+
+
+def merge_call(same: list[Call]) -> Call:
+    variants = grouped((v for c in same for v in c.variants), lambda v: v[0])
+    return dataclasses.replace(
+        same[0],
+        entrypoints=union(c.entrypoints for c in same),
+        shape=merge_shape([c.shape for c in same]),
+        variants=[(ways[0][0], merge_shape([shape for _, shape in ways])) for ways in variants],
     )
 
 
@@ -557,8 +639,12 @@ def load_coverage(path: Path) -> Coverage:
 # ---------------------------------------------------------------------- checks 1 to 3: the inputs
 
 
-def match_lists(declaration: Declaration, lists_dir: Path, problems: list[str]) -> dict[str, dict[str, ListFile]]:
-    """The list file of every code entry, by chain and entry name; what does not fit goes to `problems`."""
+# The list files of one entry, one per version of its code or more, by chain and entry name.
+Lists = dict[str, dict[str, list[ListFile]]]
+
+
+def match_lists(declaration: Declaration, lists_dir: Path, problems: list[str]) -> Lists:
+    """The list files of every code entry; what does not fit goes to `problems`."""
     if not lists_dir.is_dir():
         raise InputError(f"{lists_dir}: not a directory")
 
@@ -574,35 +660,38 @@ def match_lists(declaration: Declaration, lists_dir: Path, problems: list[str]) 
         for key in sorted({k for k in entry.entrypoints if entry.entrypoints.count(k) > 1}):
             problems.append(f"declaration: `{entry.name}` lists the entrypoint `{key}` more than once")
 
-    lists: dict[str, dict[str, ListFile]] = collections.defaultdict(dict)
-    expected = set()
-    for entry, chain, address in ((e, *at) for e in declaration.code for at in e.analysed_at.items()):
-        file_name = f"{chain}-{address}.json"
-        path = lists_dir / file_name
-        if file_name in expected:
-            problems.append(f"declaration: more than one code entry is analysed at {chain} `{address}`")
-            continue
-        expected.add(file_name)
-        if not path.is_file():
-            problems.append(f"`{entry.name}`: no list file `{file_name}` in the lists directory")
-            continue
+    lists: Lists = collections.defaultdict(lambda: collections.defaultdict(list))
+    by_skeleton = {entry.skeleton: entry for entry in declaration.code}
+    for path in sorted(lists_dir.glob("*.json")):
         found = load_list(path)
-        lists[chain][entry.name] = found
-        if (found.chain, found.address) != (chain, address):
-            problems.append(f"`{file_name}`: describes {found.chain} `{found.address}`")
-        if found.skeleton != entry.skeleton:
-            problems.append(f"`{entry.name}`: the declaration has skeleton `{entry.skeleton}`, "
-                            f"`{file_name}` has `{found.skeleton}`")
+        if path.name != f"{found.chain}-{found.address}.json":
+            problems.append(f"`{path.name}`: describes {found.chain} `{found.address}`")
+        entry = by_skeleton.get(found.skeleton)
+        if entry is None:
+            problems.append(f"`{path.name}`: no code entry of the declaration has its skeleton `{found.skeleton}`")
+            continue
+        lists[found.chain][entry.name].append(found)
         declared, listed = set(entry.entrypoints), set(found.entrypoints)
         if declared != listed:
             only_declared = ", ".join(f"`{k}`" for k in sorted(declared - listed)) or "none"
             only_listed = ", ".join(f"`{k}`" for k in sorted(listed - declared)) or "none"
             problems.append(f"`{entry.name}`: entry keys differ; only in the declaration: {only_declared}; "
-                            f"only in `{file_name}`: {only_listed}")
-    for path in sorted(lists_dir.glob("*.json")):
-        if path.name not in expected:
-            problems.append(f"`{path.name}`: belongs to no code entry of the declaration")
+                            f"only in `{path.name}`: {only_listed}")
     return lists
+
+
+def unlisted_versions(declaration: Declaration, lists: Lists, coverage: Coverage) -> list[str]:
+    """A problem per version of declared code that the run executed and no list file of its chain describes."""
+    problems = []
+    for entry in declaration.code:
+        listed = {found.code_hash for found in lists[coverage.chain][entry.name]}
+        executed = [a for a in sorted(coverage.code) if coverage.skeletons[a] == entry.skeleton]
+        for same in grouped(executed, lambda a: code_hash(coverage.code[a])):
+            if code_hash(coverage.code[same[0]]) not in listed:
+                problems.append(f"`{entry.name}`: no list file for the version of the code executed on "
+                                f"{coverage.chain} at {ticks(same)}; write one with `analyse.py` from the code in "
+                                f"`{coverage.path.name}`")
+    return problems
 
 
 def manifest_chain(manifest: str) -> str:
@@ -642,28 +731,29 @@ class Traced:
     call_targets: dict[int, set[str]] = field(default_factory=dict)
 
 
-def trace_alarms(declaration: Declaration, lists: dict[str, ListFile],
+def trace_alarms(declaration: Declaration, lists: dict[str, list[ListFile]],
                  coverage: Coverage) -> tuple[list[str], dict[str, Traced]]:
     """The alarms of one run and what it executed per code entry; `lists` are those of the run's chain."""
-    by_skeleton = {entry.skeleton: entry for entry in declaration.on(coverage.chain)}
+    by_skeleton = {entry.skeleton: entry for entry in declaration.code}
     excluded = declaration.excluded_on(coverage.chain)
     entry_at = {address: by_skeleton[s] for address, s in coverage.skeletons.items() if s in by_skeleton}
-    traced = {entry.name: Traced() for entry in declaration.on(coverage.chain)}
+    traced = {entry.name: Traced() for entry in declaration.code}
     for address in sorted(entry_at):
         traced[entry_at[address].name].addresses.append(address)
 
-    branch_at = {name: {b.pc: b for b in found.branches} for name, found in lists.items()}
-    # Per entry, the keys each read site is listed for, by pc.
-    site_keys: dict[str, dict[int, set[str]]] = {name: {} for name in lists}
-    for name, found in lists.items():
-        for read in found.reads:
-            for site in read.sites:
-                site_keys[name].setdefault(site.pc, set()).update(site.entrypoints)
-
-    call_keys: dict[str, dict[int, set[str]]] = {name: {} for name in lists}
-    for name, found in lists.items():
+    # What each version lists, by the hash of its code: the branches by pc, and the keys by pc of a site.
+    branch_at: dict[str, dict[int, Branch]] = {}
+    site_keys: dict[str, dict[int, set[str]]] = {}
+    call_keys: dict[str, dict[int, set[str]]] = {}
+    for found in itertools.chain.from_iterable(lists.values()):
+        branch_at[found.code_hash] = {b.pc: b for b in found.branches}
+        site_keys[found.code_hash] = collections.defaultdict(set)
+        for site in (site for read in found.reads for site in read.sites):
+            site_keys[found.code_hash][site.pc].update(site.entrypoints)
+        call_keys[found.code_hash] = collections.defaultdict(set)
         for call in found.calls:
-            call_keys[name].setdefault(call.pc, set()).update(call.entrypoints)
+            call_keys[found.code_hash][call.pc].update(call.entrypoints)
+    version_at = {address: code_hash(coverage.code[address]) for address in entry_at}
 
     # Sorted by kind of alarm, address, key and pc.
     alarms: list[tuple[int, str, str, int, str]] = []
@@ -675,7 +765,7 @@ def trace_alarms(declaration: Declaration, lists: dict[str, ListFile],
         code_skeleton = coverage.skeletons[address]
         if role == EXECUTOR_ROLE:
             alarms.append((0, address, "", 0, f"`{address}`: the executor's code has skeleton `{code_skeleton}`, "
-                           f"which is not a declared code entry on {coverage.chain}"))
+                           "which is not a declared code entry"))
         elif role is None and address not in excluded:
             keys = sorted({key for code, key, _ in coverage.frames if code == address})
             entered = f", entered with {ticks(keys)}" if keys else ""
@@ -702,7 +792,7 @@ def trace_alarms(declaration: Declaration, lists: dict[str, ListFile],
         traced[entry.name].edges.add((pc, edge))
         if not is_entrypoint(address, key, 1, 1):
             continue
-        branch = branch_at[entry.name].get(pc)
+        branch = branch_at[version_at[address]].get(pc)
         where = f"`{entry.name}` at `{address}`, key `{key}`, pc {pc}"
         if branch is None:
             alarms.append((2, address, key, pc, f"{where}: executed edge `{edge}` of a JUMPI that is not a listed branch"))
@@ -717,7 +807,7 @@ def trace_alarms(declaration: Declaration, lists: dict[str, ListFile],
         traced[entry.name].read_slots.setdefault(pc, set()).add(slot)
         if not is_entrypoint(address, key, 2, 1):
             continue
-        if key not in site_keys[entry.name].get(pc, ()):
+        if key not in site_keys[version_at[address]].get(pc, ()):
             alarms.append((3, address, key, pc, f"`{entry.name}` at `{address}`, key `{key}`, pc {pc}: "
                            f"executed {op} is not a site of any listed read for this key"))
 
@@ -728,7 +818,7 @@ def trace_alarms(declaration: Declaration, lists: dict[str, ListFile],
         traced[entry.name].call_targets.setdefault(pc, set()).add(target)
         if not is_entrypoint(address, key, 3, 1):
             continue
-        if key not in call_keys[entry.name].get(pc, ()):
+        if key not in call_keys[version_at[address]].get(pc, ()):
             alarms.append((4, address, key, pc, f"`{entry.name}` at `{address}`, key `{key}`, pc {pc}: "
                            f"executed {op} is not a listed call site for this key"))
 
@@ -1021,33 +1111,34 @@ def call_variants(call: Call) -> str:
     lines = []
     for site, shape in call.variants:
         entered = f"entered at pc {site}" if site is not None else "entered without a jump to the function's start"
-        parts = [None if shape.target else "no constant target", shape.describe()]
+        parts = [None if shape.targets else "no constant target", shape.describe()]
         lines.append(f"\n  - {entered}: " + ", ".join(filter(None, parts)))
     return "".join(lines)
 
 
-def constants_note(entry: CodeEntry, coverage: Coverage, traced: Traced) -> str | None:
-    """Says where the run executed code of the entry whose embedded constants the list may not describe."""
-    listed = entry.analysed_at[coverage.chain]
-    versions = {coverage.code[address] for address in traced.addresses}
-    if len(versions) > 1:
-        return (f"- embedded constants: {len(versions)} versions of the code executed, their coverage is merged and "
-                f"the list describes only `{listed}`")
-    if versions and listed not in traced.addresses:
-        return (f"- embedded constants: the list describes `{listed}`, which did not execute; the executed code may "
-                "embed others")
-    return None
+def render_constants(entry: CodeEntry, lists: Lists) -> list[str]:
+    """The constants in which the versions of the entry differ, on all chains, equal rows together."""
+    versions = {found.code_hash: found for by_name in lists.values() for found in by_name[entry.name]}
+    values = {pc: tuple(found.constants[pc] for found in versions.values())
+              for pc in sorted(next(iter(versions.values())).constants)}
+    lines = []
+    for pcs in grouped((pc for pc, row in values.items() if len(set(row)) > 1), lambda pc: values[pc]):
+        at = collections.defaultdict(list)
+        for found, value in zip(versions.values(), values[pcs[0]]):
+            at[value].append(f"{found.chain} `{found.address}`")
+        shown = "; ".join(f"`{value:#x}` at {', '.join(where)}" for value, where in at.items())
+        lines.append(f"- `{entry.name}`, pc {', '.join(map(str, pcs))}: {shown}")
+    return lines
 
 
 def render_entry(chain: str, entry: CodeEntry, found: ListFile, result: EntryResult, coverage: Coverage | None,
-                 traced: Traced | None) -> list[str]:
+                 traced: Traced | None, analysed: list[str]) -> list[str]:
+    """The section of one code entry on one chain; `analysed` are the addresses `found` is merged from."""
     measured = traced is not None
     lines = [f"## {entry.name} on {chain}", "",
-             f"- skeleton `{entry.skeleton}`, analysed at `{entry.analysed_at[chain]}`"]
+             f"- skeleton `{entry.skeleton}`, analysed at {ticks(analysed)}"]
     if measured:
         lines.append(f"- executed at {ticks(traced.addresses)}" if traced.addresses else "- not executed in the run")
-        note = constants_note(entry, coverage, traced)
-        lines += [note] if note else []
 
     branch = [f"{result.count('branch', '', *'executed panic accepted unmeasured'.split())} feasible"]
     if measured:
@@ -1056,7 +1147,8 @@ def render_entry(chain: str, entry: CodeEntry, found: ListFile, result: EntryRes
                f"{result.count('branch', 'accepted')} accepted", f"{result.count('branch', '')} open"]
     if not measured:
         branch.append(f"{result.count('branch', 'unmeasured')} not measured")
-    branch.append(f"{sum(found.ruled_out.get(key, 0) for key in entry.entrypoints)} ruled out by a constant")
+    ruled_out = sum(len(EDGES) - len(edges) for b in found.branches for edges in b.feasible.values())
+    branch.append(f"{ruled_out} ruled out by a constant")
     lines.append("- branch edges: " + ", ".join(branch))
     for label, kind in (("reads", "read"), ("calls", "call"), ("env", "env"), ("writers", "writer")):
         lines.append(f"- {label}: {result.count(kind, 'decided', 'accepted')} decided, {result.count(kind, '')} open")
@@ -1127,24 +1219,31 @@ def check(declaration_path: Path, lists_dir: Path, coverage_paths: list[Path], r
     problems: list[str] = []
     lists = match_lists(declaration, lists_dir, problems)
     runs = load_runs(coverage_paths, protocol_system, harness_test_files(repo, protocol_system), problems)
+    executed = {found for coverage in runs.values() for found in coverage.skeletons.values()}
+    for entry in declaration.code:
+        if entry.skeleton not in executed and not any(entry.name in by_name for by_name in lists.values()):
+            problems.append(f"`{entry.name}`: no list file has its skeleton `{entry.skeleton}`")
+    for coverage in runs.values():
+        problems += unlisted_versions(declaration, lists, coverage)
     if problems:
         lines += [f"- result: open ({plural(len(problems), 'input problem')}, nothing else was checked)", "",
                   "## Input problems", "", *(f"- {p}" for p in problems)]
         return "\n".join(lines), True
 
-    # In the order the declaration names them, then those only a run is on.
-    chains = list(dict.fromkeys([*(chain for entry in declaration.code for chain in entry.analysed_at), *runs]))
+    chains = sorted(lists.keys() | runs.keys())
     alarms: dict[str, list[str]] = {}
     traced: dict[str, dict[str, Traced]] = {chain: {} for chain in chains}
     for chain, coverage in runs.items():
         alarms[chain], traced[chain] = trace_alarms(declaration, lists[chain], coverage)
+    merged = {(chain, entry.name): merge_versions(lists[chain][entry.name])
+              for chain in chains for entry in declaration.code if lists[chain][entry.name]}
     results = {
-        (chain, entry.name): decide(entry, lists[chain][entry.name], declaration, runs.get(chain),
+        (chain, entry.name): decide(entry, merged[chain, entry.name], declaration, runs.get(chain),
                                     traced[chain].get(entry.name))
-        for chain in chains for entry in declaration.on(chain)
+        for chain in chains for entry in declaration.code if (chain, entry.name) in merged
     }
     for entry in declaration.code:
-        drop_used_elsewhere([results[chain, entry.name] for chain in entry.analysed_at])
+        drop_used_elsewhere([result for (_, name), result in results.items() if name == entry.name])
 
     alarm_count = sum(map(len, alarms.values()))
     open_items = sum(r.open_count() for r in results.values())
@@ -1161,13 +1260,18 @@ def check(declaration_path: Path, lists_dir: Path, coverage_paths: list[Path], r
         if alarms.get(chain):
             lines += ["", f"## Alarms on {chain}", "", *(f"- {a}" for a in alarms[chain])]
     for chain in chains:
-        for entry in declaration.on(chain):
-            lines += ["", *render_entry(chain, entry, lists[chain][entry.name], results[chain, entry.name],
-                                        runs.get(chain), traced[chain].get(entry.name))]
+        for entry in declaration.code:
+            if (chain, entry.name) in merged:
+                lines += ["", *render_entry(chain, entry, merged[chain, entry.name], results[chain, entry.name],
+                                            runs.get(chain), traced[chain].get(entry.name),
+                                            [found.address for found in lists[chain][entry.name]])]
     for chain in dict.fromkeys([*chains, *(e.chain for e in declaration.excluded)]):
         excluded = [e for e in declaration.excluded if e.chain == chain]
         if excluded:
             lines += ["", f"## Excluded contracts on {chain}", "", *render_excluded(excluded, runs.get(chain))]
+    constants = [line for entry in declaration.code for line in render_constants(entry, lists)]
+    if constants:
+        lines += ["", "## Constants that differ between contracts with one skeleton", "", *constants]
     return "\n".join(lines), is_open
 
 

@@ -4,34 +4,36 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from skeleton import parse_hex, skeleton
+from skeleton import constants, parse_hex, skeleton
+
+# The expected hashes are the output of `printf <hex> | xxd -r -p | sha256sum`.
 
 
 class SkeletonTest(unittest.TestCase):
-    def test_push_operands_are_masked(self):
-        # PUSH1 01 PUSH1 02 ADD hashes as the bytes 60 00 60 00 01.
-        self.assertEqual(
-            skeleton(parse_hex("0x6001600201")),
-            "0xe168059119bf196f24c8f42de0596d2d58bc44d767ae1dacb8d6665cf52d3c96",
-        )
+    def test_32_byte_operands_are_masked(self):
+        # PUSH32 aa…aa ADD hashes as the bytes 7f, 32 zero bytes, 01.
+        self.assertEqual(skeleton(parse_hex("0x7f" + "aa" * 32 + "01")),
+                         "0xbcae8ee852fdf922af66a60925f1591672c128ca1db40815de73702885d44fdf")
 
-    def test_multi_byte_operand_is_not_read_as_opcodes(self):
-        # STOP PUSH2 aabb JUMPDEST hashes as the bytes 00 61 00 00 5b.
-        self.assertEqual(
-            skeleton(parse_hex("0061aabb5b")),
-            "0xc2faf0880f85f6e480fb12754409c6c0dd45c49e4de70eb877815fe0c19d0e68",
-        )
+    def test_shorter_operands_are_kept(self):
+        # PUSH1 01 PUSH1 02 ADD hashes as it is.
+        self.assertEqual(skeleton(parse_hex("6001600201")),
+                         "0x1055a98d03597ccf20bed20e68f3fd4a86a978537cc62c1df96782625ff33c77")
 
     def test_push_cut_off_by_the_end_of_the_code(self):
-        # PUSH1 01 PUSH32 with no operand bytes hashes as the bytes 60 00 7f.
-        self.assertEqual(
-            skeleton(parse_hex("60017f")),
-            "0x748d322d9867b15f141ced70496f2c383fbf90bc1e30dc83d4957bdcb12f7489",
-        )
+        # PUSH1 01 PUSH32 with two operand bytes hashes as the bytes 60 01 7f 00 00.
+        self.assertEqual(skeleton(parse_hex("60017faabb")),
+                         "0x0f154d77bbff44862aaeb47fdb18a3d9b84f71ffaddac7738b2f755a338ee258")
+        self.assertEqual(skeleton(parse_hex("60017f")),
+                         "0xc2b9a8acac64c9453def32894478d62b54db12a28e926b8a924a2c1229aebd10")
 
-    def test_only_operands_are_ignored(self):
-        self.assertEqual(skeleton(parse_hex("6001600201")), skeleton(parse_hex("60ff60ee01")))
-        self.assertNotEqual(skeleton(parse_hex("6001600201")), skeleton(parse_hex("6001600202")))
+    def test_contracts_that_read_different_slots_differ(self):
+        # PUSH1 01 SLOAD and PUSH1 02 SLOAD.
+        self.assertNotEqual(skeleton(parse_hex("600154")), skeleton(parse_hex("600254")))
+
+    def test_constants_by_program_counter(self):
+        # The 7f at offset 1 is the operand of a PUSH1, the PUSH32 is at offset 2.
+        self.assertEqual(constants(parse_hex("607f7f" + "bb" * 32 + "00")), {2: b"\xbb" * 32})
 
 
 if __name__ == "__main__":

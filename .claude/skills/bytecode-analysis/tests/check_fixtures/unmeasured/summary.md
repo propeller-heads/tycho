@@ -5,7 +5,7 @@
 
 ## executor on base
 
-- skeleton `0x3937935f7dd581e89fd215d7fdfd237d057ffc92d9a4f3d0525a197b0e6461f7`, analysed at `0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1`
+- skeleton `0xa53324f05bb72c36c43c6c3af7951c703ce0a576df8a073b7ad431edabd659da`, analysed at `0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1`
 - branch edges: 2 feasible, 0 panic-exempt, 0 accepted, 0 open, 2 not measured, 0 ruled out by a constant
 - reads: 2 decided, 0 open
 - calls: 2 decided, 0 open
@@ -26,8 +26,8 @@
 
 ## pool on base
 
-- skeleton `0xc36335eb4d8a2306c63e20809ffb2c01291a86f23fddbd73ffede63b2ed9323e`, analysed at `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`
-- branch edges: 8 feasible, 1 panic-exempt, 2 accepted, 0 open, 5 not measured, 4 ruled out by a constant
+- skeleton `0x1bcacc8e11afbf0ce76e1326b4fa40b7ad941917b652defe7bda194f95518e8f`, analysed at `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`, `0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2`
+- branch edges: 8 feasible, 1 panic-exempt, 2 accepted, 0 open, 5 not measured, 2 ruled out by a constant
 - reads: 4 decided, 0 open
 - calls: 2 decided, 0 open
 - env: 1 decided, 0 open
@@ -62,3 +62,7 @@
 ## Excluded contracts on base
 
 - `0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1` (traded token): not measured
+
+## Constants that differ between contracts with one skeleton
+
+- `pool`, pc 0: `0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` at base `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`; `0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc` at base `0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2`

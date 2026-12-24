@@ -11,9 +11,9 @@ Conventions shared by all three:
 - An **entry key** names how a call enters a contract: the 4-byte selector of the call's input,
   or `empty` for a call with no input.
 - An **edge** of a JUMPI is `taken` or `fallthrough`.
-- The **skeleton** of a contract is the SHA-256 of its runtime bytecode with every PUSH operand
-  replaced by zero bytes. Deployments that differ only in embedded constants (immutables,
-  addresses) share a skeleton and therefore share every `pc`.
+- The **skeleton** of a contract is the SHA-256 of its runtime bytecode with every PUSH32 operand
+  replaced by zero bytes. Solidity compiles an immutable to a PUSH32, so deployments that differ
+  only in immutables share a skeleton and with it every `pc`. They are **versions** of one code.
 
 ## List file
 
@@ -26,7 +26,9 @@ what the given entry keys can reach in one contract.
     "chain": "base",
     "address": "0x…",
     "block": 12345678,
+    "code_hash": "0x…",
     "skeleton": "0x…",
+    "constants": { "134": "0x…" },
     "gigahorse": { "commit": "1b06cef82f0a29790e87f576eba6d6d793170d70",
                    "mode": "default", "context_depth": 20 },
     "partial": [],
@@ -86,6 +88,9 @@ what the given entry keys can reach in one contract.
   - `lost edge at <pc>`: the jump at `pc` lacks a successor in the decompiler's output, and its
     target is not a constant that names a block. `block <id>` stands in for the pc of a jump in a
     block the decompiler inserted.
+- `contract.code_hash` is the SHA-256 of the runtime bytecode. Contracts with one hash are the same
+  version and need one list between them. `contract.constants` holds the operand of every PUSH32 by
+  its `pc`: versions with one skeleton differ in these values and in nothing else.
 - `contract.ruled_out` gives, per listed entry key, the number of edges of the JUMPIs it reaches
   that are left out of `feasible` because the condition is a constant under that key.
 - `contract.unreferenced_unreachable_blocks` lists the pcs of the other blocks the decompiler
@@ -225,17 +230,17 @@ It records what the traced execution checks of that run executed.
 that is in scope and one per contract that is left out, and under each skeleton the decisions for
 what the runs did not measure.
 
-`analysed_at` gives, per chain the code is used on, the address whose list file describes it. Code
-that is compiled differently on two chains has two skeletons and gets two entries. The check
-treats every chain on its own, with its lists and its run: contracts with one skeleton can differ
-in their embedded constants, so an edge executed on one chain stays open on the other. A decision
-applies on every chain of its entry, and its condition has to hold on each of them.
+An entry covers every version of its code on every chain; the list files say which ones were
+analysed, and each version that a run executed needs one. On one chain, an item that any version
+lists has to be executed on one of them or decided. A run closes nothing on another chain. A
+decision applies to all versions and chains of its entry, and its condition has to hold on each
+chain. The check prints every constant the versions differ in: the lists do not show what a fee or
+a limit is, so read those values before accepting anything for all versions.
 
 ```yaml
 code:
   - name: pool
     skeleton: "0x…"
-    analysed_at: { base: "0x…", arbitrum: "0x…" }
     entrypoints: ["0x1a019e37"]
     decisions:
       - item: branch:7777/taken
@@ -254,7 +259,6 @@ code:
         accepted: indexed from the PocketSet event, tested at block 12345678
   - name: rate-provider
     skeleton: "0x…"
-    analysed_at: { base: "0x…", arbitrum: "0x…" }
     entrypoints: ["0xf36089ec"]
     decisions: []
 excluded:

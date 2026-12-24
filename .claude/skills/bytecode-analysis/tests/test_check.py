@@ -2,9 +2,9 @@
 
 The fixtures describe one made-up protocol system, `example_system`, on base:
 
-- `lists/` has the list files of two contracts: an executor (0xe1…) with one fork, one transient
-  read and two calls, and a pool (0xa1…) with four branches, three reads, two calls and one
-  environment read. Their program counters are invented; check.py never disassembles code.
+- `lists/` has the list files of three contracts: an executor (0xe1…) with one fork, one transient
+  read and two calls, and two versions of a pool (0xa1…, 0xa2…) that differ in one constant, each
+  with four branches, three reads, two calls and one environment read. Their program counters are invented; check.py never disassembles code.
 - `coverage.json` is a passed run in which the router (0xf1…) entered the executor, the executor
   called two deployments of the pool (0xa1…, 0xa2…), and the pools called two tokens (0xc1…,
   0xc2…) and an oracle (0xd1…).
@@ -44,14 +44,14 @@ ORACLE = "0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
 STRANGER = "0x9999999999999999999999999999999999999999"
 
 # Each skeleton is the output of `printf <hex> | xxd -r -p | sha256sum`, where <hex> is the
-# fixture's bytecode with the PUSH operands zeroed by hand:
-#   executor  6112345600 -> 6100005600
-#   pool      60aa60bb015b00 and 60cc60dd015b00 -> 60006000015b00
-#   stranger  600100 -> 600000
+# fixture's bytecode with the PUSH32 operands zeroed by hand:
+#   executor  6112345600, which has no PUSH32
+#   pool      7f aa…aa 015b00 and 7f cc…cc 015b00 -> 7f 00…00 015b00
+#   stranger  600100, which has no PUSH32
 #   one zero byte (a STOP) -> 00
-EXECUTOR_SKELETON = "0x3937935f7dd581e89fd215d7fdfd237d057ffc92d9a4f3d0525a197b0e6461f7"
-POOL_SKELETON = "0xc36335eb4d8a2306c63e20809ffb2c01291a86f23fddbd73ffede63b2ed9323e"
-STRANGER_SKELETON = "0xb62bf25342503a0e702918fdf69a803ce16e991253cbf6b3b4efb1aab6b9399f"
+EXECUTOR_SKELETON = "0xa53324f05bb72c36c43c6c3af7951c703ce0a576df8a073b7ad431edabd659da"
+POOL_SKELETON = "0x1bcacc8e11afbf0ce76e1326b4fa40b7ad941917b652defe7bda194f95518e8f"
+STRANGER_SKELETON = "0xd9d2b45da1df86fca9ccdb7418e534296757b3c26b8f52a10c9d3a5da4812949"
 STOP_SKELETON = "0x6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
 
 HARNESS_TEST = "protocols/substreams/base-example/integration_test.tycho.yaml"
@@ -105,6 +105,11 @@ class CheckCase(unittest.TestCase):
         change(data)
         path.write_text(json.dumps(data))
 
+    def edit_pools(self, change):
+        """Apply `change` to the lists of both versions of the pool."""
+        self.edit(POOL_LIST, change)
+        self.edit(POOL_B_LIST, change)
+
     def assert_open_item(self, line: str, result: str = "- result: open (0 alarms, 1 open item, 0 decision problems)"):
         code, out, _ = self.check()
         self.assertEqual(code, 1)
@@ -119,6 +124,7 @@ class CheckCase(unittest.TestCase):
 
 
 POOL_LIST = f"lists/base-{POOL_A}.json"
+POOL_B_LIST = f"lists/base-{POOL_B}.json"
 EXECUTOR_LIST = f"lists/base-{EXECUTOR}.json"
 
 
@@ -167,7 +173,7 @@ class SummaryTest(CheckCase):
             data["contract"]["diagnostics"] = ["dynamic internal call 1234", "no selector variable"]
             data["contract"]["unreferenced_unreachable_blocks"] = [10, 20, 30]
 
-        self.edit(POOL_LIST, qualify)
+        self.edit_pools(qualify)
         code, out, _ = self.check()
         self.assertEqual(code, 0)
         lines = out.splitlines()
@@ -179,23 +185,13 @@ class SummaryTest(CheckCase):
             "",
         ])
 
-    def test_ruled_out_edges_are_summed_over_the_entry_keys(self):
-        def change(data):
-            data["contract"]["ruled_out"] = {"0x1a019e37": 11, "0x2e1a7d4d": 2}
-
-        self.edit(POOL_LIST, change)
-        code, out, _ = self.check()
-        self.assertEqual(code, 0)
-        self.assertIn("- branch edges: 8 feasible, 5 executed, 1 panic-exempt, 2 accepted, 0 open, "
-                      "13 ruled out by a constant", out.splitlines())
-
     def test_unknown_fields_of_a_list_are_ignored(self):
         def extend(data):
             data["contract"]["analysed_by"] = "someone"
             data["calls"][0]["gas"] = "all"
             data["future"] = [1, 2]
 
-        self.edit(POOL_LIST, extend)
+        self.edit_pools(extend)
         code, out, _ = self.check()
         self.assertEqual(out, (FIXTURES / "closed/summary.md").read_text())
         self.assertEqual(code, 0)
@@ -278,7 +274,7 @@ class AlarmTest(CheckCase):
         self.edit("coverage.json", change)
         # The executor entry did not execute: its two branch edges and its `target` decision are open.
         self.assert_alarms(
-            [f"`{EXECUTOR}`: the executor's code has skeleton `{STOP_SKELETON}`, which is not a declared code entry on base"],
+            [f"`{EXECUTOR}`: the executor's code has skeleton `{STOP_SKELETON}`, which is not a declared code entry"],
             "- result: open (1 alarm, 3 open items, 0 decision problems)",
         )
 
@@ -291,7 +287,7 @@ class AlarmTest(CheckCase):
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         self.assertIn(
-            f"- `{EXECUTOR}`: the executor's code has skeleton `{STOP_SKELETON}`, which is not a declared code entry on base",
+            f"- `{EXECUTOR}`: the executor's code has skeleton `{STOP_SKELETON}`, which is not a declared code entry",
             out.splitlines(),
         )
 
@@ -435,7 +431,7 @@ class BranchDecisionTest(CheckCase):
         self.assertEqual(code, 1)
         lines = out.splitlines()
         self.assertIn("- `branch:300/fallthrough`: a second decision for the same item", lines)
-        self.assertIn("- branch edges: 8 feasible, 5 executed, 1 panic-exempt, 2 accepted, 0 open, 4 ruled out by a constant", lines)
+        self.assertIn("- branch edges: 8 feasible, 5 executed, 1 panic-exempt, 2 accepted, 0 open, 2 ruled out by a constant", lines)
 
 
 class ReadDecisionTest(CheckCase):
@@ -606,7 +602,7 @@ class CallDecisionTest(CheckCase):
         def change(data):
             data["calls"][0]["target"] = "0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2"
 
-        self.edit(POOL_LIST, change)
+        self.edit_pools(change)
         self.assert_open_item(
             "- `call:500` (STATICCALL at pc 500, constant target `0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2`, "
             f"`getConversionRate()`, traced to `{ORACLE}`): `target: excluded` fails: the constant target "
@@ -616,7 +612,7 @@ class CallDecisionTest(CheckCase):
         def change(data):
             data["calls"][1]["variants"][1]["target"] = "0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2"
 
-        self.edit(POOL_LIST, change)
+        self.edit_pools(change)
         self.assert_open_item(
             f"- `call:600` (CALL at pc 600, `transfer(address,uint256)`, traced to `{TOKEN_X}`, `{TOKEN_Y}`): "
             "`target: excluded` fails: the constant target `0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2` is not an "
@@ -635,7 +631,7 @@ class CallDecisionTest(CheckCase):
         def change(data):
             data["calls"][1]["variants"][0]["signature"] = None
 
-        self.edit(POOL_LIST, change)
+        self.edit_pools(change)
         self.use_declaration("open")
         _, out, _ = self.check()
         self.assertIn("  - entered at pc 520: no constant target, selector `0xa9059cbb`, argument 1 from "
@@ -646,7 +642,7 @@ class CallDecisionTest(CheckCase):
         def change(data):
             data["calls"][1]["entrypoints"] = ["0x1a019e37"]
 
-        self.edit(POOL_LIST, change)
+        self.edit_pools(change)
         code, out, _ = self.check()
         self.assertEqual(code, 0)
         self.assertIn(CLOSED, out.splitlines())
@@ -735,7 +731,7 @@ class CoverageRequirementTest(CheckCase):
             f"- `call:600` (CALL at pc 600, `transfer(address,uint256)`): `target: excluded` {needs_a_run}",
         ):
             self.assertIn(line, lines)
-        self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 2 accepted, 0 open, 5 not measured, 4 ruled out by a constant",
+        self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 2 accepted, 0 open, 5 not measured, 2 ruled out by a constant",
                       lines)
 
     def test_undecided_items_other_than_branches_are_open_without_a_run(self):
@@ -748,7 +744,7 @@ class CoverageRequirementTest(CheckCase):
         self.assertIn("- result: open (0 alarms, 1 open item, 0 decision problems)", lines)
         self.assertIn("- `read:slot(0x7)` (slot, read at pc 170, no writers): closes with `constant: true` or "
                       "`accepted: <reason>`", lines)
-        self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 1 accepted, 0 open, 6 not measured, 4 ruled out by a constant",
+        self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 1 accepted, 0 open, 6 not measured, 2 ruled out by a constant",
                       lines)
 
     def test_failing_branch_decision_is_open_without_a_run(self):
@@ -785,16 +781,15 @@ class CoverageRequirementTest(CheckCase):
 
 
 class ChainsTest(CheckCase):
-    """The executor and the pool on a second chain, arbitrum: the same code at the same addresses."""
+    """The executor and the pools on a second chain, arbitrum: the same code at the same addresses."""
 
     def setUp(self):
         super().setUp()
-        for address in (EXECUTOR, POOL_A):
+        for address in (EXECUTOR, POOL_A, POOL_B):
             text = (self.dir / f"lists/base-{address}.json").read_text()
             self.assertEqual(text.count('"chain": "base"'), 1)
             (self.dir / f"lists/arbitrum-{address}.json").write_text(
                 text.replace('"chain": "base"', '"chain": "arbitrum"'))
-            self.declare(f'{{ base: "{address}" }}', f'{{ base: "{address}", arbitrum: "{address}" }}')
         shutil.copy(self.dir / "coverage.json", self.dir / "arbitrum.json")
         self.edit("arbitrum.json", lambda data: data.update(chain="arbitrum"))
         excluded = "".join(f'  - {{ chain: arbitrum, address: "{a}", reason: outside }}\n'
@@ -823,10 +818,11 @@ class ChainsTest(CheckCase):
         code, out, _ = self.check(self.both)
         self.assertEqual(code, 0)
         lines = out.splitlines()
-        self.assertEqual(lines[2:5], [CLOSED, "- coverage on base: 4 traces", "- coverage on arbitrum: 4 traces"])
+        self.assertEqual(lines[2:5], [CLOSED, "- coverage on arbitrum: 4 traces", "- coverage on base: 4 traces"])
         self.assertEqual([line for line in lines if line.startswith("## ")], [
-            "## executor on base", "## pool on base", "## executor on arbitrum", "## pool on arbitrum",
-            "## Excluded contracts on base", "## Excluded contracts on arbitrum", "## Excluded contracts on ethereum"])
+            "## executor on arbitrum", "## pool on arbitrum", "## executor on base", "## pool on base",
+            "## Excluded contracts on arbitrum", "## Excluded contracts on base", "## Excluded contracts on ethereum",
+            "## Constants that differ between contracts with one skeleton"])
 
     def test_edge_executed_on_one_chain_is_open_on_the_other(self):
         self.without_edge("arbitrum.json", 400, "taken")
@@ -834,6 +830,7 @@ class ChainsTest(CheckCase):
         item = lines.index("- `branch:400/taken` (fork): closes with a traced call that executes it or "
                            "`accepted: <reason>`")
         self.assertGreater(item, lines.index("## pool on arbitrum"))
+        self.assertLess(item, lines.index("## executor on base"))
 
     def test_decision_that_only_one_chain_needs(self):
         self.without_edge("arbitrum.json", 400, "taken")
@@ -859,13 +856,13 @@ class ChainsTest(CheckCase):
 
     def split_pool(self):
         """On arbitrum the pool is other code, 0x00, declared as an entry of its own that lists nothing."""
-        self.declare(f'{{ base: "{POOL_A}", arbitrum: "{POOL_A}" }}', f'{{ base: "{POOL_A}" }}')
         self.declare("excluded:\n", f'  - name: pool-arbitrum\n    skeleton: "{STOP_SKELETON}"\n'
-                     f'    analysed_at: {{ arbitrum: "{POOL_A}" }}\n    entrypoints: ["0x1a019e37", "0x2e1a7d4d"]\n'
+                     '    entrypoints: ["0x1a019e37", "0x2e1a7d4d"]\n'
                      "    decisions: []\nexcluded:\n")
 
         def other_list(data):
-            data["contract"]["skeleton"] = STOP_SKELETON
+            # Code without a PUSH32 is its own skeleton.
+            data["contract"].update(skeleton=STOP_SKELETON, code_hash=STOP_SKELETON, constants={})
             data.update(branches=[], reads=[], calls=[], env=[])
 
         def other_code(data):
@@ -875,6 +872,7 @@ class ChainsTest(CheckCase):
                 data[records] = [r for r in data[records] if r["code"] not in (POOL_A, POOL_B)]
 
         self.edit(f"lists/arbitrum-{POOL_A}.json", other_list)
+        (self.dir / f"lists/arbitrum-{POOL_B}.json").unlink()
         self.edit("arbitrum.json", other_code)
 
     def test_target_that_differs_per_chain(self):
@@ -894,12 +892,13 @@ class ChainsTest(CheckCase):
                          f"traced to `{POOL_A}`, `{POOL_B}`): `target: [pool, vault]` fails: no code entry is named "
                          "`vault`")
 
-    def test_code_declared_on_another_chain_only(self):
-        self.declare(f'{{ base: "{EXECUTOR}", arbitrum: "{EXECUTOR}" }}', f'{{ base: "{EXECUTOR}" }}')
+    def test_code_listed_on_another_chain_only(self):
         (self.dir / f"lists/arbitrum-{EXECUTOR}.json").unlink()
-        self.assert_open("- result: open (1 alarm, 0 open items, 0 decision problems)", "## Alarms on arbitrum",
-                         f"- `{EXECUTOR}`: the executor's code has skeleton `{EXECUTOR_SKELETON}`, which is not a "
-                         "declared code entry on arbitrum")
+        code, out, _ = self.check(self.both)
+        self.assertEqual(code, 1)
+        self.assertEqual(out.splitlines()[6:], [
+            f"- `executor`: no list file for the version of the code executed on arbitrum at `{EXECUTOR}`; write one "
+            "with `analyse.py` from the code in `arbitrum.json`"])
 
     def test_chain_with_a_harness_test_and_no_run(self):
         test_file = self.repo / "protocols/substreams/base-example/integration_test_arbitrum.tycho.yaml"
@@ -923,27 +922,91 @@ class ChainsTest(CheckCase):
         self.assertEqual(check.manifest_chain("./test-base-lunarbase.yaml"), "base")
 
 
-class EmbeddedConstantsTest(CheckCase):
-    """The pools execute as 0x60aa… and 0x60cc…, one skeleton with two sets of constants."""
+class VersionsTest(CheckCase):
+    """The pools 0xa1… and 0xa2… are two versions of one code: a change to one list is a change to one version."""
 
-    def test_contracts_with_the_same_constants(self):
+    CLOSES = "closes with a traced call that executes it or `accepted: <reason>`"
+
+    def test_edge_only_the_second_version_allows(self):
         def change(data):
-            data["code"][POOL_B] = data["code"][POOL_A]
+            data["branches"][3]["feasible"]["0x1a019e37"] = ["taken", "fallthrough"]
 
-        self.edit("coverage.json", change)
+        self.edit("coverage.json", lambda data: data.update(edges=[e for e in data["edges"]
+                                                                   if (e["code"], e["pc"]) != (POOL_B, 400)]))
+        self.edit(POOL_LIST, lambda data: data["branches"][3]["feasible"].pop("0x2e1a7d4d"))
+        self.edit(POOL_B_LIST, change)
+        self.assert_open_item(f"- `branch:400/fallthrough` (fork): {self.CLOSES}")
+
+    def test_edge_executed_on_a_version_that_does_not_allow_it(self):
+        self.edit(POOL_LIST, lambda data: data["branches"][3]["feasible"].update({"0x1a019e37": ["fallthrough"]}))
         _, out, _ = self.check()
-        self.assertNotIn("embedded constants", out)
+        self.assertIn(f"- `pool` at `{POOL_A}`, key `0x1a019e37`, pc 400: executed edge `taken` is not feasible for "
+                      "this key", out.splitlines())
 
-    def test_listed_contract_that_did_not_execute(self):
+    def test_guard_of_one_version_only_is_a_fork(self):
         def change(data):
-            del data["code"][POOL_A]
-            for records in ("frames", "edges", "reads", "calls"):
-                data[records] = [r for r in data[records] if r["code"] != POOL_A]
+            data["branches"][1] = {"pc": 200, "kind": "fork", "feasible": data["branches"][1]["feasible"]}
 
-        self.edit("coverage.json", change)
+        self.edit(POOL_B_LIST, change)
+        self.assert_open_item(f"- `branch:200/taken` (fork): {self.CLOSES}")
+
+    def test_constant_with_a_writer_in_one_version(self):
+        def change(data):
+            data["reads"][3]["writers"] = [{"selector": "0x11111111", "guard": None}]
+
+        self.edit(POOL_B_LIST, change)
+        self.assert_open_item(
+            "- `read:slot(0x7)` (slot, read at pc 170, written by `0x11111111`): `constant: true` fails: the read is "
+            "written by `0x11111111`", "- result: open (0 alarms, 2 open items, 0 decision problems)")
+
+    def test_writer_guards_that_differ(self):
+        self.edit(POOL_B_LIST, lambda data: data["reads"][0]["writers"][0].update(guard="CALLER == slot(0x9)"))
         _, out, _ = self.check()
-        self.assertIn(f"- embedded constants: the list describes `{POOL_A}`, which did not execute; the executed code "
-                      "may embed others", out.splitlines())
+        self.assertIn("(guarded by `CALLER == slot(0x0)[0:19] or CALLER == slot(0x9)`)", out)
+
+    def test_writer_that_one_version_does_not_guard(self):
+        self.edit(POOL_B_LIST, lambda data: data["reads"][0]["writers"][0].update(guard=None))
+        _, out, _ = self.check()
+        self.assertIn("- `writer:slot(0x1)[0:19]/0x03fa0d0b` (no caller check found): ", out)
+
+    def test_read_of_another_slot_in_one_version(self):
+        def change(data):
+            data["reads"][3]["id"] = "read:slot(0x8)"
+
+        self.edit(POOL_B_LIST, change)
+        self.assert_open_item(
+            "- `read:slot(0x8)` (slot, read at pc 170, no writers): closes with `tracked: attribute:<name>`, "
+            "`tracked: storage`, `constant: true` or `accepted: <reason>`")
+
+    def test_every_constant_target_is_checked(self):
+        self.edit(POOL_B_LIST, lambda data: data["calls"][0].update(target=STRANGER))
+        self.assert_open_item(
+            f"- `call:500` (STATICCALL at pc 500, constant target `{STRANGER}` or `{ORACLE}`, "
+            f"`getConversionRate()`, traced to `{ORACLE}`): `target: excluded` fails: the constant target "
+            f"`{STRANGER}` is not an excluded contract on base")
+
+    def test_executed_version_without_a_list(self):
+        (self.dir / POOL_B_LIST).unlink()
+        code, out, _ = self.check()
+        self.assertEqual(code, 1)
+        self.assertEqual(out.splitlines()[2:], [
+            "- result: open (1 input problem, nothing else was checked)", "", "## Input problems", "",
+            f"- `pool`: no list file for the version of the code executed on base at `{POOL_B}`; write one with "
+            "`analyse.py` from the code in `coverage.json`"])
+
+    def test_contracts_with_the_same_code_need_one_list(self):
+        (self.dir / POOL_B_LIST).unlink()
+        self.edit("coverage.json", lambda data: data["code"].update({POOL_B: data["code"][POOL_A]}))
+        code, out, _ = self.check()
+        self.assertEqual(code, 0)
+        self.assertNotIn("## Constants that differ", out)
+
+    def test_constants_that_differ_in_the_same_way_share_a_line(self):
+        self.edit(POOL_LIST, lambda data: data["contract"].update(constants={"0": "0x01", "40": "0x01", "80": "0x05"}))
+        self.edit(POOL_B_LIST, lambda data: data["contract"].update(constants={"0": "0x02", "40": "0x02", "80": "0x05"}))
+        _, out, _ = self.check()
+        self.assertEqual(out.splitlines()[-2:], [
+            "", f"- `pool`, pc 0, 40: `0x1` at base `{POOL_A}`; `0x2` at base `{POOL_B}`"])
 
 
 class InputsAgreeTest(CheckCase):
@@ -960,27 +1023,21 @@ class InputsAgreeTest(CheckCase):
         ])
 
     def test_code_entry_without_a_list_file(self):
-        (self.dir / EXECUTOR_LIST).unlink()
-        self.assert_input_problems([f"`executor`: no list file `base-{EXECUTOR}.json` in the lists directory"])
+        self.declare("excluded:\n", f'  - name: vault\n    skeleton: "{STRANGER_SKELETON}"\n'
+                     '    entrypoints: ["0x1a019e37"]\n    decisions: []\nexcluded:\n')
+        self.assert_input_problems([f"`vault`: no list file has its skeleton `{STRANGER_SKELETON}`"])
 
     def test_list_file_of_no_code_entry(self):
-        shutil.copy(self.dir / POOL_LIST, self.dir / "lists/base-0xb1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1.json")
-        self.assert_input_problems(["`base-0xb1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1.json`: belongs to no code entry "
-                                    "of the declaration"])
-
-    def test_list_file_with_another_skeleton(self):
-        def change(data):
-            data["contract"]["skeleton"] = "0x" + "00" * 31 + "01"
-
-        self.edit(POOL_LIST, change)
-        self.assert_input_problems([
-            f"`pool`: the declaration has skeleton `{POOL_SKELETON}`, `base-{POOL_A}.json` has "
-            "`0x0000000000000000000000000000000000000000000000000000000000000001`"])
+        shutil.copy(self.dir / POOL_LIST, self.dir / f"lists/base-{STRANGER}.json")
+        self.edit(f"lists/base-{STRANGER}.json",
+                  lambda data: data["contract"].update(address=STRANGER, skeleton=STRANGER_SKELETON))
+        self.assert_input_problems([f"`base-{STRANGER}.json`: no code entry of the declaration has its skeleton "
+                                    f"`{STRANGER_SKELETON}`"])
 
     def test_list_file_with_other_entry_keys(self):
         self.declare('entrypoints: ["0x1a019e37", "0x2e1a7d4d"]', 'entrypoints: ["0x1a019e37", "empty"]')
         self.assert_input_problems([f"`pool`: entry keys differ; only in the declaration: `empty`; only in "
-                                    f"`base-{POOL_A}.json`: `0x2e1a7d4d`"])
+                                    f"`base-{pool}.json`: `0x2e1a7d4d`" for pool in (POOL_A, POOL_B)])
 
     def test_list_file_that_describes_another_contract(self):
         def change(data):
@@ -994,12 +1051,11 @@ class InputsAgreeTest(CheckCase):
         self.assert_input_problems(["declaration: 2 code entries have the name `executor`"])
 
     def test_two_code_entries_with_one_skeleton(self):
-        self.declare(f'skeleton: "{POOL_SKELETON}"', f'skeleton: "{EXECUTOR_SKELETON}"')
-        self.assert_input_problems([
-            f"declaration: 2 code entries have the skeleton `{EXECUTOR_SKELETON}`",
-            f"`pool`: the declaration has skeleton `{EXECUTOR_SKELETON}`, `base-{POOL_A}.json` has "
-            f"`{POOL_SKELETON}`",
-        ])
+        self.declare("excluded:\n", f'  - name: pool-again\n    skeleton: "{POOL_SKELETON}"\n'
+                     '    entrypoints: ["0x1a019e37", "0x2e1a7d4d"]\n    decisions: []\nexcluded:\n')
+        code, out, _ = self.check()
+        self.assertEqual(code, 1)
+        self.assertIn(f"- declaration: 2 code entries have the skeleton `{POOL_SKELETON}`", out.splitlines())
 
     def test_code_entry_named_like_the_excluded_target(self):
         self.declare("  - name: pool", "  - name: excluded")
@@ -1016,11 +1072,11 @@ class InputFormatTest(CheckCase):
             "selector) as a quoted lowercase hex string with 0x, found the integer 16909060")
 
     def test_uppercase_address_in_the_declaration(self):
-        self.declare(f'analysed_at: {{ base: "{POOL_A}" }}',
-                     'analysed_at: { base: "0xA1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1" }')
+        self.declare(f'{{ chain: base, address: "{TOKEN_X}"',
+                     '{ chain: base, address: "0xC1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1"')
         self.assert_input_error(
-            f"{self.dir}/example_system.yaml: code[1].analysed_at.base: expected a 20-byte address as a quoted "
-            "lowercase hex string with 0x, found the text `0xA1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1`")
+            f"{self.dir}/example_system.yaml: excluded[0].address: expected a 20-byte address as a quoted "
+            "lowercase hex string with 0x, found the text `0xC1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1`")
 
     def test_unknown_field_in_the_declaration(self):
         # A comma inside an unquoted value of a flow mapping starts another key.
@@ -1071,13 +1127,6 @@ class InputFormatTest(CheckCase):
         self.assert_input_error(f"{self.dir}/{POOL_LIST}: reads[0].writers[0].selector: expected a writer key "
                                 "(`empty`, `other` or a 4-byte selector) as a quoted lowercase hex string with 0x, "
                                 "found the text `fallback`")
-
-    def test_list_without_the_ruled_out_counts(self):
-        def change(data):
-            del data["contract"]["ruled_out"]
-
-        self.edit(POOL_LIST, change)
-        self.assert_input_error(f"{self.dir}/{POOL_LIST}: contract.ruled_out: missing")
 
     def test_frame_key_of_half_a_byte(self):
         def change(data):

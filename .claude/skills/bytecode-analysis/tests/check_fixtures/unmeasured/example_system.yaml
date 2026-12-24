@@ -1,7 +1,6 @@
 code:
   - name: executor
-    skeleton: "0x3937935f7dd581e89fd215d7fdfd237d057ffc92d9a4f3d0525a197b0e6461f7"
-    analysed_at: { base: "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1" }
+    skeleton: "0xa53324f05bb72c36c43c6c3af7951c703ce0a576df8a073b7ad431edabd659da"
     entrypoints: ["0x01020304"]
     decisions:
       - item: read:unmodelled@20
@@ -15,8 +14,7 @@ code:
       - item: writer:transient.array(0x5, 4)/0x01020304
         accepted: written and read within the same swap
   - name: pool
-    skeleton: "0xc36335eb4d8a2306c63e20809ffb2c01291a86f23fddbd73ffede63b2ed9323e"
-    analysed_at: { base: "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1" }
+    skeleton: "0x1bcacc8e11afbf0ce76e1326b4fa40b7ad941917b652defe7bda194f95518e8f"
     entrypoints: ["0x1a019e37", "0x2e1a7d4d"]
     decisions:
       - item: branch:100/fallthrough
