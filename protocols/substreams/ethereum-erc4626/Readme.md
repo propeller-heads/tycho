@@ -1,7 +1,11 @@
 # Ethereum ERC4626 Substreams
 
-This Substreams package tracks ERC4626 vaults on Ethereum, emitting `ProtocolComponent`s for each vault and balance deltas for the underlying asset and share token based on standard `Deposit` and `Withdraw` events.
+This Substreams package tracks ERC4626 vaults on Ethereum, emitting `ProtocolComponent`s for each vault and balance deltas for the underlying asset based on standard `Deposit` and `Withdraw` events.
 
+- **Component balance:** the asset amount deposited minus the amount withdrawn. It leaves out
+  accrued yield and doesn't show what the vault can pay out: stUSDS, for example, lends most of
+  its deposits to Lockstake borrowers, so it can redeem far less than its balance. TVL built on it
+  is net deposits; quotes and limits come from the vault's own getters and are unaffected.
 - **Supported shape:** Any vault that follows the ERC4626 event and value semantics (event `assets` equals the underlying asset amount, event `shares` equals the share token amount).
 - **Known pools:** See `params.json` for the configured vaults (e.g., `spUSDC`, `spUSDT`, `spETH`, `sUSDS`, `sUSDC`, `sDAI`, `stUSDS`).
 - **Exception:** Aave `StataToken` (stata/stk tokens) is not supported because its `Deposit`/`Withdraw` events can surface wrapped Aave aToken amounts instead of ERC4626 asset/share amounts, which breaks the standard assumptions used by this stream. Ethena is also excluded because its `redeem` is currently disabled (cooldown requirement), so it does not follow standard ERC4626 behavior.
