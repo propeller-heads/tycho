@@ -79,9 +79,8 @@ pub struct RangeTestCommand {
     #[arg(long)]
     report: Option<PathBuf>,
 
-    /// Trace every execution check once more under a JavaScript tracer and write what they
-    /// executed (branches, storage reads, calls) to this file as JSON. The traces run on a local
-    /// anvil fork of the RPC, which the run starts: `anvil` must be on the PATH
+    /// Trace every execution check once more and write what they executed (branches, storage
+    /// reads, calls) to this file as JSON
     #[arg(long)]
     coverage: Option<PathBuf>,
 }

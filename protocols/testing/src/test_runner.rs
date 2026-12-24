@@ -46,7 +46,7 @@ use tycho_test::{
         tvl_only,
     },
     execution::{
-        coverage::{require_anvil, CoverageRecorder},
+        coverage::CoverageRecorder,
         models::{TychoExecutionInput, TychoExecutionResult},
         simulate_swap_transaction,
     },
@@ -954,11 +954,6 @@ impl TestRunner {
 
         info!("Running {} tests on Chain {}...\n", tests_count, self.chain);
 
-        if test_type.coverage.is_some() {
-            // Checked before indexing, so a run that cannot record coverage fails at once.
-            self.runtime.block_on(require_anvil())?;
-        }
-
         let mut failed_tests: Vec<String> = Vec::new();
         let mut report = Report {
             package: self.protocol.clone(),
@@ -1027,11 +1022,6 @@ impl TestRunner {
                     report.add_test(checks.finish(), Err(e))
                 }
             };
-            if let Some(recorder) = self.coverage_recorder() {
-                // The fork is pinned at this test's snapshot block, which no later check reads.
-                self.runtime
-                    .block_on(recorder.stop_fork());
-            }
             match result {
                 Ok(_) => {
                     info!("✅ {} passed\n", test.name);

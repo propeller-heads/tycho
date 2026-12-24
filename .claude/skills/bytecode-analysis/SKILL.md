@@ -61,8 +61,7 @@ Read the result in this order:
 
 ## Coverage and the check
 
-1. Run the protocol's range test with coverage. The run starts a local anvil fork for the traces,
-   so `anvil` must be on the PATH (`protocols/testing/README.md` § Coverage file):
+1. Run the protocol's range test with coverage (`protocols/testing/README.md` § Coverage file):
 
    ```bash
    cargo run --release -- range --package <package> --chain <chain> --coverage <run>/coverage.json

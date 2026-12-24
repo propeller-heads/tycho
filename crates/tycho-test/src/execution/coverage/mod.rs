@@ -1,6 +1,5 @@
 //! Records what the traced execution checks of a run executed, by tracing each of them once more
-//! under a JavaScript tracer on a local anvil fork of the run's RPC, and writes the result as a
-//! coverage file.
+//! under the node's call tracer and its opcode logger, and writes the result as a coverage file.
 
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
@@ -14,32 +13,30 @@ use alloy::{
         types::{Block, BlockId, TransactionRequest},
     },
 };
-use alloy_rpc_types_trace::geth::{GethDebugTracerType, GethDebugTracingCallOptions};
+use alloy_rpc_types_trace::geth::{
+    CallFrame, GethDebugBuiltInTracerType, GethDebugTracerType, GethDebugTracingCallOptions,
+    GethDebugTracingOptions, GethDefaultTracingOptions,
+};
 use futures::{stream, StreamExt};
 use miette::{miette, IntoDiagnostic, WrapErr};
-use serde::{ser::SerializeSeq, Deserialize, Serialize, Serializer};
+use serde::{ser::SerializeSeq, Serialize, Serializer};
 use tokio::sync::Mutex;
-use tracing::info;
 
 use crate::execution::{
-    coverage::fork::{Fork, ANVIL},
+    coverage::trace::{Executed, StepLog},
     encoding::PlantedContract,
     execution_simulator::{trace_call_params, SimulationBase},
     models::SimulationInput,
 };
 
-mod fork;
+mod trace;
 
-/// The JavaScript tracer whose result is a [`Trace`].
-const TRACER: &str = include_str!("tracer.js");
-
-/// A JavaScript trace runs the tracer on every opcode, so a node answers it far slower than a
-/// built-in trace; a few at once keep a run's coverage traces from queueing behind one another.
+/// The opcode logger's result for one call is tens of megabytes when the call is a long one, so
+/// only a few are fetched at once.
 const MAX_CONCURRENT_TRACES: usize = 4;
 
 /// An address that serializes as lowercase hex, the form a coverage file uses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Account(Address);
 
 impl Serialize for Account {
@@ -49,14 +46,14 @@ impl Serialize for Account {
 }
 
 /// A call frame: the address whose bytecode ran and the entry key of the frame's input.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct Frame {
     code: Account,
     key: String,
 }
 
 /// Which way a JUMPI went.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Direction {
     Taken,
@@ -64,7 +61,7 @@ enum Direction {
 }
 
 /// One edge of the JUMPI at `pc`, executed in a frame of `code` entered with `key`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct Edge {
     code: Account,
     key: String,
@@ -72,7 +69,7 @@ struct Edge {
     edge: Direction,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 enum ReadOp {
     Sload,
@@ -80,7 +77,7 @@ enum ReadOp {
 }
 
 /// A read of `slot` of the account `storage` by the opcode at `pc`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct Read {
     code: Account,
     storage: Account,
@@ -90,7 +87,7 @@ struct Read {
     slot: B256,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 enum CallOp {
     Call,
@@ -99,8 +96,20 @@ enum CallOp {
     Callcode,
 }
 
+impl CallOp {
+    /// The opcode's name, as the call tracer gives it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Call => "CALL",
+            Self::Staticcall => "STATICCALL",
+            Self::Delegatecall => "DELEGATECALL",
+            Self::Callcode => "CALLCODE",
+        }
+    }
+}
+
 /// A call to `target` by the opcode at `pc`; `selector` is the entry key of the frame it opens.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct Call {
     code: Account,
     key: String,
@@ -110,29 +119,12 @@ struct Call {
     selector: String,
 }
 
-/// A KECCAK256 result and the bytes it hashed.
-#[derive(Debug, Serialize, Deserialize)]
-struct Hash {
-    hash: B256,
-    input: Bytes,
-}
-
 /// A record and how many times it was executed.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 struct Counted<T> {
     #[serde(flatten)]
     record: T,
     count: u64,
-}
-
-/// What the tracer returns for one traced call.
-#[derive(Debug, Deserialize)]
-struct Trace {
-    frames: Vec<Counted<Frame>>,
-    edges: Vec<Counted<Edge>>,
-    reads: Vec<Counted<Read>>,
-    calls: Vec<Counted<Call>>,
-    hashes: Vec<Hash>,
 }
 
 /// The runtime bytecode that ran at an address, and the block it was last seen at.
@@ -165,18 +157,14 @@ struct Recorded {
 
 impl Recorded {
     /// Adds one traced call: its counts are summed into the records, and its hashes kept once.
-    fn add(&mut self, trace: Trace) {
-        let Trace { frames, edges, reads, calls, hashes } = trace;
+    fn add(&mut self, executed: Executed) {
+        let Executed { frames, edges, reads, calls, hashes } = executed;
         self.traces += 1;
         add_counts(&mut self.frames, frames);
         add_counts(&mut self.edges, edges);
         add_counts(&mut self.reads, reads);
         add_counts(&mut self.calls, calls);
-        self.hashes.extend(
-            hashes
-                .into_iter()
-                .map(|Hash { hash, input }| (hash, input)),
-        );
+        self.hashes.extend(hashes);
     }
 
     /// Whether the code that ran at `address` in a trace of `block` is recorded.
@@ -215,8 +203,8 @@ impl Recorded {
     }
 }
 
-fn add_counts<T: Ord>(records: &mut BTreeMap<T, u64>, counted: Vec<Counted<T>>) {
-    for Counted { record, count } in counted {
+fn add_counts<T: Ord>(records: &mut BTreeMap<T, u64>, counts: BTreeMap<T, u64>) {
+    for (record, count) in counts {
         *records.entry(record).or_default() += count;
     }
 }
@@ -244,16 +232,16 @@ fn bytecode<S: Serializer>(
     )
 }
 
-/// Serializes hashes and their inputs as a list of [`Hash`].
+/// Serializes hashes and their inputs as a list of records.
 fn hashes<S: Serializer>(hashes: &BTreeMap<B256, Bytes>, serializer: S) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
-    struct Borrowed<'a> {
+    struct Hash<'a> {
         hash: &'a B256,
         input: &'a Bytes,
     }
     let mut list = serializer.serialize_seq(Some(hashes.len()))?;
     for (hash, input) in hashes {
-        list.serialize_element(&Borrowed { hash, input })?;
+        list.serialize_element(&Hash { hash, input })?;
     }
     list.end()
 }
@@ -270,16 +258,10 @@ struct CoverageFile<'a> {
 
 /// Collects what the traced execution checks of a run executed. Pass it to
 /// [`simulate_swap_transaction`](super::simulate_swap_transaction) for every batch of the run,
-/// [`stop_fork`](Self::stop_fork) when the checks on a block are done, and
-/// [`write`](Self::write) the coverage file when the run ends.
-///
-/// The coverage traces run on a local anvil fork of the run's RPC, pinned at the block whose state
-/// the batch simulates on. The recorder starts a fork for the first batch on a block, stopping the
-/// one it runs for another block, and keeps it for the batches on the same block that follow.
+/// and [`write`](Self::write) the coverage file when the run ends.
 #[derive(Default)]
 pub struct CoverageRecorder {
     recorded: Mutex<Recorded>,
-    fork: Mutex<Option<Fork>>,
 }
 
 impl CoverageRecorder {
@@ -303,14 +285,6 @@ impl CoverageRecorder {
         );
     }
 
-    /// Stops the anvil fork the recorder runs, if it runs one.
-    pub async fn stop_fork(&self) {
-        let running = self.fork.lock().await.take();
-        if let Some(fork) = running {
-            fork.stop().await;
-        }
-    }
-
     /// Writes the coverage file of the run to `path`. `passed` is whether the run as a whole
     /// passed.
     pub async fn write(
@@ -330,14 +304,15 @@ impl CoverageRecorder {
             .wrap_err_with(|| format!("Failed to write the coverage file {}", path.display()))
     }
 
-    /// Traces each of `inputs` once more on the state `base` names for `block`, under the
-    /// JavaScript tracer, on an anvil fork of the node at `rpc_url` pinned at that state's block,
-    /// and adds what they executed. `planted` names the contracts the inputs' state overwrites
-    /// plant code at.
+    /// Traces each of `inputs` once more on the state `base` names for `block`, on the node at
+    /// `rpc_url`, and adds what they executed. `planted` names the contracts the inputs' state
+    /// overwrites plant code at. The bytecode of an address whose code ran is what the input's
+    /// state overwrites plant there, and otherwise read from the node.
     ///
     /// # Errors
-    /// When the state's block is pending, when the fork does not start (see [`Fork::start`]), and
-    /// as [`record_on`](Self::record_on).
+    /// When the state's block is pending, when the node refuses a trace or its two traces of a
+    /// call do not agree, when it does not return an address's code, and when an address ran other
+    /// code in a trace of another block.
     pub(super) async fn record(
         &self,
         rpc_url: &str,
@@ -346,45 +321,13 @@ impl CoverageRecorder {
         base: SimulationBase,
         planted: BTreeMap<Address, PlantedContract>,
     ) -> miette::Result<()> {
-        let state_block = state_block_number(block, base)?;
-        let mut running = self.fork.lock().await;
-        let fork = match running.take() {
-            Some(fork) if fork.block() == state_block => fork,
-            other => {
-                if let Some(fork) = other {
-                    fork.stop().await;
-                }
-                let fork = Fork::start(ANVIL, rpc_url, state_block).await?;
-                info!("Started an anvil fork at block {state_block} for the coverage traces");
-                fork
-            }
-        };
-        let fork = running.insert(fork);
-        self.record_on(fork.url(), inputs, block, base, planted)
-            .await
-            .wrap_err_with(|| {
-                format!("Failed to record coverage on the anvil fork at block {state_block}")
-            })
-    }
-
-    /// [`record`](Self::record) on the node at `node_url`, which must hold the state `base` names
-    /// for `block`. The bytecode of an address whose code ran is what the input's state overwrites
-    /// plant there, and otherwise read from that node.
-    ///
-    /// # Errors
-    /// When the node refuses a trace or its result is not the tracer's, when it does not return
-    /// an address's code, and when an address ran other code in a trace of another block.
-    async fn record_on(
-        &self,
-        node_url: &str,
-        inputs: &[&SimulationInput],
-        block: &Block,
-        base: SimulationBase,
-        planted: BTreeMap<Address, PlantedContract>,
-    ) -> miette::Result<()> {
-        let state_block = state_block_number(block, base)?;
+        let state_block = base
+            .state_block_number(block)
+            .ok_or_else(|| {
+                miette!("Coverage is recorded on the state of a mined block, not a pending one")
+            })?;
         let client: RpcClient = ClientBuilder::default().http(
-            node_url
+            rpc_url
                 .parse()
                 .into_diagnostic()
                 .wrap_err("The URL of the node to trace on does not parse")?,
@@ -395,17 +338,24 @@ impl CoverageRecorder {
         // its awaits, keeps the compiler from proving this future `Send` (rust-lang/rust#100013).
         let calls: Vec<_> = inputs
             .iter()
-            .map(|input| trace_call_params(input, block, base, javascript_tracer()))
+            .map(|input| {
+                (
+                    trace_call_params(input, block, base, call_tracer()),
+                    trace_call_params(input, block, base, opcode_logger()),
+                )
+            })
             .collect();
         let mut traces = stream::iter(calls.into_iter().enumerate())
-            .map(|(index, params)| async move { (index, trace(client, &params).await) })
+            .map(|(index, (call_params, step_params))| async move {
+                (index, trace(client, &call_params, &step_params).await)
+            })
             .buffer_unordered(MAX_CONCURRENT_TRACES);
 
         let mut recorded = self.recorded.lock().await;
         while let Some((index, trace)) = traces.next().await {
             let input = inputs[index];
             let trace = trace?;
-            for Counted { record: Frame { code, key: _ }, count: _ } in &trace.frames {
+            for Frame { code, key: _ } in trace.frames.keys() {
                 let bytecode = match planted_code(input, &code.0) {
                     Some(bytecode) => bytecode.clone(),
                     None if recorded.has_code_at(*code, state_block) => continue,
@@ -430,41 +380,38 @@ impl CoverageRecorder {
     }
 }
 
-/// The number of the block whose state a simulation for `block` on `base` reads.
-///
-/// # Errors
-/// When no mined block has that state, as for a pending block: a fork is pinned at a mined block.
-fn state_block_number(block: &Block, base: SimulationBase) -> miette::Result<u64> {
-    base.state_block_number(block)
-        .ok_or_else(|| {
-            miette!(
-                "Coverage is traced on a fork pinned at a mined block, and the state to simulate \
-                 on is that of a pending block"
-            )
-        })
+/// The options of the trace whose result is a tree of [`CallFrame`]s.
+fn call_tracer() -> GethDebugTracingOptions {
+    GethDebugTracingOptions {
+        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)),
+        ..Default::default()
+    }
 }
 
-/// Checks that the anvil a [`CoverageRecorder`] starts its forks with is installed.
-///
-/// # Errors
-/// When `anvil` is not on the PATH or does not run.
-pub async fn require_anvil() -> miette::Result<()> {
-    fork::require(ANVIL).await
+/// The options of the trace whose result is a [`StepLog`]: naming no tracer selects the opcode
+/// logger. Memory stays out of it, as it is by default: listed at every step, it takes the result
+/// of a call of a million gas past the response size a hosted node allows.
+fn opcode_logger() -> GethDebugTracingOptions {
+    GethDebugTracingOptions {
+        config: GethDefaultTracingOptions { disable_storage: Some(true), ..Default::default() },
+        ..Default::default()
+    }
 }
 
-fn javascript_tracer() -> GethDebugTracerType {
-    GethDebugTracerType::JsTracer(TRACER.to_string())
-}
+type TraceCallParams = (TransactionRequest, BlockId, GethDebugTracingCallOptions);
 
-/// Sends one `debug_traceCall` whose tracer is [`TRACER`].
+/// Traces one call under the call tracer and the opcode logger, and returns what it executed.
 async fn trace(
     client: &RpcClient,
-    params: &(TransactionRequest, BlockId, GethDebugTracingCallOptions),
-) -> miette::Result<Trace> {
-    client
-        .request("debug_traceCall", params)
-        .await
-        .map_err(|e| miette!("The node did not trace a call under the coverage tracer: {e}"))
+    call_params: &TraceCallParams,
+    step_params: &TraceCallParams,
+) -> miette::Result<Executed> {
+    let (call, steps): (CallFrame, StepLog) = tokio::try_join!(
+        client.request("debug_traceCall", call_params),
+        client.request("debug_traceCall", step_params),
+    )
+    .map_err(|e| miette!("The node did not trace a call for the coverage: {e}"))?;
+    Executed::from_traces(&call, &steps)
 }
 
 /// The bytecode `input`'s state overwrites plant at `address`, if they plant any.
@@ -490,14 +437,17 @@ mod tests {
 
     use super::*;
 
-    /// What the tracer returned for `balanceOf(0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc)` on
-    /// USDC, traced at Ethereum block 19701397 on an anvil fork.
-    const USDC_BALANCE_OF: &str = include_str!("fixtures/usdc_balance_of.json");
+    /// What a node returned for `balanceOf(0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc)` on USDC at
+    /// Ethereum block 19701397, under the call tracer and under the opcode logger.
+    const USDC_BALANCE_OF_CALLS: &str = include_str!("fixtures/usdc_balance_of.calls.json");
+    const USDC_BALANCE_OF_STEPS: &str = include_str!("fixtures/usdc_balance_of.steps.json");
 
     const USDC: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
 
-    fn trace(json: &str) -> Trace {
-        serde_json::from_str(json).expect("a tracer result")
+    fn usdc_balance_of_executed() -> Executed {
+        let call = serde_json::from_str(USDC_BALANCE_OF_CALLS).expect("a call trace");
+        let steps = serde_json::from_str(USDC_BALANCE_OF_STEPS).expect("an opcode trace");
+        Executed::from_traces(&call, &steps).expect("the traces are of one call")
     }
 
     /// The coverage file of `recorded` for a failed run of `uniswap_v3` on Ethereum.
@@ -527,8 +477,8 @@ mod tests {
     fn a_call_traced_twice_counts_each_record_twice() {
         let mut recorded = Recorded::default();
 
-        recorded.add(trace(USDC_BALANCE_OF));
-        recorded.add(trace(USDC_BALANCE_OF));
+        recorded.add(usdc_balance_of_executed());
+        recorded.add(usdc_balance_of_executed());
 
         let proxy = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
         let implementation = "0x43506849d7c04f9138d1a2050bbf3a0c054402dd";
@@ -605,9 +555,8 @@ mod tests {
     }
 
     /// Two traces that share some records: a shared record's counts add up (the taken edge 3 + 1,
-    /// the CALL 1 + 4, the frame 1 + 1), a record of one trace keeps its count, and the hash both
-    /// computed, of no bytes, is listed once. Addresses come out in lowercase, attribute names
-    /// once each.
+    /// the frame 1 + 1), a record of one trace keeps its count, and the hash both computed is
+    /// listed once. Addresses come out in lowercase, attribute names once each.
     #[tokio::test]
     async fn traces_merge_by_record() {
         let recorder = CoverageRecorder::new();
@@ -617,36 +566,28 @@ mod tests {
                 [address!("00000000000000000000000000000000000000CC")],
             )
             .await;
-        let first = r#"{
-            "frames": [{"code": "0x00000000000000000000000000000000000000AA", "key": "empty", "count": 1}],
-            "edges": [{"code": "0x00000000000000000000000000000000000000AA", "key": "empty", "pc": 5, "edge": "taken", "count": 3}],
-            "reads": [{"code": "0x00000000000000000000000000000000000000AA", "storage": "0x00000000000000000000000000000000000000BB", "key": "empty", "pc": 9, "op": "TLOAD", "slot": "0x0000000000000000000000000000000000000000000000000000000000000001", "count": 2}],
-            "calls": [{"code": "0x00000000000000000000000000000000000000AA", "key": "empty", "pc": 20, "op": "CALL", "target": "0x00000000000000000000000000000000000000BB", "selector": "0xa9", "count": 1}],
-            "hashes": [{"hash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470", "input": "0x"}]
-        }"#;
-        let second = r#"{
-            "frames": [
-                {"code": "0x00000000000000000000000000000000000000aa", "key": "empty", "count": 1},
-                {"code": "0x00000000000000000000000000000000000000bb", "key": "0xa9", "count": 1}
-            ],
-            "edges": [
-                {"code": "0x00000000000000000000000000000000000000aa", "key": "empty", "pc": 5, "edge": "fallthrough", "count": 2},
-                {"code": "0x00000000000000000000000000000000000000aa", "key": "empty", "pc": 5, "edge": "taken", "count": 1}
-            ],
-            "reads": [],
-            "calls": [
-                {"code": "0x00000000000000000000000000000000000000aa", "key": "empty", "pc": 20, "op": "CALLCODE", "target": "0x00000000000000000000000000000000000000bb", "selector": "empty", "count": 1},
-                {"code": "0x00000000000000000000000000000000000000aa", "key": "empty", "pc": 20, "op": "CALL", "target": "0x00000000000000000000000000000000000000bb", "selector": "0xa9", "count": 4}
-            ],
-            "hashes": [{"hash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470", "input": "0x"}]
-        }"#;
+        let code = Account(address!("00000000000000000000000000000000000000AA"));
+        let frame = |key: &str| Frame { code, key: key.to_string() };
+        let edge = |edge| Edge { code, key: "empty".to_string(), pc: 5, edge };
+        let hash = b256!("00000000000000000000000000000000000000000000000000000000000000ee");
+        let first = Executed {
+            frames: BTreeMap::from([(frame("empty"), 1)]),
+            edges: BTreeMap::from([(edge(Direction::Taken), 3)]),
+            hashes: BTreeMap::from([(hash, bytes!("01"))]),
+            ..Default::default()
+        };
+        let second = Executed {
+            frames: BTreeMap::from([(frame("empty"), 1), (frame("0xa9"), 1)]),
+            edges: BTreeMap::from([(edge(Direction::Fallthrough), 2), (edge(Direction::Taken), 1)]),
+            hashes: BTreeMap::from([(hash, bytes!("01"))]),
+            ..Default::default()
+        };
 
         let mut recorded = recorder.recorded.lock().await;
-        recorded.add(trace(first));
-        recorded.add(trace(second));
+        recorded.add(first);
+        recorded.add(second);
 
         let a = "0x00000000000000000000000000000000000000aa";
-        let b = "0x00000000000000000000000000000000000000bb";
         assert_eq!(
             file(&recorded),
             json!({
@@ -657,31 +598,18 @@ mod tests {
                 "harness_contracts": {},
                 "code": {},
                 "frames": [
+                    { "code": a, "key": "0xa9", "count": 1 },
                     { "code": a, "key": "empty", "count": 2 },
-                    { "code": b, "key": "0xa9", "count": 1 },
                 ],
                 "edges": [
                     { "code": a, "key": "empty", "pc": 5, "edge": "taken", "count": 4 },
                     { "code": a, "key": "empty", "pc": 5, "edge": "fallthrough", "count": 2 },
                 ],
-                "reads": [{
-                    "code": a, "storage": b, "key": "empty", "pc": 9, "op": "TLOAD",
-                    "slot": "0x0000000000000000000000000000000000000000000000000000000000000001",
-                    "count": 2
-                }],
-                "calls": [
-                    {
-                        "code": a, "key": "empty", "pc": 20, "op": "CALL", "target": b,
-                        "selector": "0xa9", "count": 5
-                    },
-                    {
-                        "code": a, "key": "empty", "pc": 20, "op": "CALLCODE", "target": b,
-                        "selector": "empty", "count": 1
-                    },
-                ],
+                "reads": [],
+                "calls": [],
                 "hashes": [{
-                    "hash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
-                    "input": "0x"
+                    "hash": "0x00000000000000000000000000000000000000000000000000000000000000ee",
+                    "input": "0x01"
                 }],
                 "attributes": ["fee", "tick"],
                 "indexed_contracts": ["0x00000000000000000000000000000000000000cc"],
@@ -722,7 +650,7 @@ mod tests {
         (input, block)
     }
 
-    /// A node that answers every `debug_traceCall` with the recording and every `eth_getCode`
+    /// A node that answers `debug_traceCall` with the recording of its tracer and `eth_getCode`
     /// with `0x6001`, or with `0x6002` at block 19701398 (0x12c9e96), and the calls it received.
     async fn recording_node() -> (mockito::ServerGuard, mockito::Mock, Arc<StdMutex<Vec<Value>>>) {
         let mut server = mockito::Server::new_async().await;
@@ -734,7 +662,12 @@ mod tests {
             .with_body_from_request(move |request| {
                 let call = request_json(request);
                 let result: Value = if call["method"] == "debug_traceCall" {
-                    serde_json::from_str(USDC_BALANCE_OF).expect("the recording is JSON")
+                    let recording = if call["params"][2]["tracer"] == "callTracer" {
+                        USDC_BALANCE_OF_CALLS
+                    } else {
+                        USDC_BALANCE_OF_STEPS
+                    };
+                    serde_json::from_str(recording).expect("the recording is JSON")
                 } else if call["params"][1] == "0x12c9e96" {
                     json!("0x6002")
                 } else {
@@ -752,9 +685,9 @@ mod tests {
     }
 
     /// A coverage trace is the input's own `debug_traceCall` (transaction, block, state
-    /// overwrites) under the tracer. The bytecode of a planted contract is the planted one, and
-    /// that of any other address whose code ran is read from the node at the traced block, once
-    /// for the two traces of that block.
+    /// overwrites) under the call tracer and under the opcode logger. The bytecode of a planted
+    /// contract is the planted one, and that of any other address whose code ran is read from the
+    /// node at the traced block, once for the two traces of that block.
     #[tokio::test]
     async fn a_coverage_trace_repeats_the_call_and_collects_the_code_that_ran() {
         let (server, _node, requests) = recording_node().await;
@@ -763,7 +696,7 @@ mod tests {
 
         for _batch in 0..2 {
             recorder
-                .record_on(
+                .record(
                     &server.url(),
                     &[&input],
                     &block,
@@ -778,23 +711,30 @@ mod tests {
             .lock()
             .expect("the lock is not poisoned")
             .clone();
-        let methods: Vec<&Value> = requests
+        let (traces, others): (Vec<&Value>, Vec<&Value>) = requests
             .iter()
-            .map(|call| &call["method"])
-            .collect();
-        assert_eq!(methods, ["debug_traceCall", "eth_getCode", "debug_traceCall"]);
-        let traced = &requests[0]["params"];
-        let traced_tx: TransactionRequest =
-            serde_json::from_value(traced[0].clone()).expect("a transaction request");
-        assert_eq!(traced_tx, input.tx);
-        assert_eq!(traced[1], "0x12c9e95");
-        assert_eq!(traced[2]["tracer"], TRACER);
-        assert_eq!(
-            traced[2]["stateOverrides"]["0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"]["code"],
-            "0x6000"
-        );
+            .partition(|call| call["method"] == "debug_traceCall");
+        assert_eq!(traces.len(), 4);
+        for traced in &traces {
+            let traced = &traced["params"];
+            let traced_tx: TransactionRequest =
+                serde_json::from_value(traced[0].clone()).expect("a transaction request");
+            assert_eq!(traced_tx, input.tx);
+            assert_eq!(traced[1], "0x12c9e95");
+            assert_eq!(
+                traced[2]["stateOverrides"]["0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"]["code"],
+                "0x6000"
+            );
+        }
+        let with_call_tracer = traces
+            .iter()
+            .filter(|call| call["params"][2]["tracer"] == "callTracer")
+            .count();
+        assert_eq!(with_call_tracer, 2);
+        assert_eq!(others.len(), 1);
+        assert_eq!(others[0]["method"], "eth_getCode");
         let code_read: (Address, String) =
-            serde_json::from_value(requests[1]["params"].clone()).expect("an address and a block");
+            serde_json::from_value(others[0]["params"].clone()).expect("an address and a block");
         assert_eq!(
             code_read,
             (address!("43506849d7c04f9138d1a2050bbf3a0c054402dd"), "0x12c9e95".to_string())
@@ -825,18 +765,12 @@ mod tests {
         next_block.header.number = 19_701_398;
         let recorder = CoverageRecorder::new();
         recorder
-            .record_on(
-                &server.url(),
-                &[&input],
-                &block,
-                SimulationBase::AfterBlock,
-                BTreeMap::new(),
-            )
+            .record(&server.url(), &[&input], &block, SimulationBase::AfterBlock, BTreeMap::new())
             .await
             .expect("the node traces the call");
 
         let error = recorder
-            .record_on(
+            .record(
                 &server.url(),
                 &[&input],
                 &next_block,
@@ -885,9 +819,10 @@ mod tests {
         );
     }
 
-    /// A simulation on a pending block, whose hash is zero, has no mined block to pin a fork at.
+    /// A simulation on a pending block, whose hash is zero, has no block number to keep the code
+    /// by.
     #[tokio::test]
-    async fn a_pending_block_fails_before_a_fork_is_started() {
+    async fn a_pending_block_fails() {
         let (input, mut block) = usdc_balance_of();
         block.header.hash = B256::ZERO;
 
@@ -904,14 +839,13 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "Coverage is traced on a fork pinned at a mined block, and the state to simulate on \
-             is that of a pending block"
+            "Coverage is recorded on the state of a mined block, not a pending one"
         );
     }
 
-    /// A node that refuses the tracer fails the recording with the node's error.
+    /// A node that refuses a trace fails the recording with the node's error.
     #[tokio::test]
-    async fn a_node_refusing_the_tracer_fails_with_its_error() {
+    async fn a_node_refusing_a_trace_fails_with_its_error() {
         let mut server = mockito::Server::new_async().await;
         let _node = server
             .mock("POST", "/")
@@ -921,7 +855,7 @@ mod tests {
                 let response = json!({
                     "jsonrpc": "2.0",
                     "id": call["id"],
-                    "error": { "code": -32000, "message": "tracer not found" },
+                    "error": { "code": -32000, "message": "debug_traceCall is disabled" },
                 });
                 serde_json::to_vec(&response).expect("the response serializes")
             })
@@ -930,20 +864,14 @@ mod tests {
         let (input, block) = usdc_balance_of();
 
         let error = CoverageRecorder::new()
-            .record_on(
-                &server.url(),
-                &[&input],
-                &block,
-                SimulationBase::AfterBlock,
-                BTreeMap::new(),
-            )
+            .record(&server.url(), &[&input], &block, SimulationBase::AfterBlock, BTreeMap::new())
             .await
-            .expect_err("the node refuses the tracer");
+            .expect_err("the node refuses the trace");
 
         assert_eq!(
             error.to_string(),
-            "The node did not trace a call under the coverage tracer: server returned an error \
-             response: error code -32000: tracer not found"
+            "The node did not trace a call for the coverage: server returned an error response: \
+             error code -32000: debug_traceCall is disabled"
         );
     }
 }

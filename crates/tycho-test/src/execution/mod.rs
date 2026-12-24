@@ -58,9 +58,8 @@ const MAX_CONCURRENT_BATCHES: usize = 4;
 /// simulation only. An empty `execution_info` returns no results.
 ///
 /// With a `coverage` recorder, every simulation the node traced is traced once more, with the same
-/// transaction, block, state overwrites and block overrides, under a JavaScript tracer that
-/// records what it executed. Those traces run on a local anvil fork of the RPC that the recorder
-/// starts, so `anvil` must be on the PATH.
+/// transaction, block, state overwrites and block overrides, and the recorder adds what it
+/// executed.
 ///
 /// # Errors
 /// Per-simulation failures are reported as `TychoExecutionResult::Failed`/`Revert`; an input whose

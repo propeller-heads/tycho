@@ -209,13 +209,15 @@ It records what the traced execution checks of that run executed.
 - `count` is how often the record occurred, summed over all traced calls: frames entered for
   `frames`, executions of the opcode at `pc` with the record's other fields for `edges`, `reads`
   and `calls`.
-- A record of `calls` is made when the call opcode executes, whatever the call then does.
+- A record of `calls` is made when the call opcode executes, whatever the call then does, unless
+  the opcode itself runs out of gas.
   `target` is the address operand, and `selector` the entry key of the call's input, so `empty`
   for a call without input.
 - `harness_contracts` names the contracts the harness plants by state override, each as `router`,
   `executor` or `fee_calculator`.
-- `hashes` holds every KECCAK256 computed during the traced calls, so that a `slot` of `reads`
-  can be shown as the mapping key it was derived from.
+- `hashes` holds the KECCAK256 results over 64 bytes that the hashing frame wrote as two words
+  with MSTORE, which is how the slot of a mapping entry is computed, so that a `slot` of `reads`
+  can be shown as the mapping key it was derived from. Other hashes are left out.
 - `attributes` is the set of attribute names (static and state) of the protocol's components in
   the run, and `indexed_contracts` the accounts whose storage the indexer returned with the
   snapshots the run read.

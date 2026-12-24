@@ -222,22 +222,17 @@ impl SimulationBase {
     }
 }
 
-/// The parameters of the `debug_traceCall` that runs `input` under `tracer` on the state `base`
-/// names for `block`: the transaction, the block whose state it reads, and the tracer with the
-/// input's state overrides and the base's block overrides.
+/// The parameters of the `debug_traceCall` that runs `input` on the state `base`
+/// names for `block`: the transaction, the block whose state it reads, and `tracing_options` with
+/// the input's state overrides and the base's block overrides.
 pub(super) fn trace_call_params(
     input: &SimulationInput,
     block: &Block,
     base: SimulationBase,
-    tracer: GethDebugTracerType,
+    tracing_options: GethDebugTracingOptions,
 ) -> (TransactionRequest, BlockId, GethDebugTracingCallOptions) {
     let options = GethDebugTracingCallOptions {
-        tracing_options: GethDebugTracingOptions {
-            tracer: Some(tracer),
-            config: Default::default(),
-            tracer_config: Default::default(),
-            timeout: None,
-        },
+        tracing_options,
         state_overrides: input.state_overwrites.clone(),
         block_overrides: base.block_overrides(block),
         tx_index: None,
@@ -287,9 +282,14 @@ impl ExecutionSimulator {
         let mut futures = Vec::new();
         for input in simulation_inputs.iter() {
             // The call tracer's result is one nested frame per call, with its output and error.
-            let tracer = GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer);
+            let options = GethDebugTracingOptions {
+                tracer: Some(GethDebugTracerType::BuiltInTracer(
+                    GethDebugBuiltInTracerType::CallTracer,
+                )),
+                ..Default::default()
+            };
             let fut = batch
-                .add_call("debug_traceCall", &trace_call_params(input, block, base, tracer))?;
+                .add_call("debug_traceCall", &trace_call_params(input, block, base, options))?;
             futures.push(fut);
         }
 
