@@ -1,17 +1,24 @@
-use crate::abi::{
-    dex_t1_admin::events::{
-        LogInitializePriceParams, LogPauseSwapAndArbitrage, LogUnpauseSwapAndArbitrage,
+use crate::{
+    abi::{
+        dex_t1_admin::events::{
+            LogInitializePriceParams, LogPauseSwapAndArbitrage, LogUnpauseSwapAndArbitrage,
+        },
+        dex_t1_deployment_logic::events::DexT1Deployed,
+        erc20,
     },
-    dex_t1_deployment_logic::events::DexT1Deployed,
-    erc20,
+    resolver_calls::{emit_pool_states, PoolRead, ResolverCalls},
 };
 use anyhow::{anyhow, Ok, Result};
-use ethabi::ethereum_types::Address;
+use ethabi::ethereum_types::{Address, H256};
 use itertools::Itertools;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use substreams::{hex, prelude::*};
+use substreams::{
+    hex,
+    prelude::*,
+    store::{StoreAppend, StoreGetArray},
+};
 use substreams_ethereum::{
     pb::{eth, eth::v2::TransactionTrace},
     rpc::RpcBatch,
@@ -33,9 +40,30 @@ pub struct DeploymentParameters {
     resolvers: Vec<(u64, Address)>,
     tvl_query_frequency: u64,
     tvl_query_start_block: u64,
+    /// Set where the indexer cannot trace the resolver (Arbitrum): the module then reads each
+    /// pool's state itself, instead of emitting the storage and entrypoints DCI needs.
+    #[serde(default)]
+    resolver_calls: Option<ResolverCalls>,
 }
 
 impl DeploymentParameters {
+    /// The contracts a pool's state lives in, for DCI to trace and the indexer to link.
+    ///
+    /// None with `resolver_calls`: the module emits no contract state there, and the indexer
+    /// refuses a component linked to an account it does not hold.
+    fn pool_contracts(&self, resolver: Address, dex: &[u8]) -> Vec<Vec<u8>> {
+        if self.resolver_calls.is_some() {
+            return vec![];
+        }
+        vec![
+            self.liquidity_contract
+                .as_bytes()
+                .to_vec(),
+            resolver.as_bytes().to_vec(),
+            dex.to_vec(),
+        ]
+    }
+
     fn get_reserves_resolver(&self, block_number: u64) -> Address {
         for (deploy_block, address) in self.resolvers.iter() {
             if block_number > *deploy_block {
@@ -66,6 +94,8 @@ pub struct PreResolverDexes {
     dexes: Vec<Address>,
     /// Block the first resolver contract was deployed
     deploy_block: u64,
+    /// Transaction that deployed the first resolver: `dexes` are emitted in it
+    deploy_tx: H256,
 }
 
 impl PreResolverDexes {
@@ -165,14 +195,7 @@ fn get_new_dexes(
                         coerce_native_address(event.supply_token.clone()),
                         coerce_native_address(event.borrow_token.clone()),
                     ],
-                    contracts: vec![
-                        params
-                            .liquidity_contract
-                            .as_bytes()
-                            .to_vec(),
-                        resolver_address.as_bytes().to_vec(),
-                        event.dex.clone(),
-                    ],
+                    contracts: params.pool_contracts(resolver_address, &event.dex),
                     static_att: vec![
                         Attribute {
                             name: "reserves_resolver_address".to_string(),
@@ -258,11 +281,9 @@ fn map_initialized_components(
 
     let mut new_components = HashMap::new();
     // emit all components that were deployed before the resolvers were deployed
-    for tx in block.transactions() {
-        if tx.hash == hex!("eb645a1cec04e843da6b268282d7002e3abaeb792cc380db11982b89dd52997a") {
-            for address in pre_resolver_dexes.iter() {
-                try_emit_buffered_component(&components_store, &mut new_components, tx, address)?;
-            }
+    if let Some(tx) = pre_resolver_deploy_tx(&block, &params)? {
+        for address in pre_resolver_dexes.iter() {
+            try_emit_buffered_component(&components_store, &mut new_components, tx, address)?;
         }
     }
 
@@ -279,6 +300,27 @@ fn map_initialized_components(
     }
 
     Ok(BlockTransactionProtocolComponents { tx_components: new_components.into_values().collect() })
+}
+
+/// The transaction in `block` that emits the pools created before the first resolver.
+///
+/// Fails on `deploy_block` when the transaction is not in it: a wrong `deploy_tx` would
+/// otherwise drop those pools without a trace.
+fn pre_resolver_deploy_tx<'a>(
+    block: &'a eth::v2::Block,
+    params: &PreResolverDexes,
+) -> Result<Option<&'a TransactionTrace>> {
+    let tx = block
+        .transactions()
+        .find(|tx| tx.hash.as_slice() == params.deploy_tx.as_bytes());
+    if tx.is_none() && block.number == params.deploy_block {
+        return Err(anyhow!(
+            "deploy_tx {:?} is not a successful transaction of deploy_block {}",
+            params.deploy_tx,
+            params.deploy_block
+        ));
+    }
+    Ok(tx)
 }
 
 fn try_emit_buffered_component(
@@ -307,6 +349,18 @@ fn try_emit_buffered_component(
     Ok(())
 }
 
+/// Lists the initialized pools under `POOLS_KEY`, for `map_protocol_changes` to read every pool.
+#[substreams::handlers::store]
+fn store_pool_list(components: BlockTransactionProtocolComponents, store: StoreAppend<String>) {
+    for tx_components in components.tx_components {
+        for new_component in tx_components.components.iter() {
+            store.append(0, POOLS_KEY, new_component.id.clone());
+        }
+    }
+}
+
+const POOLS_KEY: &str = "pools";
+
 #[substreams::handlers::store]
 fn store_initialized_components(
     components: BlockTransactionProtocolComponents,
@@ -327,10 +381,12 @@ fn map_protocol_changes(
     component_store: StoreGetRaw,
     component_initialized_store: StoreGetInt64,
     contracts_store: StoreGetRaw,
+    pool_list: StoreGetArray<String>,
 ) -> Result<BlockChanges, substreams::errors::Error> {
     // We merge contract changes by transaction (identified by transaction index)
     // making it easy to sort them at the very end.
     let params: DeploymentParameters = serde_qs::from_str(&params)?;
+    let calls_resolver = params.resolver_calls.is_some();
     let mut transaction_changes: HashMap<_, TransactionChangesBuilder> = HashMap::new();
 
     let default_attributes = vec![Attribute {
@@ -356,29 +412,31 @@ fn map_protocol_changes(
                 .iter()
                 .for_each(|component| {
                     builder.add_protocol_component(component);
-                    let calldata = hex::decode("bd964d38000000000000000000000000")
-                        .expect("above literal should be safe to decode")
-                        .into_iter()
-                        .chain(component.contracts[2].clone())
-                        .collect();
+                    if !calls_resolver {
+                        let calldata = hex::decode("bd964d38000000000000000000000000")
+                            .expect("above literal should be safe to decode")
+                            .into_iter()
+                            .chain(component.contracts[2].clone())
+                            .collect();
 
-                    let reserves_resolver = component
-                        .static_att
-                        .iter()
-                        .find(|attr| attr.name == "reserves_resolver_address")
-                        .expect("component has 'reserves_resolver_address' attribute")
-                        .value
-                        .clone();
+                        let reserves_resolver = component
+                            .static_att
+                            .iter()
+                            .find(|attr| attr.name == "reserves_resolver_address")
+                            .expect("component has 'reserves_resolver_address' attribute")
+                            .value
+                            .clone();
 
-                    // create an entrypoint for each component
-                    let (entrypoint, params) = create_entrypoint(
-                        reserves_resolver,
-                        "getPoolReservesAdjusted(address)".to_string(),
-                        component.id.clone(),
-                        TraceData::Rpc(RpcTraceData { caller: None, calldata }),
-                    );
-                    builder.add_entrypoint(&entrypoint);
-                    builder.add_entrypoint_params(&params);
+                        // create an entrypoint for each component
+                        let (entrypoint, params) = create_entrypoint(
+                            reserves_resolver,
+                            "getPoolReservesAdjusted(address)".to_string(),
+                            component.id.clone(),
+                            TraceData::Rpc(RpcTraceData { caller: None, calldata }),
+                        );
+                        builder.add_entrypoint(&entrypoint);
+                        builder.add_entrypoint_params(&params);
+                    }
                     builder.add_entity_change(&EntityChanges {
                         component_id: component.id.clone(),
                         attributes: default_attributes.clone(),
@@ -387,19 +445,47 @@ fn map_protocol_changes(
         });
 
     // Extract and insert any storage changes that happened for any of the components.
-    extract_contract_changes_builder(
-        &block,
-        |addr| {
-            params.should_track(addr) ||
-                contracts_store
-                    .get_last(hex::encode(addr))
-                    .is_some()
-        },
-        &mut transaction_changes,
-    );
+    if !calls_resolver {
+        extract_contract_changes_builder(
+            &block,
+            |addr| {
+                params.should_track(addr) ||
+                    contracts_store
+                        .get_last(hex::encode(addr))
+                        .is_some()
+            },
+            &mut transaction_changes,
+        );
+    }
 
     // handle attributes if a pool was paused or unpaused
     add_paused_attributes(&component_initialized_store, &mut transaction_changes, &block);
+
+    let block_storage_changes = if let Some(calls) = &params.resolver_calls {
+        let initializes_pools = !initialised_components
+            .tx_components
+            .is_empty();
+        let is_tracked = |address: &[u8]| {
+            address == params.liquidity_contract.as_bytes() ||
+                component_initialized_store.has_last(hex::encode(address))
+        };
+        if calls.reads_on(&block, initializes_pools, is_tracked) {
+            let liquidity = params
+                .liquidity_contract
+                .to_fixed_bytes();
+            let reads = pool_list
+                .get_last(POOLS_KEY)
+                .unwrap_or_default()
+                .iter()
+                .map(|id| PoolRead::from_store(id, &component_store, liquidity))
+                .collect::<Result<Vec<_>>>()?;
+            emit_pool_states(&block, &reads, &mut transaction_changes)?;
+        }
+        // Nothing reads the block's storage without DCI.
+        vec![]
+    } else {
+        get_block_storage_changes(&block)
+    };
 
     if params.should_query_tvl(block.number) ||
         !initialised_components
@@ -414,8 +500,6 @@ fn map_protocol_changes(
             &mut transaction_changes,
         );
     }
-
-    let block_storage_changes = get_block_storage_changes(&block);
 
     // Process all `transaction_changes` for final output in the `BlockChanges`,
     //  sorted by transaction index (the key).
@@ -593,6 +677,42 @@ mod test {
         "0x1d3e52a11b98ed2aab7eb0bfe1cbb6525233204d",
     ];
 
+    fn arbitrum_params(resolver_calls: Option<ResolverCalls>) -> DeploymentParameters {
+        DeploymentParameters {
+            liquidity_contract: Address::from_slice(LIQUIDITY_CONTRACT_ADDRESS),
+            factory_address: Address::from_str("0x91716C4EDA1Fb55e84Bf8b4c7085f84285c19085")
+                .unwrap(),
+            resolvers: vec![],
+            tvl_query_frequency: 14400,
+            tvl_query_start_block: 293225939,
+            resolver_calls,
+        }
+    }
+
+    #[test]
+    fn pool_contracts_list_liquidity_resolver_and_dex_for_dci() {
+        let resolver = Address::from_str("0x05bd8269a20c472b148246de20e6852091bf16ff").unwrap();
+        let dex = hex!("d0810e5cf08dcde266ecebef40cad806c7768d72");
+
+        let contracts = arbitrum_params(None).pool_contracts(resolver, &dex);
+
+        assert_eq!(
+            contracts,
+            vec![LIQUIDITY_CONTRACT_ADDRESS.to_vec(), resolver.as_bytes().to_vec(), dex.to_vec()]
+        );
+    }
+
+    #[test]
+    fn pool_contracts_are_empty_when_the_module_reads_pools_itself() {
+        let resolver = Address::from_str("0x05bd8269a20c472b148246de20e6852091bf16ff").unwrap();
+        let dex = hex!("d0810e5cf08dcde266ecebef40cad806c7768d72");
+        let calls = ResolverCalls { start_block: 535300000, refresh_blocks: 240 };
+
+        assert!(arbitrum_params(Some(calls))
+            .pool_contracts(resolver, &dex)
+            .is_empty());
+    }
+
     #[test]
     fn test_show_encoded_deployment_params() {
         let params = DeploymentParameters {
@@ -605,6 +725,7 @@ mod test {
                 .collect(),
             tvl_query_frequency: 300,
             tvl_query_start_block: 23740216,
+            resolver_calls: None,
         };
 
         dbg!(serde_qs::to_string(&params).unwrap());
@@ -614,6 +735,9 @@ mod test {
     fn test_show_encoded_pre_resolver_dexes() {
         let params = PreResolverDexes {
             deploy_block: 21596670,
+            deploy_tx: H256::from(hex!(
+                "eb645a1cec04e843da6b268282d7002e3abaeb792cc380db11982b89dd52997a"
+            )),
             dexes: PRE_RESOLVER_DEXES
                 .iter()
                 .map(|a| Address::from_str(a).unwrap())
@@ -621,5 +745,53 @@ mod test {
         };
 
         dbg!(serde_qs::to_string(&params).unwrap());
+    }
+
+    fn pre_resolver_params(deploy_tx: [u8; 32]) -> PreResolverDexes {
+        PreResolverDexes { dexes: vec![], deploy_block: 10, deploy_tx: H256::from(deploy_tx) }
+    }
+
+    fn block_with_tx(number: u64, hash: [u8; 32]) -> eth::v2::Block {
+        eth::v2::Block {
+            number,
+            transaction_traces: vec![TransactionTrace {
+                hash: hash.to_vec(),
+                status: eth::v2::TransactionTraceStatus::Succeeded as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pre_resolver_deploy_tx_finds_the_transaction() {
+        let block = block_with_tx(10, [1; 32]);
+
+        let tx = pre_resolver_deploy_tx(&block, &pre_resolver_params([1; 32])).unwrap();
+
+        assert_eq!(tx.map(|tx| tx.hash.clone()), Some(vec![1; 32]));
+    }
+
+    #[test]
+    fn pre_resolver_deploy_tx_fails_when_missing_from_deploy_block() {
+        let block = block_with_tx(10, [2; 32]);
+
+        let error = pre_resolver_deploy_tx(&block, &pre_resolver_params([1; 32])).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("deploy_block 10"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pre_resolver_deploy_tx_skips_other_blocks() {
+        let block = block_with_tx(11, [2; 32]);
+
+        let tx = pre_resolver_deploy_tx(&block, &pre_resolver_params([1; 32])).unwrap();
+
+        assert!(tx.is_none());
     }
 }

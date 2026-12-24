@@ -120,10 +120,11 @@ RUN resolve_base() { \
                     cp -r "/source/$dep" "/filtered/"; \
                 done; \
                 base_wasm=$(echo "$base_dir" | tr '-' '_'); \
-                if [ -f "/source/target/wasm32-unknown-unknown/release/${base_wasm}.wasm" ]; then \
-                    cp "/source/target/wasm32-unknown-unknown/release/${base_wasm}.wasm" \
-                       "/filtered/target/wasm32-unknown-unknown/release/"; \
-                fi; \
+                for wasm in "/source/target/wasm32-unknown-unknown/release/${base_wasm}"*.wasm; do \
+                    if [ -f "$wasm" ]; then \
+                        cp "$wasm" "/filtered/target/wasm32-unknown-unknown/release/"; \
+                    fi; \
+                done; \
             fi; \
         done; \
     else \

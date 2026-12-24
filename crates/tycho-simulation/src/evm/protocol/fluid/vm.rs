@@ -67,11 +67,17 @@ sol! {
 
 /// Attribute carrying the resolver's ABI-encoded `PoolWithReserves` output.
 ///
-/// A pending block's state is not in the indexed VM storage, so an indexer that has already called
-/// the resolver under that block's overrides passes the output through this attribute instead.
+/// The indexer emits it where it reads each pool itself. A pending block's state is not in the
+/// indexed VM storage either, so an indexer that has already called the resolver under that
+/// block's overrides passes the output through this attribute instead.
 pub const POOL_RESERVES_ADJUSTED_ATTRIBUTE: &str = "pool_reserves_adjusted";
 /// Attribute carrying the target block's timestamp as an eight-byte big-endian `u64`.
 pub const BLOCK_TIMESTAMP_ATTRIBUTE: &str = "block_timestamp";
+/// Attribute carrying the storage words Liquidity's swap checks read for the pool, where the
+/// indexer reads them itself (see [`decode_liquidity_storage`]).
+pub const LIQUIDITY_STORAGE_ATTRIBUTE: &str = "liquidity_storage";
+/// Length of one `liquidity_storage` record: account, slot and value.
+const LIQUIDITY_STORAGE_RECORD_LEN: usize = 20 + 32 + 32;
 /// Tycho's pause flag, set by Fluid's swap-and-arbitrage pause or by the indexer.
 pub const PAUSED_ATTRIBUTE: &str = "paused";
 
@@ -150,12 +156,8 @@ const DEX_VARIABLES2_SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
 const REVENUE_CUT_SHIFT: usize = 19;
 const REVENUE_CUT_MASK: U256 = U256::from_limbs([0x7f, 0, 0, 0]);
 
-/// Reads what Liquidity's operate checks and the dex's oracle check need for `pool` and its
-/// tokens (Liquidity's keys, in the state's token order): the dex's revenue cut and
-/// `dexVariables` (stored center price and oracle prices) from its own storage,
-/// and each token's totals and config and the dex's supply and borrow modes from Liquidity's. Tycho
-/// indexes Liquidity in full, and the resolver reads both dex slots, so all of it is in the
-/// engine's database.
+/// Reads [`liquidity_state`] from the engine's database. Tycho indexes Liquidity in full, and
+/// the resolver reads both dex slots, so all of it is there.
 pub(super) fn read_liquidity_state<D: EngineDatabaseInterface + Clone + Debug>(
     pool: &Address,
     token_keys: [&[u8]; 2],
@@ -165,8 +167,7 @@ where
     <D as DatabaseRef>::Error: Debug,
     <D as EngineDatabaseInterface>::Error: Debug,
 {
-    let dex = parse_address(pool, "pool id")?;
-    let read = |account: alloy::primitives::Address, slot: U256| {
+    liquidity_state(pool, token_keys, |account, slot| {
         engine
             .state
             .storage_ref(account, slot)
@@ -175,7 +176,57 @@ where
                     "Failed to read slot {slot:#x} of {account} for Fluid pool 0x{pool:x}: {e:?}"
                 ))
             })
-    };
+    })
+}
+
+/// Reads [`liquidity_state`] from the indexer's `liquidity_storage` attribute: 84-byte records of
+/// account (20 bytes), slot (32) and value (32). A slot the state needs and the attribute lacks
+/// is an error.
+pub(super) fn decode_liquidity_storage(
+    pool: &Address,
+    token_keys: [&[u8]; 2],
+    records: &Bytes,
+) -> Result<LiquidityState, SimulationError> {
+    let (records_by_slot, partial) = records.as_chunks::<LIQUIDITY_STORAGE_RECORD_LEN>();
+    if !partial.is_empty() {
+        return Err(SimulationError::FatalError(format!(
+            "Fluid pool {pool} liquidity_storage is {} bytes, not a multiple of \
+             {LIQUIDITY_STORAGE_RECORD_LEN}",
+            records.len()
+        )));
+    }
+    let mut words = HashMap::new();
+    for record in records_by_slot {
+        let (account, rest) = record.split_at(20);
+        let (slot, value) = rest.split_at(32);
+        words.insert(
+            (alloy::primitives::Address::from_slice(account), U256::from_be_slice(slot)),
+            U256::from_be_slice(value),
+        );
+    }
+    liquidity_state(pool, token_keys, |account, slot| {
+        words
+            .get(&(account, slot))
+            .copied()
+            .ok_or_else(|| {
+                SimulationError::FatalError(format!(
+                    "Fluid pool {pool} liquidity_storage lacks slot {slot:#x} of {account}"
+                ))
+            })
+    })
+}
+
+/// Builds what Liquidity's operate checks and the dex's oracle check need for `pool` and its
+/// tokens (Liquidity's keys, in the state's token order) from the storage words `read` returns:
+/// the dex's revenue cut and `dexVariables` (stored center price and oracle prices) from its own
+/// storage, and each token's totals and config and the dex's supply and borrow modes from
+/// Liquidity's.
+fn liquidity_state(
+    pool: &Address,
+    token_keys: [&[u8]; 2],
+    read: impl Fn(alloy::primitives::Address, U256) -> Result<U256, SimulationError>,
+) -> Result<LiquidityState, SimulationError> {
+    let dex = parse_address(pool, "pool id")?;
     let read_token = |key: &[u8]| -> Result<LiquidityTokenData, SimulationError> {
         let token = parse_address(key, "token")?;
         let read_mapping = |mapping_slot: U256| {
@@ -493,6 +544,27 @@ pub(super) fn sample_pool_state(sync_time: u64) -> FluidPoolState {
         fee: U256::from(41u64),
         sync_time,
     }
+}
+
+/// A `liquidity_storage` attribute for `pool` and its tokens' Liquidity keys, holding `value` of
+/// each slot the state reads.
+#[cfg(test)]
+pub(super) fn sample_liquidity_storage(
+    pool: &Address,
+    token_keys: [&[u8]; 2],
+    value: impl Fn(alloy::primitives::Address, U256) -> U256,
+) -> Bytes {
+    let records = std::cell::RefCell::new(Vec::new());
+    liquidity_state(pool, token_keys, |account, slot| {
+        let word = value(account, slot);
+        let mut records = records.borrow_mut();
+        records.extend_from_slice(account.as_slice());
+        records.extend_from_slice(&slot.to_be_bytes::<32>());
+        records.extend_from_slice(&word.to_be_bytes::<32>());
+        Ok(word)
+    })
+    .expect("pool and token keys are addresses");
+    Bytes::from(records.into_inner())
 }
 
 #[cfg(test)]
@@ -851,5 +923,76 @@ mod test {
         let result = decode_reserves(&encoded[..encoded.len() - 32], 1_700_000_000);
 
         assert!(result.is_err(), "truncated resolver bytes must fail to decode");
+    }
+
+    fn wbtc_cbbtc_storage() -> (Bytes, [alloy::primitives::Address; 2], Bytes) {
+        let pool = Bytes::from_str("0x3c0441b42195f4ad6aa9a0978e06096ea616cda7").unwrap();
+        let tokens = [
+            alloy::primitives::address!("2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"),
+            alloy::primitives::address!("cbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"),
+        ];
+        // A distinct word per slot: its low 64 bits.
+        let records = super::sample_liquidity_storage(
+            &pool,
+            [tokens[0].as_slice(), tokens[1].as_slice()],
+            |_, slot| U256::from(slot.as_limbs()[0]),
+        );
+        (pool, tokens, records)
+    }
+
+    #[test]
+    fn decode_liquidity_storage_matches_the_engine_read() {
+        let (pool, [wbtc, cbbtc], records) = wbtc_cbbtc_storage();
+        let mut accounts: HashMap<alloy::primitives::Address, HashMap<U256, U256>> = HashMap::new();
+        for record in records.as_chunks::<84>().0 {
+            accounts
+                .entry(alloy::primitives::Address::from_slice(&record[..20]))
+                .or_default()
+                .insert(U256::from_be_slice(&record[20..52]), U256::from_be_slice(&record[52..]));
+        }
+        let db = PreCachedDB::new().unwrap();
+        for (address, storage) in accounts {
+            db.init_account(address, AccountInfo::default(), Some(storage), true)
+                .unwrap();
+        }
+        let engine = SimulationEngine::new(db, false);
+        let keys = [wbtc.as_slice(), cbbtc.as_slice()];
+
+        let decoded = super::decode_liquidity_storage(&pool, keys, &records).unwrap();
+
+        assert_eq!(decoded, super::read_liquidity_state(&pool, keys, &engine).unwrap());
+    }
+
+    #[test]
+    fn decode_liquidity_storage_refuses_a_missing_slot() {
+        let (pool, [wbtc, cbbtc], records) = wbtc_cbbtc_storage();
+        let records = Bytes::from(records[..records.len() - 84].to_vec());
+
+        let error =
+            super::decode_liquidity_storage(&pool, [wbtc.as_slice(), cbbtc.as_slice()], &records)
+                .unwrap_err();
+
+        assert!(error.to_string().contains("lacks slot"), "{error}");
+    }
+
+    #[test]
+    fn decode_liquidity_storage_refuses_a_partial_record() {
+        let (pool, [wbtc, cbbtc], records) = wbtc_cbbtc_storage();
+        let mut records = records.to_vec();
+        records.push(0);
+
+        let error = super::decode_liquidity_storage(
+            &pool,
+            [wbtc.as_slice(), cbbtc.as_slice()],
+            &Bytes::from(records),
+        )
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("not a multiple of 84"),
+            "{error}"
+        );
     }
 }

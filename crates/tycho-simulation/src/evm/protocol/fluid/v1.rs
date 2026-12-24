@@ -7,7 +7,8 @@
 /// ## Differences
 /// - Native ETH: Tycho uses a zero-byte address while Fluid uses 0xeee... address
 /// - Limits: Tycho uses binary search to find limits that will actually execute
-/// - State: Tycho uses the local VM to retrieve and update the state of each pool
+/// - State: Tycho uses the local VM to retrieve and update the state of each pool, except
+///   where the indexer reads each pool's state itself and emits it (Arbitrum)
 use std::{any::Any, collections::HashMap};
 
 use alloy::primitives::{U256, U512};
@@ -122,6 +123,19 @@ pub struct FluidV1 {
     /// pool that swapped in the synced block is held to the price before that block, as a
     /// second swap in that block would be.
     execution_timestamp: Option<u64>,
+    /// Where the state comes from when a delta does not carry it.
+    state_source: StateSource,
+}
+
+/// Where a pool's state comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum StateSource {
+    /// The local VM runs the resolver and reads Liquidity against the storage DCI indexed. A
+    /// delta without reserves reads them again.
+    Vm,
+    /// The indexer reads each pool itself and emits its state on every block that can change it
+    /// (Arbitrum). A delta without reserves leaves the state as it is.
+    Indexer,
 }
 
 /// The dex and Liquidity storage that Liquidity's operate checks and the dex's oracle check read.
@@ -550,7 +564,46 @@ impl FluidV1 {
             paused: false,
             liquidity,
             execution_timestamp: None,
+            state_source: StateSource::Vm,
         }
+    }
+
+    /// A pool built from the state the indexer read itself: `pool_reserves_adjusted` with its
+    /// `block_timestamp`, and `liquidity_storage`. `None` when `attributes` carry no reserves.
+    pub(super) fn from_indexed_state(
+        pool_address: &Bytes,
+        token0: &Token,
+        token1: &Token,
+        attributes: &HashMap<String, Bytes>,
+    ) -> Result<Option<Self>, TransitionError> {
+        let Some(reserves) = attributes.get(vm::POOL_RESERVES_ADJUSTED_ATTRIBUTE) else {
+            return Ok(None);
+        };
+        let storage = attributes
+            .get(vm::LIQUIDITY_STORAGE_ATTRIBUTE)
+            .ok_or_else(|| {
+                TransitionError::MissingAttribute(vm::LIQUIDITY_STORAGE_ATTRIBUTE.to_string())
+            })?;
+        let state = vm::decode_reserves(reserves, decode_block_timestamp(attributes)?)?;
+        let liquidity = vm::decode_liquidity_storage(
+            pool_address,
+            FluidV1::sorted_liquidity_token_keys(token0, token1),
+            storage,
+        )?;
+        let mut pool = Self::new(
+            pool_address,
+            token0,
+            token1,
+            state.collateral_reserves,
+            state.debt_reserves,
+            state.dex_limits,
+            state.center_price,
+            state.fee,
+            state.sync_time,
+            liquidity,
+        );
+        pool.state_source = StateSource::Indexer;
+        Ok(Some(pool))
     }
 
     /// Sets Tycho's pause flag of the pool.
@@ -866,6 +919,7 @@ impl ProtocolSim for FluidV1 {
                 paused: self.paused,
                 liquidity,
                 execution_timestamp: self.execution_timestamp,
+                state_source: self.state_source,
             }),
         );
         Ok(result)
@@ -947,9 +1001,11 @@ impl ProtocolSim for FluidV1 {
         ))
     }
 
-    /// Decodes `pool_reserves_adjusted` with its eight-byte `block_timestamp` when present.
-    /// A missing timestamp fails; only missing reserves fall back to confirmed state. Sets the
-    /// pause flag from `paused` and clears it when the delta deletes `paused`.
+    /// Decodes `pool_reserves_adjusted` with its eight-byte `block_timestamp` when present, and
+    /// `liquidity_storage` with them when the indexer reads the pool itself. A missing timestamp
+    /// fails. Without reserves in the delta, a pool read in the VM reads confirmed state there,
+    /// and a pool the indexer reads keeps its state. Sets the pause flag from `paused` and clears
+    /// it when the delta deletes `paused`.
     fn delta_transition(
         &mut self,
         delta: ProtocolStateDelta,
@@ -971,10 +1027,23 @@ impl ProtocolSim for FluidV1 {
         } else {
             self.paused
         };
-        let (state, liquidity) = match delta
+        let reserves = delta
             .updated_attributes
-            .get(vm::POOL_RESERVES_ADJUSTED_ATTRIBUTE)
-        {
+            .get(vm::POOL_RESERVES_ADJUSTED_ATTRIBUTE);
+        let storage = delta
+            .updated_attributes
+            .get(vm::LIQUIDITY_STORAGE_ATTRIBUTE);
+        let (state, liquidity) = match (reserves, storage) {
+            // The indexer read the pool at the end of the block.
+            (Some(reserves), Some(storage)) => {
+                let sync_time = decode_block_timestamp(&delta.updated_attributes)?;
+                let liquidity = vm::decode_liquidity_storage(
+                    &self.pool_address,
+                    self.liquidity_token_keys(),
+                    storage,
+                )?;
+                (vm::decode_reserves(reserves, sync_time)?, liquidity)
+            }
             // A pending block's attribute carries only the resolver output. The Liquidity checks
             // keep the last confirmed `liquidity`: the token totals, the revenue cut and the
             // dex's `dexVariables`. So on this path the max-utilization check misses the pending
@@ -982,11 +1051,15 @@ impl ProtocolSim for FluidV1 {
             // stored before the pending block, and the oracle check misses the pending block's
             // swaps on the dex. The attribute's `centerPrice` is the resolver's computed price,
             // not the stored one, so it cannot refresh it.
-            Some(reserves) => {
+            (Some(reserves), None) => {
                 let sync_time = decode_block_timestamp(&delta.updated_attributes)?;
                 (vm::decode_reserves(reserves, sync_time)?, self.liquidity.clone())
             }
-            None => {
+            (None, _) if self.state_source == StateSource::Indexer => {
+                self.paused = paused;
+                return Ok(());
+            }
+            (None, _) => {
                 let engine = create_engine(SHARED_TYCHO_DB.clone(), false)?;
                 let liquidity = vm::read_liquidity_state(
                     &self.pool_address,
@@ -4592,6 +4665,199 @@ mod test {
             .unwrap();
 
         assert!(max_amount_in < max_amount_onchain_test);
+    }
+
+    mod indexed_state {
+        use super::*;
+
+        const SYNC_TIME: u64 = 1_766_000_000;
+
+        /// The attributes the indexer emits for `template`'s pool, its storage words set by
+        /// `value`.
+        fn indexed_attributes(
+            template: &FluidV1,
+            sync_time: u64,
+            value: impl Fn(alloy::primitives::Address, U256) -> U256,
+        ) -> HashMap<String, Bytes> {
+            let mut attributes = HashMap::from(vm::pending_state_attributes(
+                alloy::sol_types::SolValue::abi_encode(&vm::sample_pool_with_reserves()),
+                sync_time,
+            ));
+            attributes.insert(
+                vm::LIQUIDITY_STORAGE_ATTRIBUTE.to_string(),
+                vm::sample_liquidity_storage(
+                    &template.pool_address,
+                    template.liquidity_token_keys(),
+                    value,
+                ),
+            );
+            attributes
+        }
+
+        fn low_bits(_: alloy::primitives::Address, slot: U256) -> U256 {
+            U256::from(slot.as_limbs()[0])
+        }
+
+        fn indexed_pool() -> FluidV1 {
+            let (wsteth, eth, template) = setup_fluid_pool(U256::ONE);
+            FluidV1::from_indexed_state(
+                &template.pool_address,
+                &wsteth,
+                &eth,
+                &indexed_attributes(&template, SYNC_TIME, low_bits),
+            )
+            .expect("attributes decode")
+            .expect("attributes carry reserves")
+        }
+
+        #[test]
+        fn from_indexed_state_takes_the_emitted_state() {
+            let (_, _, template) = setup_fluid_pool(U256::ONE);
+            let attributes = indexed_attributes(&template, SYNC_TIME, low_bits);
+
+            let pool = indexed_pool();
+
+            assert_eq!(pool.state_source, StateSource::Indexer);
+            assert_eq!(pool.sync_time, SYNC_TIME);
+            assert_eq!(pool.center_price, U256::from(42u64));
+            assert_eq!(pool.fee, U256::from(41u64));
+            let liquidity = vm::decode_liquidity_storage(
+                &template.pool_address,
+                template.liquidity_token_keys(),
+                &attributes[vm::LIQUIDITY_STORAGE_ATTRIBUTE],
+            )
+            .expect("decodes");
+            assert_eq!(pool.liquidity, liquidity);
+        }
+
+        #[test]
+        fn from_indexed_state_without_reserves_is_none() {
+            let (wsteth, eth, template) = setup_fluid_pool(U256::ONE);
+
+            let pool =
+                FluidV1::from_indexed_state(&template.pool_address, &wsteth, &eth, &HashMap::new())
+                    .expect("nothing to decode");
+
+            assert!(pool.is_none());
+        }
+
+        #[test]
+        fn from_indexed_state_needs_the_timestamp_and_the_storage() {
+            let (wsteth, eth, template) = setup_fluid_pool(U256::ONE);
+            for missing in [vm::BLOCK_TIMESTAMP_ATTRIBUTE, vm::LIQUIDITY_STORAGE_ATTRIBUTE] {
+                let mut attributes = indexed_attributes(&template, SYNC_TIME, low_bits);
+                attributes.remove(missing);
+
+                let error =
+                    FluidV1::from_indexed_state(&template.pool_address, &wsteth, &eth, &attributes)
+                        .expect_err("an attribute is missing");
+
+                assert!(
+                    matches!(&error, TransitionError::MissingAttribute(name) if name == missing),
+                    "{missing}: {error:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn delta_without_state_keeps_the_indexed_state() {
+            let mut pool = indexed_pool();
+            let before = pool.clone();
+            let delta = ProtocolStateDelta {
+                updated_attributes: HashMap::from([(
+                    PAUSED_ATTRIBUTE.to_string(),
+                    Bytes::from(vec![1u8]),
+                )]),
+                ..Default::default()
+            };
+
+            // A VM read would fail here: the shared engine holds no Fluid storage.
+            pool.delta_transition(delta, &HashMap::new(), &Balances::default())
+                .expect("a pause-only delta needs no state");
+
+            assert!(pool.paused);
+            assert_eq!(pool.collateral_reserves, before.collateral_reserves);
+            assert_eq!(pool.liquidity, before.liquidity);
+            assert_eq!(pool.sync_time, SYNC_TIME);
+        }
+
+        #[test]
+        fn delta_with_state_updates_reserves_and_liquidity() {
+            let mut pool = indexed_pool();
+            let before = pool.clone();
+            let (_, _, template) = setup_fluid_pool(U256::ONE);
+            let one_more = |account, slot| low_bits(account, slot) + U256::ONE;
+            let delta = ProtocolStateDelta {
+                updated_attributes: indexed_attributes(&template, SYNC_TIME + 12, one_more),
+                ..Default::default()
+            };
+
+            pool.delta_transition(delta, &HashMap::new(), &Balances::default())
+                .expect("state decodes");
+
+            assert_eq!(pool.sync_time, SYNC_TIME + 12);
+            assert_ne!(pool.liquidity, before.liquidity);
+            assert_eq!(pool.state_source, StateSource::Indexer);
+        }
+
+        /// What the indexer emitted for the USDC/USDT dex
+        /// 0x3c0441b42195f4ad6aa9a0978e06096ea616cda7 on Arbitrum at block 535600706.
+        const ARB_USDC_USDT_RESERVES: &str =
+            include_str!("testdata/arbitrum_usdc_usdt_reserves_535600706.hex");
+        const ARB_USDC_USDT_LIQUIDITY_STORAGE: &str =
+            include_str!("testdata/arbitrum_usdc_usdt_liquidity_storage_535600706.hex");
+        const TIMESTAMP_535600706: u64 = 1_797_924_351;
+
+        #[test]
+        fn indexed_state_quotes_as_the_chain() {
+            let token = |address: &str, symbol: &str| {
+                Token::new(
+                    &Bytes::from_str(address).unwrap(),
+                    symbol,
+                    6,
+                    0,
+                    &[Some(0)],
+                    Chain::Arbitrum,
+                    100,
+                )
+            };
+            let usdc = token("0xaf88d065e77c8cc2239327c5edb3a432268e5831", "USDC");
+            let usdt = token("0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9", "USDT");
+            let mut attributes = HashMap::from(vm::pending_state_attributes(
+                Bytes::from_str(ARB_USDC_USDT_RESERVES)
+                    .unwrap()
+                    .to_vec(),
+                TIMESTAMP_535600706,
+            ));
+            attributes.insert(
+                vm::LIQUIDITY_STORAGE_ATTRIBUTE.to_string(),
+                Bytes::from_str(ARB_USDC_USDT_LIQUIDITY_STORAGE).unwrap(),
+            );
+            let mut pool = FluidV1::from_indexed_state(
+                &Bytes::from_str("0x3c0441b42195f4ad6aa9a0978e06096ea616cda7").unwrap(),
+                &usdc,
+                &usdt,
+                &attributes,
+            )
+            .unwrap()
+            .unwrap();
+            pool.apply_block(&BlockContext::new(535_600_706, TIMESTAMP_535600706));
+            let amount_in = BigUint::from(100_000_000_000u64);
+
+            let usdc_to_usdt = pool
+                .get_amount_out(amount_in.clone(), &usdc, &usdt)
+                .unwrap()
+                .amount;
+            let usdt_to_usdc = pool
+                .get_amount_out(amount_in, &usdt, &usdc)
+                .unwrap()
+                .amount;
+
+            // On chain at that block, the dex's `swapIn(.., to = 0xdEaD)` reverts with
+            // FluidDexSwapResult of these amounts.
+            assert_eq!(usdc_to_usdt, BigUint::from(100_094_704_816u64));
+            assert_eq!(usdt_to_usdc, BigUint::from(99_898_724_933u64));
+        }
     }
 }
 
