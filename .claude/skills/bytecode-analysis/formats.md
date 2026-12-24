@@ -1,7 +1,7 @@
 # File formats
 
 Three files connect the parts of this skill. `analyse.py` writes one list file per contract,
-the protocol-testing harness writes one coverage file per range run, and `check.py` reads both
+the protocol-testing harness writes one coverage file per range run, and `check.py` reads them
 together with the committed declaration file.
 
 Conventions shared by all three:
@@ -223,13 +223,19 @@ It records what the traced execution checks of that run executed.
 
 `protocols/testing/bytecode/<protocol_system>.yaml`, committed. It holds one entry per skeleton
 that is in scope and one per contract that is left out, and under each skeleton the decisions for
-what the run did not measure.
+what the runs did not measure.
+
+`analysed_at` gives, per chain the code is used on, the address whose list file describes it. Code
+that is compiled differently on two chains has two skeletons and gets two entries. The check
+treats every chain on its own, with its lists and its run: contracts with one skeleton can differ
+in their embedded constants, so an edge executed on one chain stays open on the other. A decision
+applies on every chain of its entry, and its condition has to hold on each of them.
 
 ```yaml
 code:
   - name: pool
     skeleton: "0x…"
-    analysed_at: { chain: base, address: "0x…" }
+    analysed_at: { base: "0x…", arbitrum: "0x…" }
     entrypoints: ["0x1a019e37"]
     decisions:
       - item: branch:7777/taken
@@ -248,7 +254,7 @@ code:
         accepted: indexed from the PocketSet event, tested at block 12345678
   - name: rate-provider
     skeleton: "0x…"
-    analysed_at: { chain: base, address: "0x…" }
+    analysed_at: { base: "0x…", arbitrum: "0x…" }
     entrypoints: ["0xf36089ec"]
     decisions: []
 excluded:
@@ -261,9 +267,9 @@ Items and the decisions that close them:
 |---|---|---|
 | `branch:<pc>/<edge>`, for every feasible edge | a traced call executed the edge, or it is the reverting edge of a panic guard | `accepted: <reason>` |
 | `read:…` | never | `tracked: attribute:<name>` (the name must be in the coverage file's `attributes`), `tracked: storage` (every account that executed the read must be in `indexed_contracts`), `constant: true` (the read must have no writers), `accepted: <reason>` |
-| `call:<pc>` | never | `target: <name of a code entry>` or `target: excluded` (every target the traced calls reached from this site, and the constant target when there is one, must be that entry's skeleton or an excluded address), `accepted: <reason>` |
+| `call:<pc>` | never | `target: <name of a code entry>`, `target: [<name>, …]` for a call that reaches several, such as one per chain, or `target: excluded` (every target the traced calls reached from this site, and the constant target when there is one, must have the skeleton of a named entry or be an excluded address), `accepted: <reason>` |
 | `env:<op>@<pc>` | never | `accepted: <reason>` |
 | `writer:<read id>/<selector>` | never | `accepted: <reason>` |
 
 A decision for an item that does not exist, or for a branch edge that a traced call executed,
-fails the check: the file holds what is left over and nothing else.
+fails the check when that is so on every chain of the entry: the file holds what is left over and nothing else.

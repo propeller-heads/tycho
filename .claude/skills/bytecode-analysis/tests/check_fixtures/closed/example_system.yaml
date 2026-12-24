@@ -1,7 +1,7 @@
 code:
   - name: executor
     skeleton: "0x3937935f7dd581e89fd215d7fdfd237d057ffc92d9a4f3d0525a197b0e6461f7"
-    analysed_at: { chain: base, address: "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1" }
+    analysed_at: { base: "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1" }
     entrypoints: ["0x01020304"]
     decisions:
       - item: read:unmodelled@20
@@ -16,7 +16,7 @@ code:
         accepted: written and read within the same swap
   - name: pool
     skeleton: "0xc36335eb4d8a2306c63e20809ffb2c01291a86f23fddbd73ffede63b2ed9323e"
-    analysed_at: { chain: base, address: "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1" }
+    analysed_at: { base: "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1" }
     entrypoints: ["0x1a019e37", "0x2e1a7d4d"]
     decisions:
       - item: branch:100/fallthrough

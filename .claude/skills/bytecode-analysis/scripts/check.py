@@ -3,27 +3,31 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyyaml>=6,<7"]
 # ///
-"""Check a protocol system's bytecode declaration against the list files and a coverage file.
+"""Check a protocol system's bytecode declaration against the list files and the coverage files.
 
-Reads the three files `formats.md` defines: the committed declaration, one list file per declared
-code entry (written by `analyse.py`) and, when the protocol system has a harness test file, the
-coverage file of a range run. Prints a Markdown summary to stdout that can be pasted into a pull
-request description.
+Reads the files `formats.md` defines: the committed declaration, one list file per declared code
+entry and chain (written by `analyse.py`) and, for every chain the protocol system has a harness
+test file for, the coverage file of a range run. Prints a Markdown summary to stdout that can be
+pasted into a pull request description.
+
+Each chain is checked with its own lists and its own run. Contracts that share a skeleton can
+differ in their embedded constants, so what a run executed on one chain closes nothing on another.
+The chains share the decisions of a code entry, whose conditions have to hold on each of them.
 
 The checks, in order:
 
-1. The inputs agree: every code entry has its list file with the same skeleton and entry keys,
-   every list file belongs to a code entry, entry names and skeletons are unique.
-2. A coverage file is required when a harness test file of the protocol system exists under
-   `<repo>/protocols/substreams/*/integration_test*.tycho.yaml`.
-3. The coverage file is of a passed run of this protocol system.
-4. Alarms: what the run executed and the lists do not allow.
+1. The inputs agree: every code entry has a list file per chain with the same skeleton and entry
+   keys, every list file belongs to a code entry, entry names and skeletons are unique.
+2. A coverage file is required for every chain of a harness test file of the protocol system
+   (`<repo>/protocols/substreams/*/integration_test*.tycho.yaml`).
+3. Every coverage file is of a passed run of this protocol system, one per chain.
+4. Alarms: what a run executed and the lists of its chain do not allow.
 5. Every item of the lists is closed by the run or by a decision whose condition holds, and every
-   decision names an open item.
+   decision names an item that is open without it on at least one chain.
 
 usage:
   uv run --script check.py --declaration protocols/testing/bytecode/<protocol_system>.yaml
-                           --lists <dir> [--coverage <file>] [--repo <root>]
+                           --lists <dir> [--coverage <file>]... [--repo <root>]
 
 uv and python are pinned in the repo's `mise.toml`: prefix the command with `mise exec --` in a
 shell without mise activated. The protocol system is the declaration's file name. `--repo`
@@ -212,8 +216,8 @@ class Decision:
 class CodeEntry:
     name: str
     skeleton: str
-    chain: str
-    address: str
+    # Per chain, the address whose list file describes the code there.
+    analysed_at: dict[str, str]
     entrypoints: list[str]
     decisions: list[Decision]
 
@@ -230,6 +234,12 @@ class Declaration:
     code: list[CodeEntry]
     excluded: list[Excluded]
 
+    def on(self, chain: str) -> list[CodeEntry]:
+        return [entry for entry in self.code if chain in entry.analysed_at]
+
+    def excluded_on(self, chain: str) -> set[str]:
+        return {e.address for e in self.excluded if e.chain == chain}
+
 
 def load_declaration(path: Path) -> Declaration:
     try:
@@ -244,7 +254,8 @@ def load_declaration(path: Path) -> Declaration:
     for entry in root.at("code").each():
         entry.only("name", "skeleton", "analysed_at", "entrypoints", "decisions")
         analysed_at = entry.at("analysed_at")
-        analysed_at.only("chain", "address")
+        if not analysed_at.pairs():
+            analysed_at.fail("expected at least one chain with an address")
         decisions = []
         for decision in entry.at("decisions").each():
             item = decision.at("item").text()
@@ -252,8 +263,7 @@ def load_declaration(path: Path) -> Declaration:
         code.append(CodeEntry(
             name=entry.at("name").text(),
             skeleton=entry.at("skeleton").hash(),
-            chain=analysed_at.at("chain").text(),
-            address=analysed_at.at("address").address(),
+            analysed_at={chain: address.address() for chain, address in analysed_at.pairs()},
             entrypoints=[key.entry_key() for key in entry.at("entrypoints").each()],
             decisions=decisions,
         ))
@@ -476,7 +486,8 @@ class Coverage:
     passed: bool
     traces: int
     harness_contracts: dict[str, str]
-    # Address of every contract whose code executed, mapped to the skeleton of that code.
+    # Address of every contract whose code executed, mapped to that code and to its skeleton.
+    code: dict[str, bytes]
     skeletons: dict[str, str]
     frames: list[tuple[str, str, int]]  # code, key, count
     edges: list[tuple[str, str, int, str]]  # code, key, pc, edge
@@ -491,17 +502,17 @@ class Coverage:
 def load_coverage(path: Path) -> Coverage:
     root = load_json(path)
 
-    skeletons = {}
+    codes = {}
     for address, code in root.at("code").pairs():
         View(path, f"code.{address}", address).address()
         try:
-            skeletons[address] = skeleton(bytes.fromhex(code.text().removeprefix("0x")))
+            codes[address] = bytes.fromhex(code.text().removeprefix("0x"))
         except ValueError:
             code.fail("expected runtime bytecode as hex")
 
     def code_of(record: View) -> str:
         address = record.at("code").address()
-        if address not in skeletons:
+        if address not in codes:
             record.at("code").fail(f"`{address}` is not an address of `code`")
         return address
 
@@ -528,7 +539,8 @@ def load_coverage(path: Path) -> Coverage:
         passed=root.at("passed").flag(),
         traces=root.at("traces").integer(),
         harness_contracts=harness_contracts,
-        skeletons=skeletons,
+        code=codes,
+        skeletons={address: skeleton(code) for address, code in codes.items()},
         frames=[(code_of(f), f.at("key").frame_key(), f.at("count").integer()) for f in root.at("frames").each()],
         edges=[(code_of(e), e.at("key").frame_key(), e.at("pc").integer(), e.at("edge").edge())
                for e in root.at("edges").each()],
@@ -545,8 +557,8 @@ def load_coverage(path: Path) -> Coverage:
 # ---------------------------------------------------------------------- checks 1 to 3: the inputs
 
 
-def match_lists(declaration: Declaration, lists_dir: Path, problems: list[str]) -> dict[str, ListFile]:
-    """The list file of every code entry, by entry name; what does not fit goes to `problems`."""
+def match_lists(declaration: Declaration, lists_dir: Path, problems: list[str]) -> dict[str, dict[str, ListFile]]:
+    """The list file of every code entry, by chain and entry name; what does not fit goes to `problems`."""
     if not lists_dir.is_dir():
         raise InputError(f"{lists_dir}: not a directory")
 
@@ -562,21 +574,21 @@ def match_lists(declaration: Declaration, lists_dir: Path, problems: list[str]) 
         for key in sorted({k for k in entry.entrypoints if entry.entrypoints.count(k) > 1}):
             problems.append(f"declaration: `{entry.name}` lists the entrypoint `{key}` more than once")
 
-    lists = {}
+    lists: dict[str, dict[str, ListFile]] = collections.defaultdict(dict)
     expected = set()
-    for entry in declaration.code:
-        file_name = f"{entry.chain}-{entry.address}.json"
+    for entry, chain, address in ((e, *at) for e in declaration.code for at in e.analysed_at.items()):
+        file_name = f"{chain}-{address}.json"
         path = lists_dir / file_name
         if file_name in expected:
-            problems.append(f"declaration: more than one code entry is analysed at {entry.chain} `{entry.address}`")
+            problems.append(f"declaration: more than one code entry is analysed at {chain} `{address}`")
             continue
         expected.add(file_name)
         if not path.is_file():
             problems.append(f"`{entry.name}`: no list file `{file_name}` in the lists directory")
             continue
         found = load_list(path)
-        lists[entry.name] = found
-        if (found.chain, found.address) != (entry.chain, entry.address):
+        lists[chain][entry.name] = found
+        if (found.chain, found.address) != (chain, address):
             problems.append(f"`{file_name}`: describes {found.chain} `{found.address}`")
         if found.skeleton != entry.skeleton:
             problems.append(f"`{entry.name}`: the declaration has skeleton `{entry.skeleton}`, "
@@ -593,18 +605,26 @@ def match_lists(declaration: Declaration, lists_dir: Path, problems: list[str]) 
     return lists
 
 
-def harness_test_files(repo: Path, protocol_system: str) -> list[Path]:
-    """The harness test files of the protocol system, as paths relative to the repository root."""
+def manifest_chain(manifest: str) -> str:
+    """The chain a Substreams manifest is for, by the harness's file name convention: the first word
+    of the name, after a `test-` prefix; a plain `substreams.yaml` is for ethereum."""
+    name = Path(manifest).stem.removeprefix("test-")
+    return "ethereum" if name == "substreams" else name.split("-")[0]
+
+
+def harness_test_files(repo: Path, protocol_system: str) -> dict[str, list[Path]]:
+    """The harness test files of the protocol system by chain, as paths relative to the repository root."""
     if not (repo / "protocols/substreams").is_dir():
         raise InputError(f"{repo}: not a repository root, it has no protocols/substreams directory")
-    found = []
+    found = collections.defaultdict(list)
     for path in sorted(repo.glob(HARNESS_TESTS)):
         try:
             document = yaml.safe_load(path.read_text())
         except yaml.YAMLError as e:
             raise InputError(f"{path}: not valid YAML: {e}") from e
         if isinstance(document, dict) and document.get("protocol_system") == protocol_system:
-            found.append(path.relative_to(repo))
+            manifest = View(path, "", document).at("substreams_yaml_path").text()
+            found[manifest_chain(manifest)].append(path.relative_to(repo))
     return found
 
 
@@ -624,10 +644,11 @@ class Traced:
 
 def trace_alarms(declaration: Declaration, lists: dict[str, ListFile],
                  coverage: Coverage) -> tuple[list[str], dict[str, Traced]]:
-    by_skeleton = {entry.skeleton: entry for entry in declaration.code}
-    excluded = {e.address for e in declaration.excluded if e.chain == coverage.chain}
+    """The alarms of one run and what it executed per code entry; `lists` are those of the run's chain."""
+    by_skeleton = {entry.skeleton: entry for entry in declaration.on(coverage.chain)}
+    excluded = declaration.excluded_on(coverage.chain)
     entry_at = {address: by_skeleton[s] for address, s in coverage.skeletons.items() if s in by_skeleton}
-    traced = {entry.name: Traced() for entry in declaration.code}
+    traced = {entry.name: Traced() for entry in declaration.on(coverage.chain)}
     for address in sorted(entry_at):
         traced[entry_at[address].name].addresses.append(address)
 
@@ -654,7 +675,7 @@ def trace_alarms(declaration: Declaration, lists: dict[str, ListFile],
         code_skeleton = coverage.skeletons[address]
         if role == EXECUTOR_ROLE:
             alarms.append((0, address, "", 0, f"`{address}`: the executor's code has skeleton `{code_skeleton}`, "
-                           "which is not a declared code entry"))
+                           f"which is not a declared code entry on {coverage.chain}"))
         elif role is None and address not in excluded:
             keys = sorted({key for code, key, _ in coverage.frames if code == address})
             entered = f", entered with {ticks(keys)}" if keys else ""
@@ -736,9 +757,19 @@ class Item:
 
 
 @dataclass
+class DecisionProblem:
+    item: str
+    text: str
+    # The decision closes nothing on this chain, which is a problem only when that holds on every chain.
+    unused: bool = True
+
+
+@dataclass
 class EntryResult:
+    """The items of a code entry on one chain."""
+
     items: list[Item]
-    problems: list[str]
+    problems: list[DecisionProblem]
 
     def count(self, kind: str, *closed: str) -> int:
         return sum(1 for item in self.items if item.kind == kind and item.closed in closed)
@@ -809,14 +840,15 @@ def decide(entry: CodeEntry, found: ListFile, declaration: Declaration, coverage
     for decision in entry.decisions:
         item = by_id.get(decision.item)
         if item is None:
-            problems.append(f"`{decision.item}`: the decision names an item that does not exist")
+            problems.append(DecisionProblem(decision.item, "the decision names an item that does not exist"))
         elif decision.item in decided:
-            problems.append(f"`{decision.item}`: a second decision for the same item")
+            problems.append(DecisionProblem(decision.item, "a second decision for the same item", unused=False))
         elif item.closed == "executed":
-            problems.append(f"`{decision.item}`: the decision is not needed, a traced call executed the edge")
+            problems.append(DecisionProblem(decision.item, "the decision is not needed, a traced call executed the "
+                                                           "edge"))
         elif item.closed == "panic":
-            problems.append(f"`{decision.item}`: the decision is not needed, the edge is the reverting edge of a "
-                            "panic guard")
+            problems.append(DecisionProblem(decision.item, "the decision is not needed, the edge is the reverting edge "
+                                                           "of a panic guard"))
         else:
             apply_decision(item, decision, declaration, coverage, traced)
         decided.add(decision.item)
@@ -826,6 +858,14 @@ def decide(entry: CodeEntry, found: ListFile, declaration: Declaration, coverage
             if item.kind == "branch" and not item.closed and not item.note:
                 item.closed = "unmeasured"
     return EntryResult(items, problems)
+
+
+def drop_used_elsewhere(results: list[EntryResult]):
+    """Drop the problem of an unused decision when another chain of the same code entry uses it."""
+    unused = [{p.item for p in result.problems if p.unused} for result in results]
+    unused_everywhere = set.intersection(*unused)
+    for result in results:
+        result.problems = [p for p in result.problems if not p.unused or p.item in unused_everywhere]
 
 
 def apply_decision(item: Item, decision: Decision, declaration: Declaration, coverage: Coverage | None,
@@ -846,7 +886,8 @@ def apply_decision(item: Item, decision: Decision, declaration: Declaration, cov
         return
 
     key, value = given[0], decision.keys[given[0]]
-    shown = f"`{key}: {str(value).lower() if isinstance(value, bool) else value}`"
+    text = str(value).lower() if isinstance(value, bool) else value
+    shown = f"`{key}: [{', '.join(map(str, value))}]`" if isinstance(value, list) else f"`{key}: {text}`"
     failure = None
     if key == "accepted":
         if isinstance(value, str) and value.strip():
@@ -896,20 +937,23 @@ def target_failure(call: Call, value, declaration: Declaration, coverage: Covera
     if not targets:
         return "the site has neither a traced target nor a constant target"
     if value == EXCLUDED_TARGET:
-        excluded = {e.address for e in declaration.excluded if e.chain == coverage.chain}
+        excluded = declaration.excluded_on(coverage.chain)
         for target, origin in targets:
             if target not in excluded:
                 return f"the {origin} target `{target}` is not an excluded contract on {coverage.chain}"
         return None
-    wanted = next((e for e in declaration.code if e.name == value), None)
-    if wanted is None:
-        return f"no code entry is named `{value}`"
     names = {e.skeleton: e.name for e in declaration.code}
+    wanted = value if isinstance(value, list) else [value]
+    if not wanted:
+        return "the list names no code entry"
+    for name in wanted:
+        if name not in names.values():
+            return f"no code entry is named `{name}`"
     for target, origin in targets:
         code_skeleton = coverage.skeletons.get(target)
         if code_skeleton is None:
             return f"no code of the {origin} target `{target}` executed in the run"
-        if code_skeleton != wanted.skeleton:
+        if names.get(code_skeleton) not in wanted:
             actual = f"the code entry `{names[code_skeleton]}`" if code_skeleton in names else "no code entry"
             return f"the {origin} target `{target}` has the skeleton of {actual}"
     return None
@@ -982,12 +1026,28 @@ def call_variants(call: Call) -> str:
     return "".join(lines)
 
 
-def render_entry(entry: CodeEntry, found: ListFile, result: EntryResult, coverage: Coverage | None,
+def constants_note(entry: CodeEntry, coverage: Coverage, traced: Traced) -> str | None:
+    """Says where the run executed code of the entry whose embedded constants the list may not describe."""
+    listed = entry.analysed_at[coverage.chain]
+    versions = {coverage.code[address] for address in traced.addresses}
+    if len(versions) > 1:
+        return (f"- embedded constants: {len(versions)} versions of the code executed, their coverage is merged and "
+                f"the list describes only `{listed}`")
+    if versions and listed not in traced.addresses:
+        return (f"- embedded constants: the list describes `{listed}`, which did not execute; the executed code may "
+                "embed others")
+    return None
+
+
+def render_entry(chain: str, entry: CodeEntry, found: ListFile, result: EntryResult, coverage: Coverage | None,
                  traced: Traced | None) -> list[str]:
     measured = traced is not None
-    lines = [f"## {entry.name}", "", f"- skeleton `{entry.skeleton}`, analysed at {entry.chain} `{entry.address}`"]
+    lines = [f"## {entry.name} on {chain}", "",
+             f"- skeleton `{entry.skeleton}`, analysed at `{entry.analysed_at[chain]}`"]
     if measured:
         lines.append(f"- executed at {ticks(traced.addresses)}" if traced.addresses else "- not executed in the run")
+        note = constants_note(entry, coverage, traced)
+        lines += [note] if note else []
 
     branch = [f"{result.count('branch', '', *'executed panic accepted unmeasured'.split())} feasible"]
     if measured:
@@ -1018,20 +1078,18 @@ def render_entry(entry: CodeEntry, found: ListFile, result: EntryResult, coverag
 
     section("Open", [f"`{i.id}` ({i.about}): {i.note or closing(i, traced)}{detail(i)}"
                      for i in result.items if not i.closed])
-    section("Decision problems", result.problems)
+    section("Decision problems", [f"`{p.item}`: {p.text}" for p in result.problems])
     section("Accepted", [f"`{i.id}` ({i.about}): {i.note}{detail(i)}" for i in result.items if i.closed == "accepted"])
     section("Not measured, for information", [f"`{i.id}` ({i.about})" for i in result.items if i.closed == "unmeasured"])
     return lines
 
 
-def render_excluded(declaration: Declaration, coverage: Coverage | None) -> list[str]:
+def render_excluded(excluded_contracts: list[Excluded], coverage: Coverage | None) -> list[str]:
     lines = []
-    for excluded in declaration.excluded:
-        line = f"- {excluded.chain} `{excluded.address}` ({excluded.reason}): "
+    for excluded in excluded_contracts:
+        line = f"- `{excluded.address}` ({excluded.reason}): "
         if coverage is None:
             line += "not measured"
-        elif excluded.chain != coverage.chain:
-            line += f"not on the run's chain {coverage.chain}"
         else:
             keys = sorted({key for code, key, _ in coverage.frames if code == excluded.address})
             line += f"entered with {ticks(keys)}" if keys else "not entered in the run"
@@ -1041,7 +1099,26 @@ def render_excluded(declaration: Declaration, coverage: Coverage | None) -> list
     return lines
 
 
-def check(declaration_path: Path, lists_dir: Path, coverage_path: Path | None, repo: Path) -> tuple[str, bool]:
+def load_runs(paths: list[Path], protocol_system: str, tests: dict[str, list[Path]],
+              problems: list[str]) -> dict[str, Coverage]:
+    """The coverage of every measured chain, by chain; what does not fit goes to `problems`."""
+    runs: dict[str, Coverage] = {}
+    for coverage in map(load_coverage, paths):
+        if coverage.chain in runs:
+            problems.append(f"coverage: `{runs[coverage.chain].path.name}` and `{coverage.path.name}` are both of runs "
+                            f"on {coverage.chain}")
+        runs[coverage.chain] = coverage
+        if not coverage.passed:
+            problems.append(f"coverage: `{coverage.path.name}` is of a failed run (`passed` is false)")
+        if coverage.protocol_system != protocol_system:
+            problems.append(f"coverage: `{coverage.path.name}` is of the protocol system `{coverage.protocol_system}`")
+    for chain in sorted(tests.keys() - runs.keys()):
+        problems.append(f"coverage: required for {chain}, {ticks(tests[chain], ' and ')} tests this protocol system; "
+                        "run the harness with `--coverage <file>` and pass the file to this check")
+    return runs
+
+
+def check(declaration_path: Path, lists_dir: Path, coverage_paths: list[Path], repo: Path) -> tuple[str, bool]:
     """The Markdown summary, and whether anything is open."""
     protocol_system = declaration_path.stem
     declaration = load_declaration(declaration_path)
@@ -1049,54 +1126,61 @@ def check(declaration_path: Path, lists_dir: Path, coverage_path: Path | None, r
 
     problems: list[str] = []
     lists = match_lists(declaration, lists_dir, problems)
-    tests = harness_test_files(repo, protocol_system)
-    coverage = load_coverage(coverage_path) if coverage_path else None
-    if coverage is None and tests:
-        problems.append(f"coverage: required, {ticks(tests, ' and ')} tests this protocol system; run the harness "
-                        "with `--coverage <file>` and pass the file to this check")
-    if coverage is not None and not coverage.passed:
-        problems.append(f"coverage: `{coverage.path.name}` is of a failed run (`passed` is false)")
-    if coverage is not None and coverage.protocol_system != protocol_system:
-        problems.append(f"coverage: `{coverage.path.name}` is of the protocol system `{coverage.protocol_system}`")
+    runs = load_runs(coverage_paths, protocol_system, harness_test_files(repo, protocol_system), problems)
     if problems:
         lines += [f"- result: open ({plural(len(problems), 'input problem')}, nothing else was checked)", "",
                   "## Input problems", "", *(f"- {p}" for p in problems)]
         return "\n".join(lines), True
 
-    alarms, traced = trace_alarms(declaration, lists, coverage) if coverage is not None else ([], {})
+    # In the order the declaration names them, then those only a run is on.
+    chains = list(dict.fromkeys([*(chain for entry in declaration.code for chain in entry.analysed_at), *runs]))
+    alarms: dict[str, list[str]] = {}
+    traced: dict[str, dict[str, Traced]] = {chain: {} for chain in chains}
+    for chain, coverage in runs.items():
+        alarms[chain], traced[chain] = trace_alarms(declaration, lists[chain], coverage)
     results = {
-        entry.name: decide(entry, lists[entry.name], declaration, coverage, traced.get(entry.name))
-        for entry in declaration.code
+        (chain, entry.name): decide(entry, lists[chain][entry.name], declaration, runs.get(chain),
+                                    traced[chain].get(entry.name))
+        for chain in chains for entry in declaration.on(chain)
     }
+    for entry in declaration.code:
+        drop_used_elsewhere([results[chain, entry.name] for chain in entry.analysed_at])
+
+    alarm_count = sum(map(len, alarms.values()))
     open_items = sum(r.open_count() for r in results.values())
     decision_problems = sum(len(r.problems) for r in results.values())
-    is_open = bool(alarms or open_items or decision_problems)
+    is_open = bool(alarm_count or open_items or decision_problems)
 
-    counts = ", ".join([plural(len(alarms), "alarm"), plural(open_items, "open item"),
+    counts = ", ".join([plural(alarm_count, "alarm"), plural(open_items, "open item"),
                         plural(decision_problems, "decision problem")])
     lines.append(f"- result: open ({counts})" if is_open else "- result: closed")
-    if coverage is not None:
-        lines.append(f"- coverage: {plural(coverage.traces, 'trace')} on {coverage.chain}")
-    else:
-        lines.append("- coverage: not measured, no harness test file")
-    if alarms:
-        lines += ["", "## Alarms", "", *(f"- {a}" for a in alarms)]
-    for entry in declaration.code:
-        lines += ["", *render_entry(entry, lists[entry.name], results[entry.name], coverage, traced.get(entry.name))]
-    if declaration.excluded:
-        lines += ["", "## Excluded contracts", "", *render_excluded(declaration, coverage)]
+    for chain in chains:
+        measured = plural(runs[chain].traces, "trace") if chain in runs else "not measured, no harness test file"
+        lines.append(f"- coverage on {chain}: {measured}")
+    for chain in chains:
+        if alarms.get(chain):
+            lines += ["", f"## Alarms on {chain}", "", *(f"- {a}" for a in alarms[chain])]
+    for chain in chains:
+        for entry in declaration.on(chain):
+            lines += ["", *render_entry(chain, entry, lists[chain][entry.name], results[chain, entry.name],
+                                        runs.get(chain), traced[chain].get(entry.name))]
+    for chain in dict.fromkeys([*chains, *(e.chain for e in declaration.excluded)]):
+        excluded = [e for e in declaration.excluded if e.chain == chain]
+        if excluded:
+            lines += ["", f"## Excluded contracts on {chain}", "", *render_excluded(excluded, runs.get(chain))]
     return "\n".join(lines), is_open
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="check.py",
-        description="Check a bytecode declaration against the list files and a coverage file.",
+        description="Check a bytecode declaration against the list files and the coverage files.",
     )
     parser.add_argument("--declaration", type=Path, required=True,
                         help="protocols/testing/bytecode/<protocol_system>.yaml")
     parser.add_argument("--lists", type=Path, required=True, help="directory of the list files of analyse.py")
-    parser.add_argument("--coverage", type=Path, help="coverage file of the harness's range run")
+    parser.add_argument("--coverage", type=Path, action="append", default=[],
+                        help="coverage file of the harness's range run; one per chain, repeat the option")
     parser.add_argument("--repo", type=Path, default=REPO, help="repository root (default: this script's repository)")
     args = parser.parse_args(argv)
     try:

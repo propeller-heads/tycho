@@ -1,11 +1,11 @@
 # Bytecode check: example_system
 
 - result: closed
-- coverage: 4 traces on base
+- coverage on base: 4 traces
 
-## executor
+## executor on base
 
-- skeleton `0x3937935f7dd581e89fd215d7fdfd237d057ffc92d9a4f3d0525a197b0e6461f7`, analysed at base `0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1`
+- skeleton `0x3937935f7dd581e89fd215d7fdfd237d057ffc92d9a4f3d0525a197b0e6461f7`, analysed at `0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1`
 - executed at `0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1`
 - branch edges: 2 feasible, 2 executed, 0 panic-exempt, 0 accepted, 0 open, 0 ruled out by a constant
 - reads: 2 decided, 0 open
@@ -20,10 +20,11 @@
 - `call:60` (CALL at pc 60, not traced): callback path that the encoder never selects
 - `writer:transient.array(0x5, 4)/0x01020304` (no caller check found): written and read within the same swap
 
-## pool
+## pool on base
 
-- skeleton `0xc36335eb4d8a2306c63e20809ffb2c01291a86f23fddbd73ffede63b2ed9323e`, analysed at base `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`
+- skeleton `0xc36335eb4d8a2306c63e20809ffb2c01291a86f23fddbd73ffede63b2ed9323e`, analysed at `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`
 - executed at `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`, `0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2`
+- embedded constants: 2 versions of the code executed, their coverage is merged and the list describes only `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`
 - branch edges: 8 feasible, 5 executed, 1 panic-exempt, 2 accepted, 0 open, 4 ruled out by a constant
 - reads: 4 decided, 0 open
 - calls: 2 decided, 0 open
@@ -41,10 +42,13 @@
 - `writer:mapping(mapping(0x3))+1/other` (no caller check found): reached by no selector that the indexer has to follow
 - `writer:slot(0x1)[0:19]/0x03fa0d0b` (guarded by `CALLER == slot(0x0)[0:19]`): indexed from the event the setter emits
 
-## Excluded contracts
+## Excluded contracts on base
 
-- base `0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1` (traded token): entered with `0x70a08231`, `0xa9059cbb`; standard ERC-20 selectors only
-- base `0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2` (traded token): entered with `0xa9059cbb`; standard ERC-20 selectors only
-- base `0xc3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3` (traded token): not entered in the run
-- base `0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1` (rate oracle with a fixed rate): entered with `0xf36089ec`
-- ethereum `0xc4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4` (traded token): not on the run's chain base
+- `0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1` (traded token): entered with `0x70a08231`, `0xa9059cbb`; standard ERC-20 selectors only
+- `0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2` (traded token): entered with `0xa9059cbb`; standard ERC-20 selectors only
+- `0xc3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3` (traded token): not entered in the run
+- `0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1` (rate oracle with a fixed rate): entered with `0xf36089ec`
+
+## Excluded contracts on ethereum
+
+- `0xc4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4` (traded token): not measured

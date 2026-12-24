@@ -81,11 +81,11 @@ class CheckCase(unittest.TestCase):
         test_file.write_text(f'substreams_yaml_path: ./base-example.yaml\nprotocol_system: "{protocol_system}"\ntests: []\n')
         return repo
 
-    def check(self, coverage: bool = True, repo: Path | None = None) -> tuple[int, str, str]:
+    def check(self, coverage: bool | list[str] = True, repo: Path | None = None) -> tuple[int, str, str]:
         argv = ["--declaration", str(self.dir / "example_system.yaml"), "--lists", str(self.dir / "lists"),
                 "--repo", str(repo or self.repo)]
-        if coverage:
-            argv += ["--coverage", str(self.dir / "coverage.json")]
+        for file in ["coverage.json"] if coverage is True else coverage or []:
+            argv += ["--coverage", str(self.dir / file)]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = check.main(argv)
@@ -220,7 +220,7 @@ class ExcludedTest(CheckCase):
         code, out, _ = self.check()
         self.assertEqual(code, 0)
         self.assertIn(
-            f"- base `{TOKEN_Y}` (traded token): entered with `0x06fdde03`, `0x095ea7b3`, `0x18160ddd`, "
+            f"- `{TOKEN_Y}` (traded token): entered with `0x06fdde03`, `0x095ea7b3`, `0x18160ddd`, "
             "`0x23b872dd`, `0x313ce567`, `0x70a08231`, `0x95d89b41`, `0xa9059cbb`, `0xdd62ed3e`; "
             "standard ERC-20 selectors only",
             out.splitlines(),
@@ -231,12 +231,12 @@ class ExcludedTest(CheckCase):
         self.enter_token_y(["0xa9059cbb", "0x40c10f19"])
         code, out, _ = self.check()
         self.assertEqual(code, 0)
-        self.assertIn(f"- base `{TOKEN_Y}` (traded token): entered with `0x40c10f19`, `0xa9059cbb`", out.splitlines())
+        self.assertIn(f"- `{TOKEN_Y}` (traded token): entered with `0x40c10f19`, `0xa9059cbb`", out.splitlines())
 
     def test_a_call_without_input_drops_the_note(self):
         self.enter_token_y(["empty"])
         _, out, _ = self.check()
-        self.assertIn(f"- base `{TOKEN_Y}` (traded token): entered with `empty`", out.splitlines())
+        self.assertIn(f"- `{TOKEN_Y}` (traded token): entered with `empty`", out.splitlines())
 
 
 class AlarmTest(CheckCase):
@@ -245,8 +245,8 @@ class AlarmTest(CheckCase):
         self.assertEqual(code, 1)
         lines = out.splitlines()
         self.assertEqual(lines[2], result)
-        start = lines.index("## Alarms")
-        self.assertLess(start, lines.index("## executor"))
+        start = lines.index("## Alarms on base")
+        self.assertLess(start, lines.index("## executor on base"))
         self.assertEqual(lines[start + 2:start + 2 + len(alarms) + 1], [*(f"- {a}" for a in alarms), ""])
 
     def test_executed_code_that_is_neither_declared_nor_excluded(self):
@@ -278,7 +278,7 @@ class AlarmTest(CheckCase):
         self.edit("coverage.json", change)
         # The executor entry did not execute: its two branch edges and its `target` decision are open.
         self.assert_alarms(
-            [f"`{EXECUTOR}`: the executor's code has skeleton `{STOP_SKELETON}`, which is not a declared code entry"],
+            [f"`{EXECUTOR}`: the executor's code has skeleton `{STOP_SKELETON}`, which is not a declared code entry on base"],
             "- result: open (1 alarm, 3 open items, 0 decision problems)",
         )
 
@@ -291,7 +291,7 @@ class AlarmTest(CheckCase):
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         self.assertIn(
-            f"- `{EXECUTOR}`: the executor's code has skeleton `{STOP_SKELETON}`, which is not a declared code entry",
+            f"- `{EXECUTOR}`: the executor's code has skeleton `{STOP_SKELETON}`, which is not a declared code entry on base",
             out.splitlines(),
         )
 
@@ -714,7 +714,7 @@ class CoverageRequirementTest(CheckCase):
             "\n"
             "## Input problems\n"
             "\n"
-            "- coverage: required, `protocols/substreams/base-example/integration_test.tycho.yaml` tests this "
+            "- coverage: required for base, `protocols/substreams/base-example/integration_test.tycho.yaml` tests this "
             "protocol system; run the harness with `--coverage <file>` and pass the file to this check\n"
         ))
 
@@ -723,7 +723,7 @@ class CoverageRequirementTest(CheckCase):
         self.assertEqual(code, 1)
         lines = out.splitlines()
         self.assertEqual(lines[2:4], ["- result: open (0 alarms, 5 open items, 0 decision problems)",
-                                      "- coverage: not measured, no harness test file"])
+                                      "- coverage on base: not measured, no harness test file"])
         needs_a_run = "needs a run: it is checked against a coverage file, and none was given"
         for line in (
             f"- `call:50` (CALL at pc 50, `swap(uint256)`, argument 0 from `read:transient.array(0x5, 4)`): `target: pool` {needs_a_run}",
@@ -782,6 +782,168 @@ class CoverageRequirementTest(CheckCase):
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         self.assertEqual(out.splitlines()[6:], ["- coverage: `coverage.json` is of the protocol system `other_system`"])
+
+
+class ChainsTest(CheckCase):
+    """The executor and the pool on a second chain, arbitrum: the same code at the same addresses."""
+
+    def setUp(self):
+        super().setUp()
+        for address in (EXECUTOR, POOL_A):
+            text = (self.dir / f"lists/base-{address}.json").read_text()
+            self.assertEqual(text.count('"chain": "base"'), 1)
+            (self.dir / f"lists/arbitrum-{address}.json").write_text(
+                text.replace('"chain": "base"', '"chain": "arbitrum"'))
+            self.declare(f'{{ base: "{address}" }}', f'{{ base: "{address}", arbitrum: "{address}" }}')
+        shutil.copy(self.dir / "coverage.json", self.dir / "arbitrum.json")
+        self.edit("arbitrum.json", lambda data: data.update(chain="arbitrum"))
+        excluded = "".join(f'  - {{ chain: arbitrum, address: "{a}", reason: outside }}\n'
+                           for a in (TOKEN_X, TOKEN_Y, ORACLE))
+        self.declare("excluded:\n", "excluded:\n" + excluded)
+        self.both = ["coverage.json", "arbitrum.json"]
+
+    def assert_open(self, result: str, *expected: str) -> list[str]:
+        code, out, _ = self.check(self.both)
+        self.assertEqual(code, 1)
+        lines = out.splitlines()
+        self.assertEqual(lines[2], result)
+        for line in expected:
+            self.assertIn(line, lines)
+        return lines
+
+    def without_edge(self, file: str, pc: int, edge: str):
+        def change(data):
+            kept = [e for e in data["edges"] if (e["pc"], e["edge"]) != (pc, edge)]
+            self.assertLess(len(kept), len(data["edges"]))
+            data["edges"] = kept
+
+        self.edit(file, change)
+
+    def test_every_chain_closed(self):
+        code, out, _ = self.check(self.both)
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[2:5], [CLOSED, "- coverage on base: 4 traces", "- coverage on arbitrum: 4 traces"])
+        self.assertEqual([line for line in lines if line.startswith("## ")], [
+            "## executor on base", "## pool on base", "## executor on arbitrum", "## pool on arbitrum",
+            "## Excluded contracts on base", "## Excluded contracts on arbitrum", "## Excluded contracts on ethereum"])
+
+    def test_edge_executed_on_one_chain_is_open_on_the_other(self):
+        self.without_edge("arbitrum.json", 400, "taken")
+        lines = self.assert_open("- result: open (0 alarms, 1 open item, 0 decision problems)")
+        item = lines.index("- `branch:400/taken` (fork): closes with a traced call that executes it or "
+                           "`accepted: <reason>`")
+        self.assertGreater(item, lines.index("## pool on arbitrum"))
+
+    def test_decision_that_only_one_chain_needs(self):
+        self.without_edge("arbitrum.json", 400, "taken")
+        self.declare("      - item: branch:300/fallthrough\n",
+                     "      - item: branch:400/taken\n        accepted: a reason\n"
+                     "      - item: branch:300/fallthrough\n")
+        code, out, _ = self.check(self.both)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("- `branch:400/taken` (fork): a reason"), 1)
+
+    def test_decision_that_no_chain_needs(self):
+        self.declare("      - item: branch:300/fallthrough\n",
+                     "      - item: branch:400/taken\n        accepted: a reason\n"
+                     "      - item: branch:300/fallthrough\n")
+        self.assert_open("- result: open (0 alarms, 0 open items, 2 decision problems)",
+                         "- `branch:400/taken`: the decision is not needed, a traced call executed the edge")
+
+    def test_condition_that_holds_on_one_chain_only(self):
+        self.edit("arbitrum.json", lambda data: data.update(attributes=["fee"]))
+        self.assert_open("- result: open (0 alarms, 1 open item, 0 decision problems)",
+                         "- `read:slot(0x1)[0:19]` (slot, read at pc 150, written by `0x03fa0d0b`): "
+                         "`tracked: attribute:pocket` fails: the run's `attributes` have no `pocket`")
+
+    def split_pool(self):
+        """On arbitrum the pool is other code, 0x00, declared as an entry of its own that lists nothing."""
+        self.declare(f'{{ base: "{POOL_A}", arbitrum: "{POOL_A}" }}', f'{{ base: "{POOL_A}" }}')
+        self.declare("excluded:\n", f'  - name: pool-arbitrum\n    skeleton: "{STOP_SKELETON}"\n'
+                     f'    analysed_at: {{ arbitrum: "{POOL_A}" }}\n    entrypoints: ["0x1a019e37", "0x2e1a7d4d"]\n'
+                     "    decisions: []\nexcluded:\n")
+
+        def other_list(data):
+            data["contract"]["skeleton"] = STOP_SKELETON
+            data.update(branches=[], reads=[], calls=[], env=[])
+
+        def other_code(data):
+            for pool in (POOL_A, POOL_B):
+                data["code"][pool] = "0x00"
+            for records in ("edges", "reads", "calls"):
+                data[records] = [r for r in data[records] if r["code"] not in (POOL_A, POOL_B)]
+
+        self.edit(f"lists/arbitrum-{POOL_A}.json", other_list)
+        self.edit("arbitrum.json", other_code)
+
+    def test_target_that_differs_per_chain(self):
+        self.split_pool()
+        self.assert_open("- result: open (0 alarms, 1 open item, 0 decision problems)",
+                         "- `call:50` (CALL at pc 50, `swap(uint256)`, argument 0 from `read:transient.array(0x5, 4)`, "
+                         f"traced to `{POOL_A}`, `{POOL_B}`): `target: pool` fails: the traced target `{POOL_A}` has "
+                         "the skeleton of the code entry `pool-arbitrum`")
+        self.declare("target: pool", "target: [pool, pool-arbitrum]")
+        code, out, _ = self.check(self.both)
+        self.assertEqual((code, out.splitlines()[2]), (0, CLOSED))
+
+    def test_target_list_with_a_name_that_is_not_declared(self):
+        self.declare("target: pool", "target: [pool, vault]")
+        self.assert_open("- result: open (0 alarms, 2 open items, 0 decision problems)",
+                         "- `call:50` (CALL at pc 50, `swap(uint256)`, argument 0 from `read:transient.array(0x5, 4)`, "
+                         f"traced to `{POOL_A}`, `{POOL_B}`): `target: [pool, vault]` fails: no code entry is named "
+                         "`vault`")
+
+    def test_code_declared_on_another_chain_only(self):
+        self.declare(f'{{ base: "{EXECUTOR}", arbitrum: "{EXECUTOR}" }}', f'{{ base: "{EXECUTOR}" }}')
+        (self.dir / f"lists/arbitrum-{EXECUTOR}.json").unlink()
+        self.assert_open("- result: open (1 alarm, 0 open items, 0 decision problems)", "## Alarms on arbitrum",
+                         f"- `{EXECUTOR}`: the executor's code has skeleton `{EXECUTOR_SKELETON}`, which is not a "
+                         "declared code entry on arbitrum")
+
+    def test_chain_with_a_harness_test_and_no_run(self):
+        test_file = self.repo / "protocols/substreams/base-example/integration_test_arbitrum.tycho.yaml"
+        test_file.write_text("substreams_yaml_path: ./test-arbitrum-example.yaml\nprotocol_system: example_system\n")
+        code, out, _ = self.check()
+        self.assertEqual(code, 1)
+        self.assertEqual(out.splitlines()[6:], [
+            "- coverage: required for arbitrum, "
+            "`protocols/substreams/base-example/integration_test_arbitrum.tycho.yaml` tests this protocol system; run "
+            "the harness with `--coverage <file>` and pass the file to this check"])
+
+    def test_two_runs_on_one_chain(self):
+        shutil.copy(self.dir / "coverage.json", self.dir / "again.json")
+        code, out, _ = self.check(["coverage.json", "again.json"])
+        self.assertEqual(code, 1)
+        self.assertIn("- coverage: `coverage.json` and `again.json` are both of runs on base", out.splitlines())
+
+    def test_manifest_names(self):
+        self.assertEqual(check.manifest_chain("./substreams.yaml"), "ethereum")
+        self.assertEqual(check.manifest_chain("./base-aero-cl.yaml"), "base")
+        self.assertEqual(check.manifest_chain("./test-base-lunarbase.yaml"), "base")
+
+
+class EmbeddedConstantsTest(CheckCase):
+    """The pools execute as 0x60aa… and 0x60cc…, one skeleton with two sets of constants."""
+
+    def test_contracts_with_the_same_constants(self):
+        def change(data):
+            data["code"][POOL_B] = data["code"][POOL_A]
+
+        self.edit("coverage.json", change)
+        _, out, _ = self.check()
+        self.assertNotIn("embedded constants", out)
+
+    def test_listed_contract_that_did_not_execute(self):
+        def change(data):
+            del data["code"][POOL_A]
+            for records in ("frames", "edges", "reads", "calls"):
+                data[records] = [r for r in data[records] if r["code"] != POOL_A]
+
+        self.edit("coverage.json", change)
+        _, out, _ = self.check()
+        self.assertIn(f"- embedded constants: the list describes `{POOL_A}`, which did not execute; the executed code "
+                      "may embed others", out.splitlines())
 
 
 class InputsAgreeTest(CheckCase):
@@ -854,10 +1016,10 @@ class InputFormatTest(CheckCase):
             "selector) as a quoted lowercase hex string with 0x, found the integer 16909060")
 
     def test_uppercase_address_in_the_declaration(self):
-        self.declare(f'analysed_at: {{ chain: base, address: "{POOL_A}" }}',
-                     'analysed_at: { chain: base, address: "0xA1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1" }')
+        self.declare(f'analysed_at: {{ base: "{POOL_A}" }}',
+                     'analysed_at: { base: "0xA1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1" }')
         self.assert_input_error(
-            f"{self.dir}/example_system.yaml: code[1].analysed_at.address: expected a 20-byte address as a quoted "
+            f"{self.dir}/example_system.yaml: code[1].analysed_at.base: expected a 20-byte address as a quoted "
             "lowercase hex string with 0x, found the text `0xA1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1`")
 
     def test_unknown_field_in_the_declaration(self):

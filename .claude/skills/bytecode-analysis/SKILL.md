@@ -61,23 +61,24 @@ Read the result in this order:
 
 ## Coverage and the check
 
-1. Run the protocol's range test with coverage (`protocols/testing/README.md` § Coverage file):
+1. Run the protocol's range test with coverage, once per chain it has a test file for
+   (`protocols/testing/README.md` § Coverage file):
 
    ```bash
-   cargo run --release -- range --package <package> --chain <chain> --coverage <run>/coverage.json
+   cargo run --release -- range --package <package> --chain <chain> --coverage <run>/<chain>.coverage.json
    ```
 
 2. Write the lists again with the keys the run entered (`frames` in the coverage file), for every
    address in its `code` map that is in scope. The executor's bytecode is in that map:
-   `jq -r '.code["<address>"]' <run>/coverage.json > executor.hex`.
+   `jq -r '.code["<address>"]' <run>/<chain>.coverage.json > executor.hex`.
 3. Write `protocols/testing/bytecode/<protocol_system>.yaml`: one `code` entry per skeleton in
-   scope, one `excluded` entry per contract left out.
-4. Run the check and close what it lists:
+   scope, with an address per chain it is used on, and one `excluded` entry per contract left out.
+4. Run the check with the coverage file of every chain and close what it lists:
 
    ```bash
    mise exec -- uv run --script .claude/skills/bytecode-analysis/scripts/check.py \
      --declaration protocols/testing/bytecode/<protocol_system>.yaml \
-     --lists <run>/bytecode --coverage <run>/coverage.json
+     --lists <run>/bytecode --coverage <run>/<chain>.coverage.json [--coverage …]
    ```
 
    - An **alarm** means the run executed something the lists do not have: an entry key that was
@@ -90,8 +91,12 @@ Read the result in this order:
      reason. An `accepted` decision and an `excluded` entry are shown to the person like a
      relaxed test.
 
-A protocol system without a harness test file has no coverage: the check prints `coverage: not
-measured, no harness test file`, lists its branches for information, and still requires a
+A run on one chain closes nothing on another, also where the skeleton is the same. Within a run, the
+coverage of all contracts with one skeleton is merged; the summary's `embedded constants` line says
+when their constants differ, and a branch on such a constant then needs a look by hand.
+
+A chain without a harness test file has no coverage: the check prints `not measured, no harness
+test file`, lists its branches for information, and still requires a
 decision for every read, call, environment read and writer.
 
 ## Tests
