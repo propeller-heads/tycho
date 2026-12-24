@@ -1,4 +1,8 @@
-use std::{collections::HashMap, str::FromStr, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    str::FromStr,
+    sync::Arc,
+};
 
 use alloy::{
     primitives::{
@@ -12,6 +16,7 @@ use alloy::{
 };
 use miette::{miette, IntoDiagnostic, WrapErr};
 use num_bigint::BigUint;
+use serde::Serialize;
 use tracing::{debug, warn};
 use tycho_common::{
     models::{token::Token, Chain, NativeAsset},
@@ -796,6 +801,39 @@ pub fn setup_router_overwrites(
 
     state_overwrites.insert(router_address, router_override.with_state_diff(router_state_diff));
     Ok(state_overwrites)
+}
+
+/// What a contract is whose code [`setup_router_overwrites`] plants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlantedContract {
+    Router,
+    Executor,
+    FeeCalculator,
+}
+
+/// The contracts `overwrites` plants code at, where `overwrites` is what
+/// [`setup_router_overwrites`] built for the router at `router_address`: the router, the fee
+/// calculator at [`FEE_CALCULATOR_ADDRESS`], and an executor at every other address.
+pub(crate) fn planted_contracts(
+    router_address: Address,
+    overwrites: &AddressHashMap<AccountOverride>,
+) -> miette::Result<BTreeMap<Address, PlantedContract>> {
+    let fee_calculator_address = Address::from_str(FEE_CALCULATOR_ADDRESS).into_diagnostic()?;
+    Ok(overwrites
+        .iter()
+        .filter(|(_, account)| account.code.is_some())
+        .map(|(address, _)| {
+            let contract = if *address == router_address {
+                PlantedContract::Router
+            } else if *address == fee_calculator_address {
+                PlantedContract::FeeCalculator
+            } else {
+                PlantedContract::Executor
+            };
+            (*address, contract)
+        })
+        .collect())
 }
 
 /// A pAMM quote's simulation overrides as account overwrites for

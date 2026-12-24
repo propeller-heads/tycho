@@ -1,0 +1,36 @@
+{
+  "contract": {
+    "chain": "base",
+    "address": "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+    "block": 1000,
+    "code_hash": "0xa53324f05bb72c36c43c6c3af7951c703ce0a576df8a073b7ad431edabd659da",
+    "skeleton": "0xa53324f05bb72c36c43c6c3af7951c703ce0a576df8a073b7ad431edabd659da",
+    "constants": {},
+    "gigahorse": { "commit": "1b06cef82f0a29790e87f576eba6d6d793170d70", "mode": "default", "context_depth": 20 },
+    "partial": [],
+    "ruled_out": { "0x01020304": 0 },
+    "unreferenced_unreachable_blocks": [],
+    "diagnostics": []
+  },
+  "entrypoints": { "0x01020304": "swap(uint256,bytes)" },
+  "branches": [
+    { "pc": 10, "kind": "fork",
+      "feasible": { "0x01020304": ["taken", "fallthrough"] } }
+  ],
+  "reads": [
+    { "id": "read:transient.array(0x5, 4)", "kind": "array", "keys": [null],
+      "sites": [ { "pc": 30, "op": "TLOAD", "entrypoints": ["0x01020304"] } ],
+      "writers": [ { "selector": "0x01020304", "guard": null } ] },
+    { "id": "read:unmodelled@20", "kind": "unmodelled",
+      "sites": [ { "pc": 20, "op": "TLOAD", "entrypoints": ["0x01020304"] } ],
+      "writers": [] }
+  ],
+  "calls": [
+    { "id": "call:50", "pc": 50, "op": "CALL", "entrypoints": ["0x01020304"],
+      "target": null, "selector": "0x1a019e37", "signature": "swap(uint256)",
+      "arguments": ["read:transient.array(0x5, 4)"] },
+    { "id": "call:60", "pc": 60, "op": "CALL", "entrypoints": ["0x01020304"],
+      "target": null, "selector": null, "signature": null, "arguments": [] }
+  ],
+  "env": []
+}

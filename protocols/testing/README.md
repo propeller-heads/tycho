@@ -457,6 +457,28 @@ bps, kept with its sign (negative when the simulation overquotes), and the large
 `executed - simulated` in magnitude, in base units of the token out named by
 `largest_difference_token`, which may come from another execution.
 
+### Coverage file
+
+`range --coverage <path>` traces every execution check a second time, with the same transaction,
+block, state overrides and block overrides, and writes what those calls executed to the file as
+JSON when the run ends: per contract and entry selector, the JUMPI edges taken, the storage slots
+read and the calls made, with the inputs of the hashes behind mapping slots and the runtime
+bytecode of every contract that ran. `.claude/skills/bytecode-analysis/formats.md` describes the
+file.
+
+The traces are two `debug_traceCall`s per check on the run's RPC, one with `callTracer` and one
+with the node's opcode logger (no `tracer`). The logger returns every step of the call, tens of
+megabytes for a swap of a million gas, and a node may cap the size of a response: a check past that
+cap fails its test with the node's error.
+
+```bash
+cargo run -- range --package "ethereum-foo" --coverage coverage.json
+```
+
+One run writes one file for all its tests. A test fails when the node refuses a trace, and when an
+address holds different code at its snapshot block than at an earlier test's: the file has one bytecode per address, so such tests are recorded in runs of
+their own, selected with `--match-test`.
+
 ## How to Run with Docker
 
 ```bash

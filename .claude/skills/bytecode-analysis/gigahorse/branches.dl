@@ -1,0 +1,147 @@
+// Branch records: for every JUMPI reached under a listed entry key its
+// feasible edges, and whether one edge always reverts (a guard) and why.
+//
+// A pc can have several statements, because the decompiler clones blocks into
+// the contexts it inlines them into. A fact about a pc holds for all of its
+// statements unless it says otherwise.
+
+#pragma once
+#include "reach.dl"
+
+.decl BranchStmt(s: Statement, b: Block, pc: symbol)
+BranchStmt(s, b, pc) :- JumpiBlock(b, s, _), StmtPc(s, pc).
+
+// ----------------------------------------------------- feasible edges
+
+.decl BranchEdge(pc: symbol, key: symbol, edge: symbol)
+BranchEdge(pc, k, "taken") :- Listed(k), CondMayBeNonZero(k, b), BranchStmt(_, b, pc).
+BranchEdge(pc, k, "fallthrough") :- Listed(k), CondMayBeZero(k, b), BranchStmt(_, b, pc).
+
+// ------------------------------------------------ edges that always revert
+// Key-independent: an edge always reverts when no path from its target block
+// can halt successfully or return to the caller of the function it is in.
+
+.decl RevertBlock(b: Block)
+RevertBlock(b) :-
+  Statement_Block(s, b), Statement_Opcode(s, op), (op = "REVERT" ; op = "THROW" ; op = "INVALID").
+
+.decl HaltBlock(b: Block)
+HaltBlock(b) :-
+  Statement_Block(s, b), Statement_Opcode(s, op),
+  (op = "RETURN" ; op = "STOP" ; op = "SELFDESTRUCT").
+
+// Can reach a return to the caller of its function.
+.decl MayReturn(b: Block)
+MayReturn(b) :- ReturnBlock(b, _).
+MayReturn(b) :- ConstantTargetEdge(b, n), MayReturn(n).
+MayReturn(b) :- LocalBlockEdge(b, n), !FunctionCallReturn(b, _, n), MayReturn(n).
+MayReturn(b) :- FunctionCallReturn(b, fn, n), FnEntry(fn, en), MayReturn(en), MayReturn(n).
+
+// Can reach a successful halt of the transaction frame.
+.decl MayHalt(b: Block)
+MayHalt(b) :- HaltBlock(b).
+MayHalt(b) :- LocalBlockEdge(b, n), !FunctionCallReturn(b, _, n), MayHalt(n).
+MayHalt(b) :- CallGraphEdge(b, fn), FnEntry(fn, en), MayHalt(en).
+MayHalt(b) :- FunctionCallReturn(b, fn, n), FnEntry(fn, en), MayReturn(en), MayHalt(n).
+MayHalt(b) :- ConstantTargetEdge(b, n), MayHalt(n).
+// The callee of a call through a function pointer is unknown.
+MayHalt(b) :- DynamicPrivateCall(b, _).
+
+.decl MayEndWell(b: Block)
+MayEndWell(b) :- MayReturn(b) ; MayHalt(b).
+
+// An edge the decompiler's graph lacks counts as one that may end well.
+.decl TakenMayEndWell(b: Block)
+TakenMayEndWell(b) :- StrictTakenEdge(b, n), MayEndWell(n).
+TakenMayEndWell(b) :- JumpiBlock(b, _, _), ConstantTargetEdge(b, n), MayEndWell(n).
+TakenMayEndWell(b) :- JumpiBlock(b, _, _), !StrictTakenEdge(b, _), !ConstantTargetEdge(b, _).
+
+.decl FallMayEndWell(b: Block)
+FallMayEndWell(b) :- StrictFallEdge(b, n), MayEndWell(n).
+FallMayEndWell(b) :- JumpiBlock(b, _, _), !StrictFallEdge(b, _).
+
+.decl PcTakenMayEndWell(pc: symbol)
+PcTakenMayEndWell(pc) :- BranchStmt(_, b, pc), TakenMayEndWell(b).
+
+.decl PcFallMayEndWell(pc: symbol)
+PcFallMayEndWell(pc) :- BranchStmt(_, b, pc), FallMayEndWell(b).
+
+// A guard: exactly one edge always reverts, in every statement of the pc.
+.decl Guard(pc: symbol, revertsOn: symbol)
+Guard(pc, "taken") :- BranchStmt(_, _, pc), !PcTakenMayEndWell(pc), PcFallMayEndWell(pc).
+Guard(pc, "fallthrough") :- BranchStmt(_, _, pc), PcTakenMayEndWell(pc), !PcFallMayEndWell(pc).
+
+// ------------------------------------------------------ why a guard reverts
+
+// The target block of the reverting edge of a guard statement, and the
+// blocks reachable from it.
+.decl RevertTarget(pc: symbol, n: Block)
+RevertTarget(pc, n) :- Guard(pc, "taken"), BranchStmt(_, b, pc), StrictTakenEdge(b, n).
+RevertTarget(pc, n) :- Guard(pc, "taken"), BranchStmt(_, b, pc), ConstantTargetEdge(b, n).
+RevertTarget(pc, n) :- Guard(pc, "fallthrough"), BranchStmt(_, b, pc), StrictFallEdge(b, n).
+
+.decl RevertRegion(n0: Block, b: Block)
+RevertRegion(n, n) :- RevertTarget(_, n).
+RevertRegion(n0, m) :- RevertRegion(n0, b), LocalBlockEdge(b, m).
+RevertRegion(n0, m) :- RevertRegion(n0, b), ConstantTargetEdge(b, m).
+RevertRegion(n0, en) :- RevertRegion(n0, b), CallGraphEdge(b, fn), FnEntry(fn, en).
+
+// A block that reverts with Panic(uint256): it stores the selector 0x4e487b71
+// left-aligned and reverts.
+.decl PanicBlock(b: Block)
+PanicBlock(b) :-
+  RevertBlock(b), MSTORE(s, _, v), Statement_Block(s, b),
+  Const1(v, "0x4e487b7100000000000000000000000000000000000000000000000000000000").
+
+.decl RegionPanics(n0: Block)
+RegionPanics(n0) :- RevertRegion(n0, b), PanicBlock(b).
+
+.decl RegionRevertsOtherwise(n0: Block)
+RegionRevertsOtherwise(n0) :- RevertRegion(n0, b), RevertBlock(b), !PanicBlock(b).
+
+// A panic guard: every revert behind the reverting edge is a Panic(uint256).
+.decl NotPanicGuard(pc: symbol)
+NotPanicGuard(pc) :- RevertTarget(pc, n0), (RegionRevertsOtherwise(n0) ; !RegionPanics(n0)).
+
+.decl PanicGuard(pc: symbol)
+PanicGuard(pc) :- Guard(pc, _), RevertTarget(pc, _), !NotPanicGuard(pc).
+
+// Error(string) with a constant string: the selector 0x08c379a0 is stored
+// left-aligned at a base address, and constants at base + offset. The words
+// at offsets 0x24 (length) and 0x44 onwards (characters) spell the string.
+.decl ErrorStringBase(b: Block, base: Variable)
+ErrorStringBase(b, base) :-
+  MSTORE(s, base, v), Statement_Block(s, b),
+  Const1(v, "0x8c379a000000000000000000000000000000000000000000000000000000000").
+
+// Addresses computed from the base by adding constants, also inside a
+// function the address is passed to. The bound keeps an address that is
+// advanced in a loop from being followed forever.
+.decl ErrorStringAddress(base: Variable, addr: Variable, offset: number)
+ErrorStringAddress(base, base, 0) :- ErrorStringBase(_, base).
+ErrorStringAddress(base, addr, offset + @hex_to_number(cv)) :-
+  ErrorStringAddress(base, from, offset), (ADD(_, from, c, addr) ; ADD(_, c, from, addr)),
+  Const1(c, cv), strlen(cv) <= 5, offset < 1024.
+ErrorStringAddress(base, formal, offset) :-
+  ErrorStringAddress(base, actual, offset), ActualArgs(cb, actual, n),
+  CallGraphEdge(cb, fn), FormalArgs(fn, formal, n).
+
+.decl ErrorStringWord(base: Variable, offset: number, val: symbol)
+ErrorStringWord(base, offset, val) :-
+  ErrorStringAddress(base, addr, offset), offset > 0, MSTORE(_, addr, v), Const1(v, val).
+
+// A reverting edge whose only way to end is one REVERT: the string stored
+// before it is the revert reason of the edge.
+.decl RegionRevertsOnce(n0: Block)
+RegionRevertsOnce(n0) :-
+  RevertTarget(_, n0), 1 = count : { RevertRegion(n0, b), RevertBlock(b) }.
+
+// One row per constant word of the Error(string) behind a reverting edge of a
+// guard. A pc has one reverting edge per statement; `target` tells them apart.
+.decl GuardReasonWord(pc: symbol, target: Block, offset: number, val: symbol)
+GuardReasonWord(pc, n0, offset, val) :-
+  RevertTarget(pc, n0), RegionRevertsOnce(n0), RevertRegion(n0, b), ErrorStringBase(b, base),
+  ErrorStringWord(base, offset, val).
+
+.decl ListedBranch(pc: symbol)
+ListedBranch(pc) :- BranchEdge(pc, _, _).

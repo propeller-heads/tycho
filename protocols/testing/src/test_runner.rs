@@ -46,6 +46,7 @@ use tycho_test::{
         tvl_only,
     },
     execution::{
+        coverage::CoverageRecorder,
         models::{TychoExecutionInput, TychoExecutionResult},
         simulate_swap_transaction,
     },
@@ -368,6 +369,21 @@ pub struct TestTypeRange {
     pub match_test: Option<String>,
     /// Where to write the outcome of every check, if anywhere.
     pub report: Option<PathBuf>,
+    /// Records what the traced execution checks execute, if it is to be written anywhere. Boxed,
+    /// as the records make it several times the size of the other fields.
+    pub coverage: Option<Box<Coverage>>,
+}
+
+/// The coverage file a range run writes, and what the run has recorded for it.
+pub struct Coverage {
+    path: PathBuf,
+    recorder: CoverageRecorder,
+}
+
+impl Coverage {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, recorder: CoverageRecorder::new() }
+    }
 }
 
 pub struct RunnerConfig {
@@ -982,6 +998,7 @@ impl TestRunner {
                     checks.fail(CheckId::Index, &e);
                     let result = report.add_test(checks.finish(), Err(e));
                     Self::write_report(test_type, &report)?;
+                    self.write_coverage(test_type, &config.protocol_system, false)?;
                     return result;
                 }
             }
@@ -1019,6 +1036,7 @@ impl TestRunner {
         }
 
         Self::write_report(test_type, &report)?;
+        self.write_coverage(test_type, &config.protocol_system, failed_tests.is_empty())?;
 
         info!("Tests finished!");
         info!("Passed {}/{}\n", tests_count - failed_tests.len(), tests_count);
@@ -1092,6 +1110,28 @@ impl TestRunner {
             checks.limits_not_run(CheckId::Index);
             return Ok(());
         };
+
+        if let Some(recorder) = self.coverage_recorder() {
+            let attributes = snapshot
+                .states
+                .values()
+                .flat_map(|component| {
+                    component
+                        .component
+                        .static_attributes
+                        .keys()
+                        .chain(component.state.attributes.keys())
+                })
+                .cloned();
+            // The accounts whose storage the indexer returned with the snapshot.
+            let indexed_contracts = snapshot
+                .vm_storage
+                .keys()
+                .map(|account| bytes_to_address(account).into_diagnostic())
+                .collect::<miette::Result<Vec<Address>>>()?;
+            self.runtime
+                .block_on(recorder.note_components(attributes, indexed_contracts));
+        }
 
         let response_protocol_states_by_id: HashMap<String, ProtocolComponentState> = snapshot
             .states
@@ -1346,6 +1386,39 @@ impl TestRunner {
         report.write(path)?;
         info!("Wrote the test report to {}", path.display());
         Ok(())
+    }
+
+    /// Writes what the run's traced execution checks executed to the path `--coverage` gave, if
+    /// it was given. `passed` is whether every test of the run passed.
+    fn write_coverage(
+        &self,
+        test_type: &TestTypeRange,
+        protocol_system: &str,
+        passed: bool,
+    ) -> miette::Result<()> {
+        let Some(coverage) = &test_type.coverage else {
+            return Ok(());
+        };
+        let Coverage { path, recorder } = coverage.as_ref();
+        self.runtime.block_on(recorder.write(
+            path,
+            &self.chain.to_string(),
+            protocol_system,
+            passed,
+        ))?;
+        info!("Wrote the coverage file to {}", path.display());
+        Ok(())
+    }
+
+    /// The coverage recorder of a range run started with `--coverage`.
+    fn coverage_recorder(&self) -> Option<&CoverageRecorder> {
+        match &self.test_type {
+            TestType::Range(range) => range
+                .coverage
+                .as_ref()
+                .map(|coverage| &coverage.recorder),
+            TestType::Full(_) => None,
+        }
     }
 
     /// Host and port of the spawned tycho-indexer server, e.g. `localhost:4242`.
@@ -1887,9 +1960,15 @@ impl TestRunner {
 
         info!("Executing {} simulations ...", inputs.len());
 
-        simulate_swap_transaction(&rpc_tools, inputs, block, router_overwrites_data)
-            .await
-            .map_err(|(error, _, _)| error)
+        simulate_swap_transaction(
+            &rpc_tools,
+            inputs,
+            block,
+            router_overwrites_data,
+            self.coverage_recorder(),
+        )
+        .await
+        .map_err(|(error, _, _)| error)
     }
 
     /// Strict mode's execution checks: the ladder, then per direction the quote at the limit,
@@ -2848,7 +2927,11 @@ tests:
             ),
         ] {
             let runner = TestRunner::new(RunnerConfig {
-                test_type: TestType::Range(TestTypeRange { match_test: None, report: None }),
+                test_type: TestType::Range(TestTypeRange {
+                    match_test: None,
+                    report: None,
+                    coverage: None,
+                }),
                 root_path: root_path.clone(),
                 chain: Chain::Arc,
                 protocol: protocol.to_string(),
@@ -2905,7 +2988,11 @@ tests:
     fn get_mocked_runner_for(chain: Chain, protocol: &str, rpc_url: String) -> TestRunner {
         let current_dir = std::env::current_dir().unwrap();
         TestRunner::new(RunnerConfig {
-            test_type: TestType::Range(TestTypeRange { match_test: None, report: None }),
+            test_type: TestType::Range(TestTypeRange {
+                match_test: None,
+                report: None,
+                coverage: None,
+            }),
             root_path: current_dir,
             chain,
             protocol: protocol.to_string(),

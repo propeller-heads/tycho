@@ -1,0 +1,47 @@
+code:
+  - name: executor
+    skeleton: "0xa53324f05bb72c36c43c6c3af7951c703ce0a576df8a073b7ad431edabd659da"
+    entrypoints: ["0x01020304"]
+    decisions:
+      - item: read:unmodelled@20
+        constant: true
+      - item: call:50
+        accepted: the encoder only ever passes a pool of the component
+      - item: call:60
+        accepted: callback path that the encoder never selects
+      - item: read:transient.array(0x5, 4)
+        accepted: scratch values that the executor writes before it reads them
+      - item: writer:transient.array(0x5, 4)/0x01020304
+        accepted: written and read within the same swap
+  - name: pool
+    skeleton: "0x1bcacc8e11afbf0ce76e1326b4fa40b7ad941917b652defe7bda194f95518e8f"
+    entrypoints: ["0x1a019e37", "0x2e1a7d4d"]
+    decisions:
+      - item: branch:100/fallthrough
+        accepted: the simulation rejects a zero amount before a swap is encoded
+      - item: branch:300/fallthrough
+        accepted: the executor passes a minimum of zero
+      - item: read:slot(0x1)[0:19]
+        accepted: indexed as the attribute pocket
+      - item: read:mapping(0x2)
+        accepted: the balances are indexed as storage
+      - item: read:slot(0x7)
+        constant: true
+      - item: call:500
+        accepted: the oracle returns a fixed rate
+      - item: call:600
+        accepted: transfers of the traded tokens
+      - item: read:mapping(mapping(0x3))+1
+        accepted: an allowance that only a withdrawal spends
+      - item: writer:mapping(mapping(0x3))+1/empty
+        accepted: only the router sends a call without input
+      - item: writer:mapping(mapping(0x3))+1/other
+        accepted: reached by no selector that the indexer has to follow
+      - item: env:CALLER@140
+        accepted: the caller is the router, which holds the input tokens
+      - item: writer:slot(0x1)[0:19]/0x03fa0d0b
+        accepted: indexed from the event the setter emits
+      - item: writer:mapping(0x2)/0x1a019e37
+        accepted: the swap writes the balances, which the indexer tracks as storage
+excluded:
+  - { chain: base, address: "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", reason: traded token }

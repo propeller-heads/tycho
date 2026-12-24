@@ -1,0 +1,27 @@
+code:
+  - name: executor
+    skeleton: "0xa53324f05bb72c36c43c6c3af7951c703ce0a576df8a073b7ad431edabd659da"
+    entrypoints: ["0x01020304"]
+    decisions: []
+  - name: pool
+    skeleton: "0x1bcacc8e11afbf0ce76e1326b4fa40b7ad941917b652defe7bda194f95518e8f"
+    entrypoints: ["0x1a019e37", "0x2e1a7d4d"]
+    decisions:
+      - item: branch:300/fallthrough
+        tracked: storage
+      - item: read:slot(0x1)[0:19]
+        constant: true
+      - item: call:600
+        target: pool
+      - item: env:CALLER@140
+        accepted: the caller is the router, which holds the input tokens
+      - item: branch:400/taken
+        accepted: reached only by a withdrawal
+      - item: branch:999/taken
+        accepted: an edge of an earlier build
+      - item: env:CALLER@140
+        accepted: decided a second time
+excluded:
+  - { chain: base, address: "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", reason: traded token }
+  - { chain: base, address: "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2", reason: traded token }
+  - { chain: base, address: "0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", reason: rate oracle with a fixed rate }

@@ -1,0 +1,112 @@
+---
+name: bytecode-analysis
+description: List what a contract's runtime bytecode can do on the path of a swap (branches, storage reads and their writers, calls, environment reads), and check that a protocol-testing range run executed every branch or that what it left out is decided in the protocol's declaration file. Works on bytecode only, verified source or not. Use when integrating a venue (tycho-integrate calls it), or when asked what a swap on a contract depends on, which branches a test range misses, or to update protocols/testing/bytecode/<protocol_system>.yaml.
+---
+
+# bytecode-analysis
+
+Two commands and one committed file:
+
+- `scripts/analyse.py` writes a **list file** per contract: every branch, storage read, call and
+  environment read that a call with the given entry keys can reach, and the functions that write
+  what it reads.
+- `scripts/check.py` compares the list files with the **coverage file** of a protocol-testing
+  range run and with the **declaration file** `protocols/testing/bytecode/<protocol_system>.yaml`,
+  and fails while anything is neither executed nor decided.
+
+`formats.md` defines the three files, the items and the decisions that close them. The docstring
+of each script is its reference.
+
+What this is and is not: the lists are an inventory, computed by a decompiler (Gigahorse) and
+Datalog queries over its output, and coverage is a measurement. Together they show which code no
+test executed. They do not prove that a quote executes.
+
+## Setup
+
+`analyse.py` runs the decompiler in a container. Build the image once (Docker, about 4 GB):
+
+```bash
+.claude/skills/bytecode-analysis/gigahorse/build_image.sh
+```
+
+The first analysis after that compiles the Datalog programs, which takes minutes; later ones
+take seconds for most contracts.
+
+## Static lists
+
+```bash
+python3 -I .claude/skills/bytecode-analysis/scripts/analyse.py \
+  --chain <chain> --address <0x…> [--block <n>] --entry <key>... --out <run>/bytecode
+```
+
+- An **entry key** is the selector a call enters the contract with, or `empty` for a call
+  without input. Take the keys from traces of real swaps and quotes: the selector of every frame
+  that enters the contract, callbacks included. `--all-public` lists every selector instead; use
+  it for an executor, where every function the router can call is in scope.
+- Analyse the code that runs: for a proxy, the implementation's address. For bytecode that is not
+  on chain (an executor before deployment), pass `--code <hex file>` with the address it will be
+  analysed under.
+- Which contracts: every contract in which a swap or a quote executes code, except a traded token
+  that the swap calls only through the standard ERC-20 selectors. Any other exclusion needs
+  evidence and is a decision for the person.
+
+Read the result in this order:
+
+1. `contract.partial`. A non-empty list means code may be missing from the lists; say so wherever
+   the lists are used. A contract compiled by Vyper is partial or without a usable dispatcher:
+   treat its lists as incomplete.
+2. `contract.diagnostics`. The list is complete there, but wider than the code.
+3. `reads` with their `writers`, `calls` (a call made through a shared helper has one variant per
+   place it is entered from), `env` with `flows_to`, then `branches`.
+
+## Coverage and the check
+
+1. Run the protocol's range test with coverage, once per chain it has a test file for
+   (`protocols/testing/README.md` § Coverage file):
+
+   ```bash
+   cargo run --release -- range --package <package> --chain <chain> --coverage <run>/<chain>.coverage.json
+   ```
+
+2. Write the lists again with the keys the run entered (`frames` in the coverage file), one for
+   every contract in its `code` map that is in scope; contracts with the same bytecode need one
+   between them, and the check names what is missing. `code` holds the bytecode for `--code`, the
+   executor's included: `jq -r '.code["<address>"]' <run>/<chain>.coverage.json > executor.hex`.
+3. Write `protocols/testing/bytecode/<protocol_system>.yaml`: one `code` entry per skeleton in
+   scope and one `excluded` entry per contract left out.
+4. Run the check with the coverage file of every chain and close what it lists:
+
+   ```bash
+   mise exec -- uv run --script .claude/skills/bytecode-analysis/scripts/check.py \
+     --declaration protocols/testing/bytecode/<protocol_system>.yaml \
+     --lists <run>/bytecode --coverage <run>/<chain>.coverage.json [--coverage …]
+   ```
+
+   - An **alarm** means the run executed something the lists do not have: an entry key that was
+     not analysed (write the list again with it), code that is neither declared nor excluded, or
+     an edge, read or call missing from a list. The last kind is a defect of the analysis: report
+     it, do not decide around it.
+   - An **open item** closes, in this order of preference: by a test case that executes it (the
+     reverting edge of a guard is executed by a case the harness expects to fail); by a decision
+     the check verifies (`tracked`, `constant`, `target`); by `accepted` with a
+     reason. An `accepted` decision and an `excluded` entry are shown to the person like a
+     relaxed test.
+
+A run on one chain closes nothing on another, also where the skeleton is the same. On one chain,
+contracts with one skeleton are checked together: what any of them can do has to be executed on one
+of them or decided. The summary ends with the constants they differ in. Read them: a fee or a limit
+that differs changes the quote and shows in no list.
+
+A chain without a harness test file has no coverage: the check prints `not measured, no harness
+test file`, lists its branches for information, and still requires a
+decision for every read, call, environment read and writer.
+
+## Tests
+
+```bash
+cd .claude/skills/bytecode-analysis
+mise exec -- uv run --with pyyaml python -I -m unittest discover -s tests -t tests
+```
+
+The tests of `analyse.py` run the decompiler on committed bytecode and compare the lists with
+recorded executions of the same contracts; they are skipped when the image is absent.
