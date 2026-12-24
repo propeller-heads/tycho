@@ -58,7 +58,7 @@ tests:
 
   - name: test_rETH_osETH_pool
     start_block: 18593061
-    stop_block: 18603061
+    stop_block: 18665757 # the pool is empty until 18664757
     initialized_accounts:
       - "0x6A8cbed756804B16E05E741eDaBd5cB544AE21bf" # CurveStableSwapNG
       - "0xc4ad29ba4b3c580e6d59105fff484999997675ff"
