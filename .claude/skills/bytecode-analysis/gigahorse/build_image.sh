@@ -17,15 +17,11 @@ IMAGE=tycho-gigahorse:1b06cef
 sources=$(mktemp -d)
 trap 'rm -rf "$sources"' EXIT
 
-cd "$sources"
-
-# A commit is fetched by hash, which `git clone` cannot do.
-git init --quiet
-git remote add origin "$REPOSITORY"
-git fetch --quiet --depth 1 origin "$COMMIT"
-git checkout --quiet FETCH_HEAD
 # souffle-addon, the functor library the Datalog clients link against, is a submodule.
-git submodule update --quiet --init --recursive --depth 1
+# `--revision` needs git 2.49.
+git clone --quiet --depth 1 --revision "$COMMIT" --recurse-submodules --shallow-submodules \
+  "$REPOSITORY" "$sources"
+cd "$sources"
 
 docker build --tag "$IMAGE" --file docker/linux/Dockerfile .
 echo "built $IMAGE from $REPOSITORY at $COMMIT"
