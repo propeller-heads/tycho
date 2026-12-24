@@ -102,15 +102,15 @@ pub(crate) const MONTRA_HOOK_DISPATCH_GAS: u64 = 2_680;
 /// compute before or after the move.
 ///
 /// That block's timestamp is an estimate: the decoder prices every state for the next block at
-/// the latest header's timestamp plus the chain's `block_time_secs`, 1 on Elysium. Elysium makes
-/// blocks about every 100 ms with whole-second timestamps, so the next block usually carries the
-/// same timestamp as the latest one (15 of 30 consecutive blocks sampled), and a quote is then
-/// one second ahead of the block the swap lands in. Inside an anti-snipe window the buy rate
-/// falls by `(start - total) / window` pips per second, so such a buy is quoted at a rate up to
-/// one second's decay below what it pays (97,000 pips for a 10-second window from 990,000 to
-/// 20,000; about 540 for 1,800 seconds), and its output is overstated by that much. The LP fee
-/// can likewise be quoted on one second before it switches on, which understates a quote. Outside
-/// a window and an LP hold the timestamp changes nothing.
+/// the latest header's timestamp plus the chain's expected block interval rounded up to whole
+/// seconds, 1 on Elysium. Elysium makes blocks about every 100 ms with whole-second timestamps,
+/// so the next block usually carries the same timestamp as the latest one (15 of 30 consecutive
+/// blocks sampled), and a quote is then one second ahead of the block the swap lands in. Inside
+/// an anti-snipe window the buy rate falls by `(start - total) / window` pips per second, so such
+/// a buy is quoted at a rate up to one second's decay below what it pays (97,000 pips for a
+/// 10-second window from 990,000 to 20,000; about 540 for 1,800 seconds), and its output is
+/// overstated by that much. The LP fee can likewise be quoted on one second before it switches
+/// on, which understates a quote. Outside a window and an LP hold the timestamp changes nothing.
 ///
 /// The hook refuses a swap the pool cannot fill in full (`PartialFillRejected`) and a sell that
 /// leaves the price past the pool's opening tick (`PastOpening`); `check_swap_outcome` refuses

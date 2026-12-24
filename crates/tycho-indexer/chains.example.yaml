@@ -12,7 +12,9 @@
 chains:
   - name: tempo                       # the value used as `chain:` on extractors and in `--chains`
     chain_id: <tempo chain id>        # EVM chain id
-    block_time_secs: 1
+    block_timing:                     # `type: exact`, `slotted` or `minimum` with `interval_ms`, or `type: variable` with `average_ms`
+      type: minimum
+      interval_ms: 1000
     native:                           # native gas token
       address: "0x0000000000000000000000000000000000000000"
       symbol: "ETH"
