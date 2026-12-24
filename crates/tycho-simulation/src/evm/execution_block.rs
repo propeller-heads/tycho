@@ -85,13 +85,20 @@ struct Sample {
 }
 
 impl Sample {
-    /// The blocks from this sample to `header` and the whole seconds its timestamp gained.
-    fn gap_to(&self, header: &BlockHeader) -> (i128, i128) {
-        (
-            i128::from(header.number) - i128::from(self.number),
-            i128::from(header.timestamp) - i128::from(self.timestamp),
-        )
+    /// The gap from this sample to `header`.
+    fn gap_to(&self, header: &BlockHeader) -> Gap {
+        Gap {
+            blocks: i128::from(header.number) - i128::from(self.number),
+            secs: i128::from(header.timestamp) - i128::from(self.timestamp),
+        }
     }
+}
+
+/// The blocks between two headers and the whole seconds the later one's timestamp gained.
+#[derive(Debug, Clone, Copy)]
+struct Gap {
+    blocks: i128,
+    secs: i128,
 }
 
 /// The confirmed headers of a chain, and what they say about the next one.
@@ -117,15 +124,9 @@ impl PhaseTracker {
         let phase = self
             .samples
             .back()
-            .and_then(|reference| {
-                let (blocks, increment_secs) = reference.gap_to(header);
-                if blocks > 0 && increment_secs < 0 {
-                    return None;
-                }
-                self.carried(reference.phase, blocks, increment_secs)
-                    .or_else(|| PhaseBounds::UNKNOWN.moved(self.shift(blocks, increment_secs)))
-            })
-            .unwrap_or(PhaseBounds::UNKNOWN);
+            .map_or(PhaseBounds::UNKNOWN, |reference| {
+                self.carried_or_restarted(reference.phase, reference.gap_to(header))
+            });
         phase.likely_increment(self.micros_per_block())
     }
 
@@ -160,8 +161,8 @@ impl PhaseTracker {
 
     /// The phase bounds of `header`, carried over from `reference`.
     fn phase_after(&mut self, reference: Sample, header: &BlockHeader) -> PhaseBounds {
-        let (blocks, increment_secs) = reference.gap_to(header);
-        if blocks > 0 && increment_secs < 0 {
+        let gap = reference.gap_to(header);
+        if gap.blocks > 0 && gap.secs < 0 {
             warn!(
                 number = header.number,
                 timestamp = header.timestamp,
@@ -170,54 +171,54 @@ impl PhaseTracker {
             );
             return PhaseBounds::UNKNOWN;
         }
-        let shift = self.shift(blocks, increment_secs);
-        let narrowed = self.carried(reference.phase, blocks, increment_secs);
         // A header at or below the reference has replaced it (see `observe`), and a fork's
         // block can carry any timestamp: only a later block is held to the schedule.
-        if blocks > 0 {
-            if !self.rate_explains(blocks, increment_secs) {
+        if gap.blocks > 0 {
+            if !self.rate_explains(gap) {
                 debug!(
                     number = header.number,
-                    increment_secs, "execution block ends the measured run"
+                    increment_secs = gap.secs,
+                    "execution block ends the measured run"
                 );
                 self.samples.clear();
                 return PhaseBounds::UNKNOWN;
             }
-            if narrowed.is_none() {
-                self.report(header.number, increment_secs, shift);
+            if self
+                .carried(reference.phase, gap)
+                .is_none()
+            {
+                self.report(header.number, gap.secs, self.shift(gap));
             }
         }
-        // A header the phase does not explain restarts it: at the bounds its increment allows
-        // alone, if any.
-        narrowed
-            .or_else(|| PhaseBounds::UNKNOWN.moved(shift))
-            .unwrap_or(PhaseBounds::UNKNOWN)
+        self.carried_or_restarted(reference.phase, gap)
     }
 
-    /// The microseconds a phase gains over `blocks` blocks whose timestamps gained
-    /// `increment_secs`: phase' = phase + blocks·step - increment·1s.
-    fn shift(&self, blocks: i128, increment_secs: i128) -> i128 {
-        blocks * self.micros_per_block() - increment_secs * MICROS_PER_SEC
+    /// The microseconds a phase gains over `gap`: phase' = phase + blocks·step - secs·1s.
+    fn shift(&self, gap: Gap) -> i128 {
+        gap.blocks * self.micros_per_block() - gap.secs * MICROS_PER_SEC
     }
 
-    /// `phase` carried `blocks` blocks on, over which a timestamp gained `increment_secs`, a step
-    /// being a block or, on a slotted chain whose blocks the phase does not explain, a slot of
-    /// which some are skipped. `None` when no phase in `phase` explains the increment.
-    fn carried(
-        &self,
-        phase: PhaseBounds,
-        blocks: i128,
-        increment_secs: i128,
-    ) -> Option<PhaseBounds> {
+    /// `phase` carried over `gap`, a step being a block or, on a slotted chain whose blocks the
+    /// phase does not explain, a slot of which some are skipped. `None` when no phase in `phase`
+    /// explains the gap.
+    fn carried(&self, phase: PhaseBounds, gap: Gap) -> Option<PhaseBounds> {
         phase
-            .moved(self.shift(blocks, increment_secs))
+            .moved(self.shift(gap))
             .or_else(|| {
                 matches!(self.timing, BlockTiming::Slotted { .. })
                     .then(|| {
-                        phase.after_skipped_slots(blocks, increment_secs, self.micros_per_block())
+                        phase.after_skipped_slots(gap.blocks, gap.secs, self.micros_per_block())
                     })
                     .flatten()
             })
+    }
+
+    /// `phase` carried over `gap`. A gap the phase does not explain restarts it, at the bounds
+    /// the gap allows alone, or unknown when it allows none (a timestamp that went backwards).
+    fn carried_or_restarted(&self, phase: PhaseBounds, gap: Gap) -> PhaseBounds {
+        self.carried(phase, gap)
+            .or_else(|| PhaseBounds::UNKNOWN.moved(self.shift(gap)))
+            .unwrap_or(PhaseBounds::UNKNOWN)
     }
 
     /// Logs a later header that the phase before it does not explain: the phase would have
@@ -253,26 +254,26 @@ impl PhaseTracker {
         }
     }
 
-    /// The seconds the samples' timestamps gained and the blocks they span, if any. A fixed
-    /// interval keeps one sample, which spans none.
-    fn span(&self) -> Option<(i128, i128)> {
+    /// The gap from the oldest sample to the newest, if they span a block. A fixed interval keeps
+    /// one sample, which spans none.
+    fn span(&self) -> Option<Gap> {
         let (oldest, newest) = (self.samples.front()?, self.samples.back()?);
-        let secs = i128::from(newest.timestamp) - i128::from(oldest.timestamp);
-        let blocks = i128::from(newest.number - oldest.number);
-        (blocks > 0).then_some((secs, blocks))
+        let span = Gap {
+            blocks: i128::from(newest.number - oldest.number),
+            secs: i128::from(newest.timestamp) - i128::from(oldest.timestamp),
+        };
+        (span.blocks > 0).then_some(span)
     }
 
-    /// Whether some rate the samples allow explains a header `blocks` on whose timestamp gained
-    /// `increment_secs`. Whole-second timestamps leave the real time between two headers within
-    /// a second either way of what their timestamps gained, for the samples and for the header.
-    fn rate_explains(&self, blocks: i128, increment_secs: i128) -> bool {
-        self.span()
-            .is_none_or(|(secs, span_blocks)| {
-                (secs - 1).saturating_mul(blocks) <
-                    (increment_secs + 1).saturating_mul(span_blocks) &&
-                    (secs + 1).saturating_mul(blocks) >
-                        (increment_secs - 1).saturating_mul(span_blocks)
-            })
+    /// Whether some rate the samples allow explains a header `gap` after the newest sample.
+    /// Whole-second timestamps leave the real time between two headers within a second either
+    /// way of what their timestamps gained, for the samples and for the header.
+    fn rate_explains(&self, gap: Gap) -> bool {
+        self.span().is_none_or(|span| {
+            (span.secs - 1).saturating_mul(gap.blocks) < (gap.secs + 1).saturating_mul(span.blocks) &&
+                (span.secs + 1).saturating_mul(gap.blocks) >
+                    (gap.secs - 1).saturating_mul(span.blocks)
+        })
     }
 
     /// Microseconds of real time one block takes: the rate the samples measure once they span
@@ -280,7 +281,9 @@ impl PhaseTracker {
     /// average.
     fn micros_per_block(&self) -> i128 {
         match self.span() {
-            Some((secs, blocks)) if secs > 0 && blocks > 1 => secs * MICROS_PER_SEC / blocks,
+            Some(span) if span.secs > 0 && span.blocks > 1 => {
+                span.secs * MICROS_PER_SEC / span.blocks
+            }
             Some(_) | None => i128::try_from(
                 self.timing
                     .expected_interval()
@@ -346,7 +349,7 @@ impl ExecutionBlockProjector {
             projected
         } else if header.revert {
             // A revert that drops only partials names the newest sealed block, the parent of the
-            // open block whose later partials were dropped. Quotes execute in that open block.
+            // open block whose partials were dropped. Quotes execute in that open block.
             self.next_block(header)
         } else {
             // A partial header describes the open block itself. Its block is recorded once the
@@ -749,8 +752,19 @@ mod tests {
         assert_eq!((projected.number(), projected.timestamp() - far), expected);
     }
 
+    #[test]
+    fn a_header_at_the_end_of_the_range_projects_to_the_end() {
+        let mut projector = ExecutionBlockProjector::new(Chain::Ethereum);
+
+        let projected = projector.project(&header_at(u64::MAX, u64::MAX));
+
+        assert_eq!(projected, BlockContext::new(u64::MAX, u64::MAX));
+    }
+
     /// The (matched, scored) projections recorded headers replay at, scored from the 130th
-    /// header on, once a window is full. None breaks its chain's schedule.
+    /// header on, once a window is full. None breaks its chain's schedule. Starknet's blocks come
+    /// 1 or 2 s apart but once 4 s, which no rate the window measured explains, so the
+    /// measurement starts again there.
     #[rstest]
     #[case::base_200ms(Chain::Base, recorded!("base_62719000"), (871, 871))]
     #[case::polygon_1500ms(Chain::Polygon, recorded!("polygon_98336736"), (871, 871))]
@@ -1004,7 +1018,8 @@ mod tests {
             projector.project(&header_at(number, at(number)));
         }
 
-        // The second partial of block 401 is dropped; the header names sealed block 400.
+        // Block 401's partials are dropped, the second the last received; the header names sealed
+        // block 400.
         let revert = BlockHeader { revert: true, ..partial_at(400, at(400), 1) };
 
         assert_eq!(projector.project(&revert), BlockContext::new(401, at(401)));
@@ -1022,8 +1037,8 @@ mod tests {
             projector.project(&header_at(number, at(number)));
         }
 
-        // Blocks after 400 arrive as partials only; a dropped partial of the open block names
-        // its sealed parent, `above` blocks past block 400.
+        // Blocks after 400 arrive as partials only; a revert that drops the open block's partials
+        // names its sealed parent, `above` blocks past block 400.
         let sealed = 400 + above;
         let revert = BlockHeader { revert: true, ..partial_at(sealed, at(sealed), 1) };
 

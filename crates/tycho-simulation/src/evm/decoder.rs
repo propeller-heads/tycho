@@ -1608,6 +1608,11 @@ mod tests {
 
     /// A block-sensitive state whose execution timestamp we can read back.
     fn block_sensitive_state() -> Box<dyn ProtocolSim> {
+        block_sensitive_state_observed_at(500)
+    }
+
+    /// [`block_sensitive_state`] with its one observation at `observed_at`.
+    fn block_sensitive_state_observed_at(observed_at: u32) -> Box<dyn ProtocolSim> {
         use crate::evm::protocol::{
             aerodrome_slipstreams::state::AerodromeSlipstreamsState,
             utils::{
@@ -1628,7 +1633,11 @@ mod tests {
                 1,
                 0,
                 vec![TickInfo::new(-120, 0).unwrap(), TickInfo::new(120, 0).unwrap()],
-                vec![Observation { block_timestamp: 500, initialized: true, ..Default::default() }],
+                vec![Observation {
+                    block_timestamp: observed_at,
+                    initialized: true,
+                    ..Default::default()
+                }],
                 DynamicFeeConfig::new(2700, 30_000, 0, true, 750),
             )
             .expect("state should build")
@@ -1958,16 +1967,16 @@ mod tests {
                 .await
                 .expect("decode failure");
         }
-        // A state the round has not priced yet, last priced for block 100 at 500 with its
-        // dynamic fee on.
+        // A state the round has not priced yet, observed and last priced at 1_732_771_823, the
+        // time of block 21_284_147 after the lagging header.
         decoder
             .state
             .write()
             .await
             .states
             .insert("block-sensitive".to_owned(), {
-                let mut state = block_sensitive_state();
-                state.apply_block(&BlockContext::new(100, 500));
+                let mut state = block_sensitive_state_observed_at(1_732_771_823);
+                state.apply_block(&BlockContext::new(21_284_147, 1_732_771_823));
                 state
             });
 
@@ -1976,13 +1985,36 @@ mod tests {
             .await
             .expect("decode failure");
 
-        // Priced for the kept block 21_284_149, long after the pool's last observation at 500,
-        // the fee is the initial 750 pips.
+        // Priced for the kept block 21_284_149 at 1_732_771_847, 24 s after the pool's
+        // observation, the fee is the initial 750 pips. Priced for block 21_284_147, at the
+        // observation's own second, it would not be.
         let state = update
             .states
             .get("block-sensitive")
             .expect("the state is priced for the kept block and emitted");
         assert_eq!(state.fee(), 750.0 / 1_000_000.0);
+    }
+
+    #[tokio::test]
+    async fn test_decode_rejects_a_round_that_advanced_nothing_and_names_no_block() {
+        let decoder = setup_decoder(true).await;
+        let mut msg = load_test_msg("uniswap_v2_delta");
+        let delta = msg
+            .state_msgs
+            .remove("uniswap_v2")
+            .expect("the delta's extractor");
+        msg.sync_states
+            .insert("uniswap_v2".to_owned(), SynchronizerState::Delayed(delta.header));
+
+        let error = decoder
+            .decode(&msg)
+            .await
+            .expect_err("a round without a Ready synchronizer or a message");
+
+        assert_eq!(
+            error.to_string(),
+            "the round advanced nothing and no message's header carries a block"
+        );
     }
 
     #[tokio::test]

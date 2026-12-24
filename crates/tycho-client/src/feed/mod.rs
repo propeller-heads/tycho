@@ -1,5 +1,6 @@
 use std::{
     borrow::Borrow,
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     fmt::{Display, Formatter},
     time::Duration,
@@ -64,8 +65,9 @@ pub struct BlockHeader {
     pub timestamp: u64,
     /// Index of a partial block update within a block. None for full blocks.
     ///
-    /// On a revert header this is not a position in the named block: it is the index of the
-    /// dropped partial of the next block, and is None when sealed blocks were reverted too.
+    /// On a revert header this is not a position in the named block: it is the index of the last
+    /// partial of the next block the extractor had received, and the revert drops every partial
+    /// of that block. None when sealed blocks were reverted too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_block_index: Option<u32>,
 }
@@ -723,9 +725,9 @@ where
 
     /// The block history's new tip: the header of the block this round advanced the chain to,
     /// which the block synchronizer advanced its block history by. Among the synchronizers that
-    /// are Ready, a revert wins over new blocks, the deepest if there are several. Otherwise the
-    /// newest block wins: a sealed block over the partials of the same block, and of those
-    /// partials the latest.
+    /// are Ready, a revert wins over new blocks: the deepest if there are several, and of two to
+    /// one block the one that drops sealed blocks. Otherwise the newest block wins: a sealed block
+    /// over the partials of the same block, and of those partials the latest.
     ///
     /// `None` when the round advanced nothing: no synchronizer was Ready (the round carries only
     /// lagging synchronizers' messages), or the winning Ready synchronizer sent no message.
@@ -774,45 +776,36 @@ fn ready_header(state: &SynchronizerState) -> Option<&BlockHeader> {
     }
 }
 
-/// How reverts rank in [`round_key`], the deepest first: by the block they name, then one that
-/// drops sealed blocks (no partial index) over one that drops only partials, then by the index of
-/// the first partial dropped.
-type RevertOrder = (u64, Option<u32>);
+/// How a header ranks in [`round_key`], the winner highest: every revert over every new block.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RoundOrder {
+    /// The newest first: by number, then a sealed block over its partials (as the block history
+    /// orders them), then by partial index.
+    NewBlock(u64, bool, Option<u32>),
+    /// The deepest first: by the block it names, then one that drops sealed blocks (no partial
+    /// index) over one that drops only partials. Two reverts to one block that drop only partials
+    /// are one undo seen by two extractors, and their partial indices only make the order total.
+    Revert(Reverse<(u64, Option<u32>)>),
+}
 
-/// How new blocks rank in [`round_key`]: by number, then a sealed block over its partials, then by
-/// partial index.
-type NewBlockOrder = (u64, bool, Option<u32>);
-
-/// Picks the key of the header that wins among `headers`: a revert over new blocks, the deepest
-/// if there are several (see [`RevertOrder`]); otherwise the newest block, a sealed one over the
-/// partials of the same block (as the block history orders them), and of those partials the
-/// latest. Of equal headers, the first revert and the last new block win.
-fn round_key<K, B: Borrow<BlockHeader>>(headers: impl IntoIterator<Item = (K, B)>) -> Option<K> {
-    let mut deepest_revert: Option<(K, RevertOrder)> = None;
-    let mut newest: Option<(K, NewBlockOrder)> = None;
-    for (key, header) in headers {
-        let header = header.borrow();
+impl RoundOrder {
+    fn of(header: &BlockHeader) -> Self {
         if header.revert {
-            let order = (header.number, header.partial_block_index);
-            if deepest_revert
-                .as_ref()
-                .is_none_or(|(_, deepest_order)| order < *deepest_order)
-            {
-                deepest_revert = Some((key, order));
-            }
+            Self::Revert(Reverse((header.number, header.partial_block_index)))
         } else {
-            let order = (header.number, !header.is_partial(), header.partial_block_index);
-            if newest
-                .as_ref()
-                .is_none_or(|(_, newest_order)| order >= *newest_order)
-            {
-                newest = Some((key, order));
-            }
+            Self::NewBlock(header.number, !header.is_partial(), header.partial_block_index)
         }
     }
-    deepest_revert
+}
+
+/// Picks the key of the header that ranks highest among `headers` by [`RoundOrder`]: a revert
+/// over new blocks, the deepest if there are several; otherwise the newest block. Of equal
+/// headers, the last wins.
+fn round_key<K, B: Borrow<BlockHeader>>(headers: impl IntoIterator<Item = (K, B)>) -> Option<K> {
+    headers
+        .into_iter()
+        .max_by_key(|(_, header)| RoundOrder::of(header.borrow()))
         .map(|(key, _)| key)
-        .or_else(|| newest.map(|(key, _)| key))
 }
 
 impl<S> BlockSynchronizer<S>
@@ -1461,16 +1454,11 @@ mod tests {
         }
     }
 
-    /// A revert to block 3 as the indexer builds it when it drops only partials of block 4, from
-    /// partial `dropped` on.
-    fn partial_revert_header(dropped: u32) -> BlockHeader {
-        BlockHeader { partial_block_index: Some(dropped), ..revert_header_message(3).header }
-    }
-
     #[rstest::rstest]
+    #[case::a_revert_over_a_newer_block(vec![header_message(5).header, revert_header_message(3).header], (3, None))]
     #[case::the_deeper_block(vec![revert_header_message(3).header, revert_header_message(2).header], (2, None))]
-    #[case::sealed_blocks_over_partials(vec![partial_revert_header(0), revert_header_message(3).header], (3, None))]
-    #[case::the_earlier_dropped_partial(vec![partial_revert_header(2), partial_revert_header(1)], (3, Some(1)))]
+    #[case::sealed_blocks_over_partials(vec![partial_revert_message(3, 0).header, revert_header_message(3).header], (3, None))]
+    #[case::two_undos_of_partials_by_index(vec![partial_revert_message(3, 2).header, partial_revert_message(3, 1).header], (3, Some(1)))]
     fn test_new_tip_ranks_reverts(
         #[case] headers: Vec<BlockHeader>,
         #[case] expected: (u64, Option<u32>),
@@ -3323,10 +3311,11 @@ mod tests {
     }
 
     /// Revert header as the indexer builds it for a flashblock undo: block `block` under its
-    /// sealed hash, `partial_block_index` = the index of the dropped partial of `block + 1`.
-    fn partial_revert_message(block: u8, dropped_idx: u32) -> StateSyncMessage<BlockHeader> {
+    /// sealed hash, `partial_block_index` = the index of the last partial of `block + 1` the
+    /// extractor had received.
+    fn partial_revert_message(block: u8, last_partial: u32) -> StateSyncMessage<BlockHeader> {
         let mut msg = revert_header_message(block);
-        msg.header.partial_block_index = Some(dropped_idx);
+        msg.header.partial_block_index = Some(last_partial);
         msg
     }
 

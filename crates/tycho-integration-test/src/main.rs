@@ -1531,25 +1531,25 @@ async fn process_update(
         .map_err(|(e, _, _)| batch_failed(e, &results))?;
         results.extend(batch);
     }
-    if next_block == NextBlockPricing::Unpriced {
-        for info in next_block_swaps.values() {
-            metrics::record_next_block_swap_unpriced(&info.protocol_system);
+    match next_block {
+        NextBlockPricing::At(timestamp) if !next_block_swaps.is_empty() => {
+            let batch = simulate_swap_transaction_next_block(
+                &rpc_tools,
+                next_block_swaps,
+                &block,
+                router_overwrites_data.clone(),
+                timestamp,
+            )
+            .await
+            .map_err(|(e, _, _)| batch_failed(e, &results))?;
+            results.extend(batch);
         }
-    }
-    if let Some(timestamp) = next_block
-        .timestamp()
-        .filter(|_| !next_block_swaps.is_empty())
-    {
-        let batch = simulate_swap_transaction_next_block(
-            &rpc_tools,
-            next_block_swaps,
-            &block,
-            router_overwrites_data.clone(),
-            timestamp,
-        )
-        .await
-        .map_err(|(e, _, _)| batch_failed(e, &results))?;
-        results.extend(batch);
+        NextBlockPricing::Unpriced => {
+            for info in next_block_swaps.values() {
+                metrics::record_next_block_swap_unpriced(&info.protocol_system);
+            }
+        }
+        NextBlockPricing::At(_) | NextBlockPricing::NotFullBlock => {}
     }
     if !after_block.is_empty() {
         let batch =
@@ -2390,16 +2390,6 @@ enum NextBlockPricing {
     /// A block other than the one after the update's: no block's state matches their quotes,
     /// so their swaps are skipped.
     Unpriced,
-}
-
-impl NextBlockPricing {
-    /// The timestamp the next-block swaps run at, if they run.
-    fn timestamp(self) -> Option<u64> {
-        match self {
-            Self::At(timestamp) => Some(timestamp),
-            Self::NotFullBlock | Self::Unpriced => None,
-        }
-    }
 }
 
 /// Whether a swap of `protocol_system` from a full block's update is simulated in the next block's
