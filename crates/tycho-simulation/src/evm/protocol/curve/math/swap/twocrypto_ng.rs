@@ -23,6 +23,65 @@ fn crypto_fee(xp: &[U256], mid_fee: U256, out_fee: U256, fee_gamma: U256) -> Opt
     Some((mid_fee * f + out_fee * (wad - f)) / wad)
 }
 
+/// The pool's balances around a swap, before its fee, scaled as `Twocrypto._xp` scales them: coin 0
+/// by its precision, coin 1 by its precision and `price_scale`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScaledSwap {
+    /// The balances before the swap.
+    pub before: [U256; 2],
+    /// The balances that the pool passes to its fee: the input coin with the input added, the
+    /// output coin with the output before the fee removed.
+    pub after: [U256; 2],
+    /// The price of coin 1 in coin 0 that scales coin 1, with 18 decimals.
+    pub price_scale: U256,
+}
+
+/// Returns the scaled balances around a swap of `dx` of coin `i` for coin `j`, before its fee.
+/// `None` where the swap would fail.
+pub fn scaled_swap(
+    balances: &[U256; 2],
+    precisions: &[U256; 2],
+    price_scale: U256,
+    d: U256,
+    ann: U256,
+    gamma: U256,
+    i: usize,
+    j: usize,
+    dx: U256,
+) -> Option<ScaledSwap> {
+    // Vyper pool contract: `assert i != j and i < N_COINS and j < N_COINS
+    //                        # dev: coin index out of range`
+    if i >= 2 || j >= 2 || i == j {
+        return None;
+    }
+    if dx.is_zero() {
+        return None;
+    }
+
+    let wad = U256::from(WAD);
+    let price_scale_local = price_scale.checked_mul(precisions[1])?;
+    // Checked: an oversized dx must yield None, not wrap into a plausible-looking xp.
+    let scale = |bal: &[U256; 2]| -> Option<[U256; 2]> {
+        Some([bal[0].checked_mul(precisions[0])?, bal[1].checked_mul(price_scale_local)? / wad])
+    };
+
+    let before = scale(balances)?;
+    let mut bal = *balances;
+    bal[i] = bal[i].checked_add(dx)?;
+    let xp = scale(&bal)?;
+
+    // NG uses Cardano cubic solver
+    let (y, _k0) = get_y_2_ng(ann, gamma, xp, d, j)?;
+
+    if xp[j] <= y {
+        return None;
+    }
+
+    let mut after = xp;
+    after[j] = y;
+    Some(ScaledSwap { before, after, price_scale })
+}
+
 pub fn get_amount_out(
     balances: &[U256; 2],
     precisions: &[U256; 2],
@@ -37,39 +96,17 @@ pub fn get_amount_out(
     j: usize,
     dx: U256,
 ) -> Option<U256> {
-    // Vyper pool contract: `assert i != j and i < N_COINS and j < N_COINS
-    //                        # dev: coin index out of range`
-    if i >= 2 || j >= 2 || i == j {
-        return None;
-    }
-    if dx.is_zero() {
-        return None;
-    }
-
+    let swap = scaled_swap(balances, precisions, price_scale, d, ann, gamma, i, j, dx)?;
     let wad = U256::from(WAD);
-    let price_scale_local = price_scale.checked_mul(precisions[1])?;
 
-    let mut bal = *balances;
-    bal[i] = bal[i].checked_add(dx)?;
-    // Checked: an oversized dx must yield None, not wrap into a plausible-looking xp.
-    let xp: [U256; 2] =
-        [bal[0].checked_mul(precisions[0])?, bal[1].checked_mul(price_scale_local)? / wad];
-
-    // NG uses Cardano cubic solver
-    let (y, _k0) = get_y_2_ng(ann, gamma, xp, d, j)?;
-
-    if xp[j] <= y {
-        return None;
-    }
-
-    let dy = xp[j] - y - U256::from(1);
-    let xp_after: [U256; 2] = if j == 0 { [y, xp[1]] } else { [xp[0], y] };
+    // The output coin's balance is unchanged before the swap, so `before[j]` is its `xp[j]`.
+    let dy = swap.before[j] - swap.after[j] - U256::from(1);
 
     // Vyper: two sequential divisions (dy * WAD // price_scale // precisions[j])
     // NOT single division by (price_scale * precisions[j])
     let dy_native = if j > 0 { dy * wad / price_scale / precisions[j] } else { dy / precisions[0] };
 
-    let fee = crypto_fee(&xp_after, mid_fee, out_fee, fee_gamma)?;
+    let fee = crypto_fee(&swap.after, mid_fee, out_fee, fee_gamma)?;
     let fee_amount = fee * dy_native / U256::from(FEE_DENOMINATOR);
     let result = dy_native - fee_amount;
 
