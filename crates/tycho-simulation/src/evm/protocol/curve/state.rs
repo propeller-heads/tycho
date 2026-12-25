@@ -1432,26 +1432,29 @@ mod tests {
 
     #[test]
     fn test_delta_transition_pool_fee_change() {
-        let balances = vec![u("2466241139205"), u("4200057336"), u("1595469030050811720465")];
-        let mut curve = state(balances.clone());
-        let coin = |address: u8, decimals: u32| {
-            Token::new(
-                &Bytes::from([address; 20]),
-                "T",
-                decimals,
-                0,
-                &[Some(10_000)],
-                Chain::Ethereum,
-                100,
-            )
-        };
-        let (token_in, token_out) = (coin(1, 6), coin(3, 18));
+        let (mut curve, token_in, token_out) = two_crypto_ng_state();
         let before = curve
-            .get_amount_out(BigUint::from(1_000_000_000u64), &token_in, &token_out)
+            .get_amount_out(BigUint::from(10u64).pow(18), &token_in, &token_out)
             .expect("amount out");
-        let mut raw_state = raw_pool_state(balances);
-        raw_state.mid_fee = Some(u("200000000"));
-        raw_state.out_fee = Some(u("200000000"));
+        #[expect(clippy::unreachable, reason = "two_crypto_ng_state builds a TwoCryptoNG pool")]
+        let Pool::TwoCryptoNG { balances, price_scale, d, ann, gamma, fee_gamma, .. } =
+            curve.pool.clone()
+        else {
+            unreachable!()
+        };
+        let raw_state = RawPoolState {
+            variant: CurveVariant::TwoCryptoNG,
+            balances: balances.to_vec(),
+            token_decimals: vec![18, 18],
+            amp: ann,
+            mid_fee: Some(u("200000000")),
+            out_fee: Some(u("200000000")),
+            fee_gamma: Some(fee_gamma),
+            d: Some(d),
+            gamma: Some(gamma),
+            price_scale: Some(vec![price_scale]),
+            ..Default::default()
+        };
         let attribute = encode_raw_state(&raw_state).expect("encode");
 
         curve
@@ -1463,7 +1466,7 @@ mod tests {
             .expect("delta transition failed");
 
         let after = curve
-            .get_amount_out(BigUint::from(1_000_000_000u64), &token_in, &token_out)
+            .get_amount_out(BigUint::from(10u64).pow(18), &token_in, &token_out)
             .expect("amount out");
         assert_eq!(curve.fee(), 0.02);
         assert!(after.amount < before.amount);
