@@ -26,7 +26,7 @@ use crate::{
             curve::{
                 adapter::{build_pool, CurveVariant},
                 math::Pool,
-                policy::CurvePolicy,
+                policy::{reported_edge, CurvePolicy, GrantFee},
                 pool_memo::{Fraction, PoolMemo},
                 swap_to_price::{
                     check_coins, crypto_exchange, stable_invariant, swap_to_price_crypto, Exchange,
@@ -52,11 +52,22 @@ const CRYPTOSWAP_GAS: u64 = 350_000;
 /// Curve executors on Ethereum cost 79k to 261k on TwoCrypto-NG pools, most of them 125k to 175k,
 /// and 67k to 164k on TriCrypto-NG pools.
 const CRYPTO_NG_GAS: u64 = 180_000;
-/// Policy version whose grant pricing [`CurveState::exclusive_view`] models.
-const SUPPORTED_POLICY_VERSION: u64 = 1;
+/// Policy version whose granted swaps pay the granted fee.
+const GRANTED_POLICY_VERSION: u64 = 1;
+/// Policy version whose granted swaps are checked against a Pyth report.
+const REPORTED_POLICY_VERSION: u64 = 2;
 /// Gas a grant adds to an exchange: the policy's `submit_grant` costs 45k on Ethereum. The policy's
 /// fee hook runs inside the exchange.
 const GRANT_GAS: u64 = 50_000;
+/// Gas that delivering the swap's Pyth report to `PythReportBank` adds to a granted swap on a
+/// policy of version 2. An estimate: the 60,874 gas of a delivery in its own transaction, less the
+/// 21,000 base gas of that transaction. Re-measure once the executor that delivers the report
+/// inside the swap runs on a fork.
+const REPORT_DELIVERY_GAS: u64 = 39_874;
+/// The lowest fee a Twocrypto pool charges for its policy, in units of 1e-10: `MIN_FEE`, 0.1 bp.
+const POOL_MIN_FEE: u64 = 100_000;
+/// The highest fee a Twocrypto pool charges for its policy, in units of 1e-10: `MAX_FEE`, 100%.
+const POOL_MAX_FEE: u64 = 10_000_000_000;
 /// Width of the price band that [`ProtocolSim::query_supply_to_price`] solves a StableSwap pool
 /// to, as a fraction of the target. A pool with a dynamic fee gets a wider band.
 const STABLE_SUPPLY_TOLERANCE: f64 = 1e-11;
@@ -109,6 +120,37 @@ enum Pricing {
     Exclusive,
 }
 
+/// The grant rules of a policy version that [`CurveState`] prices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrantRules {
+    /// Version 1: a granted swap pays the granted fee, at least `min_fee`.
+    Granted,
+    /// Version 2: a granted swap pays the granted fee, or a share of its edge at a Pyth report
+    /// when it is toxic. The swap's transaction delivers the report.
+    Reported,
+}
+
+impl GrantRules {
+    /// The gas that a grant under these rules adds to an exchange.
+    fn gas(self) -> u64 {
+        match self {
+            Self::Granted => GRANT_GAS,
+            Self::Reported => GRANT_GAS + REPORT_DELIVERY_GAS,
+        }
+    }
+}
+
+/// A granted swap on a pool whose policy checks grants against a Pyth report, quoted by
+/// [`CurveState::get_amount_out_with_report`].
+#[derive(Debug)]
+pub struct ReportedAmountOut {
+    /// The fee that the policy charges the swap.
+    pub fee: GrantFee,
+    /// The output at that fee, the gas of the swap with its grant and the delivery of its report,
+    /// and the state after the swap.
+    pub result: GetAmountOutResult,
+}
+
 impl CurveState {
     /// Construct a pool with its admin fee share (scaled by 1e10). Legacy StableSwap requires
     /// `Some(admin_fee)` to quote; NG uses its fixed 50% share and CryptoSwap ignores this field.
@@ -148,6 +190,10 @@ impl CurveState {
     /// `min_fee`, with the gas of the grant. `None` for a StableSwap pool, an unsupported policy
     /// version, a killed policy or a zero `min_fee`. Ignores who signs the grants.
     ///
+    /// A policy of version 2 is supported on a TwoCryptoNG pool only. Its swaps also pay the gas of
+    /// delivering their Pyth report, and the copy's output at `min_fee` is the most a grant can
+    /// give: [`Self::get_amount_out_with_report`] applies the grant fee and the toxic rule.
+    ///
     /// While a later policy update stops the grants, the copy quotes at the pool's own fee.
     pub fn exclusive_view(&self) -> Option<Self> {
         if !self.can_grant() {
@@ -163,11 +209,116 @@ impl CurveState {
         self.pricing == Pricing::Exclusive && self.can_grant()
     }
 
+    /// Quotes a granted swap of `amount_in` on a pool whose policy checks grants against a Pyth
+    /// report (version 2), with the fee the pool charges on chain: the granted fee `granted_fee`,
+    /// at least the policy's `min_fee`, or the policy's gain share of the swap's edge at
+    /// `report_price` when the LPs would lose more than the toxic margin there. The pool then
+    /// bounds the fee by its own `MIN_FEE` and `MAX_FEE`.
+    ///
+    /// `granted_fee` is in units of 1e-10. `report_price` is the price of the pool's coin 1 in coin
+    /// 0 at the report the swap delivers, with 18 decimals; the policy counts coin 0 as the
+    /// report's quote currency. The gas includes the grant and the delivery of the report. Works on
+    /// the pool and on its exclusive view alike.
+    ///
+    /// # Errors
+    ///
+    /// [`SimulationError::InvalidInput`] when the policy does not check grants against a report, it
+    /// is killed or its `min_fee` is zero, a token is not a coin of the pool, or `report_price` is
+    /// too large to value the swap. [`SimulationError::RecoverableError`] when the pool math fails.
+    pub fn get_amount_out_with_report(
+        &self,
+        amount_in: &BigUint,
+        token_in: &Token,
+        token_out: &Token,
+        granted_fee: U256,
+        report_price: U256,
+    ) -> Result<ReportedAmountOut, SimulationError> {
+        let Some(GrantRules::Reported) = self.grant_rules() else {
+            return Err(SimulationError::InvalidInput(
+                format!(
+                    "curve pool {} has no live grant policy that checks a Pyth report",
+                    self.pool_address
+                ),
+                None,
+            ));
+        };
+        let i = self.coin_index(&token_in.address)?;
+        let j = self.coin_index(&token_out.address)?;
+        let dx = biguint_to_uint(amount_in)?;
+
+        let swap = self
+            .pool
+            .scaled_swap(i, j, dx)
+            .ok_or_else(|| {
+                SimulationError::RecoverableError(format!(
+                    "curve get_amount_out failed for {}",
+                    self.pool_address
+                ))
+            })?;
+        let edge = reported_edge(&swap, report_price, i).ok_or_else(|| {
+            SimulationError::InvalidInput(
+                format!(
+                    "report price {report_price} is too large to value a swap on curve pool {}",
+                    self.pool_address
+                ),
+                None,
+            )
+        })?;
+        let fee = self
+            .policy
+            .reported_fee(granted_fee, edge);
+
+        let mut pool = self.pool.clone();
+        let charged = fee
+            .value()
+            .clamp(U256::from(POOL_MIN_FEE), U256::from(POOL_MAX_FEE));
+        set_fixed_fee(&mut pool, charged).ok_or_else(|| {
+            SimulationError::FatalError(format!(
+                "curve pool {} has a policy of version 2 but no CryptoSwap fee",
+                self.pool_address
+            ))
+        })?;
+        let exchange = crypto_exchange(&pool, i, j, dx).ok_or_else(|| {
+            SimulationError::RecoverableError(format!(
+                "curve get_amount_out failed for {}",
+                self.pool_address
+            ))
+        })?;
+        let new_state = self.state_after(&exchange)?;
+        let gas = self.exchange_gas() + GrantRules::Reported.gas();
+        Ok(ReportedAmountOut {
+            fee,
+            result: GetAmountOutResult::new(
+                u256_to_biguint(exchange.amount_out),
+                gas.to_biguint()
+                    .expect("u64 fits in BigUint"),
+                Box::new(new_state),
+            ),
+        })
+    }
+
     /// Whether the policy gives grants this code can price.
     fn can_grant(&self) -> bool {
-        self.policy.version() == U256::from(SUPPORTED_POLICY_VERSION) &&
-            !self.policy.is_killed() &&
-            !self.policy.min_fee().is_zero()
+        self.grant_rules().is_some()
+    }
+
+    /// The rules of the policy's grants. `None` while the policy gives no grants this code can
+    /// price: an unsupported version, a version-2 policy on a pool other than TwoCryptoNG, a killed
+    /// policy or a zero `min_fee`.
+    fn grant_rules(&self) -> Option<GrantRules> {
+        if self.policy.is_killed() || self.policy.min_fee().is_zero() {
+            return None;
+        }
+        let version = self.policy.version();
+        if version == U256::from(GRANTED_POLICY_VERSION) {
+            Some(GrantRules::Granted)
+        } else if version == U256::from(REPORTED_POLICY_VERSION) &&
+            self.variant == CurveVariant::TwoCryptoNG
+        {
+            Some(GrantRules::Reported)
+        } else {
+            None
+        }
     }
 
     /// Sets the fee of every swap on `pool` to the policy's `min_fee`. `None` if the policy gives
@@ -215,7 +366,16 @@ impl CurveState {
     }
 
     fn gas_estimate(&self) -> u64 {
-        let gas = match self.variant {
+        let gas = self.exchange_gas();
+        match (self.pricing, self.grant_rules()) {
+            (Pricing::Exclusive, Some(rules)) => gas + rules.gas(),
+            (Pricing::Exclusive, None) | (Pricing::Public, _) => gas,
+        }
+    }
+
+    /// The gas of an exchange without a grant.
+    fn exchange_gas(&self) -> u64 {
+        match self.variant {
             CurveVariant::StableSwapV0 |
             CurveVariant::StableSwapV1 |
             CurveVariant::StableSwapV2 |
@@ -227,11 +387,6 @@ impl CurveState {
             CurveVariant::TwoCryptoStable |
             CurveVariant::TriCryptoNG => CRYPTO_NG_GAS,
             CurveVariant::TwoCryptoV1 | CurveVariant::TriCryptoV1 => CRYPTOSWAP_GAS,
-        };
-        if self.is_exclusive_view() {
-            gas + GRANT_GAS
-        } else {
-            gas
         }
     }
 
@@ -1072,7 +1227,7 @@ mod tests {
 
     #[rstest]
     #[case::no_policy(vec![0], vec![0], 100_000)]
-    #[case::unknown_version(vec![2], vec![0], 100_000)]
+    #[case::unknown_version(vec![3], vec![0], 100_000)]
     #[case::killed(vec![1], vec![1], 100_000)]
     #[case::zero_min_fee(vec![1], vec![0], 0)]
     fn test_exclusive_view_without_grants(

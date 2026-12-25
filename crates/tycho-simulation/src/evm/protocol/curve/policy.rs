@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tycho_common::Bytes;
 
+use crate::evm::protocol::curve::math::swap::twocrypto_ng::ScaledSwap;
+
 /// Name of the state attribute that holds the pool's policy contract.
 pub const POLICY_ATTRIBUTE: &str = "policy";
 /// Name of the state attribute that holds the version of the policy's grant rules.
@@ -18,6 +20,18 @@ pub const POLICY_ROUTER_ATTRIBUTE: &str = "policy_router";
 pub const POLICY_KILLED_ATTRIBUTE: &str = "policy_killed";
 /// Name of the state attribute that holds the lowest fee of a granted swap, in units of 1e-10.
 pub const POLICY_MIN_FEE_ATTRIBUTE: &str = "policy_min_fee";
+/// Name of the state attribute that holds the share of a toxic swap's edge that the swap pays as
+/// fee, in units of 1e-10.
+pub const POLICY_GAIN_SHARE_ATTRIBUTE: &str = "policy_gain_share";
+/// Name of the state attribute that holds the loss of the LPs at the report above which a granted
+/// swap is toxic, in units of 1e-10.
+pub const POLICY_TOXIC_MARGIN_ATTRIBUTE: &str = "policy_toxic_margin";
+/// Name of the state attribute that holds the age, in seconds, of the oldest report that the
+/// policy checks a granted swap against.
+pub const POLICY_MAX_REPORT_AGE_ATTRIBUTE: &str = "policy_max_report_age";
+
+/// Denominator of the policy's fees, gain share, toxic margin and edge: `10^10` is 100%.
+const FEE_PRECISION: u64 = 10_000_000_000;
 
 /// A policy attribute whose value is malformed.
 #[derive(Debug, Error)]
@@ -34,9 +48,31 @@ impl PolicyDecodeError {
     }
 }
 
+/// The fee that a policy which checks grants against a Pyth report (version 2) charges a granted
+/// swap, in units of 1e-10, before the pool bounds it by its own `MIN_FEE` and `MAX_FEE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantFee {
+    /// The LPs lose at most the toxic margin at the report: the granted fee, at least `min_fee`.
+    Granted(U256),
+    /// The LPs would lose more than the toxic margin at the report: the larger of the granted fee
+    /// and the gain share of the swap's edge.
+    Toxic(U256),
+}
+
+impl GrantFee {
+    /// The fee, in units of 1e-10.
+    pub fn value(self) -> U256 {
+        match self {
+            Self::Granted(fee) | Self::Toxic(fee) => fee,
+        }
+    }
+}
+
 /// The policy contract of a pool and the terms of its grants. A zero attribute value means unset:
-/// a pool without a grant policy has version 0.
+/// a pool without a grant policy has version 0. A value absent from a serialized policy is unset
+/// too, as an absent attribute is.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CurvePolicy {
     address: Option<Bytes>,
     version: U256,
@@ -44,6 +80,9 @@ pub struct CurvePolicy {
     router: Option<Bytes>,
     is_killed: bool,
     min_fee: U256,
+    gain_share: U256,
+    toxic_margin: U256,
+    max_report_age: U256,
 }
 
 impl CurvePolicy {
@@ -65,6 +104,9 @@ impl CurvePolicy {
             POLICY_ROUTER_ATTRIBUTE => self.router = decode_address(name, value)?,
             POLICY_KILLED_ATTRIBUTE => self.is_killed = !decode_uint(name, value)?.is_zero(),
             POLICY_MIN_FEE_ATTRIBUTE => self.min_fee = decode_uint(name, value)?,
+            POLICY_GAIN_SHARE_ATTRIBUTE => self.gain_share = decode_uint(name, value)?,
+            POLICY_TOXIC_MARGIN_ATTRIBUTE => self.toxic_margin = decode_uint(name, value)?,
+            POLICY_MAX_REPORT_AGE_ATTRIBUTE => self.max_report_age = decode_uint(name, value)?,
             _ => {}
         }
         Ok(())
@@ -79,6 +121,9 @@ impl CurvePolicy {
             POLICY_ROUTER_ATTRIBUTE => self.router = None,
             POLICY_KILLED_ATTRIBUTE => self.is_killed = false,
             POLICY_MIN_FEE_ATTRIBUTE => self.min_fee = U256::ZERO,
+            POLICY_GAIN_SHARE_ATTRIBUTE => self.gain_share = U256::ZERO,
+            POLICY_TOXIC_MARGIN_ATTRIBUTE => self.toxic_margin = U256::ZERO,
+            POLICY_MAX_REPORT_AGE_ATTRIBUTE => self.max_report_age = U256::ZERO,
             _ => {}
         }
     }
@@ -112,6 +157,68 @@ impl CurvePolicy {
     pub fn min_fee(&self) -> U256 {
         self.min_fee
     }
+
+    /// The share of a toxic swap's edge that the swap pays as fee, in units of 1e-10.
+    pub fn gain_share(&self) -> U256 {
+        self.gain_share
+    }
+
+    /// The loss of the LPs at the report above which a granted swap is toxic, in units of 1e-10.
+    pub fn toxic_margin(&self) -> U256 {
+        self.toxic_margin
+    }
+
+    /// The age, in seconds, of the oldest report that the policy checks a granted swap against.
+    /// The policy reverts a granted swap whose report is older.
+    pub fn max_report_age(&self) -> U256 {
+        self.max_report_age
+    }
+
+    /// The fee of a granted swap with grant fee `granted` and edge `edge` at the report, both in
+    /// units of 1e-10, as `FyndPolicy.get_fee` of version 2 computes it.
+    pub fn reported_fee(&self, granted: U256, edge: U256) -> GrantFee {
+        let fee = granted.max(self.min_fee);
+        // The fee comes out of the output: the LPs lose `edge - fee` at the report.
+        if edge > fee.saturating_add(self.toxic_margin) {
+            let gain_fee = self.gain_share.saturating_mul(edge) / U256::from(FEE_PRECISION);
+            GrantFee::Toxic(fee.max(gain_fee))
+        } else {
+            GrantFee::Granted(fee)
+        }
+    }
+}
+
+/// The edge of a swap at a report, as `FyndPolicy._reported_edge` computes it: 1 - input value /
+/// output value, both before the fee and valued in coin 0, in units of 1e-10 rounded up. 0 when the
+/// input is worth at least the output. `report_price` is the price of coin 1 in coin 0 with 18
+/// decimals, and `coin_in` the index of the input coin.
+///
+/// `None` for a coin index other than 0 or 1, a zero price scale, balances that do not move as a
+/// swap from `coin_in` moves them, or an overflow.
+pub(super) fn reported_edge(swap: &ScaledSwap, report_price: U256, coin_in: usize) -> Option<U256> {
+    let coin_out = match coin_in {
+        0 => 1,
+        1 => 0,
+        _ => return None,
+    };
+    let mut input_value = swap.after[coin_in].checked_sub(swap.before[coin_in])?;
+    let mut output_value = swap.before[coin_out].checked_sub(swap.after[coin_out])?;
+    // A scaled amount of coin 1 times `report_price / price_scale` is its value at the report.
+    let value_at_report = |amount: U256| {
+        amount
+            .checked_mul(report_price)?
+            .checked_div(swap.price_scale)
+    };
+    if coin_in == 1 {
+        input_value = value_at_report(input_value)?;
+    } else {
+        output_value = value_at_report(output_value)?;
+    }
+    if input_value >= output_value {
+        return Some(U256::ZERO);
+    }
+    let precision = U256::from(FEE_PRECISION);
+    Some(precision - input_value.checked_mul(precision)? / output_value)
 }
 
 /// Decodes an address attribute. The zero address means unset.
@@ -164,6 +271,9 @@ mod tests {
             router: Some(Bytes::from(vec![3; 20])),
             is_killed: true,
             min_fee: U256::from(100_000),
+            gain_share: U256::ZERO,
+            toxic_margin: U256::ZERO,
+            max_report_age: U256::ZERO,
         };
         assert_eq!(policy, expected);
     }
