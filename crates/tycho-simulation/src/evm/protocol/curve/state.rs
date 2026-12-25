@@ -223,8 +223,9 @@ impl CurveState {
     /// # Errors
     ///
     /// [`SimulationError::InvalidInput`] when the policy does not check grants against a report, it
-    /// is killed or its `min_fee` is zero, a token is not a coin of the pool, or `report_price` is
-    /// too large to value the swap. [`SimulationError::RecoverableError`] when the pool math fails.
+    /// is killed or its `min_fee` is zero, a token is not a coin of the pool, or the swap cannot be
+    /// valued at `report_price`: the value overflows or the pool's price scale is zero.
+    /// [`SimulationError::RecoverableError`] when the pool math fails.
     pub fn get_amount_out_with_report(
         &self,
         amount_in: &BigUint,
@@ -258,7 +259,8 @@ impl CurveState {
         let edge = reported_edge(&swap, report_price, i).ok_or_else(|| {
             SimulationError::InvalidInput(
                 format!(
-                    "report price {report_price} is too large to value a swap on curve pool {}",
+                    "cannot value a swap on curve pool {} at report price {report_price}: the \
+                     value overflows or the pool's price scale is zero",
                     self.pool_address
                 ),
                 None,
