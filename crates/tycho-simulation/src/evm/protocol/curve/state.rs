@@ -856,8 +856,8 @@ mod tests {
         protocol::curve::{
             adapter::RawPoolState,
             policy::{
-                POLICY_ATTRIBUTE, POLICY_KILLED_ATTRIBUTE, POLICY_MIN_FEE_ATTRIBUTE,
-                POLICY_VERSION_ATTRIBUTE,
+                POLICY_ATTRIBUTE, POLICY_GAIN_SHARE_ATTRIBUTE, POLICY_KILLED_ATTRIBUTE,
+                POLICY_MIN_FEE_ATTRIBUTE, POLICY_TOXIC_MARGIN_ATTRIBUTE, POLICY_VERSION_ATTRIBUTE,
             },
             vm::encode_raw_state,
         },
@@ -1253,6 +1253,218 @@ mod tests {
             .with_policy(granted_policy(100_000))
             .exclusive_view()
             .is_none());
+    }
+
+    /// A version-2 policy with minimum fee `min_fee`, a 95% gain share and a 10 bp toxic margin.
+    fn report_policy(min_fee: u64) -> CurvePolicy {
+        policy(&[
+            (POLICY_VERSION_ATTRIBUTE, vec![2]),
+            (POLICY_MIN_FEE_ATTRIBUTE, min_fee.to_be_bytes().to_vec()),
+            (POLICY_GAIN_SHARE_ATTRIBUTE, 9_500_000_000u64.to_be_bytes().to_vec()),
+            (POLICY_TOXIC_MARGIN_ATTRIBUTE, 10_000_000u64.to_be_bytes().to_vec()),
+        ])
+    }
+
+    /// The output of selling one whole coin on `state` at a fixed fee of `fee`.
+    fn amount_out_at_fee(
+        state: &CurveState,
+        fee: U256,
+        token_in: &Token,
+        token_out: &Token,
+    ) -> BigUint {
+        let fee = u64::try_from(fee).expect("fee fits in u64");
+        state
+            .clone()
+            .with_policy(report_policy(fee))
+            .exclusive_view()
+            .expect("exclusive view")
+            .get_amount_out(BigUint::from(10u64).pow(18), token_in, token_out)
+            .expect("amount out")
+            .amount
+    }
+
+    #[test]
+    fn test_exclusive_view_report_policy_adds_the_delivery_gas() {
+        let (state, token_in, token_out) = two_crypto_ng_state();
+        let exclusive = state
+            .with_policy(report_policy(1_000_000))
+            .exclusive_view()
+            .expect("exclusive view");
+
+        let quote = exclusive
+            .get_amount_out(BigUint::from(10u64).pow(18), &token_in, &token_out)
+            .expect("amount out");
+
+        assert_eq!(exclusive.gas_estimate(), 269_874);
+        assert_eq!(quote.gas, BigUint::from(269_874u64));
+        assert_eq!(exclusive.fee(), 0.0001);
+    }
+
+    #[test]
+    fn test_exclusive_view_report_policy_needs_two_crypto_ng() {
+        let balances = vec![u("2466241139205"), u("4200057336"), u("1595469030050811720465")];
+
+        assert!(state(balances)
+            .with_policy(report_policy(1_000_000))
+            .exclusive_view()
+            .is_none());
+    }
+
+    #[test]
+    fn test_get_amount_out_with_report_non_toxic() {
+        let (state, token_in, token_out) = two_crypto_ng_state();
+        let view = state
+            .with_policy(report_policy(1_000_000))
+            .exclusive_view()
+            .expect("exclusive view");
+        let granted_fee = U256::from(5_000_000u64);
+
+        let quote = view
+            .get_amount_out_with_report(
+                &BigUint::from(10u64).pow(18),
+                &token_in,
+                &token_out,
+                granted_fee,
+                U256::from(WAD),
+            )
+            .expect("quote");
+
+        assert_eq!(quote.fee, GrantFee::Granted(granted_fee));
+        assert_eq!(
+            quote.result.amount,
+            amount_out_at_fee(&view, granted_fee, &token_in, &token_out)
+        );
+        assert_eq!(quote.result.gas, BigUint::from(269_874u64));
+    }
+
+    #[rstest]
+    // Coin 1 is worth 5% more at the report than the pool's price: buying it is toxic.
+    #[case::coin0_in(0, 1, WAD / 100 * 105)]
+    // Coin 1 is worth 5% less at the report than the pool's price: selling it is toxic.
+    #[case::coin1_in(1, 0, WAD / 100 * 95)]
+    fn test_get_amount_out_with_report_toxic(
+        #[case] coin_in: u8,
+        #[case] coin_out: u8,
+        #[case] report_price: u128,
+    ) {
+        let (state, _, _) = two_crypto_ng_state();
+        let (token_in, token_out) = (token(coin_in, 18), token(coin_out, 18));
+        let state = state.with_policy(report_policy(1_000_000));
+        let granted_fee = U256::from(5_000_000u64);
+        let quote = |report_price: u128| {
+            state
+                .get_amount_out_with_report(
+                    &BigUint::from(10u64).pow(18),
+                    &token_in,
+                    &token_out,
+                    granted_fee,
+                    U256::from(report_price),
+                )
+                .expect("quote")
+        };
+
+        let toxic = quote(report_price);
+
+        // The edge is about 1 - 1 / 1.05 (4.76%) or 1 - 0.95 (5%), and the fee 95% of it.
+        let GrantFee::Toxic(fee) = toxic.fee else {
+            panic!("expected a toxic fee, got {:?}", toxic.fee);
+        };
+        assert!(fee > U256::from(450_000_000u64) && fee < U256::from(480_000_000u64), "fee {fee}");
+        assert_eq!(toxic.result.amount, amount_out_at_fee(&state, fee, &token_in, &token_out));
+        assert!(toxic.result.amount < quote(WAD).result.amount);
+    }
+
+    #[test]
+    fn test_get_amount_out_with_report_bounds_the_fee_by_the_pool_minimum() {
+        let (state, token_in, token_out) = two_crypto_ng_state();
+        let state = state.with_policy(report_policy(1));
+
+        let quote = state
+            .get_amount_out_with_report(
+                &BigUint::from(10u64).pow(18),
+                &token_in,
+                &token_out,
+                U256::ZERO,
+                U256::from(WAD),
+            )
+            .expect("quote");
+
+        assert_eq!(quote.fee, GrantFee::Granted(U256::from(1u64)));
+        let pool_minimum = U256::from(100_000u64);
+        assert_eq!(
+            quote.result.amount,
+            amount_out_at_fee(&state, pool_minimum, &token_in, &token_out)
+        );
+    }
+
+    #[rstest]
+    #[case::granted_policy(granted_policy(1_000_000), U256::from(WAD))]
+    #[case::no_policy(CurvePolicy::default(), U256::from(WAD))]
+    #[case::killed(
+        policy(&[
+            (POLICY_VERSION_ATTRIBUTE, vec![2]),
+            (POLICY_KILLED_ATTRIBUTE, vec![1]),
+            (POLICY_MIN_FEE_ATTRIBUTE, 1_000_000u64.to_be_bytes().to_vec()),
+        ]),
+        U256::from(WAD)
+    )]
+    #[case::report_price_overflow(report_policy(1_000_000), U256::MAX)]
+    fn test_get_amount_out_with_report_refused(
+        #[case] policy: CurvePolicy,
+        #[case] report_price: U256,
+    ) {
+        let (state, token_in, token_out) = two_crypto_ng_state();
+
+        let result = state
+            .with_policy(policy)
+            .get_amount_out_with_report(
+                &BigUint::from(10u64).pow(18),
+                &token_in,
+                &token_out,
+                U256::from(5_000_000u64),
+                report_price,
+            );
+
+        assert!(matches!(result, Err(SimulationError::InvalidInput(_, _))), "got {result:?}");
+    }
+
+    #[test]
+    fn test_delta_transition_pool_fee_change() {
+        let balances = vec![u("2466241139205"), u("4200057336"), u("1595469030050811720465")];
+        let mut curve = state(balances.clone());
+        let coin = |address: u8, decimals: u32| {
+            Token::new(
+                &Bytes::from([address; 20]),
+                "T",
+                decimals,
+                0,
+                &[Some(10_000)],
+                Chain::Ethereum,
+                100,
+            )
+        };
+        let (token_in, token_out) = (coin(1, 6), coin(3, 18));
+        let before = curve
+            .get_amount_out(BigUint::from(1_000_000_000u64), &token_in, &token_out)
+            .expect("amount out");
+        let mut raw_state = raw_pool_state(balances);
+        raw_state.mid_fee = Some(u("200000000"));
+        raw_state.out_fee = Some(u("200000000"));
+        let attribute = encode_raw_state(&raw_state).expect("encode");
+
+        curve
+            .delta_transition(
+                delta(HashMap::from([(vm::POOL_STATE_ADJUSTED.to_string(), attribute)])),
+                &HashMap::new(),
+                &Balances::default(),
+            )
+            .expect("delta transition failed");
+
+        let after = curve
+            .get_amount_out(BigUint::from(1_000_000_000u64), &token_in, &token_out)
+            .expect("amount out");
+        assert_eq!(curve.fee(), 0.02);
+        assert!(after.amount < before.amount);
     }
 
     /// Applies a delta that sets `name` to `value` on an exclusive view with a 0.001% `min_fee`.

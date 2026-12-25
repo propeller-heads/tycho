@@ -260,6 +260,9 @@ mod tests {
             (POLICY_ROUTER_ATTRIBUTE, vec![3; 20]),
             (POLICY_KILLED_ATTRIBUTE, vec![1]),
             (POLICY_MIN_FEE_ATTRIBUTE, vec![0x01, 0x86, 0xa0]),
+            (POLICY_GAIN_SHARE_ATTRIBUTE, 9_500_000_000u64.to_be_bytes().to_vec()),
+            (POLICY_TOXIC_MARGIN_ATTRIBUTE, 10_000_000u64.to_be_bytes().to_vec()),
+            (POLICY_MAX_REPORT_AGE_ATTRIBUTE, vec![60]),
             ("balances", vec![9; 64]),
         ]))
         .expect("decode");
@@ -271,11 +274,30 @@ mod tests {
             router: Some(Bytes::from(vec![3; 20])),
             is_killed: true,
             min_fee: U256::from(100_000),
-            gain_share: U256::ZERO,
-            toxic_margin: U256::ZERO,
-            max_report_age: U256::ZERO,
+            gain_share: U256::from(9_500_000_000u64),
+            toxic_margin: U256::from(10_000_000),
+            max_report_age: U256::from(60),
         };
         assert_eq!(policy, expected);
+    }
+
+    #[test]
+    fn test_deserialize_without_report_terms() {
+        let serialized = serde_json::json!({
+            "address": null,
+            "version": "0x1",
+            "controller": null,
+            "router": null,
+            "is_killed": false,
+            "min_fee": "0x5",
+        });
+
+        let policy: CurvePolicy = serde_json::from_value(serialized).expect("deserialize");
+
+        assert_eq!(policy.min_fee(), U256::from(5));
+        assert_eq!(policy.gain_share(), U256::ZERO);
+        assert_eq!(policy.toxic_margin(), U256::ZERO);
+        assert_eq!(policy.max_report_age(), U256::ZERO);
     }
 
     #[test]
@@ -317,5 +339,84 @@ mod tests {
         policy.delete(POLICY_MIN_FEE_ATTRIBUTE);
 
         assert_eq!(policy, CurvePolicy::default());
+    }
+
+    #[test]
+    fn test_delete_report_terms() {
+        let mut policy = CurvePolicy::from_attributes(&attributes(&[
+            (POLICY_GAIN_SHARE_ATTRIBUTE, vec![1]),
+            (POLICY_TOXIC_MARGIN_ATTRIBUTE, vec![2]),
+            (POLICY_MAX_REPORT_AGE_ATTRIBUTE, vec![3]),
+        ]))
+        .expect("decode");
+
+        policy.delete(POLICY_GAIN_SHARE_ATTRIBUTE);
+        policy.delete(POLICY_TOXIC_MARGIN_ATTRIBUTE);
+        policy.delete(POLICY_MAX_REPORT_AGE_ATTRIBUTE);
+
+        assert_eq!(policy, CurvePolicy::default());
+    }
+
+    /// A version-2 policy with a 1 bp `min_fee`, a 95% gain share and a 10 bp toxic margin.
+    fn report_policy() -> CurvePolicy {
+        CurvePolicy::from_attributes(&attributes(&[
+            (POLICY_VERSION_ATTRIBUTE, vec![2]),
+            (POLICY_MIN_FEE_ATTRIBUTE, 1_000_000u64.to_be_bytes().to_vec()),
+            (POLICY_GAIN_SHARE_ATTRIBUTE, 9_500_000_000u64.to_be_bytes().to_vec()),
+            (POLICY_TOXIC_MARGIN_ATTRIBUTE, 10_000_000u64.to_be_bytes().to_vec()),
+        ]))
+        .expect("decode")
+    }
+
+    #[rstest]
+    #[case::below_margin(5_000_000, 14_000_000, GrantFee::Granted(U256::from(5_000_000)))]
+    #[case::at_margin(5_000_000, 15_000_000, GrantFee::Granted(U256::from(5_000_000)))]
+    #[case::above_margin(5_000_000, 15_000_001, GrantFee::Toxic(U256::from(14_250_000)))]
+    #[case::below_min_fee(0, 0, GrantFee::Granted(U256::from(1_000_000)))]
+    #[case::margin_above_min_fee(0, 11_000_001, GrantFee::Toxic(U256::from(10_450_000)))]
+    #[case::gain_share_below_grant(
+        1_000_000_000,
+        1_020_000_000,
+        GrantFee::Toxic(U256::from(1_000_000_000))
+    )]
+    fn test_reported_fee(#[case] granted: u64, #[case] edge: u64, #[case] expected: GrantFee) {
+        let fee = report_policy().reported_fee(U256::from(granted), U256::from(edge));
+
+        assert_eq!(fee, expected);
+    }
+
+    fn wad(numerator: u64, denominator: u64) -> U256 {
+        U256::from(10u64).pow(U256::from(18)) * U256::from(numerator) / U256::from(denominator)
+    }
+
+    fn scaled_swap(before: [u64; 2], after: [u64; 2], price_scale: U256) -> ScaledSwap {
+        ScaledSwap { before: before.map(U256::from), after: after.map(U256::from), price_scale }
+    }
+
+    #[rstest]
+    // Output 100 of coin 1 worth 120: 1 - 100 / 120, rounded up.
+    #[case::coin0_in(scaled_swap([1000, 1000], [1100, 900], wad(1, 1)), wad(6, 5), 0, 1_666_666_667)]
+    // Input 100 of coin 1 worth 80, for 100: 1 - 80 / 100.
+    #[case::coin1_in(scaled_swap([1000, 1000], [900, 1100], wad(1, 1)), wad(4, 5), 1, 2_000_000_000)]
+    // Output 50 of scaled coin 1 at a price scale of 2 and a report of 4.4, worth 110.
+    #[case::price_scale(scaled_swap([1000, 2000], [1100, 1950], wad(2, 1)), wad(22, 5), 0, 909_090_910)]
+    #[case::input_worth_more(scaled_swap([1000, 1000], [1100, 900], wad(1, 1)), wad(1, 1), 0, 0)]
+    fn test_reported_edge(
+        #[case] swap: ScaledSwap,
+        #[case] report_price: U256,
+        #[case] coin_in: usize,
+        #[case] expected: u64,
+    ) {
+        let edge = reported_edge(&swap, report_price, coin_in);
+
+        assert_eq!(edge, Some(U256::from(expected)));
+    }
+
+    #[rstest]
+    #[case::coin_out_of_range(scaled_swap([1000, 1000], [1100, 900], wad(1, 1)), 2)]
+    #[case::zero_price_scale(scaled_swap([1000, 1000], [1100, 900], U256::ZERO), 0)]
+    #[case::wrong_direction(scaled_swap([1000, 1000], [1100, 900], wad(1, 1)), 1)]
+    fn test_reported_edge_refused(#[case] swap: ScaledSwap, #[case] coin_in: usize) {
+        assert_eq!(reported_edge(&swap, wad(1, 1), coin_in), None);
     }
 }
