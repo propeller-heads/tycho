@@ -58,10 +58,12 @@ tests:
 
   - name: test_rETH_osETH_pool
     start_block: 18593061
-    stop_block: 18603061
+    stop_block: 18665757 # the pool is empty until 18664757
     initialized_accounts:
       - "0x6A8cbed756804B16E05E741eDaBd5cB544AE21bf" # CurveStableSwapNG
       - "0xc4ad29ba4b3c580e6d59105fff484999997675ff"
+      - "0x0c0e5f2ff0ff18a3be9b835635039256dc4b4963" # Tricrypto factory, deploys a pool within this block range
+      - "0xf18056bbd320e96a48e3fbf8bc061322531aac99" # Cryptopool factory, deploys pools within this block range
     expected_components:
       - id: "0xe080027bd47353b5d1639772b4a75e9ed3658a0d"
         tokens:
@@ -77,7 +79,7 @@ tests:
           method_ids: "0x5b2230783637396165666365222c2230786536616132313663225d"
           coins: "0x5b22307866316339616364633636393734646662366465636231326161333835623963643031313930653338222c22307861653738373336636436313566333734643330383531323361323130343438653734666336333933225d"
         creation_tx: "0xd90e9301e8362ed66693da7fad3603c265b2a3c09e45273dd92d35e2d5e2b3ee"
-        skip_simulation: "production curve_filter drops this pool: its oracle coins are not on the trusted list"
+        skip_simulation: false
         skip_execution: true
 
   # case-2: rebasing token

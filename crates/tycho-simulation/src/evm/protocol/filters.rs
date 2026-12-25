@@ -200,11 +200,19 @@ fn has_unsupported_asset_type(attrs: &HashMap<String, Bytes>) -> bool {
     // swap (no branch on the caller or the gas price, no value set from outside the issuer), and
     // DCI must capture every storage slot the rate read touches, so the pool is re-emitted when
     // the rate changes.
-    const TRUSTED_RATE_ORACLES: [(&str, &str); 1] = [
+    const TRUSTED_RATE_ORACLES: [(&str, &str); 3] = [
         // weETH `getRate()` on Ethereum: the rate is ether.fi's own share accounting. The
         // weETH/WETH NG pool quoted wei-exact against `get_dy` over 1000 blocks, rate updates
         // included.
         ("0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee", "0x679aefce"),
+        // osETH `getRate()` on Ethereum: StakeWise's price feed, which reads the share accounting
+        // of its `OsTokenVaultController`.
+        ("0x8023518b2192fb5384dadc596765b3dd1cdfe471", "0x679aefce"),
+        // rETH `getExchangeRate()` on Ethereum: Rocket Pool's reported ETH balance over the rETH
+        // supply. DCI traces the rate again when Rocket Pool replaces the contract it reads.
+        // The osETH/rETH NG pool quoted wei-exact against `get_dy` from indexed state at block
+        // 18665757, ten days and several updates of both rates after its creation.
+        ("0xae78736cd615f374d3085123a210448e74fc6393", "0xe6aa216c"),
     ];
 
     // ERC4626 coins whose `convertToAssets` the hybrid reads correctly. The pool reads the rate
@@ -434,6 +442,25 @@ mod tests {
     fn erc4626_coin_pool(coin: &str) -> ComponentWithState {
         let coins = format!(r#"["0x853d955acef822db058eb8505911ed77f175b99e","{coin}"]"#);
         curve_component(&[("asset_types", r#"["0x00","0x03"]"#), ("coins", coins.as_str())])
+    }
+
+    #[test]
+    fn curve_keeps_oseth_reth_pool() {
+        let pool = |oseth_method: &str| {
+            let method_ids = format!(r#"["{oseth_method}","0xe6aa216c"]"#);
+            curve_component(&[
+                ("asset_types", r#"["0x01","0x01"]"#),
+                (
+                    "oracles",
+                    r#"["0x8023518b2192fb5384dadc596765b3dd1cdfe471","0xae78736cd615f374d3085123a210448e74fc6393"]"#,
+                ),
+                ("method_ids", method_ids.as_str()),
+            ])
+        };
+
+        assert!(curve_filter(&pool("0x679aefce")));
+        // Another method of a trusted oracle is not trusted.
+        assert!(!curve_filter(&pool("0x50d25bcd")));
     }
 
     #[test]
