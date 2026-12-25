@@ -17,10 +17,11 @@ mod variant_tests;
 mod vm;
 
 pub use policy::{
-    CurvePolicy, PolicyDecodeError, POLICY_ATTRIBUTE, POLICY_CONTROLLER_ATTRIBUTE,
-    POLICY_KILLED_ATTRIBUTE, POLICY_MIN_FEE_ATTRIBUTE, POLICY_ROUTER_ATTRIBUTE,
+    CurvePolicy, GrantFee, PolicyDecodeError, POLICY_ATTRIBUTE, POLICY_CONTROLLER_ATTRIBUTE,
+    POLICY_GAIN_SHARE_ATTRIBUTE, POLICY_KILLED_ATTRIBUTE, POLICY_MAX_REPORT_AGE_ATTRIBUTE,
+    POLICY_MIN_FEE_ATTRIBUTE, POLICY_ROUTER_ATTRIBUTE, POLICY_TOXIC_MARGIN_ATTRIBUTE,
     POLICY_VERSION_ATTRIBUTE,
 };
-pub use state::CurveState;
+pub use state::{CurveState, ReportedAmountOut};
 pub use variant::resolve_variant;
 pub use vm::{decode_raw_state, encode_raw_state, read_raw_pool_state, POOL_STATE_ADJUSTED};
