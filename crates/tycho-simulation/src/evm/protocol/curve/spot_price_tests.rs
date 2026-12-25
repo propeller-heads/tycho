@@ -366,8 +366,19 @@ fn test_spot_price_when_the_coin_bought_is_short_of_the_invariant() {
     }
 }
 
-/// `0x7163e1d13793cd8a5d967567f0a0529af0079be9` at block 26702232: `A` and `gamma` ramped after the
-/// last exchange, so the stored `D` is out of date and `get_dy` reverts up to 1/200 of the balance.
+#[test]
+fn test_spot_price_of_equal_or_unknown_coins() {
+    for (name, pool) in one_pool_per_variant() {
+        let coins = pool.balances().len();
+        for (i, j) in [(0, 0), (1, 1), (0, coins), (coins, 0)] {
+            assert_eq!(pool.spot_price(i, j), None, "{name} {i}->{j}");
+        }
+    }
+}
+
+/// `0x7163e1d13793cd8a5d967567f0a0529af0079be9` at block 26702232: `A` and `gamma` finished ramping
+/// after the last exchange, so the stored `D` is out of date. This version of the pool keeps using
+/// it, and `get_dy` reverts up to 1/200 of the balance.
 #[test]
 fn test_spot_price_of_mainnet_pool_with_stale_d() {
     let pool = Pool::TwoCryptoNG {
