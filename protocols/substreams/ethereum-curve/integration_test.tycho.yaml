@@ -62,6 +62,8 @@ tests:
     initialized_accounts:
       - "0x6A8cbed756804B16E05E741eDaBd5cB544AE21bf" # CurveStableSwapNG
       - "0xc4ad29ba4b3c580e6d59105fff484999997675ff"
+      - "0x0c0e5f2ff0ff18a3be9b835635039256dc4b4963" # Tricrypto factory, deploys a pool within this block range
+      - "0xf18056bbd320e96a48e3fbf8bc061322531aac99" # Cryptopool factory, deploys pools within this block range
     expected_components:
       - id: "0xe080027bd47353b5d1639772b4a75e9ed3658a0d"
         tokens:
