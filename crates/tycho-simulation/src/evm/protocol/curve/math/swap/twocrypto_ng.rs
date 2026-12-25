@@ -310,6 +310,46 @@ mod tests {
         assert!(usdc_pool_amount_out(U256::MAX).is_none());
     }
 
+    #[test]
+    fn scaled_swap_holds_the_fee_free_exchange() {
+        let wad = U256::from(1_000_000_000_000_000_000u128);
+        let balances = [U256::from(2_000_000_000_000u64), U256::from(4_000_000u64) * wad];
+        let precisions = [U256::from(1_000_000_000_000u64), U256::from(1u64)];
+        let price_scale = U256::from(500_000_000_000_000_000u64);
+        let d = U256::from(4u64) * U256::from(10u64).pow(U256::from(24u64));
+        let ann = U256::from(540_000u64) * U256::from(10_000u64);
+        let gamma = U256::from(11_809_167_828_997u64);
+
+        for (i, j, dx) in [(0, 1, U256::from(1_000_000_000u64)), (1, 0, U256::from(2_000u64) * wad)]
+        {
+            let swap = scaled_swap(&balances, &precisions, price_scale, d, ann, gamma, i, j, dx)
+                .expect("scaled swap");
+            let fee_free = get_amount_out(
+                &balances,
+                &precisions,
+                price_scale,
+                d,
+                ann,
+                gamma,
+                U256::ZERO,
+                U256::ZERO,
+                U256::ZERO,
+                i,
+                j,
+                dx,
+            )
+            .expect("amount out");
+
+            let scaled_dy = swap.before[j] - swap.after[j] - U256::from(1);
+            let dy = if j == 1 { scaled_dy * wad / price_scale } else { scaled_dy / precisions[0] };
+            assert_eq!(dy, fee_free, "coin {i} to coin {j}");
+            assert!(swap.after[i] > swap.before[i], "coin {i} to coin {j}");
+            if i == 0 {
+                assert_eq!(swap.after[0] - swap.before[0], dx * precisions[0]);
+            }
+        }
+    }
+
     fn usdc_pool_with_indices(i: usize, j: usize, forward: bool, amount: U256) -> Option<U256> {
         let wad = U256::from(1_000_000_000_000_000_000u128);
         let balances = [U256::from(2_000_000_000_000u64), U256::from(4_000_000u64) * wad];
