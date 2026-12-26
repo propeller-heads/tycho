@@ -90,7 +90,8 @@ static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| 
         ("elysium-kleos-v3", "ethereum-uniswap-v3-logs-only"),
         ("elysium-elyspump-v3", "ethereum-uniswap-v3-logs-only"),
         ("elysium-stockiumswap-v3", "ethereum-uniswap-v3-logs-only"),
-        ("unichain-curve", "ethereum-curve"),
+        // unichain-curve is left out until its test can run on a Unichain node: see the header of
+        // ethereum-curve/integration_test_unichain_curve.tycho.yaml.
         ("base-curve", "ethereum-curve"),
         ("arbitrum-ramses-v3", "polygon-ramses-v3"),
         ("robinhood-ramses-v3", "polygon-ramses-v3"),

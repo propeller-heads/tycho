@@ -1,3 +1,9 @@
+# CI does not run this test: unichain-curve is not in CLONE_TO_BASE_PROTOCOL
+# (protocols/testing/src/test_runner.rs). Unichain nodes run op-reth, which answers
+# debug_storageRangeAt with null. The indexer needs that method to initialize the factory below, and
+# DCI needs it for the wstETH oracle of the tested pool. To run it again, set dci_enabled=false in
+# unichain-curve.yaml, list the factory's storage slots as integration_test_base_curve.tycho.yaml
+# does, and test a pool that needs no DCI.
 substreams_yaml_path: ./unichain-curve.yaml
 protocol_system: "vm:curve"
 module_name: "map_protocol_changes"
