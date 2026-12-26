@@ -41,7 +41,7 @@ pub struct CurveSwapEncoder {
 
 impl CurveSwapEncoder {
     /// The executor's pool type for a pool on `chain`: 1 for StableSwap, 2 for two-coin crypto
-    /// pools and 3 for Tricrypto. Ethereum's pools from before the factories are matched by pool
+    /// pools and 3 for Tricrypto. Ethereum's pools deployed without a factory are matched by pool
     /// address, every other pool by the factory that deployed it on that chain.
     fn get_pool_type(
         chain: Chain,
@@ -60,6 +60,14 @@ impl CurveSwapEncoder {
                 "0xA5407eAE9Ba41422680e2e00537571bcC53efBfD" => Some(1),
                 // FRAXUSDCPool
                 "0xDcEF968d416a41Cdac0ED8702fAC8128A64241A2" => Some(1),
+                // First TriCryptoPool (USDT/WBTC/WETH)
+                "0x80466c64868E1ab14a1Ddf27A676C3fcBE638Fe5" => Some(3),
+                // CVXETHPool
+                "0xB576491F1E6e5E62f1d8F26062Ee822B40B0E0d4" => Some(2),
+                // TETHPool
+                "0x752eBeb79963cf0732E9c0fec72a49FD1DEfAEAC" => Some(2),
+                // FRXETHPool
+                "0xa1F8A6807c402E4A15ef4EBa36528A3FED24E577" => Some(1),
                 _ => None,
             };
             if let Some(pool_type) = legacy_pool_type {
@@ -451,6 +459,146 @@ mod tests {
                 "01",
             ))
         );
+    }
+
+    #[rstest]
+    #[case::tricrypto(
+        "0x80466c64868E1ab14a1Ddf27A676C3fcBE638Fe5",
+        r#"["0xdac17f958d2ee523a2206206994597c13d831ec7","0x2260fac5e5542a773aa44fbcfedf7c193bc2c599","0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"]"#,
+        "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+        "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+        concat!(
+            "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // token in
+            "2260fac5e5542a773aa44fbcfedf7c193bc2c599", // token out
+            "80466c64868e1ab14a1ddf27a676c3fcbe638fe5", // pool
+            "03", // pool type
+            "02", // i
+            "01", // j
+        )
+    )]
+    #[case::cvxeth_from_eth(
+        "0xB576491F1E6e5E62f1d8F26062Ee822B40B0E0d4",
+        r#"["0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","0x4e3fbd56cd56c3e72c1403e103b45db9da5b9d2b"]"#,
+        "0x0000000000000000000000000000000000000000",
+        "0x4e3fbd56cd56c3e72c1403e103b45db9da5b9d2b",
+        concat!(
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", // token in
+            "4e3fbd56cd56c3e72c1403e103b45db9da5b9d2b", // token out
+            "b576491f1e6e5e62f1d8f26062ee822b40b0e0d4", // pool
+            "02", // pool type
+            "00", // i
+            "01", // j
+        )
+    )]
+    #[case::cvxeth_to_eth(
+        "0xB576491F1E6e5E62f1d8F26062Ee822B40B0E0d4",
+        r#"["0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","0x4e3fbd56cd56c3e72c1403e103b45db9da5b9d2b"]"#,
+        "0x4e3fbd56cd56c3e72c1403e103b45db9da5b9d2b",
+        "0x0000000000000000000000000000000000000000",
+        concat!(
+            "4e3fbd56cd56c3e72c1403e103b45db9da5b9d2b", // token in
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", // token out
+            "b576491f1e6e5e62f1d8f26062ee822b40b0e0d4", // pool
+            "02", // pool type
+            "01", // i
+            "00", // j
+        )
+    )]
+    #[case::cvxeth_from_weth(
+        "0xB576491F1E6e5E62f1d8F26062Ee822B40B0E0d4",
+        r#"["0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","0x4e3fbd56cd56c3e72c1403e103b45db9da5b9d2b"]"#,
+        "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+        "0x4e3fbd56cd56c3e72c1403e103b45db9da5b9d2b",
+        concat!(
+            "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // token in
+            "4e3fbd56cd56c3e72c1403e103b45db9da5b9d2b", // token out
+            "b576491f1e6e5e62f1d8f26062ee822b40b0e0d4", // pool
+            "02", // pool type
+            "00", // i
+            "01", // j
+        )
+    )]
+    #[case::teth_to_eth(
+        "0x752eBeb79963cf0732E9c0fec72a49FD1DEfAEAC",
+        r#"["0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","0xcdf7028ceab81fa0c6971208e83fa7872994bee5"]"#,
+        "0xcdf7028ceab81fa0c6971208e83fa7872994bee5",
+        "0x0000000000000000000000000000000000000000",
+        concat!(
+            "cdf7028ceab81fa0c6971208e83fa7872994bee5", // token in
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", // token out
+            "752ebeb79963cf0732e9c0fec72a49fd1defaeac", // pool
+            "02", // pool type
+            "01", // i
+            "00", // j
+        )
+    )]
+    #[case::frxeth_from_eth(
+        "0xa1F8A6807c402E4A15ef4EBa36528A3FED24E577",
+        r#"["0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","0x5e8422345238f34275888049021821e8e08caa1f"]"#,
+        "0x0000000000000000000000000000000000000000",
+        "0x5e8422345238f34275888049021821e8e08caa1f",
+        concat!(
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", // token in
+            "5e8422345238f34275888049021821e8e08caa1f", // token out
+            "a1f8a6807c402e4a15ef4eba36528a3fed24e577", // pool
+            "01", // pool type
+            "00", // i
+            "01", // j
+        )
+    )]
+    #[case::frxeth_to_eth(
+        "0xa1F8A6807c402E4A15ef4EBa36528A3FED24E577",
+        r#"["0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","0x5e8422345238f34275888049021821e8e08caa1f"]"#,
+        "0x5e8422345238f34275888049021821e8e08caa1f",
+        "0x0000000000000000000000000000000000000000",
+        concat!(
+            "5e8422345238f34275888049021821e8e08caa1f", // token in
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", // token out
+            "a1f8a6807c402e4a15ef4eba36528a3fed24e577", // pool
+            "01", // pool type
+            "01", // i
+            "00", // j
+        )
+    )]
+    fn test_curve_encode_factoryless_pool(
+        #[case] pool_id: &str,
+        #[case] coins: &str,
+        #[case] token_in: &str,
+        #[case] token_out: &str,
+        #[case] expected: &str,
+    ) {
+        let factory = "0x0000000000000000000000000000000000000000";
+        let pool = ProtocolComponent {
+            id: pool_id.to_string(),
+            protocol_system: "vm:curve".to_string(),
+            static_attributes: HashMap::from([
+                ("factory".to_string(), Bytes::from(factory.as_bytes().to_vec())),
+                ("coins".to_string(), Bytes::from(coins.as_bytes().to_vec())),
+            ]),
+            ..Default::default()
+        };
+        let token_in = Bytes::from(token_in);
+        let token_out = Bytes::from(token_out);
+        let swap = Swap::new(
+            pool,
+            default_token(token_in.clone()),
+            default_token(token_out.clone()),
+            BigUint::ZERO,
+        );
+        let encoding_context = EncodingContext {
+            router_address: None,
+            group_token_in: token_in,
+            group_token_out: token_out,
+            origin: None,
+        };
+        let encoder =
+            CurveSwapEncoder::new(Bytes::default(), Chain::Ethereum, curve_config()).unwrap();
+
+        let encoded_swap = encoder
+            .encode_swap(&swap, &encoding_context)
+            .unwrap();
+
+        assert_eq!(encode(&encoded_swap), expected);
     }
 
     #[test]
