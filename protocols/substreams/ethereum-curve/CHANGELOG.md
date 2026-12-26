@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.7.0
+
+- Index four Ethereum pools deployed without a factory, added to `ethereum-params.json`:
+  ETH/CVX (`0xb576491f1e6e5e62f1d8f26062ee822b40b0e0d4`), ETH/T
+  (`0x752ebeb79963cf0732e9c0fec72a49fd1defaeac`), ETH/frxETH
+  (`0xa1f8a6807c402e4a15ef4eba36528a3fed24e577`) and the first USDT/WBTC/WETH Tricrypto
+  (`0x80466c64868e1ab14a1ddf27a676c3fcbe638fe5`). A listed pool is emitted in its creation
+  transaction, so existing deployments need a resync to pick them up. The Base and Unichain output
+  does not change.
+  - ETH/CVX and ETH/T list ETH although their `coins(0)` is WETH: they unwrap the WETH they receive
+    and hold native ETH, like the crypto pool factory's WETH pools. To trade WETH on them, wrap or
+    unwrap it, or give the encoder WETH, which it still accepts.
+
 ## v0.6.1
 
 - Update `tycho-substreams` to `0.8.3`, which emits no balance delta for a token transfer from a

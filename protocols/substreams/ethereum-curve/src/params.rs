@@ -459,4 +459,72 @@ mod tests {
             .tricrypto_native_eth_blueprints
             .is_empty());
     }
+
+    /// The Ethereum manifest carries every pool of `ethereum-params.json`, which `params.py` turns
+    /// into its params, and emits each one in the transaction that created it.
+    #[test]
+    fn test_ethereum_manifest_emits_every_listed_pool() {
+        use super::*;
+
+        #[derive(Deserialize)]
+        struct ParamsFile {
+            pools: Vec<ListedPool>,
+        }
+
+        #[derive(Deserialize)]
+        struct ListedPool {
+            address: String,
+            tx_hash: String,
+            tokens: Vec<String>,
+            static_attributes: HashMap<String, String>,
+        }
+
+        let params = include_str!("../ethereum-curve.yaml")
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("map_components: ")
+            })
+            .expect("the manifest sets the map_components params");
+        let listed: ParamsFile =
+            serde_json::from_str(include_str!("../ethereum-params.json")).unwrap();
+        assert!(!listed.pools.is_empty());
+
+        for pool in listed.pools {
+            let tx = TransactionTrace {
+                hash: hex::decode(&pool.tx_hash).unwrap(),
+                ..Default::default()
+            };
+
+            let (component, _) = emit_specific_pools(params, &tx)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{} is not in the manifest", pool.address));
+
+            assert_eq!(component.id, format!("0x{}", pool.address));
+            let tokens: Vec<String> = component
+                .tokens
+                .iter()
+                .map(hex::encode)
+                .collect();
+            assert_eq!(tokens, pool.tokens, "tokens of {}", pool.address);
+            let coins = component
+                .static_att
+                .iter()
+                .find(|attribute| attribute.name == "coins")
+                .unwrap_or_else(|| panic!("{} has no coins", pool.address));
+            assert_eq!(
+                String::from_utf8(coins.value.clone()).unwrap(),
+                pool.static_attributes["coins"],
+                "coins of {}",
+                pool.address
+            );
+            let coin_order: Vec<String> = serde_json::from_slice(&coins.value).unwrap();
+            let token_order: Vec<String> = pool
+                .tokens
+                .iter()
+                .map(|token| format!("0x{token}"))
+                .collect();
+            assert_eq!(coin_order, token_order, "coin order of {}", pool.address);
+        }
+    }
 }

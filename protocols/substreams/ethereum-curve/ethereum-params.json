@@ -100,6 +100,55 @@
       "static_attributes": {
         "coins": "[\"0x853d955acef822db058eb8505911ed77f175b99e\",\"0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48\"]"
       }
+    },
+    {
+      "name": "tricrypto",
+      "address": "80466c64868e1ab14a1ddf27a676c3fcbe638fe5",
+      "tx_hash": "91bcb470b2511d848d1d32e0cd14651ade28919991bbfada97e91f1e49e2d164",
+      "tokens": [
+        "dac17f958d2ee523a2206206994597c13d831ec7",
+        "2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+        "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+      ],
+      "static_attributes": {
+        "coins": "[\"0xdac17f958d2ee523a2206206994597c13d831ec7\",\"0x2260fac5e5542a773aa44fbcfedf7c193bc2c599\",\"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2\"]"
+      }
+    },
+    {
+      "name": "cvxeth",
+      "address": "b576491f1e6e5e62f1d8f26062ee822b40b0e0d4",
+      "tx_hash": "aa027a511b56a6c54d63fbf861babaf76716fcfffabe2ff4da6209ad8ee4a3e9",
+      "tokens": [
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "4e3fbd56cd56c3e72c1403e103b45db9da5b9d2b"
+      ],
+      "static_attributes": {
+        "coins": "[\"0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"0x4e3fbd56cd56c3e72c1403e103b45db9da5b9d2b\"]"
+      }
+    },
+    {
+      "name": "teth",
+      "address": "752ebeb79963cf0732e9c0fec72a49fd1defaeac",
+      "tx_hash": "941a1db568d7c99fe6ea6263a3506404fb1dd769d98ef3f1c8583e45abee617a",
+      "tokens": [
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "cdf7028ceab81fa0c6971208e83fa7872994bee5"
+      ],
+      "static_attributes": {
+        "coins": "[\"0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"0xcdf7028ceab81fa0c6971208e83fa7872994bee5\"]"
+      }
+    },
+    {
+      "name": "frxeth",
+      "address": "a1f8a6807c402e4a15ef4eba36528a3fed24e577",
+      "tx_hash": "94579d1aaf718518c61e75ddfda9054ecdba817317ca9bd549671da009257a09",
+      "tokens": [
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "5e8422345238f34275888049021821e8e08caa1f"
+      ],
+      "static_attributes": {
+        "coins": "[\"0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"0x5e8422345238f34275888049021821e8e08caa1f\"]"
+      }
     }
   ]
 }
