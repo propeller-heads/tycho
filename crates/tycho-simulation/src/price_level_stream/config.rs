@@ -61,8 +61,9 @@ impl PriceLevelStreamConfig {
 /// [`auto_detected_gas_cost`](super::stream::PriceLevelStreamBuilder::auto_detected_gas_cost).
 pub const DEFAULT_AUTO_DETECTED_GAS_COST: u64 = 335_000;
 
-/// The pAMMs known to be served by the Titan price level stream (as of 2026-12-03): FermiSwap,
-/// Kipseli, Metric, Bebop, TaurusFi, Tempest, Goliath, Stelaxis, ElZorro, Wilbrr, and Jolt.
+/// The pAMMs known to be served by the Titan price level stream (as of 2026-12-26): FermiSwap,
+/// Kipseli, Metric, Bebop, TaurusFi, Tempest, Goliath, Stelaxis, ElZorro, Wilbrr, Jolt, and
+/// Blazar.
 ///
 /// Registered on a builder via
 /// [`with_known_pamms`](super::stream::PriceLevelStreamBuilder::with_known_pamms), so their
@@ -133,6 +134,12 @@ pub fn default_served_pamms() -> Vec<PriceLevelStreamConfig> {
         // since 2026-11-26 (blocks 26,500,287-26,526,966): p50 ~124k, p90 ~160k, max ~194k. The
         // integration test measures ~190k, all storage cold.
         ("jolt", "0xc72f21e158b62658fdcb745d786a43a205030f3c", 200_000u64),
+        // The Blazar router, which the stream keys its books by: an ERC-1967 proxy that emits the
+        // pAMM swap event. Titan's venue docs do not list it; its public quote stream names the
+        // maker at this address Blazar. Gas is the integration test's router call less the router
+        // overhead (2026-12-26, all storage cold): ~100k-158k, p50 ~126k. Swaps simulated alone on
+        // the streamed state cost ~85k-116k over its five pairs.
+        ("blazar", "0xb405eff42177073ec145515e67e1adca8144c44c", 130_000u64),
     ];
     pamms
         .into_iter()
