@@ -144,6 +144,39 @@ tests:
   #        skip_simulation: true # InvalidFEOpcode for old implementation contract 0x20dC62D5904633cC6a5E34bEc87A048E80C92e97, new impl: 0x17144556fd3424edc8fc8a4c940b2d04936d17eb
   #        skip_execution: true # the contract is before the Dencun upgrade(19426587)
 
+  # A StableSwap-NG pool with a rebasing coin reads the balance of both coins live. While its
+  # simulation is skipped, this case checks only how the pool is indexed. It holds both coins at the
+  # stop block, so it can be simulated once `curve_filter` keeps it.
+  - name: test_stETH_ETH0_pool
+    # One block before the pool's creation. Its transaction has index 0, which the indexer gives to
+    # the initialized accounts at the start block.
+    start_block: 22682845
+    stop_block: 22692846
+    initialized_accounts:
+      - "0x6A8cbed756804B16E05E741eDaBd5cB544AE21bf" # CurveStableSwapNG
+      - "0xc4ad29ba4b3c580e6d59105fff484999997675ff"
+      - "0x0c0e5f2ff0ff18a3be9b835635039256dc4b4963" # Tricrypto factory
+      - "0xf18056bbd320e96a48e3fbf8bc061322531aac99" # Cryptopool factory
+      - "0x98ee851a00abee0d95d08cf4ca2bdce32aeaaf7f" # Twocrypto factory
+    expected_components:
+      - id: "0x0cf79227f5996b645ec094e1391549b3000a199d"
+        tokens:
+          - "0xae7ab96520de3a18e5e111b5eaab095312d7fe84" # stETH
+          - "0x734eec7930bc84ec5732022b9eb949a81fb89abe" # ETH0
+        static_attributes:
+          factory_name: "0x63727970746f5f737761705f6e675f666163746f7279"
+          pool_type: "0x706c61696e5f706f6f6c"
+          name: "0x73744554482f45544830"
+          factory: "0x307836613863626564373536383034623136653035653734316564616264356362353434616532316266"
+          asset_types: "0x5b2230783032222c2230783030225d"
+          oracles: "0x5b22307830303030303030303030303030303030303030303030303030303030303030303030303030303030222c22307830303030303030303030303030303030303030303030303030303030303030303030303030303030225d"
+          method_ids: "0x5b2230783030303030303030222c2230783030303030303030225d"
+          coins: "0x5b22307861653761623936353230646533613138653565313131623565616162303935333132643766653834222c22307837333465656337393330626338346563353733323032326239656239343961383166623839616265225d"
+          rebase_tokens: "0x5b22307861653761623936353230646533613138653565313131623565616162303935333132643766653834225d"
+        creation_tx: "0x72f3dd7bd98b07db39a5da23f6a7504de7e4b8797f189a2b5d5834b90b15177d"
+        skip_simulation: "production curve_filter drops this pool: it has a rebasing coin and is not on the trusted list"
+        skip_execution: true
+
   # case-3: ERC4626
   - name: test_erc4626_pool
     start_block: 19262782

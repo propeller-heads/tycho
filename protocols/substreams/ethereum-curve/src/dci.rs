@@ -1,15 +1,22 @@
-use tycho_substreams::{attributes::json_deserialize_address_list, prelude::*};
+use substreams::scalar::BigInt;
+use tycho_substreams::{
+    attributes::json_deserialize_address_list, entrypoint::create_entrypoint,
+    models::entry_point_params::TraceData, prelude::*,
+};
 
 use crate::{consts::ZERO_ADDRESS, params::ProtocolParams};
+
+/// `balanceOf(address)`
+const BALANCE_OF_SELECTOR: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
 
 /// Whether simulating `component` needs contracts that only Dynamic Contract Indexing tracks.
 ///
 /// These are the components `map_protocol_changes` emits entrypoints for, and the pools whose
 /// rates come from a contract the package never indexes itself:
-/// - `rebase_tokens`: the pool reads `balanceOf` on a rebasing token;
+/// - `rebase_tokens`: the pool reads `balanceOf` on its tokens (see [`live_balance_tokens`]);
 /// - `base_pool`: a metapool prices its last coin from the base pool's virtual price;
-/// - a non-zero `asset_types` entry: the rate comes from an oracle (1), a rebasing token (2) or an
-///   ERC4626 vault (3);
+/// - a non-zero `asset_types` entry: the rate comes from an oracle (1) or an ERC4626 vault (3), or
+///   the pool reads `balanceOf` on all its coins (2);
 /// - `set_oracle`: the pool's oracle is set after creation;
 /// - an rUSDY or stETH coin: the pool calls the token's blocklist or pause state.
 ///
@@ -48,6 +55,66 @@ pub fn requires_dci(component: &ProtocolComponent, params: &ProtocolParams) -> b
                     .any(|dci_coin| coin.as_slice() == dci_coin)
             })
     })
+}
+
+/// The Curve asset type of each coin of `component`: 0 standard, 1 oracle, 2 rebasing, 3 ERC4626.
+/// `None` for a pool without the `asset_types` attribute.
+///
+/// # Panics
+///
+/// Panics if the attribute is not a JSON list of hex strings.
+pub fn asset_types(component: &ProtocolComponent) -> Option<Vec<BigInt>> {
+    let attribute = component
+        .static_att
+        .iter()
+        .find(|att| att.name == "asset_types")?;
+    let types: Vec<String> = serde_json::from_slice(&attribute.value)
+        .unwrap_or_else(|e| panic!("Failed to decode asset_types: {e}"));
+    let types = types
+        .iter()
+        .map(|asset_type| {
+            let bytes = hex::decode(asset_type.trim_start_matches("0x"))
+                .unwrap_or_else(|e| panic!("Invalid hex in asset_types: {e}"));
+            BigInt::from_signed_bytes_be(&bytes)
+        })
+        .collect();
+    Some(types)
+}
+
+/// The tokens whose `balanceOf(pool)` the pool reads to price a swap, instead of a balance it
+/// keeps in its own storage.
+///
+/// A StableSwap-NG pool with a rebasing coin reads the balance of every coin this way
+/// (`_balances()` in its source), so all its coins are returned, not only the `rebase_tokens`. The
+/// other pools that read balances this way list each such token in `rebase_tokens`.
+fn live_balance_tokens(component: &ProtocolComponent) -> Vec<Vec<u8>> {
+    let has_rebasing_coin =
+        asset_types(component).is_some_and(|types| types.contains(&BigInt::from(2)));
+    let attribute = if has_rebasing_coin { "coins" } else { "rebase_tokens" };
+    component
+        .static_att
+        .iter()
+        .find(|att| att.name == attribute)
+        .map(|att| json_deserialize_address_list(&att.value))
+        .unwrap_or_default()
+}
+
+/// An entrypoint for the `balanceOf(pool)` call of each of the [`live_balance_tokens`] of
+/// `component`, whose address is `pool`. The pool is the caller, as in a swap.
+pub fn live_balance_entrypoints(
+    component: &ProtocolComponent,
+    pool: &[u8],
+) -> Vec<(EntryPoint, EntryPointParams)> {
+    live_balance_tokens(component)
+        .into_iter()
+        .map(|token| {
+            let trace_data = TraceData::Rpc(RpcTraceData {
+                caller: Some(pool.to_vec()),
+                calldata: [&BALANCE_OF_SELECTOR, [0u8; 12].as_slice(), pool].concat(),
+            });
+            create_entrypoint(token, "balanceOf".to_string(), component.id.clone(), trace_data)
+        })
+        .collect()
 }
 
 /// Whether a JSON list of hex-encoded asset types holds any type other than 0 (a standard ERC20).
@@ -118,8 +185,7 @@ mod tests {
     const STETH_COINS: &[u8] = br#"["0x4200000000000000000000000000000000000006","0xaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeae"]"#;
     const RUSDY_COINS: &[u8] = br#"["0x4200000000000000000000000000000000000006","0xafafafafafafafafafafafafafafafafafafafaf"]"#;
 
-    /// One case per kind of entrypoint `map_protocol_changes` emits, plus the rebasing asset type,
-    /// which gets none but still needs a contract only DCI tracks. A new entrypoint kind adds a
+    /// One case per kind of entrypoint `map_protocol_changes` emits. A new entrypoint kind adds a
     /// case here and a condition in `requires_dci`.
     #[rstest]
     #[case::rebase_tokens_balance_of(&[("coins", PLAIN_COINS), ("rebase_tokens", PLAIN_COINS)])]
@@ -133,6 +199,69 @@ mod tests {
     fn every_entrypoint_kind_needs_dci(#[case] static_att: &[(&str, &[u8])]) {
         let params = ProtocolParams { steth: STETH, rusdy: RUSDY, ..test_params() };
         assert!(requires_dci(&component(static_att), &params));
+    }
+
+    const LINK: [u8; 20] = [0x51; 20];
+    const STLINK: [u8; 20] = [0xb8; 20];
+    const LINK_COINS: &[u8] = br#"["0x5151515151515151515151515151515151515151","0xb8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8"]"#;
+    const STLINK_LIST: &[u8] = br#"["0xb8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8"]"#;
+
+    #[rstest]
+    // A StableSwap-NG pool with one rebasing coin reads both balances.
+    #[case::ng_with_a_rebasing_coin(
+        &[("coins", LINK_COINS), ("asset_types", br#"["0x00","0x02"]"#), ("rebase_tokens", STLINK_LIST)],
+        vec![LINK, STLINK]
+    )]
+    // The core factory sets `rebase_tokens` from the implementation index, not from the types.
+    #[case::rebasing_type_without_rebase_tokens(
+        &[("coins", LINK_COINS), ("asset_types", br#"["0x00","0x02"]"#)],
+        vec![LINK, STLINK]
+    )]
+    #[case::older_pool_with_rebase_tokens(
+        &[("coins", LINK_COINS), ("rebase_tokens", STLINK_LIST)],
+        vec![STLINK]
+    )]
+    #[case::ng_without_a_rebasing_coin(
+        &[("coins", LINK_COINS), ("asset_types", br#"["0x00","0x03"]"#)],
+        vec![]
+    )]
+    #[case::crypto_pool(&[("coins", LINK_COINS)], vec![])]
+    fn live_balance_tokens_of_each_pool_kind(
+        #[case] static_att: &[(&str, &[u8])],
+        #[case] expected: Vec<[u8; 20]>,
+    ) {
+        assert_eq!(live_balance_tokens(&component(static_att)), expected);
+    }
+
+    /// The entrypoints must reach the balance of the coin that does not rebase too: without it that
+    /// balance is not indexed, and the pool fails to decode in a simulation.
+    #[test]
+    fn rebasing_ng_pool_traces_the_balance_of_every_coin() {
+        let pool = [0x7e; 20];
+        let component = component(&[
+            ("coins", LINK_COINS),
+            ("asset_types", br#"["0x00","0x02"]"#),
+            ("rebase_tokens", STLINK_LIST),
+        ]);
+
+        let entrypoints = live_balance_entrypoints(&component, &pool);
+
+        let mut calldata = hex::decode("70a08231000000000000000000000000").unwrap();
+        calldata.extend(pool);
+        assert_eq!(entrypoints.len(), 2);
+        for ((entrypoint, params), token) in entrypoints.iter().zip([LINK, STLINK]) {
+            assert_eq!(entrypoint.target, token);
+            assert_eq!(entrypoint.signature, "balanceOf");
+            assert_eq!(params.entrypoint_id, entrypoint.id);
+            assert_eq!(params.component_id, Some(component.id.clone()));
+            assert_eq!(
+                params.trace_data,
+                Some(TraceData::Rpc(RpcTraceData {
+                    caller: Some(pool.to_vec()),
+                    calldata: calldata.clone(),
+                }))
+            );
+        }
     }
 
     #[test]

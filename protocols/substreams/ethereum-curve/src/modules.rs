@@ -16,7 +16,7 @@ use crate::{
     abi,
     abi::set_oracle_implementation::functions::SetOracle,
     consts::ZERO_ADDRESS,
-    dci::requires_dci,
+    dci::{asset_types, live_balance_entrypoints, requires_dci},
     params::{emit_specific_pools, parse_curve_params, CurveParams},
     policy::{
         created_policies, created_policy_key, merge_attributes, policy_entity_changes,
@@ -395,35 +395,11 @@ pub fn map_protocol_changes(
                 .for_each(|component| {
                     let pool_addr = hex::decode(component.id.trim_start_matches("0x"))
                         .unwrap_or_else(|e| panic!("Invalid hex in address: {e}"));
-                    let rebase_tokens = component
-                        .static_att
-                        .iter()
-                        .find(|att| att.name == "rebase_tokens")
-                        .map(|att| json_deserialize_address_list(&att.value));
-                    if let Some(rebase_tokens) = rebase_tokens {
-                        rebase_tokens.into_iter().for_each(|r| {
-                            let trace_data = TraceData::Rpc(RpcTraceData {
-                                caller: Some(pool_addr.clone()),
-                                calldata: [
-                                    hex::decode("70a08231")
-                                        .unwrap()
-                                        .as_slice(), // balanceOf(address)
-                                    &[0u8; 12],
-                                    &pool_addr,
-                                ]
-                                .concat(),
-                            });
-
-                            let (entrypoint, entrypoint_param) = create_entrypoint(
-                                r.clone(),
-                                "balanceOf".to_string(),
-                                component.id.clone(),
-                                trace_data,
-                            );
-
-                            entrypoints.insert(entrypoint);
-                            entrypoint_params.insert(entrypoint_param);
-                        });
+                    for (entrypoint, entrypoint_param) in
+                        live_balance_entrypoints(component, &pool_addr)
+                    {
+                        entrypoints.insert(entrypoint);
+                        entrypoint_params.insert(entrypoint_param);
                     }
 
                     let base_pool = component
@@ -461,25 +437,6 @@ pub fn map_protocol_changes(
                         }
                     }
 
-                    let asset_types: Option<Vec<BigInt>> = component
-                        .static_att
-                        .iter()
-                        .find(|att| att.name == "asset_types")
-                        .map(|att| {
-                            let value: Vec<String> = serde_json::from_slice(&att.value)
-                                .unwrap_or_else(|e| panic!("Failed to decode asset_types: {e}"));
-
-                            value
-                                .into_iter()
-                                .map(|s| {
-                                    let s = s.trim_start_matches("0x");
-                                    let bytes = hex::decode(s).unwrap_or_else(|e| {
-                                        panic!("Invalid hex in asset_types: {e}")
-                                    });
-                                    BigInt::from_signed_bytes_be(&bytes)
-                                })
-                                .collect::<Vec<BigInt>>()
-                        });
                     let coins = component
                         .static_att
                         .iter()
@@ -563,7 +520,7 @@ pub fn map_protocol_changes(
                         }
                     }
                     if let (Some(asset_types), Some(oracles), Some(method_ids), Some(coins)) =
-                        (asset_types, oracles, method_ids, coins)
+                        (asset_types(component), oracles, method_ids, coins)
                     {
                         for (((oracle, method_id), asset_type), coin) in oracles
                             .into_iter()

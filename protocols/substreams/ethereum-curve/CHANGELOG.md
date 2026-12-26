@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.7.0
+
+- Trace `balanceOf(pool)` for every coin of a StableSwap-NG pool with a rebasing coin (asset type
+  2). Such a pool reads the balance of all its coins this way, but the package traced only the
+  rebasing ones. The indexed storage had no balance for the others, so the pool failed to decode in
+  a simulation. On Ethereum this affects, for example, LINK/stLINK
+  (`0x7e13876b92f1a62c599c231f783f682e96b91761`).
+  - Entrypoints are emitted in the pool's creation transaction, so existing pools need a full
+    resync. Static attributes do not change.
+  - The Unichain core StableSwap factory follows the same rule now. It sets `rebase_tokens` from the
+    implementation index, so a rebasing coin could have no balance traced. None of its 30 pools has
+    a rebasing coin on 2026-12-26, so the Unichain output does not change for them.
+  - Base emits no entrypoints, so its output does not change.
+
 ## v0.6.1
 
 - Update `tycho-substreams` to `0.8.3`, which emits no balance delta for a token transfer from a
