@@ -165,8 +165,8 @@ fn has_untrusted_rebase_tokens(component: &ComponentWithState) -> bool {
     // the substreams' `balanceOf` DCI entrypoint captures every slot a rebase changes and the pool
     // is re-emitted when it does.
     //
-    // Both stETH pools hold native ETH, which the pool reads as `self.balance`. That balance is
-    // only correct from tycho-substreams 0.8.2 (#1544): earlier packages missed ETH sent out of
+    // The two ETH/stETH pools hold native ETH, which the pool reads as `self.balance`. That balance
+    // is only correct from tycho-substreams 0.8.2 (#1544): earlier packages missed ETH sent out of
     // the pool, and the legacy pool's indexed native balance drifted ~299 ETH above the chain.
     //
     // Checked on Ethereum on 2026-10-09: the hybrid quote equalled the pool's `get_dy` to the wei
@@ -174,11 +174,18 @@ fn has_untrusted_rebase_tokens(component: &ComponentWithState) -> bool {
     // for `balanceOf(pool)` matched the chain at block 26152079. Executed swaps land 1-2 wei
     // under the quote because a stETH transfer rounds down to whole shares; `get_dy` does not
     // model that either.
-    const TRUSTED_REBASE_POOLS: [&str; 2] = [
+    //
+    // LINK/stLINK is not listed: a StableSwap-NG pool with a rebasing coin reads every coin's
+    // balance through `balanceOf(pool)`, but the substreams traces that call only for the coins
+    // that rebase. The indexed storage has no LINK balance, so the hybrid would read it as zero.
+    const TRUSTED_REBASE_POOLS: [&str; 3] = [
         // Lido ETH/stETH, the legacy StableSwap pool.
         "0xdc24316b9ae028f1497c275eb9192a3ea0f67022",
         // ETH/stETH-ng, a plain pool from the meta pool factory.
         "0x21e27a5e5513d6e65c4f830167390997aa84843a",
+        // stETH/frxETH, a plain pool from the meta pool factory. Its `rebase_tokens` has both
+        // coins, so both balances are traced.
+        "0x4d9f9d15101eec665f77210cb999639f760f831e",
     ];
 
     if !attr_json_list_non_empty(&component.component.static_attributes, "rebase_tokens") {
@@ -200,7 +207,7 @@ fn has_unsupported_asset_type(attrs: &HashMap<String, Bytes>) -> bool {
     // swap (no branch on the caller or the gas price, no value set from outside the issuer), and
     // DCI must capture every storage slot the rate read touches, so the pool is re-emitted when
     // the rate changes.
-    const TRUSTED_RATE_ORACLES: [(&str, &str); 3] = [
+    const TRUSTED_RATE_ORACLES: [(&str, &str); 5] = [
         // weETH `getRate()` on Ethereum: the rate is ether.fi's own share accounting. The
         // weETH/WETH NG pool quoted wei-exact against `get_dy` over 1000 blocks, rate updates
         // included.
@@ -213,6 +220,14 @@ fn has_unsupported_asset_type(attrs: &HashMap<String, Bytes>) -> bool {
         // The osETH/rETH NG pool quoted wei-exact against `get_dy` from indexed state at block
         // 18665757, ten days and several updates of both rates after its creation.
         ("0xae78736cd615f374d3085123a210448e74fc6393", "0xe6aa216c"),
+        // ETH+ `exchangeRate()` on Ethereum: Reserve's `basketsNeeded` over the ETH+ supply, two
+        // slots of the token.
+        ("0x0caa3eb22aa22efb7886308942870ba81aaa05c6", "0x3ba0b9a9"),
+        // apyUSD `rate()` on Ethereum: the apyUSD vault's `convertToAssets`, times an adjustment
+        // of 0.9 to 1.1 that only the admin of that vault can set (1.0 on 2026-12-26). The oracle
+        // and the vesting contract behind the vault are not tokens, so DCI indexes all of their
+        // storage.
+        ("0x4756171ef30754db66885720b84c2caa70d7f53e", "0x2c4e722e"),
     ];
 
     // ERC4626 coins whose `convertToAssets` the hybrid reads correctly. The pool reads the rate
@@ -388,14 +403,13 @@ mod tests {
         ])
     }
 
-    #[test]
-    fn curve_keeps_trusted_oracle_asset_type() {
-        // weETH/WETH-ng: coin 1 prices through weETH `getRate()`. Checksummed input still matches.
-        assert!(curve_filter(&oracle_pool(
-            "0x01",
-            "0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee",
-            "0x679aefce"
-        )));
+    #[rstest::rstest]
+    // Checksummed input still matches.
+    #[case::weeth("0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee", "0x679aefce")]
+    #[case::eth_plus("0x0caa3eb22aa22efb7886308942870ba81aaa05c6", "0x3ba0b9a9")]
+    #[case::apyusd("0x4756171ef30754db66885720b84c2caa70d7f53e", "0x2c4e722e")]
+    fn curve_keeps_trusted_oracle_asset_type(#[case] oracle: &str, #[case] method_id: &str) {
+        assert!(curve_filter(&oracle_pool("0x01", oracle, method_id)));
     }
 
     #[test]
@@ -439,6 +453,7 @@ mod tests {
     fn curve_keeps_trusted_rebase_pools_regardless_of_id_case() {
         assert!(curve_filter(&steth_pool("0xDC24316b9AE028F1497c275EB9192a3Ea0f67022")));
         assert!(curve_filter(&steth_pool("0x21e27a5e5513d6e65c4f830167390997aa84843a")));
+        assert!(curve_filter(&steth_pool("0x4d9f9d15101eec665f77210cb999639f760f831e")));
     }
 
     #[test]
