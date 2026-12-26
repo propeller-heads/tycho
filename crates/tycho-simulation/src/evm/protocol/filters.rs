@@ -200,11 +200,19 @@ fn has_unsupported_asset_type(attrs: &HashMap<String, Bytes>) -> bool {
     // swap (no branch on the caller or the gas price, no value set from outside the issuer), and
     // DCI must capture every storage slot the rate read touches, so the pool is re-emitted when
     // the rate changes.
-    const TRUSTED_RATE_ORACLES: [(&str, &str); 1] = [
+    const TRUSTED_RATE_ORACLES: [(&str, &str); 3] = [
         // weETH `getRate()` on Ethereum: the rate is ether.fi's own share accounting. The
         // weETH/WETH NG pool quoted wei-exact against `get_dy` over 1000 blocks, rate updates
         // included.
         ("0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee", "0x679aefce"),
+        // osETH `getRate()` on Ethereum: StakeWise's price feed, which reads the share accounting
+        // of its `OsTokenVaultController`.
+        ("0x8023518b2192fb5384dadc596765b3dd1cdfe471", "0x679aefce"),
+        // rETH `getExchangeRate()` on Ethereum: Rocket Pool's reported ETH balance over the rETH
+        // supply. DCI traces the rate again when Rocket Pool replaces the contract it reads.
+        // The osETH/rETH NG pool quoted wei-exact against `get_dy` from indexed state at block
+        // 18665757, ten days and several updates of both rates after its creation.
+        ("0xae78736cd615f374d3085123a210448e74fc6393", "0xe6aa216c"),
     ];
 
     // ERC4626 coins whose `convertToAssets` the hybrid reads correctly. The pool reads the rate
@@ -213,10 +221,22 @@ fn has_unsupported_asset_type(attrs: &HashMap<String, Bytes>) -> bool {
     // scrvUSD is not listed: once its profit unlock period ends, `convertToAssets` reads
     // `balance_of[vault]`, which DCI does not capture. The rate then reads low by the locked share
     // of the supply (3.7 bps on 2026-10-16).
-    const TRUSTED_ERC4626_COINS: [&str; 1] = [
+    const TRUSTED_ERC4626_COINS: [&str; 5] = [
         // sDAI: the rate reads only `pot` (`chi`, `dsr`, `rho`) on every branch. `pot` is not a
         // component token, so DCI indexes all of its storage.
         "0x83f20f44975d03b1b09e64809b757c47f942beea",
+        // sUSDS and stUSDS: the rate reads the vault's own `chi`, `rho` and savings rate (`ssr`,
+        // `str`). The savings rate is read only when `block.timestamp > rho`, the branch the
+        // traces of the Curve pools holding them take.
+        "0xa3931d71877c0e7a3148cb7eb4463524fec27fbd",
+        "0x99cd4ec3f88a45940936f469e4bb72a2a701eeb9",
+        // sUSDe: the rate reads the vault's USDe balance, its share supply and its vesting state.
+        // `vestingAmount` is read only while a reward vests, as it did when the DOLA/sUSDe pool
+        // was traced. DCI indexes a slot for every pool once one trace has read it.
+        "0x9d39a5de30e57443bff2a8307a4256c8797a3497",
+        // sfrxUSD: the price per share compounds from the vault's own storage, with no branch
+        // that reads another slot.
+        "0xcf62f905562626cfcdd2261162a51fd02fc9c5b6",
     ];
 
     let Some(types) = attr_json_list(attrs, "asset_types") else {
@@ -437,9 +457,33 @@ mod tests {
     }
 
     #[test]
-    fn curve_keeps_trusted_erc4626_coin() {
-        // FRAX/sDAI: coin 1 prices through sDAI `convertToAssets`. Checksummed input still matches.
-        assert!(curve_filter(&erc4626_coin_pool("0x83F20F44975D03b1b09e64809B757c47f942BEeA")));
+    fn curve_keeps_oseth_reth_pool() {
+        let pool = |oseth_method: &str| {
+            let method_ids = format!(r#"["{oseth_method}","0xe6aa216c"]"#);
+            curve_component(&[
+                ("asset_types", r#"["0x01","0x01"]"#),
+                (
+                    "oracles",
+                    r#"["0x8023518b2192fb5384dadc596765b3dd1cdfe471","0xae78736cd615f374d3085123a210448e74fc6393"]"#,
+                ),
+                ("method_ids", method_ids.as_str()),
+            ])
+        };
+
+        assert!(curve_filter(&pool("0x679aefce")));
+        // Another method of a trusted oracle is not trusted.
+        assert!(!curve_filter(&pool("0x50d25bcd")));
+    }
+
+    #[rstest::rstest]
+    // Checksummed input still matches.
+    #[case::sdai("0x83F20F44975D03b1b09e64809B757c47f942BEeA")]
+    #[case::susds("0xa3931d71877c0e7a3148cb7eb4463524fec27fbd")]
+    #[case::stusds("0x99cd4ec3f88a45940936f469e4bb72a2a701eeb9")]
+    #[case::susde("0x9d39a5de30e57443bff2a8307a4256c8797a3497")]
+    #[case::sfrxusd("0xcf62f905562626cfcdd2261162a51fd02fc9c5b6")]
+    fn curve_keeps_trusted_erc4626_coin(#[case] coin: &str) {
+        assert!(curve_filter(&erc4626_coin_pool(coin)));
     }
 
     #[test]

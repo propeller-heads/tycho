@@ -58,10 +58,12 @@ tests:
 
   - name: test_rETH_osETH_pool
     start_block: 18593061
-    stop_block: 18603061
+    stop_block: 18665757 # the pool is empty until 18664757
     initialized_accounts:
       - "0x6A8cbed756804B16E05E741eDaBd5cB544AE21bf" # CurveStableSwapNG
       - "0xc4ad29ba4b3c580e6d59105fff484999997675ff"
+      - "0x0c0e5f2ff0ff18a3be9b835635039256dc4b4963" # Tricrypto factory, deploys a pool within this block range
+      - "0xf18056bbd320e96a48e3fbf8bc061322531aac99" # Cryptopool factory, deploys pools within this block range
     expected_components:
       - id: "0xe080027bd47353b5d1639772b4a75e9ed3658a0d"
         tokens:
@@ -77,7 +79,7 @@ tests:
           method_ids: "0x5b2230783637396165666365222c2230786536616132313663225d"
           coins: "0x5b22307866316339616364633636393734646662366465636231326161333835623963643031313930653338222c22307861653738373336636436313566333734643330383531323361323130343438653734666336333933225d"
         creation_tx: "0xd90e9301e8362ed66693da7fad3603c265b2a3c09e45273dd92d35e2d5e2b3ee"
-        skip_simulation: "production curve_filter drops this pool: its oracle coins are not on the trusted list"
+        skip_simulation: false
         skip_execution: true
 
   # case-2: rebasing token
@@ -166,7 +168,7 @@ tests:
           method_ids: "0x5b2230783030303030303030222c2230783030303030303030225d"
           coins: "0x5b22307838336632306634343937356430336231623039653634383039623735376334376639343262656561222c22307839643339613564653330653537343433626666326138333037613432353663383739376133343937225d"
         creation_tx: "0x155933621e965d570ce974803bdcf96b3e3f1c2a9614f78fe44f98e2a6d23033"
-        skip_simulation: "production curve_filter drops this pool: its ERC4626 coin is not on the trusted list"
+        skip_simulation: false
         skip_execution: true
 
   - name: test_DOLA_sUSDe_pool
@@ -190,7 +192,7 @@ tests:
           method_ids: "0x5b2230783030303030303030222c2230783030303030303030225d"
           coins: "0x5b22307838363533373733363730353435313665313730313463636465643165376438313465646339636534222c22307839643339613564653330653537343433626666326138333037613432353663383739376133343937225d"
         creation_tx: "0x6c16c3af186322a01d922ed56da679a38937d2a0edc8a03fc4eb2cd186ce9173"
-        skip_simulation: "production curve_filter drops this pool: sUSDe is an ERC4626 coin not on the trusted list"
+        skip_simulation: false
         skip_execution: false
 
   # case-4: specific pools
