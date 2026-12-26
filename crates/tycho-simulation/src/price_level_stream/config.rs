@@ -137,8 +137,9 @@ pub fn default_served_pamms() -> Vec<PriceLevelStreamConfig> {
         // The Blazar router, which the stream keys its books by: an ERC-1967 proxy that emits the
         // pAMM swap event. Titan's venue docs do not list it; its public quote stream names the
         // maker at this address Blazar. Gas is the integration test's router call less the router
-        // overhead (2026-12-26, all storage cold): ~100k-158k, p50 ~126k. Swaps simulated alone on
-        // the streamed state cost ~85k-116k over its five pairs.
+        // overhead (2026-12-26, all storage cold): ~100k-158k, p50 ~126k. The swap call alone
+        // costs less: ~76k-97k, p50 ~79k, over 91 fills replayed from the TychoRouter at their
+        // blocks.
         ("blazar", "0xb405eff42177073ec145515e67e1adca8144c44c", 130_000u64),
     ];
     pamms
