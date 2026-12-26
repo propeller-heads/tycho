@@ -157,15 +157,6 @@ pub fn default_denied_pamms() -> Vec<Bytes> {
         // Unnamed venue that settles only for callers on its own allowlist, which Tycho's routers
         // are not on; reverts `NotWhitelisted()` for the TychoRouterV3 (2026-11-17).
         "0xb8d4e06e3038b07b4376ba3020eabce69f673463",
-        // Metric's second quote address (see `PAMM_ADDRESS_ALIASES`), which now streams books of
-        // its own but is not a swap entry point: every swap sent to it reverts
-        // `FeedsLengthMismatch()` (6,518 of 6,518 integration test swaps, 2026-11-22). Denial
-        // only keeps its books out; its quote stream entries still complete Metric's overrides
-        // through `pricedAddresses`.
-        "0x30a88bf894d1b806125a23ebf23d715496fd7102",
-        // Unnamed venue whose simulation overrides include Metric's streamed state; every swap
-        // reverts `Dispatcher__SwapReverted` (7,920 of 7,920 integration test swaps, 2026-11-22).
-        "0x38e6f145586043a030d02f1aa32eb55c65183a1d",
     ];
     pamms
         .into_iter()
@@ -190,18 +181,20 @@ pub const PAMM_ADDRESS_ALIASES: &[(&str, &str)] = &[
     // KipseliPropAMMWrapper router (0x71e7…) — the alias Titan's public taker docs publish, and
     // the address `default_served_pamms` registers it under.
     ("0xc9a956b5196dfe110debe8781857bc8b97d32091", "0x71e790dd841c8a9061487cb3e78c288e75ce0b3d"),
-    // Metric streams its books under 0xe8447019…, which holds no swap entry point — it emits no
-    // pAMM swap event at all — while its swaps go to the router 0x99ab7c1c…, the address
-    // `default_served_pamms` registers it under.
+    // Metric streams its books under several quote addresses, none of which takes a swap: a swap
+    // sent to one reverts. Its swaps go to the router 0x99ab7c1c…, the address
+    // `default_served_pamms` registers it under. A pair can move from one quote address to another
+    // between messages (WETH/USDC between 0xe8447019… and 0x30a88bf8…, 2026-12-26).
     //
-    // Metric's router also reads the state of a second quote address, 0x30a88bf8…, which lists
-    // 0x99ab7c1c… in its quote stream entries' `pricedAddresses`. It also streams books of its
-    // own (seen 2026-11-22), which `default_denied_pamms` keeps out. It is deliberately left
-    // unaliased. The overrides path merges its entries into Metric's own through
-    // `pricedAddresses`; aliased, they would count as Metric's own entries and replace rather than
-    // complete them. And any book it streamed in future would become a second book of the same
-    // pair, where the duplicate rule keeps the last in stream order rather than the better price.
+    // Each quote address publishes the state its own books were priced on, so the overrides path
+    // tells them apart (see `OverrideBuffer::find`).
     ("0xe844701934d9c6085b292e428f41b911cc0b3872", "0x99ab7c1c5eab47801f7937075998527a550fba8a"),
+    ("0x30a88bf894d1b806125a23ebf23d715496fd7102", "0x99ab7c1c5eab47801f7937075998527a550fba8a"),
+    ("0x38e6f145586043a030d02f1aa32eb55c65183a1d", "0x99ab7c1c5eab47801f7937075998527a550fba8a"),
+    ("0xc1897093798eabd784e8a9e831e85957ebd6b1ba", "0x99ab7c1c5eab47801f7937075998527a550fba8a"),
+    ("0x133f60af269973a147bf53a9f8c0711675b481bb", "0x99ab7c1c5eab47801f7937075998527a550fba8a"),
+    // Listed as Metric's in Titan's venue docs, and not seen streaming.
+    ("0x810a649974f21bb6d3b2e781597edbdaabe82228", "0x99ab7c1c5eab47801f7937075998527a550fba8a"),
 ];
 
 /// [`PAMM_ADDRESS_ALIASES`] as a lookup, built once per process.
@@ -251,6 +244,19 @@ mod tests {
                 registered.contains(&public),
                 "the alias of {streamed} points at {public}, which no venue registers"
             );
+        }
+    }
+
+    /// Denying a streamed key denies the venue it aliases, so the defaults must never deny one.
+    #[test]
+    fn no_alias_of_a_registered_venue_is_denied() {
+        let denied = default_denied_pamms();
+
+        for (streamed, public) in PAMM_ADDRESS_ALIASES {
+            for address in [streamed, public] {
+                let address = Bytes::from_str(address).expect("hardcoded pAMM address");
+                assert!(!denied.contains(&address), "{address} is aliased and denied");
+            }
         }
     }
 
