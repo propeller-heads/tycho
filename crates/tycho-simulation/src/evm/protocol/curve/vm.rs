@@ -125,6 +125,27 @@ where
     Ok(state)
 }
 
+/// Read the rate of each of the pool's `n_coins` coins from `stored_rates()`.
+///
+/// Returns a [`SimulationError`] if the pool has no such getter or the read fails.
+pub fn read_stored_rates<D: EngineDatabaseInterface + Clone + Debug>(
+    engine: &SimulationEngine<D>,
+    pool: &AlloyAddress,
+    n_coins: usize,
+    overrides: &PendingOverrides,
+) -> Result<Vec<U256>, SimulationError>
+where
+    <D as DatabaseRef>::Error: Debug,
+    <D as EngineDatabaseInterface>::Error: Debug,
+{
+    PoolReader::new(engine, overrides)
+        .read_stored_rates(pool, n_coins)
+        .and_then(|rates| rates.into_iter().collect())
+        .ok_or_else(|| {
+            SimulationError::RecoverableError(format!("curve stored_rates() failed for {pool}"))
+        })
+}
+
 /// Reads one pool's view getters from `engine`, under a fixed set of state overrides.
 ///
 /// The engine and the overrides are never useful apart: every getter needs both, and a getter
@@ -296,13 +317,10 @@ where
         let future_a = self.call_opt(pool, &ICurve::future_ACall {});
         match (initial_a, future_a) {
             (Some(ia), Some(fa)) if ia == fa => Ok(ia),
-            // While ramping we read `A()`, which the pool interpolates to the read block. The
-            // adapter docs suggest instead interpolating `initial_A`/`future_A` and calling
-            // `Pool::set_amp` per quote — but the pool has no access to the current block
-            // timestamp outside `delta_transition`, so per-quote interpolation isn't feasible
-            // yet. `A()` is refreshed on every `delta_transition` (i.e. on every swap), and ramps
-            // span days, so intra-interval drift is negligible. Revisit if the pool gains access
-            // to the block timestamp.
+            // While ramping we read `A()`, which the pool interpolates to the read block. It is
+            // read again on every `delta_transition` (i.e. on every swap), and ramps span days, so
+            // the drift in between is negligible. `CurveState::apply_block` reads only the rates
+            // again.
             _ => Ok(self.call(pool, &ICurve::ACall {})? * U256::from(A_PRECISION)),
         }
     }

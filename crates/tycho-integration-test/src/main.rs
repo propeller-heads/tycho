@@ -2356,8 +2356,8 @@ fn simulates_before_block(protocol_system: &str) -> bool {
 /// (`unprobeable`), and its limits are strict. Out of the list, the simulation can refuse a feed
 /// within about one block of `max_staleness` that execution still accepts, which skips a swap but
 /// never fails one.
-const NEXT_BLOCK_PROTOCOLS: [&str; 6] =
-    ["aerodrome_slipstreams", "biconomy", "erc4626", "etherfi", "lido_v4", "lunarbase"];
+const NEXT_BLOCK_PROTOCOLS: [&str; 7] =
+    ["aerodrome_slipstreams", "biconomy", "erc4626", "etherfi", "lido_v4", "lunarbase", "vm:curve"];
 
 /// Protocol systems that execute in the next block on one chain only. A protocol whose state
 /// implements `apply_block` on every chain, and whose pools carry no VM hooks, belongs in
@@ -2592,6 +2592,7 @@ mod tests {
     #[rstest]
     #[case::aerodrome_slipstreams(Chain::Ethereum, "aerodrome_slipstreams", true)]
     #[case::biconomy(Chain::Ethereum, "biconomy", true)]
+    #[case::curve(Chain::Ethereum, "vm:curve", true)]
     #[case::dollarstore(Chain::Ethereum, "dollarstore", false)]
     #[case::erc4626(Chain::Ethereum, "erc4626", true)]
     #[case::etherfi(Chain::Ethereum, "etherfi", true)]
@@ -2603,7 +2604,7 @@ mod tests {
     #[case::uniswap_v4_on_elysium(Chain::Elysium, "uniswap_v4", false)]
     #[case::uniswap_v4(Chain::Ethereum, "uniswap_v4", false)]
     #[case::unlisted_native(Chain::Ethereum, "uniswap_v3", false)]
-    #[case::vm(Chain::Ethereum, "vm:curve", false)]
+    #[case::vm(Chain::Ethereum, "vm:balancer_v2", false)]
     fn only_listed_protocols_execute_in_the_next_block(
         #[case] chain: Chain,
         #[case] protocol_system: &str,
