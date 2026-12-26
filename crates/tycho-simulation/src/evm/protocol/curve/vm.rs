@@ -27,6 +27,7 @@ sol! {
     interface ICurve {
         function balances(uint256 i) external view returns (uint256);
         function A() external view returns (uint256);
+        function A_precise() external view returns (uint256);
         function admin_fee() external view returns (uint256);
         function fee() external view returns (uint256);
         function initial_A() external view returns (uint256);
@@ -278,7 +279,7 @@ where
         Ok(RawPoolState {
             variant,
             balances,
-            amp: self.call(pool, &ICurve::ACall {})?,
+            amp: self.read_tricrypto_amp(pool, variant)?,
             mid_fee: Some(self.call(pool, &ICurve::mid_feeCall {})?),
             out_fee: Some(self.call(pool, &ICurve::out_feeCall {})?),
             fee_gamma: Some(self.call(pool, &ICurve::fee_gammaCall {})?),
@@ -289,6 +290,25 @@ where
             token_decimals: decimals.into(),
             ..Default::default()
         })
+    }
+
+    /// Read a Tricrypto pool's amplification in the scale `newton_y_3` takes, `A * 27 * 10_000`.
+    ///
+    /// `A()` returns that value except on the first Tricrypto pool
+    /// (`0x80466c64868e1ab14a1ddf27a676c3fcbe638fe5`), whose contracts scale the amplification by
+    /// 100 instead of 10_000 and whose `A()` drops that factor. `A_precise()` keeps it, and of the
+    /// two `TriCryptoV1` pools only this one has that getter.
+    fn read_tricrypto_amp(
+        &self,
+        pool: &AlloyAddress,
+        variant: CurveVariant,
+    ) -> Result<U256, SimulationError> {
+        if variant == CurveVariant::TriCryptoV1 {
+            if let Some(amp) = self.call_opt(pool, &ICurve::A_preciseCall {}) {
+                return Ok(amp * U256::from(100));
+            }
+        }
+        self.call(pool, &ICurve::ACall {})
     }
 
     fn read_ramped_amp(&self, pool: &AlloyAddress) -> Result<U256, SimulationError> {
@@ -514,10 +534,12 @@ where
 
 #[cfg(test)]
 mod test {
-    use std::str::FromStr;
+    use std::{collections::HashMap, str::FromStr};
 
     use alloy::sol;
+    use rstest::rstest;
     use tycho_client::feed::BlockHeader;
+    use tycho_common::models::Chain;
 
     use super::*;
     use crate::evm::{
@@ -525,7 +547,7 @@ mod test {
             simulation_db::SimulationDB,
             utils::{get_client, get_runtime},
         },
-        protocol::curve::adapter::build_pool,
+        protocol::curve::{adapter::build_pool, variant::resolve_variant},
         simulation::SimulationEngine,
     };
 
@@ -533,6 +555,10 @@ mod test {
         /// StableSwap `get_dy`, whose coin indices are `int128`.
         interface IStableSwapQuote {
             function get_dy(int128 i, int128 j, uint256 dx) external view returns (uint256);
+        }
+        /// CryptoSwap `get_dy`, whose coin indices are `uint256`.
+        interface ICryptoSwapQuote {
+            function get_dy(uint256 i, uint256 j, uint256 dx) external view returns (uint256);
         }
         function coins(uint256 i) external view returns (address);
         function decimals() external view returns (uint8);
@@ -569,8 +595,6 @@ mod test {
             .collect()
     }
 
-    /// Decode a pool from the VM and assert our `get_amount_out` matches on-chain `get_dy`
-    /// (StableSwap `int128` signature) at the same block.
     /// The node and block a differential test reads.
     #[derive(Clone)]
     struct Fork {
@@ -591,7 +615,9 @@ mod test {
         }
     }
 
-    fn assert_stable_matches_onchain(
+    /// Decode a pool from the VM and assert our `get_amount_out` matches on-chain `get_dy`
+    /// at the same block.
+    fn assert_matches_onchain(
         pool: &str,
         variant: CurveVariant,
         n_coins: usize,
@@ -619,9 +645,25 @@ mod test {
             .get_amount_out(i, j, dx)
             .expect("get_amount_out returned None");
 
-        let onchain: U256 = PoolReader::new(&engine, &PendingOverrides::default())
-            .call(&pool, &IStableSwapQuote::get_dyCall { i: i as i128, j: j as i128, dx })
-            .expect("on-chain get_dy failed");
+        let overrides = PendingOverrides::default();
+        let reader = PoolReader::new(&engine, &overrides);
+        let is_cryptoswap = matches!(
+            variant,
+            CurveVariant::TwoCryptoV1 |
+                CurveVariant::TwoCryptoNG |
+                CurveVariant::TwoCryptoStable |
+                CurveVariant::TriCryptoV1 |
+                CurveVariant::TriCryptoNG
+        );
+        let onchain: U256 = if is_cryptoswap {
+            reader.call(
+                &pool,
+                &ICryptoSwapQuote::get_dyCall { i: U256::from(i), j: U256::from(j), dx },
+            )
+        } else {
+            reader.call(&pool, &IStableSwapQuote::get_dyCall { i: i as i128, j: j as i128, dx })
+        }
+        .expect("on-chain get_dy failed");
 
         assert_eq!(ours, onchain, "curve quote diverged from on-chain get_dy");
     }
@@ -815,7 +857,7 @@ mod test {
     #[ignore = "Requires RPC_URL to be set in environment variables or .env file"]
     fn differential_3pool_stableswap_v1() {
         // 3pool DAI(0)->USDC(1), 1 DAI.
-        assert_stable_matches_onchain(
+        assert_matches_onchain(
             "0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7",
             CurveVariant::StableSwapV1,
             3,
@@ -828,7 +870,7 @@ mod test {
     #[ignore = "Requires RPC_URL to be set in environment variables or .env file"]
     fn differential_stableswap_ng_plain() {
         // crypto_swap_ng_factory plain pool, coin 0 -> coin 1.
-        assert_stable_matches_onchain(
+        assert_matches_onchain(
             "0xf55b0f6f2da5ffddb104b58a60f2862745960442",
             CurveVariant::StableSwapNG,
             2,
@@ -843,19 +885,53 @@ mod test {
         // Base plain-pool factory pool (plain4basic), USDC(0) -> crvUSD(3) and back.
         let pool = "0xf6c5f01c7f3148891ad0e19df78743d31e390d1f";
         let fork = Fork::base(67_275_568, 1_796_645_489);
-        assert_stable_matches_onchain(
+        assert_matches_onchain(
             pool,
             CurveVariant::StableSwapV2,
             4,
             (0, 3, U256::from(10_000_000_000u64)),
             fork.clone(),
         );
-        assert_stable_matches_onchain(
+        assert_matches_onchain(
             pool,
             CurveVariant::StableSwapV2,
             4,
             (3, 0, U256::from(10_000_000_000_000_000_000_000u128)),
             fork,
         );
+    }
+
+    /// Pools deployed without a factory, resolved the way the decoder resolves them.
+    #[rstest]
+    #[case::cvxeth_from_weth("0xb576491f1e6e5e62f1d8f26062ee822b40b0e0d4", 2, (0, 1, 10u128.pow(18)))]
+    #[case::cvxeth_to_weth("0xb576491f1e6e5e62f1d8f26062ee822b40b0e0d4", 2, (1, 0, 10u128.pow(20)))]
+    #[case::teth_from_weth("0x752ebeb79963cf0732e9c0fec72a49fd1defaeac", 2, (0, 1, 10u128.pow(18)))]
+    #[case::teth_to_weth("0x752ebeb79963cf0732e9c0fec72a49fd1defaeac", 2, (1, 0, 10u128.pow(22)))]
+    #[case::frxeth_from_eth("0xa1f8a6807c402e4a15ef4eba36528a3fed24e577", 2, (0, 1, 10u128.pow(18)))]
+    #[case::frxeth_to_eth("0xa1f8a6807c402e4a15ef4eba36528a3fed24e577", 2, (1, 0, 10u128.pow(18)))]
+    #[case::tricrypto_usdt_to_wbtc("0x80466c64868e1ab14a1ddf27a676c3fcbe638fe5", 3, (0, 1, 10u128.pow(9)))]
+    #[case::tricrypto_wbtc_to_weth("0x80466c64868e1ab14a1ddf27a676c3fcbe638fe5", 3, (1, 2, 10u128.pow(6)))]
+    #[case::tricrypto_weth_to_usdt("0x80466c64868e1ab14a1ddf27a676c3fcbe638fe5", 3, (2, 0, 10u128.pow(17)))]
+    #[case::tricrypto2_usdt_to_wbtc("0xd51a44d3fae010294c616388b506acda1bfaae46", 3, (0, 1, 10u128.pow(9)))]
+    #[case::tricrypto2_weth_to_usdt("0xd51a44d3fae010294c616388b506acda1bfaae46", 3, (2, 0, 10u128.pow(18)))]
+    #[ignore = "Requires RPC_URL to be set in environment variables or .env file"]
+    fn differential_factoryless_pools(
+        #[case] pool: &str,
+        #[case] n_coins: usize,
+        #[case] (i, j, dx): (usize, usize, u128),
+    ) {
+        let address = AlloyAddress::from_str(pool).unwrap();
+        let fork = Fork::ethereum(22_031_795, 1_741_794_647);
+        let mut db = SimulationDB::new(get_client(None).unwrap(), get_runtime().unwrap(), None);
+        db.set_block(Some(BlockHeader {
+            number: fork.block_number,
+            timestamp: fork.timestamp,
+            ..Default::default()
+        }));
+        let engine = SimulationEngine::new(db, false);
+        let variant =
+            resolve_variant(Chain::Ethereum, &HashMap::new(), &address, n_coins, &engine).unwrap();
+
+        assert_matches_onchain(pool, variant, n_coins, (i, j, U256::from(dx)), fork);
     }
 }

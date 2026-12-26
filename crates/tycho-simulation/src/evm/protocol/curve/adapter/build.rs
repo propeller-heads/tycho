@@ -126,6 +126,10 @@ pub struct RawPoolState {
     /// scaling (A_PRECISION=100 for StableSwap V2+, A_MULTIPLIER=10000 for
     /// CryptoSwap, 1 for V0/V1).
     ///
+    /// **Exception:** the first Tricrypto pool
+    /// (`0x80466c64868e1ab14a1ddf27a676c3fcbe638fe5`) uses A_MULTIPLIER=100, and
+    /// its `A()` drops the factor. Pass its `A_precise() * 100`.
+    ///
     /// # How to obtain this value
     ///
     /// **RPC consumer:**
