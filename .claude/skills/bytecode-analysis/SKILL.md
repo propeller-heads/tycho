@@ -53,8 +53,10 @@ python3 -I .claude/skills/bytecode-analysis/scripts/analyse.py \
 Read the result in this order:
 
 1. `contract.partial`. A non-empty list means code may be missing from the lists; say so wherever
-   the lists are used. A contract compiled by Vyper is partial or without a usable dispatcher:
-   treat its lists as incomplete.
+   the lists are used. The check fails until each reason is accepted, and refuses `constant` there.
+   **Vyper is not supported**: the analysis loses the dispatcher of Vyper contracts, and with it
+   most of a swap. Research such a contract from its source and traces, and tell the person that
+   the check does not cover it.
 2. `contract.diagnostics`. The list is complete there, but wider than the code.
 3. `reads` with their `writers`, `calls` (a call made through a shared helper has one variant per
    place it is entered from), `env` with `flows_to`, then `branches`.

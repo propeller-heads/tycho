@@ -79,6 +79,7 @@ what the given entry keys can reach in one contract.
 - `contract.gigahorse.mode` is `default`, `scalable` or `last resort`, the decompiler
   configuration of the run the list comes from, and `context_depth` its context depth.
 - `contract.partial` lists the reasons the lists may be incomplete; empty means none was found.
+  Each is an item of the check.
   The reasons are:
   - `fallback mode`: the decompiler ran in a fallback configuration;
   - `memory limit`: a run without fallback died at the memory limit;
@@ -270,8 +271,9 @@ Items and the decisions that close them:
 
 | Item | Closed without a decision when | Decisions |
 |---|---|---|
+| `partial:<reason>`, for every entry of `contract.partial` | never | `accepted: <reason>`: why nothing the swap uses is missing |
 | `branch:<pc>/<edge>`, for every feasible edge | a traced call executed the edge, or it is the reverting edge of a guard whose panics are all exempt | `accepted: <reason>` |
-| `read:…` | never | `tracked: attribute:<name>` (the name must be in the coverage file's `attributes`), `tracked: storage` (every account that executed the read must be in `indexed_contracts`), `constant: true` (the read must have no writers), `accepted: <reason>` |
+| `read:…` | never | `tracked: attribute:<name>` (the name must be in the coverage file's `attributes`), `tracked: storage` (every account that executed the read must be in `indexed_contracts`), `constant: true` (the read must have no writers, and the list must not be partial), `accepted: <reason>` |
 | `call:<pc>` | never | `target: <name of a code entry>`, `target: [<name>, …]` for a call that reaches several, such as one per chain, or `target: excluded` (every target the traced calls reached from this site, and the constant target when there is one, must have the skeleton of a named entry or be an excluded address), `accepted: <reason>` |
 | `env:<op>@<pc>` | never | `accepted: <reason>` |
 | `writer:<read id>/<selector>` | never | `accepted: <reason>` |

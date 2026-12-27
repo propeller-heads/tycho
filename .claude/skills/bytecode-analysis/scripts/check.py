@@ -75,6 +75,7 @@ EXECUTOR_ROLE = "executor"
 EXCLUDED_TARGET = "excluded"
 DECISION_KEYS = ("accepted", "tracked", "constant", "target")
 DECISION_KEYS_OF = {
+    "partial": ("accepted",),
     "branch": ("accepted",),
     "read": ("tracked", "constant", "accepted"),
     "call": ("target", "accepted"),
@@ -848,7 +849,8 @@ class Item:
     id: str
     kind: str  # a key of DECISION_KEYS_OF
     about: str
-    # The list record the item stands for: a Branch, Read, Call or Env, and for a writer the Read it writes.
+    # The list record the item stands for: a Branch, Read, Call or Env, for a writer the Read it writes, and
+    # for a reason the list is partial that reason.
     record: object
     # One of executed, panic, accepted, decided, unmeasured; empty while the item is open.
     closed: str = ""
@@ -879,7 +881,8 @@ class EntryResult:
 
 
 def entry_items(entry: CodeEntry, found: ListFile, traced: Traced | None) -> list[Item]:
-    items = []
+    items = [Item(f"partial:{reason}", "partial", "code may be missing from the list", reason)
+             for reason in found.partial]
     for branch in sorted(found.branches, key=lambda b: b.pc):
         feasible = {edge for key in entry.entrypoints for edge in branch.feasible.get(key, [])}
         about = "fork"
@@ -952,7 +955,7 @@ def decide(entry: CodeEntry, found: ListFile, declaration: Declaration, coverage
             problems.append(DecisionProblem(decision.item, "the decision is not needed, the edge is the reverting edge "
                                                            "of an exempt panic guard"))
         else:
-            apply_decision(item, decision, declaration, coverage, traced)
+            apply_decision(item, decision, found, declaration, coverage, traced)
         decided.add(decision.item)
 
     if coverage is None:
@@ -970,8 +973,8 @@ def drop_used_elsewhere(results: list[EntryResult]):
         result.problems = [p for p in result.problems if not p.unused or p.item in unused_everywhere]
 
 
-def apply_decision(item: Item, decision: Decision, declaration: Declaration, coverage: Coverage | None,
-                   traced: Traced | None):
+def apply_decision(item: Item, decision: Decision, found: ListFile, declaration: Declaration,
+                   coverage: Coverage | None, traced: Traced | None):
     """Close `item` when the decision's condition holds, else leave it open with the reason in its note."""
     takes = f"an item of kind `{item.kind}` takes {ticks(DECISION_KEYS_OF[item.kind], ' or ')}"
     unknown = [key for key in decision.keys if key not in DECISION_KEYS]
@@ -1002,6 +1005,8 @@ def apply_decision(item: Item, decision: Decision, declaration: Declaration, cov
         elif item.record.writers:
             writers = ticks(sorted({w.selector for w in item.record.writers}))
             failure = f"{shown} fails: the read is written by {writers}"
+        elif found.partial:
+            failure = f"{shown} fails: the list is partial, a writer may be missing from it"
     elif coverage is None or traced is None:
         failure = f"{shown} needs a run: it is checked against a coverage file, and none was given"
     elif key == "tracked":
@@ -1061,7 +1066,7 @@ def target_failure(call: Call, value, declaration: Declaration, coverage: Covera
     return None
 
 
-def closing(item: Item, traced: Traced | None) -> str:
+def closing(item: Item, found: ListFile, traced: Traced | None) -> str:
     """What would close an open item; `traced` is None when no run was measured."""
     measured = traced is not None
     options = []
@@ -1069,7 +1074,7 @@ def closing(item: Item, traced: Traced | None) -> str:
         options = ["a traced call that executes it"]
     elif item.kind == "read":
         options = ["`tracked: attribute:<name>`", "`tracked: storage`"] if measured else []
-        if not item.record.writers:
+        if not item.record.writers and not found.partial:
             options.append("`constant: true`")
     elif item.kind == "call" and measured and (item.record.constant_targets() or traced.call_targets.get(item.record.pc)):
         options = ["`target: <code entry>`", "`target: excluded`"]
@@ -1165,7 +1170,8 @@ def render_entry(chain: str, entry: CodeEntry, found: ListFile, result: EntryRes
     for label, kind in (("reads", "read"), ("calls", "call"), ("env", "env"), ("writers", "writer")):
         lines.append(f"- {label}: {result.count(kind, 'decided', 'accepted')} decided, {result.count(kind, '')} open")
     if found.partial:
-        lines.append(f"- partial list: {', '.join(found.partial)}")
+        lines.append(f"- partial list: {result.count('partial', 'accepted')} reasons accepted, "
+                     f"{result.count('partial', '')} open")
     if found.diagnostics:
         lines.append(f"- diagnostics: {', '.join(found.diagnostics)}")
     if found.unreferenced_unreachable_blocks:
@@ -1180,7 +1186,7 @@ def render_entry(chain: str, entry: CodeEntry, found: ListFile, result: EntryRes
             return call_variants(item.record)
         return traced_mapping_keys(item.record, coverage, traced) if item.kind == "read" and measured else ""
 
-    section("Open", [f"`{i.id}` ({i.about}): {i.note or closing(i, traced)}{detail(i)}"
+    section("Open", [f"`{i.id}` ({i.about}): {i.note or closing(i, found, traced)}{detail(i)}"
                      for i in result.items if not i.closed])
     section("Decision problems", [f"`{p.item}`: {p.text}" for p in result.problems])
     section("Accepted", [f"`{i.id}` ({i.about}): {i.note}{detail(i)}" for i in result.items if i.closed == "accepted"])

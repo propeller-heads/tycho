@@ -167,9 +167,8 @@ class SummaryTest(CheckCase):
         self.assertEqual(out, (FIXTURES / "closed/summary.md").read_text())
         self.assertEqual(code, 0)
 
-    def test_partial_reasons_diagnostics_and_unreachable_blocks_are_shown_and_open_nothing(self):
+    def test_diagnostics_and_unreachable_blocks_are_shown_and_open_nothing(self):
         def qualify(data):
-            data["contract"]["partial"] = ["fallback mode", "referenced unreachable block 77"]
             data["contract"]["diagnostics"] = ["dynamic internal call 1234", "no selector variable"]
             data["contract"]["unreferenced_unreachable_blocks"] = [10, 20, 30]
 
@@ -178,12 +177,35 @@ class SummaryTest(CheckCase):
         self.assertEqual(code, 0)
         lines = out.splitlines()
         after_counts = lines.index("- writers: 4 decided, 0 open") + 1
-        self.assertEqual(lines[after_counts:after_counts + 4], [
-            "- partial list: fallback mode, referenced unreachable block 77",
+        self.assertEqual(lines[after_counts:after_counts + 3], [
             "- diagnostics: dynamic internal call 1234, no selector variable",
             "- unreferenced unreachable blocks: 3, for information",
             "",
         ])
+
+    def make_partial(self, *reasons: str):
+        self.edit_pools(lambda data: data["contract"].update(partial=list(reasons)))
+
+    def test_every_reason_of_a_partial_list_is_open_until_accepted(self):
+        read = "      - item: read:slot(0x7)\n        accepted: set once in the constructor\n"
+        fallback = "      - item: partial:fallback mode\n        accepted: compared with the verified source\n"
+        self.make_partial("fallback mode", "lost edge at 77")
+        self.declare("      - item: read:slot(0x7)\n        constant: true\n", read + fallback)
+        self.assert_open_item("- `partial:lost edge at 77` (code may be missing from the list): "
+                              "closes with `accepted: <reason>`")
+        self.declare(fallback, fallback + "      - item: partial:lost edge at 77\n        accepted: leads to view functions\n")
+        code, out, _ = self.check()
+        self.assertEqual(code, 0)
+        self.assertIn("- partial list: 2 reasons accepted, 0 open", out.splitlines())
+        self.assertIn("- `partial:fallback mode` (code may be missing from the list): "
+                      "compared with the verified source", out.splitlines())
+
+    def test_constant_is_refused_on_a_partial_list(self):
+        self.make_partial("fallback mode")
+        constant = "      - item: read:slot(0x7)\n        constant: true\n"
+        self.declare(constant, constant + "      - item: partial:fallback mode\n        accepted: compared with the verified source\n")
+        self.assert_open_item("- `read:slot(0x7)` (slot, read at pc 170, no writers): `constant: true` fails: "
+                              "the list is partial, a writer may be missing from it")
 
     def test_unknown_fields_of_a_list_are_ignored(self):
         def extend(data):
