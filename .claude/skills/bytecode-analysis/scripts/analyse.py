@@ -67,6 +67,7 @@ IMAGE = f"tycho-gigahorse:{GIGAHORSE_COMMIT[:7]}"
 CLIENT_DIR = Path(__file__).resolve().parents[1] / "gigahorse" / "rules"
 TOOLCHAIN = "/opt/gigahorse/gigahorse-toolchain"  # where the image holds Gigahorse
 IMAGE_PROGRAMS = f"{TOOLCHAIN}/cache"  # where gigahorse/Dockerfile puts Gigahorse's own compiled programs
+RESULTS = "/results"  # where a run writes in its container
 CACHE_DIR = Path(__file__).resolve().parents[1] / ".cache"
 COMPILED_CLIENT = "analysis.dl_compiled"  # Gigahorse's name for the compiled analysis.dl
 
@@ -124,22 +125,14 @@ def docker(*args: str, timeout: int | None = None) -> subprocess.CompletedProces
     return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
 
 
-def return_files(directory: Path):
-    """Gives the files a container wrote as root to the owner of `directory`, who has to delete them.
-    The owner is read inside a container, where rootless Docker shows the host user as root."""
-    finished = docker("run", "--rm", "--network", "none", "-u", "0:0", "-v", f"{directory}:/files",
-                      "--entrypoint", "chown", IMAGE, "-hR", "--reference=/files", "/files")
-    if finished.returncode:
-        fail(f"could not change the owner of the container's files in {directory}:\n{finished.stderr.strip()}")
-
-
-def gigahorse_command(container: str, run_dir: Path, name: str, mounts: tuple[str, ...] = ()) -> list[str]:
+def gigahorse_command(container: str, run_dir: Path, mounts: tuple[str, ...] = ()) -> list[str]:
     """The arguments of `docker` for Gigahorse on `contract.hex` in `run_dir`; options may follow.
+    The results stay in the container, for `docker cp`, which creates files of the user who calls it.
     Gigahorse compiles the programs that are missing in the image's directory."""
     return ["run", "--name", container, "--network", "none", "--memory", MEMORY_LIMIT, "-u", "0:0",
-            "-v", f"{run_dir}:/analysis", "-v", f"{CLIENT_DIR}:{TOOLCHAIN}/tycho:ro", *mounts,
-            "-w", "/analysis", IMAGE, "/analysis/contract.hex",
-            "--cache_dir", IMAGE_PROGRAMS, "-w", f"/analysis/{name}", "-r", f"/analysis/{name}.json",
+            "-v", f"{run_dir}:/analysis:ro", "-v", f"{CLIENT_DIR}:{TOOLCHAIN}/tycho:ro", *mounts,
+            "-w", RESULTS, IMAGE, "/analysis/contract.hex",
+            "--cache_dir", IMAGE_PROGRAMS, "-w", f"{RESULTS}/work", "-r", f"{RESULTS}/results.json",
             "--reuse_datalog_bin", "-j", "1", "-T", str(ANALYSIS_TIMEOUT), "-C", f"{TOOLCHAIN}/tycho/analysis.dl"]
 
 
@@ -161,14 +154,13 @@ def compile_client():
         (run_dir / "contract.hex").write_text("00")
         (run_dir / "entry_keys.facts").write_text("empty\n")
         try:
-            finished = docker(*gigahorse_command(container, run_dir, "compile"), timeout=COMPILE_TIMEOUT)
+            finished = docker(*gigahorse_command(container, run_dir), timeout=COMPILE_TIMEOUT)
             copied = docker("cp", f"{container}:{IMAGE_PROGRAMS}/{COMPILED_CLIENT}", str(CACHE_DIR / COMPILED_CLIENT))
         except subprocess.TimeoutExpired:
             docker("kill", container)
             fail(f"compiling gigahorse/rules/analysis.dl took more than {COMPILE_TIMEOUT} s")
         finally:
             docker("rm", "--force", container)
-            return_files(run_dir)
     if finished.returncode or copied.returncode:
         log = "\n".join((finished.stdout + finished.stderr + copied.stderr).strip().splitlines()[-30:])
         fail(f"compiling gigahorse/rules/analysis.dl failed:\n{log}")
@@ -204,7 +196,7 @@ def run_gigahorse(run_dir: Path, depth: int, fallback: bool) -> tuple[str, Path 
     name = f"depth-{depth}" + ("-fallback" if fallback else "")
     container = f"tycho-bytecode-analysis-{os.getpid()}-{name}"
     client = ("-v", f"{CACHE_DIR / COMPILED_CLIENT}:{IMAGE_PROGRAMS}/{COMPILED_CLIENT}:ro")
-    command = [*gigahorse_command(container, run_dir, name, client), "-cd", str(depth)]
+    command = [*gigahorse_command(container, run_dir, client), "-cd", str(depth)]
     if not fallback:
         command.append("--disable_scalable_fallback")
     try:
@@ -212,17 +204,19 @@ def run_gigahorse(run_dir: Path, depth: int, fallback: bool) -> tuple[str, Path 
         # The kernel kills the Datalog process that exceeds the limit, not the container, so the
         # exit code does not show it.
         out_of_memory = docker("inspect", "--format", "{{.State.OOMKilled}}", container).stdout.strip() == "true"
+        copied = docker("cp", f"{container}:{RESULTS}", str(run_dir / name))
     except subprocess.TimeoutExpired:
         docker("kill", container)
         fail(f"the Gigahorse container ({name}) was still running after {CONTAINER_TIMEOUT} s")
     finally:
         docker("rm", "--force", container)
-        return_files(run_dir)
     log = "\n".join((finished.stdout + finished.stderr).strip().splitlines()[-30:])
 
     if out_of_memory:
         return "memory", None, None
-    results_file = run_dir / f"{name}.json"
+    results_file = run_dir / name / "results.json"
+    if copied.returncode:
+        fail(f"could not copy the results of Gigahorse ({name}):\n{copied.stderr.strip()}")
     if finished.returncode or not results_file.is_file():
         fail(f"Gigahorse ({name}) failed with exit code {finished.returncode}:\n{log}")
     results = json.loads(results_file.read_text())
@@ -237,7 +231,7 @@ def run_gigahorse(run_dir: Path, depth: int, fallback: bool) -> tuple[str, Path 
             "LastResortDecomp": "last resort"}.get(analytics["decompiler_config"])
     if mode is None:
         fail(f"Gigahorse ({name}) ran in the unknown configuration {analytics['decompiler_config']!r}")
-    return "ok", run_dir / name / "contract" / "out", mode
+    return "ok", run_dir / name / "work" / "contract" / "out", mode
 
 
 def reported_run(run_dir: Path, depth: int, fallback: bool) -> tuple[str, Path | None, str | None]:
