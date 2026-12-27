@@ -49,3 +49,5 @@ excluded:
   - { chain: base, address: "0xc3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", reason: traded token }
   - { chain: base, address: "0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", reason: rate oracle with a fixed rate }
   - { chain: ethereum, address: "0xc4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4", reason: traded token }
+examples:
+  - { chain: base, code: "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", call: 1234, target: none }

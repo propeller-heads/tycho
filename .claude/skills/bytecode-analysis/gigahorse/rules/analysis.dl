@@ -69,13 +69,13 @@ List_ReadSite(id, kind, PC_NUMBER(pc), op, key) :- ReadSite(id, kind, pc, op, ke
 .output List_ReadKeyKind
 List_ReadKeyKind(id, level, kind) :- ReadKeyKind(id, level, kind).
 
-.decl List_WriterStore(id: symbol, key: symbol, pc: number)
-.output List_WriterStore
-List_WriterStore(id, key, PC_NUMBER(pc)) :- WriterStore(id, key, pc).
+.decl List_Write(name: symbol, key: symbol, pc: number)
+.output List_Write
+List_Write(name, key, PC_NUMBER(pc)) :- Write(name, key, pc).
 
-.decl List_WriterStoreCheck(id: symbol, key: symbol, pc: number, check: number)
-.output List_WriterStoreCheck
-List_WriterStoreCheck(id, key, PC_NUMBER(pc), PC_NUMBER(check)) :- WriterStoreCheck(id, key, pc, check).
+.decl List_WriteCheck(key: symbol, pc: number, check: number)
+.output List_WriteCheck
+List_WriteCheck(key, PC_NUMBER(pc), PC_NUMBER(check)) :- WriteCheck(key, pc, check).
 
 .decl List_CallerCheck(pc: number, text: symbol)
 .output List_CallerCheck
@@ -88,9 +88,23 @@ List_CallerCheck(PC_NUMBER(pc), text) :- CallerCheck(pc, text).
 List_Call(PC_NUMBER(pc), op, key) :-
   ExternalCall(s, op, _, _, _), ListedStatement(s, key), StmtPc(s, pc).
 
+// The calls that run other code on this contract's storage, under every key.
+.decl List_Delegate(pc: number, op: symbol, key: symbol)
+.output List_Delegate
+List_Delegate(PC_NUMBER(pc), op, key) :-
+  ExternalCall(s, op, _, _, _), SharesStorage(op), CallKey(s, key), StmtPc(s, pc).
+
 .decl List_CallTarget(pc: number, target: symbol)
 .output List_CallTarget
 List_CallTarget(PC_NUMBER(pc), target) :- CallTarget(pc, target).
+
+.decl List_CallTargetSource(pc: number, source: symbol)
+.output List_CallTargetSource
+List_CallTargetSource(PC_NUMBER(pc), source) :- TargetSource(pc, source).
+
+.decl List_CallForwardsInput(pc: number)
+.output List_CallForwardsInput
+List_CallForwardsInput(PC_NUMBER(pc)) :- ForwardsInput(pc).
 
 .decl List_CallSelector(pc: number, selector: symbol)
 .output List_CallSelector
@@ -114,7 +128,8 @@ List_EnvFlow(PC_NUMBER(pc), op, to) :- EnvFlow(pc, op, to).
 
 .decl Partial_NoPublicFunctions()
 .output Partial_NoPublicFunctions
-Partial_NoPublicFunctions() :- GlobalEntryBlock(_), !ContractSelector(_).
+// A proxy passes every call on and compares no selector.
+Partial_NoPublicFunctions() :- GlobalEntryBlock(_), !ContractSelector(_), !ForwardsInput(_).
 
 // Blocks of the bytecode the decompiler found no path to, and blocks it
 // removed from its output as dead (named by their block id, which starts
@@ -203,7 +218,7 @@ Fatal("variable used without a value", cat(cat(k, " "), cat(s, cat(" ", v)))) :-
 Fatal("reached JUMPI with no feasible edge", cat(cat(k, " "), s)) :- DiagDeadJumpi(k, s).
 Fatal("non-canonical value", val) :- DiagNonCanonicalValue(val).
 Fatal("reached JUMPI without a pc", s) :- DiagUnmappedJumpi(s).
-Fatal("reached call without a pc", s) :- ListedCall(s), !StmtPc(s, _).
+Fatal("reached call without a pc", s) :- CallKey(s, _), !StmtPc(s, _).
 Fatal("reached environment read without a pc", s) :-
   EnvStatement(s, _), !ForwardedGas(s), !StmtPc(s, _).
 Fatal("listed public function not entered from the dispatcher", key) :-

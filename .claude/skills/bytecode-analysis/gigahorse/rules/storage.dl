@@ -170,14 +170,12 @@ ReachedWrite(s, k, pc) :- StorageWrite(s), Reach(k, b), Statement_Block(s, b), S
 .decl UnmodelledWrite(s: Statement)
 UnmodelledWrite(s) :- StorageWrite(s), (UnmodelledAccess(s) ; UnnamedAccess(s)).
 
-.decl WriterStore(id: symbol, key: symbol, pc: symbol)
-WriterStore(id, k, pc) :-
-  ListedReadConstruct(id, loc, read), ConstructBytes(read, unit, readLow, readHigh),
-  ConstructBytes(written, unit, writeLow, writeHigh), writeLow <= readHigh, readLow <= writeHigh,
-  AccessConstruct(s, loc, written), ReachedWrite(s, k, pc).
-WriterStore(id, k, pc) :- ReadSite(id, _, _, _, _), UnmodelledWrite(s), ReachedWrite(s, k, pc).
-// An unmodelled read can be a read of anything the contract writes.
-WriterStore(id, k, pc) :- ReadSite(id, "unmodelled", _, _, _), ReachedWrite(_, k, pc).
+// The construct a statement writes, by name, or "unmodelled". analyse.py joins
+// the writes with the reads, because other contracts can write the same storage.
+.decl Write(name: symbol, key: symbol, pc: symbol)
+Write(name, k, pc) :-
+  ReachedWrite(s, k, pc), AccessConstruct(s, loc, cons), ConstructName(loc, cons, name, _).
+Write("unmodelled", k, pc) :- ReachedWrite(s, k, pc), UnmodelledWrite(s).
 
 // ------------------------------------------------------------ caller checks
 // A guard that survives only when the caller (or the origin) equals a value,
@@ -289,6 +287,6 @@ WriteAvoidsCheck(k, check, pc) :-
   Avoids(k, check, b), StorageWrite(s), Statement_Block(s, b), StmtPc(s, pc).
 
 // The caller checks every path to a writing statement passes under the key.
-.decl WriterStoreCheck(id: symbol, key: symbol, pc: symbol, check: symbol)
-WriterStoreCheck(id, k, pc, check) :-
-  WriterStore(id, k, pc), KeyCheck(k, check), !WriteAvoidsCheck(k, check, pc).
+.decl WriteCheck(key: symbol, pc: symbol, check: symbol)
+WriteCheck(k, pc, check) :-
+  ReachedWrite(_, k, pc), KeyCheck(k, check), !WriteAvoidsCheck(k, check, pc).

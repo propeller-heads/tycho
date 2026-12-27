@@ -9,6 +9,7 @@ writes `<out>/<chain>-<address>.json` in the list-file format of `formats.md`.
 usage:
   analyse.py --chain <chain> --address <0x…> [--block <n>] --out <dir> (--entry <key>... | --all-public)
              [--code <file with hex runtime bytecode>]
+             [--follow [--examples <file>] [--transaction <hash>]...]
 
 An entry key is a 4-byte selector (`0x1a019e37`) or `empty`. A selector the dispatcher does not
 compare against is listed with what a call with an unknown selector reaches. `--all-public` lists
@@ -16,6 +17,19 @@ every selector the dispatcher compares the call data against, and `empty`. The c
 from the RPC in the environment variable `RPC_URL` for ethereum and `<CHAIN>_RPC_URL` for any
 other chain, at `--block` or at the latest block; the URL is never printed. `--code` reads the code
 from a file and needs no RPC.
+
+`--follow` also analyses the contracts the code calls, and the ones those call, and writes a list
+file for each and the calls to `<out>/<chain>-call-tree.txt`. All code and storage is read at one
+block. A target that is a constant of the code is followed, and so is one read from a storage slot,
+with the value the slot holds. Any other target needs an example: a call that a transaction given
+with `--transaction` made at that place (the RPC has to support `debug_traceTransaction`), or an
+entry of `examples` in the YAML file given with `--examples` (which needs pyyaml), whose `excluded`
+names the contracts that are not entered. `formats.md` defines both under the declaration file. The
+calls that lack an example are printed at the end, and the exit code is 1.
+
+Code that runs on the storage of another contract by DELEGATECALL can write what that contract
+reads. With `--follow`, such code is analysed for every function the call can enter, and its writers
+are added to the lists. What was not found of it is an entry of `contract.partial`.
 
 Decompiler runs. The decompiler runs with its fallback configurations disabled, at its default
 context depth first, then at depth 7, then at depth 6; a run that hits the memory limit or the
@@ -44,8 +58,10 @@ which `formats.md` describes.
 import argparse
 import collections
 import contextlib
+import copy
 import csv
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -56,6 +72,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NoReturn
 
@@ -83,9 +100,16 @@ CONTAINER_TIMEOUT = 2 * ANALYSIS_TIMEOUT + 60
 COMPILE_TIMEOUT = 1800
 
 KEY = re.compile(r"0x[0-9a-f]{8}|empty")
+ADDRESS = re.compile(r"0x[0-9a-f]{40}")
+ALL_PUBLIC = "all-public"  # as the only entry key: every selector of the contract, and `empty`
+SHARES_STORAGE = ("DELEGATECALL", "CALLCODE")  # the calls that run other code on the caller's storage
 EDGES = ("taken", "fallthrough")
 ERROR_STRING_LENGTH_OFFSET = 0x24  # of the length word, from the start of the revert data
 ERROR_STRING_DATA_OFFSET = 0x44
+
+
+class Unusable(Exception):
+    """The analysis gives no list for a contract."""
 
 
 def fail(message: str) -> NoReturn:
@@ -109,14 +133,23 @@ def rpc(url: str, method: str, params: list):
     return answer["result"]
 
 
-def fetch_code(chain: str, address: str, block: int | None) -> tuple[bytes, int]:
+@functools.cache
+def rpc_url(chain: str) -> str:
     variable = "RPC_URL" if chain == "ethereum" else f"{chain.upper()}_RPC_URL"
     url = os.environ.get(variable)
     if not url:
         fail(f"the environment variable {variable} is not set; it holds the RPC URL of {chain}")
-    if block is None:
-        block = int(rpc(url, "eth_blockNumber", []), 16)
-    return parse_hex(rpc(url, "eth_getCode", [address, hex(block)])), block
+    return url
+
+
+@functools.cache
+def fetch_code(chain: str, address: str, block: int) -> bytes:
+    return parse_hex(rpc(rpc_url(chain), "eth_getCode", [address, hex(block)]))
+
+
+@functools.cache
+def fetch_slot(chain: str, address: str, slot: int, block: int) -> int:
+    return int(rpc(rpc_url(chain), "eth_getStorageAt", [address, hex(slot), hex(block)]), 16)
 
 
 # ----------------------------------------------------------------------------------- toolchain
@@ -260,7 +293,7 @@ def decompile(run_dir: Path) -> tuple[Path, dict, list[str]]:
         outcome, relations, mode = reported_run(run_dir, DEFAULT_CONTEXT_DEPTH, fallback=True)
     if outcome != "ok":
         tried = ", ".join(f"depth {d}: {o}" for d, o in zip(CONTEXT_DEPTHS, outcomes))
-        fail(f"no Gigahorse run completed ({tried}, with fallback: {outcome})")
+        raise Unusable(f"no Gigahorse run completed ({tried}, with fallback: {outcome})")
     partial = [] if mode == "default" else ["fallback mode"]
     if "memory" in outcomes:
         partial.append("memory limit")
@@ -342,6 +375,52 @@ def branches(relations: Relations) -> list[dict]:
     return records
 
 
+@dataclass
+class Write:
+    """A statement that writes storage, under one entry key."""
+    construct: str  # the name of what it writes, or `unmodelled`
+    key: str
+    checks: dict[int, str]  # the caller checks on every path to it, by pc
+
+
+def writes(relations: Relations) -> list[Write]:
+    texts = collections.defaultdict(set)
+    for check, text in relations.rows("List_CallerCheck"):
+        texts[int(check)].add(text)
+    checks: dict[tuple[str, str], dict[int, str]] = collections.defaultdict(dict)
+    for key, pc, check in relations.rows("List_WriteCheck"):
+        checks[key, pc][int(check)] = " or ".join(sorted(texts[int(check)]))
+    return [Write(construct, key, checks[key, pc]) for construct, key, pc in relations.rows("List_Write")]
+
+
+def slot_bytes(construct: str) -> tuple[str, int, int]:
+    """`slot(0x1)[0:19]` as the slot and its first and last byte."""
+    name, low, high = re.fullmatch(r"(.*?)(?:\[(\d+):(\d+)\])?", construct).groups()
+    return name, int(low or 0), int(high or 31)
+
+
+def overlap(one: str, other: str) -> bool:
+    (slot, low, high), (other_slot, other_low, other_high) = slot_bytes(one), slot_bytes(other)
+    return slot == other_slot and low <= other_high and other_low <= high
+
+
+def writers(read: dict, candidates: list[Write]) -> list[dict]:
+    """The entry keys that write what `read` reads. An access the decompiler has no name for can be to
+    any construct."""
+    construct = read["id"].removeprefix("read:")
+    by_key = collections.defaultdict(list)
+    for write in candidates:
+        if "unmodelled" in (read["kind"], write.construct) or overlap(construct, write.construct):
+            by_key[write.key].append(write.checks)
+    found = []
+    for key in sorted(by_key, key=key_order):
+        # The checks that guard every statement with which the function writes the construct.
+        common = set.intersection(*(set(checks) for checks in by_key[key]))
+        guard = " and ".join(by_key[key][0][check] for check in sorted(common))
+        found.append({"selector": key, "guard": guard or None})
+    return found
+
+
 def reads(relations: Relations) -> list[dict]:
     kinds = {}
     sites: dict[str, dict[tuple[int, str], set[str]]] = collections.defaultdict(lambda: collections.defaultdict(set))
@@ -352,16 +431,7 @@ def reads(relations: Relations) -> list[dict]:
     for read, level, kind in relations.rows("List_ReadKeyKind"):
         key_kinds[read][int(level)].add(kind)
 
-    stores: dict[str, dict[str, set[int]]] = collections.defaultdict(lambda: collections.defaultdict(set))
-    for read, key, pc in relations.rows("List_WriterStore"):
-        stores[read][key].add(int(pc))
-    checks = collections.defaultdict(set)
-    for read, key, pc, check in relations.rows("List_WriterStoreCheck"):
-        checks[read, key, int(pc)].add(int(check))
-    check_texts = collections.defaultdict(set)
-    for check, text in relations.rows("List_CallerCheck"):
-        check_texts[int(check)].add(text)
-
+    own_writes = writes(relations)
     records = []
     for read in sorted(sites):
         record: dict = {"id": read, "kind": kinds[read]}
@@ -371,26 +441,26 @@ def reads(relations: Relations) -> list[dict]:
                               for _, kinds_ in sorted(key_kinds[read].items())]
         record["sites"] = [{"pc": pc, "op": op, "entrypoints": sorted(keys, key=key_order)}
                            for (pc, op), keys in sorted(sites[read].items())]
-        record["writers"] = []
-        for key in sorted(stores[read], key=key_order):
-            # The checks that guard every statement with which the function writes the construct.
-            common = set.intersection(*(checks[read, key, pc] for pc in stores[read][key]))
-            guard = " and ".join(" or ".join(sorted(check_texts[check])) for check in sorted(common))
-            record["writers"].append({"selector": key, "guard": guard or None})
+        record["writers"] = writers(record, own_writes)
         records.append(record)
     return records
 
 
-def calls(relations: Relations) -> list[dict]:
+def calls(relations: Relations, sites: str = "List_Call") -> list[dict]:
+    """The records of the calls in `sites`: the calls of the listed keys, or with `List_Delegate` those that
+    run other code on the contract's storage, under every key."""
     ops = {}
     keys = collections.defaultdict(set)
-    for pc, op, key in relations.rows("List_Call"):
+    for pc, op, key in relations.rows(sites):
         ops[int(pc)] = op
         keys[int(pc)].add(key)
-    targets = collections.defaultdict(set)
+    targets, sources = collections.defaultdict(set), collections.defaultdict(set)
     for pc, target in relations.rows("List_CallTarget"):
         targets[int(pc)].add(target)
+    for pc, source in relations.rows("List_CallTargetSource"):
+        sources[int(pc)].add(source)
     selectors = {int(pc): selector for pc, selector in relations.rows("List_CallSelector")}
+    forwards = {int(pc) for pc, in relations.rows("List_CallForwardsInput")}
     signatures = collections.defaultdict(set)
     for selector, signature in relations.rows("List_SelectorSignature"):
         signatures[selector].add(signature)
@@ -401,9 +471,10 @@ def calls(relations: Relations) -> list[dict]:
         names = signatures[selector] if selector else set()
         records.append({
             "id": f"call:{pc}", "pc": pc, "op": ops[pc], "entrypoints": sorted(keys[pc], key=key_order),
-            "targets": sorted(targets[pc]), "selector": selector,
+            "targets": sorted(targets[pc]), "unknown_from": sorted(sources[pc]), "selector": selector,
             # A selector with several known signatures has none that can be named.
-            "signature": next(iter(names)) if len(names) == 1 else None})
+            "signature": next(iter(names)) if len(names) == 1 else None,
+            "forwards_input": pc in forwards})
     return records
 
 
@@ -429,7 +500,8 @@ def list_file(relations: Relations, contract: dict) -> dict:
     """Joins the client's relations into the list file."""
     fatal = relations.rows("Fatal")
     if fatal:
-        fail("the analysis is unusable for this contract:\n" + "\n".join(f"  {what}: {detail}" for what, detail in fatal))
+        raise Unusable("the analysis is unusable for this contract:\n"
+                       + "\n".join(f"  {what}: {detail}" for what, detail in fatal))
 
     keys = sorted((key for key, in relations.rows("List_Key")), key=key_order)
     signatures = collections.defaultdict(set)
@@ -461,7 +533,276 @@ def list_file(relations: Relations, contract: dict) -> dict:
     }
 
 
+@dataclass
+class Analysis:
+    result: dict  # the list file
+    writes: list[Write]
+    delegates: list[dict]  # call records
+
+
+@functools.cache
+def analyse(chain: str, address: str, block: int | None, code: bytes, keys: tuple[str, ...]) -> Analysis:
+    """One contract under the given entry keys, or under all its selectors for (`all-public`,)."""
+    with tempfile.TemporaryDirectory(prefix="tycho-bytecode-analysis-") as directory:
+        run_dir = Path(directory)
+        (run_dir / "contract.hex").write_text(code.hex())
+        # Read by gigahorse/rules/reach.dl, which names this path.
+        (run_dir / "entry_keys.facts").write_text("".join(f"{key}\n" for key in keys))
+        relations_dir, gigahorse, partial = decompile(run_dir)
+        contract = {"chain": chain, "address": address, "block": block, "code_hash": code_hash(code),
+                    "skeleton": skeleton(code),
+                    "constants": {pc: "0x" + value.hex() for pc, value in constants(code).items()},
+                    "gigahorse": gigahorse, "partial": partial}
+        relations = Relations(relations_dir)
+        return Analysis(list_file(relations, contract), writes(relations), calls(relations, "List_Delegate"))
+
+
+def not_followed(site: dict, address: str | None = None) -> str:
+    """The partial reason for a call whose code may write the contract's storage and is not analysed."""
+    return f"writers behind {site['op']} at {site['pc']}" + (f" of {address}" if address else "") + " not listed"
+
+
+# ---------------------------------------------------------------------------------- the call tree
+
+NO_TARGET = "none"  # the target of an example for a call that is not made
+ALL_KEYS = None  # as the keys of a guest: every function of it can be entered
+
+
+@dataclass(frozen=True)
+class Example:
+    target: str  # an address, or `none` for a call that is not made
+    key: str | None  # the entry key of the call's input
+    origin: str
+
+
+@dataclass
+class Contract:
+    """Code that a call reaches, and the entry keys it is entered with."""
+    keys: set[str] = field(default_factory=set)
+    storages: set[str] = field(default_factory=set)  # the accounts whose storage it runs on
+
+
+def load_examples(path: Path, chain: str) -> tuple[dict[tuple[str, int], set[Example]], set[str]]:
+    """The examples of the chain by code address and pc, and the excluded addresses."""
+    import yaml
+    try:
+        root = yaml.safe_load(path.read_text()) or {}
+        examples = collections.defaultdict(set)
+        for entry in root.get("examples") or []:
+            if unknown := entry.keys() - {"chain", "code", "call", "target", "key"}:
+                raise ValueError(f"unknown field {', '.join(sorted(unknown))} in an example")
+            key = entry.get("key")
+            target = "0x" + "0" * 40 if entry["target"] == NO_TARGET else entry["target"]
+            for value, pattern in ((entry["code"], ADDRESS), (target, ADDRESS), (key or "empty", KEY)):
+                if not isinstance(value, str) or not pattern.fullmatch(value.lower()):
+                    raise ValueError(f"expected an address or an entry key in quotes, found {value!r} in an example")
+            if entry["chain"] == chain:
+                examples[entry["code"].lower(), int(entry["call"])].add(
+                    Example(entry["target"].lower(), key and key.lower(), "example"))
+        excluded = {entry["address"].lower() for entry in root.get("excluded") or [] if entry["chain"] == chain}
+    except (OSError, yaml.YAMLError, KeyError, ValueError, AttributeError, TypeError) as e:
+        fail(f"{path}: {type(e).__name__}: {e}")
+    return examples, excluded
+
+
+def traced_calls(chain: str, transaction: str) -> dict[tuple[str, int], set[Example]]:
+    """Every call the transaction made, by the address of the code that made it and the pc."""
+    url = rpc_url(chain)
+    root = rpc(url, "debug_traceTransaction", [transaction, {"tracer": "callTracer"}])
+    steps = rpc(url, "debug_traceTransaction",
+                [transaction, {"disableStorage": True, "enableMemory": False, "enableReturnData": False}])["structLogs"]
+    found = collections.defaultdict(set)
+    frames, children, entered = [root], [iter(root.get("calls", []))], None
+    for step in steps:
+        if step["depth"] > len(frames):
+            frames.append(entered)
+            children.append(iter(entered.get("calls", [])))
+        del frames[step["depth"]:], children[step["depth"]:]
+        if step["op"] in ("CREATE", "CREATE2"):
+            entered = next(children[-1], None)
+        elif step["op"] in ("CALL", "CALLCODE", "DELEGATECALL", "STATICCALL"):
+            entered = next(children[-1], None)
+            # The call tracer has no frame for a call that ran out of gas or stack before it started.
+            if entered is None:
+                continue
+            if int(entered["to"], 16) != int(step["stack"][-2], 16) % 2**160:
+                fail(f"the two traces of {transaction} do not fit together at pc {step['pc']}")
+            call_input = entered.get("input", "0x")
+            key = call_input[:10] if len(call_input) >= 10 else "empty"
+            found[frames[-1]["to"].lower(), step["pc"]].add(Example(entered["to"].lower(), key, "transaction"))
+    return found
+
+
+def slot_address(source: str, chain: str, storage: str, block: int) -> str | None:
+    """The address in the storage slot `source` names, or None when it names no slot or the slot is empty."""
+    slot = re.fullmatch(r"read:slot\((0x[0-9a-f]+)\)(?:\[(\d+):\d+\])?", source)
+    if not slot:
+        return None
+    value = fetch_slot(chain, storage, int(slot[1], 16), block) >> 8 * int(slot[2] or 0)
+    return f"0x{value % 2**160:040x}" if value % 2**160 else None
+
+
+class CallTree:
+    def __init__(self, chain: str, block: int, root: str, root_code: bytes, root_keys: list[str],
+                 examples: dict[tuple[str, int], set[Example]], excluded: set[str]):
+        self.chain, self.block, self.root, self.root_code = chain, block, root, root_code
+        self.examples, self.excluded = examples, excluded
+        self.contracts = collections.defaultdict(Contract)
+        self.contracts[root] = Contract(set(root_keys), {root})
+        # The code that runs on the storage of an account, and with which entry keys.
+        self.guests: dict[str, dict[str, set[str] | None]] = collections.defaultdict(dict)
+        self.guests[root][root] = ALL_KEYS
+        self.failed: dict[str, str] = {}
+        self.lines: dict[str, set[str]] = {}
+        self.missing: set[str] = set()
+        self.incomplete: dict[str, dict[int, dict]] = {}  # by code address and pc: the delegates not followed
+
+    def code(self, address: str) -> bytes:
+        return self.root_code if address == self.root else fetch_code(self.chain, address, self.block)
+
+    def analysis(self, address: str) -> Analysis | None:
+        if address in self.failed:
+            return None
+        # A contract that only writes the storage of another one has no keys of its own to list.
+        keys = tuple(sorted(self.contracts[address].keys if address in self.contracts else ())) or ("empty",)
+        if ALL_PUBLIC in keys:
+            keys = (ALL_PUBLIC,)
+        try:
+            return analyse(self.chain, address, self.block, self.code(address), keys)
+        except Unusable as e:
+            self.failed[address] = str(e)
+            return None
+
+    def targets(self, address: str, site: dict, storage: str) -> tuple[set[Example], list[str]]:
+        """Where a call goes, and the sources of its target that only an example can give."""
+        found = {Example(target, None, "constant") for target in site["targets"] if target != "unknown"}
+        open_sources = []
+        for source in site["unknown_from"]:
+            if target := slot_address(source, self.chain, storage, self.block):
+                found.add(Example(target, None, source))
+            else:
+                open_sources.append(source)
+        return found | self.examples.get((address, site["pc"]), set()), open_sources
+
+    def enters(self, target: str) -> str | None:
+        """Why a target is not entered, or None when it is."""
+        if target == NO_TARGET:
+            return "not called"
+        if target in self.excluded:
+            return "excluded"
+        return None if self.code(target) else "no code"
+
+    def add_guest(self, storage: str, address: str, keys: set[str] | None):
+        known = self.guests[storage].get(address, set())
+        self.guests[storage][address] = ALL_KEYS if keys is ALL_KEYS or known is ALL_KEYS else known | keys
+
+    def follow_calls(self, address: str):
+        """Adds what the listed functions of a contract call."""
+        contract = self.contracts[address]
+        for storage in sorted(contract.storages):
+            for site in self.analysis(address).result["calls"]:
+                targets, open_sources = self.targets(address, site, storage)
+                sample = {e.key for e in targets if e.key}
+                keys = {site["selector"]} if site["selector"] else set(site["entrypoints"]) if site["forwards_input"] \
+                    else set()
+                place = f"{address} call {site['pc']}: {site['op']} with "
+                if open_sources and not (address, site["pc"]) in self.examples:
+                    self.missing.add(f"{place}a target from {', '.join(open_sources)}")
+                for target in sorted({e.target for e in targets}):
+                    examples = [e for e in targets if e.target == target]
+                    entered = keys or {e.key for e in examples if e.key} or sample
+                    why_not = self.enters(target)
+                    names = " ".join(sorted(entered)) or "unknown selector"
+                    origins = ", ".join(sorted({e.origin for e in examples}) + ([why_not] if why_not else []))
+                    self.lines.setdefault(address, set()).add(
+                        f"  {site['pc']:>6} {site['op']:<12} {target} {names} ({origins})")
+                    if why_not:
+                        continue
+                    if not entered:
+                        self.missing.add(f"{place}an unknown selector to {target}")
+                        continue
+                    runs_on = storage if site["op"] in SHARES_STORAGE else target
+                    self.contracts[target].keys |= entered
+                    self.contracts[target].storages.add(runs_on)
+                    if runs_on == target:
+                        self.add_guest(runs_on, target, ALL_KEYS)
+
+    def follow_delegates(self, storage: str, address: str, keys: set[str] | None):
+        """Adds the code that a contract runs on the storage it runs on itself."""
+        for site in self.analysis(address).delegates:
+            reached = [k for k in site["entrypoints"] if keys is ALL_KEYS or k in keys or k == "other"]
+            if not reached:
+                continue
+            targets, open_sources = self.targets(address, site, storage)
+            followed = not open_sources
+            for example in targets:
+                if self.enters(example.target):
+                    followed = False
+                    continue
+                if site["selector"]:
+                    entered = {site["selector"]}
+                elif site["forwards_input"] and "other" not in reached:
+                    entered = set(reached)
+                else:
+                    entered = ALL_KEYS
+                self.add_guest(storage, example.target, entered)
+            if not followed:
+                self.incomplete.setdefault(address, {})[site["pc"]] = site
+
+    def build(self):
+        before = None
+        while before != (before := copy.deepcopy((self.contracts, self.guests))):
+            self.lines, self.missing, self.incomplete = {}, set(), {}
+            for address in sorted(self.contracts):
+                if self.analysis(address):
+                    self.follow_calls(address)
+            for storage in sorted(self.guests):
+                for address, keys in sorted(self.guests[storage].items()):
+                    if self.analysis(address):
+                        self.follow_delegates(storage, address, keys)
+
+    def list_of(self, address: str) -> dict:
+        """The list file of a contract with the writers of all code that runs on its storage."""
+        result = copy.deepcopy(self.analysis(address).result)
+        guests: dict[str, set[str] | None] = {address: ALL_KEYS}
+        for storage in self.contracts[address].storages:
+            for guest, keys in self.guests[storage].items():
+                known = guests.get(guest, set())
+                guests[guest] = ALL_KEYS if keys is ALL_KEYS or known is ALL_KEYS else known | keys
+        for guest, keys in sorted(guests.items()):
+            other = guest if guest != address else None
+            if guest in self.failed:
+                result["contract"]["partial"].append(f"writers in {guest} not listed")
+                continue
+            for site in self.incomplete.get(guest, {}).values():
+                result["contract"]["partial"].append(not_followed(site, other))
+            if other:
+                entered = [w for w in self.analysis(guest).writes if keys is ALL_KEYS or w.key in keys | {"other"}]
+                for read in result["reads"]:
+                    read["writers"] += [writer | {"code": guest} for writer in writers(read, entered)]
+        return result
+
+    def text(self) -> str:
+        blocks = []
+        for address, contract in sorted(self.contracts.items(), key=lambda item: item[0] != self.root):
+            on = sorted(contract.storages - {address})
+            blocks.append(f"{address} {' '.join(sorted(contract.keys, key=key_order))}"
+                          + (f" on the storage of {', '.join(on)}" if on else ""))
+            blocks += sorted(self.lines.get(address, ()))
+        for storage, guests in sorted(self.guests.items()):
+            for address in sorted(guests.keys() - self.contracts.keys()):
+                blocks.append(f"{address} can write the storage of {storage}")
+        return "\n".join(blocks) + "\n"
+
+
 # ---------------------------------------------------------------------------------------- main
+
+def write_list(out: Path, result: dict):
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"{result['contract']['chain']}-{result['contract']['address']}.json"
+    path.write_text(json.dumps(result, indent=1) + "\n")
+    print(path)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(usage=__doc__.split("usage:")[1].split("\n\n")[0])
@@ -470,44 +811,61 @@ def main() -> None:
     parser.add_argument("--block", type=int)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--code", type=Path)
+    parser.add_argument("--follow", action="store_true")
+    parser.add_argument("--examples", type=Path)
+    parser.add_argument("--transaction", action="append", default=[])
     keys = parser.add_mutually_exclusive_group(required=True)
     keys.add_argument("--entry", nargs="+", action="extend", metavar="KEY")
     keys.add_argument("--all-public", action="store_true")
     args = parser.parse_args()
 
     address = args.address.lower()
-    if not re.fullmatch(r"0x[0-9a-f]{40}", address):
+    if not ADDRESS.fullmatch(address):
         parser.error(f"--address: expected 0x and 40 hex digits, found {args.address}")
     if not re.fullmatch(r"[a-z0-9_]+", args.chain):
         parser.error(f"--chain: expected a lowercase chain name, found {args.chain}")
-    requested = None if args.all_public else sorted({key.lower() for key in args.entry}, key=key_order)
-    for key in requested or []:
-        if not KEY.fullmatch(key):
+    if not args.follow and (args.examples or args.transaction):
+        parser.error("--examples and --transaction are for --follow")
+    requested = [ALL_PUBLIC] if args.all_public else sorted({key.lower() for key in args.entry}, key=key_order)
+    for key in requested:
+        if key != ALL_PUBLIC and not KEY.fullmatch(key):
             parser.error(f"--entry: expected a selector (0x and 8 hex digits) or `empty`, found {key}")
 
-    if args.code:
-        code, block = parse_hex(args.code.read_text()), args.block
-    else:
-        code, block = fetch_code(args.chain, address, args.block)
+    block = args.block
+    if block is None and (args.follow or not args.code):
+        block = int(rpc(rpc_url(args.chain), "eth_blockNumber", []), 16)
+    code = parse_hex(args.code.read_text()) if args.code else fetch_code(args.chain, address, block)
     if not code:
         fail(f"{address} has no code on {args.chain}" + (f" at block {block}" if block is not None else ""))
 
-    with tempfile.TemporaryDirectory(prefix="tycho-bytecode-analysis-") as directory:
-        run_dir = Path(directory)
-        (run_dir / "contract.hex").write_text(code.hex())
-        # Read by gigahorse/rules/reach.dl, which names this path.
-        (run_dir / "entry_keys.facts").write_text("".join(f"{key}\n" for key in requested or ["all-public"]))
-        relations_dir, gigahorse, partial = decompile(run_dir)
-        contract = {"chain": args.chain, "address": address, "block": block, "code_hash": code_hash(code),
-                    "skeleton": skeleton(code),
-                    "constants": {pc: "0x" + value.hex() for pc, value in constants(code).items()},
-                    "gigahorse": gigahorse, "partial": partial}
-        result = list_file(Relations(relations_dir), contract)
+    if not args.follow:
+        try:
+            analysis = analyse(args.chain, address, block, code, tuple(requested))
+        except Unusable as e:
+            fail(str(e))
+        analysis.result["contract"]["partial"] += [not_followed(site) for site in analysis.delegates]
+        write_list(args.out, analysis.result)
+        return
 
+    examples, excluded = load_examples(args.examples, args.chain) if args.examples else ({}, set())
+    for transaction in args.transaction:
+        for place, found in traced_calls(args.chain, transaction).items():
+            examples[place] = examples.get(place, set()) | found
+    tree = CallTree(args.chain, block, address, code, requested, examples, excluded)
+    tree.build()
+    for contract in sorted(tree.contracts):
+        if contract not in tree.failed:
+            write_list(args.out, tree.list_of(contract))
     args.out.mkdir(parents=True, exist_ok=True)
-    path = args.out / f"{args.chain}-{address}.json"
-    path.write_text(json.dumps(result, indent=1) + "\n")
+    path = args.out / f"{args.chain}-call-tree.txt"
+    path.write_text(tree.text())
     print(path)
+    problems = [f"{contract}: {why}" for contract, why in sorted(tree.failed.items())]
+    if tree.missing:
+        problems.append("these calls need an example (--transaction or --examples):\n  "
+                        + "\n  ".join(sorted(tree.missing)))
+    if problems:
+        fail("\n".join(problems))
 
 
 if __name__ == "__main__":

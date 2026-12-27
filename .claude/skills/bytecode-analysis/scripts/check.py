@@ -255,7 +255,7 @@ def load_declaration(path: Path) -> Declaration:
         raise InputError(f"{path}: {e.strerror}") from e
     except yaml.YAMLError as e:
         raise InputError(f"{path}: not valid YAML: {e}") from e
-    root.only("code", "excluded")
+    root.only("code", "excluded", "examples")  # analyse.py reads the examples
 
     code = []
     for entry in root.at("code").each():

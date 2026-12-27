@@ -77,7 +77,12 @@ what the given entry keys can reach in one contract.
   - `lost edge at <pc>`: the jump at `pc` lacks a successor in the decompiler's output, and its
     target is not a constant that names a block. A JUMP among them is taken for a return of its
     function. `block <id>` stands in for the pc of a jump in a
-    block the decompiler inserted.
+    block the decompiler inserted;
+  - `writers behind DELEGATECALL at <pc> not listed`, with ` of <address>` for a call in another
+    contract that runs on the same storage: the call runs code that can write what this contract
+    reads, and not all of that code was analysed: the list was written without `--follow`, or the
+    target is not a constant or a storage slot, or is excluded, or has no code;
+  - `writers in <address> not listed`: the analysis failed for such code.
 - `contract.code_hash` is the SHA-256 of the runtime bytecode. Contracts with one hash are the same
   version and need one list between them. `contract.constants` holds the operand of every PUSH32 by
   its `pc`: versions with one skeleton differ in these values and in nothing else.
@@ -120,9 +125,10 @@ what the given entry keys can reach in one contract.
   `read:unmodelled@<pc>`). `keys`, present for a mapping or array, has one entry per nesting
   level, outermost first: `address` when every access in the contract uses an address there, else
   null.
-  `writers` lists every entry key of the contract under which a statement that writes bytes of
-  the construct is reached, listed keys or not: `selector` is a selector, `empty`, or `other` for
-  a call whose selector the code compares against nothing. An unmodelled read has every key that
+  `writers` lists every entry key under which a statement that writes bytes of
+  the construct is reached, listed keys or not. `code` is given for a writer in another contract
+  that runs on the same storage by DELEGATECALL, and names it; `analyse.py --follow` finds those.
+  `selector` is a selector, `empty`, or `other` for a call whose selector the code compares against nothing. An unmodelled read has every key that
   reaches a storage write. `guard` is the caller check that every path to those statements passes
   under that key, null when none was found: `CALLER == <construct>`, `CALLER == 0x…` (a constant),
   `CALLER == ADDRESS`, with `ORIGIN` in place of `CALLER` for the origin, several joined by
@@ -130,7 +136,11 @@ what the given entry keys can reach in one contract.
 - `calls` holds one entry per CALL, STATICCALL, DELEGATECALL and CALLCODE reachable from an entry
   key, `id` `call:<pc>`. `targets` holds every constant address it can call, over all
   places a shared helper is called from, and `unknown` when it can call an address that is not a
-  constant of the code. `selector` is the first four bytes of the call's input when they are one
+  constant of the code. `unknown_from` then says where that address comes from: the id of the
+  storage read, or the opcode that gives the value, such as `CALLDATALOAD` for an argument, `CALLER`
+  or `MLOAD` for a value that went through memory; `unknown` means there may be more sources than
+  those named. `forwards_input` is true when the call passes the call data on as it is, as a proxy
+  does. `selector` is the first four bytes of the call's input when they are one
   constant of the code, and `signature` its name in the decompiler's signature database, null when
   the selector is null or the database has none or several names for it. A null `selector` says
   that the analysis found no single constant, not that the value varies. What the call passes, and
@@ -146,6 +156,14 @@ what the given entry keys can reach in one contract.
   writes). A value is followed through arithmetic and through the arguments and results of
   internal functions, not through memory, storage or hashing, so a missing entry does not show
   that the value stays away. A GAS read whose only use is the gas operand of calls is left out.
+
+## Call tree
+
+`<run>/bytecode/<chain>-call-tree.txt`, written by `analyse.py --follow`, for reading. One block per
+contract with its entry keys, and one line per call: the pc, the opcode, the target, the entry key
+the target is entered with, and where the target is known from (`constant`, the storage read,
+`transaction`, `example`). `can write the storage of` names code that no listed function reaches
+and that was analysed for its writers.
 
 ## Coverage file
 
@@ -244,6 +262,21 @@ code:
 excluded:
   - { chain: base, address: "0x…", reason: "traded token, standard ERC-20 selectors only" }
 ```
+
+`examples` is optional and gives `analyse.py --examples` the targets of calls that the code and the
+storage do not determine. `code` and `call` are the contract and the pc of the call, as the command
+prints them. `key` is the entry key of the call's input, needed when the list's `selector` is null.
+`target: none` says that the call is not made in what is analysed. An example is one address the call
+can have, not all of them:
+
+```yaml
+examples:
+  - { chain: base, code: "0x…", call: 1234, target: "0x…", key: "0x022c0d9f" }
+  - { chain: base, code: "0x…", call: 5678, target: none }
+```
+
+`analyse.py --examples` reads `examples` and `excluded` only, so a file with these two serves an
+analysis that has no protocol system.
 
 Items and the decisions that close them:
 

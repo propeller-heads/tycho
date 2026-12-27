@@ -60,10 +60,12 @@ Pitfalls that burned earlier integrations:
    oracle changed, a role granted), set it up on an anvil fork, trace the same quote and swap
    again, and add the slots that path reads. A slot read only in such a configuration is still in
    the table. For each piece of state, where it lives and what changes it.
-7a. **Static lists**: what the code can do, next to what the traces of §7 saw it do. For every
-   contract of §1 in which a quote or a swap executes code, run `analyse.py`
-   (`.claude/skills/bytecode-analysis/SKILL.md`) with the entry keys the traced calls entered, and
-   keep the lists under `RUN/bytecode/`. A contract is left out only when it is a traded token
+7a. **Static lists**: what the code can do, next to what the traces of §7 saw it do. Run
+   `analyse.py --follow` (`.claude/skills/bytecode-analysis/SKILL.md`) from the contract our executor
+   will call, or from the executor once it exists, with the transactions of §7 as examples, and keep
+   the lists under `RUN/bytecode/`. Every contract of §1 in which a quote or a swap executes code has
+   a list, with the entry keys the traced calls entered; analyse one that the command did not reach
+   separately, and say why it was not reached. A contract is left out only when it is a traded token
    that the swap calls solely through the standard ERC-20 selectors; propose any other exclusion
    with its evidence. Then reconcile the lists with the rest of the spec:
    - every slot of the read set belongs to a listed read, and a listed read that no trace touched

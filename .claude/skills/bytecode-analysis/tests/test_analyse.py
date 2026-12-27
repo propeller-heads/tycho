@@ -47,7 +47,8 @@ def executed(name: str) -> dict:
 
 
 # Where the fixtures without recorded executions are deployed.
-DEPLOYED = {"jump_to_fallback": ("base", "0x96386042b06da6886a0d815c56dc52f5500c3f5c")}
+DEPLOYED = {"jump_to_fallback": ("base", "0x96386042b06da6886a0d815c56dc52f5500c3f5c"),
+            "erc1967_proxy": ("ethereum", "0xa3931d71877c0e7a3148cb7eb4463524fec27fbd")}
 
 
 @functools.cache
@@ -80,10 +81,10 @@ def guards_with_reason(listed: dict, key: str) -> dict[str, list[int]]:
 class ExecutedEdgesAreFeasible(unittest.TestCase):
     """An edge a real execution took under an entry key has to be in that key's feasible set."""
 
-    def check(self, name: str):
+    def check(self, name: str, partial: tuple[str, ...] = ()):
         recorded = executed(name)
         listed = analysed(name, tuple(recorded["executed"]))
-        self.assertEqual(listed["contract"]["partial"], [])
+        self.assertEqual(listed["contract"]["partial"], list(partial))
         feasible = {branch["pc"]: branch["feasible"] for branch in listed["branches"]}
         missing = [(key, pc, edge) for key, edges in recorded["executed"].items() for pc, edge in edges
                    if edge not in feasible.get(pc, {}).get(key, [])]
@@ -96,7 +97,8 @@ class ExecutedEdgesAreFeasible(unittest.TestCase):
         self.check("univ2")
 
     def test_balv3vault(self):
-        self.check("balv3vault")
+        # The vault's fallback runs the code of the VaultExtension.
+        self.check("balv3vault", ("writers behind DELEGATECALL at 5225 not listed",))
 
     def test_ekubo_v3_core(self):
         self.check("ekubo_v3_core")
@@ -285,15 +287,31 @@ class Psm3Calls(unittest.TestCase):
         for pc in self.STATICCALLS:
             self.assertEqual(self.calls[pc], {
                 "id": f"call:{pc}", "pc": pc, "op": "STATICCALL", "entrypoints": [SWAP_EXACT_IN],
-                "targets": [self.RATE_PROVIDER], "selector": self.GET_CONVERSION_RATE,
-                "signature": "getConversionRate()"})
+                "targets": [self.RATE_PROVIDER], "unknown_from": [], "selector": self.GET_CONVERSION_RATE,
+                "signature": "getConversionRate()", "forwards_input": False})
 
     def test_shared_transfer_call(self):
         # The token is the immutable when the pocket pays, and otherwise the asset the caller
         # names. The input is a transfer or a transferFrom, so no one selector is fixed.
         self.assertEqual(self.calls[self.CALL], {
             "id": "call:7547", "pc": 7547, "op": "CALL", "entrypoints": [SWAP_EXACT_IN],
-            "targets": [self.USDC, "unknown"], "selector": None, "signature": None})
+            "targets": [self.USDC, "unknown"], "unknown_from": ["CALLDATALOAD"],
+            "selector": None, "signature": None, "forwards_input": False})
+
+
+@needs_image
+class ProxyCall(unittest.TestCase):
+    """The one call of an ERC-1967 proxy: it passes the call data on to the implementation, whose address
+    is in the slot the standard defines."""
+
+    IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
+
+    def test_target_is_read_from_the_implementation_slot(self):
+        listed = analysed("erc1967_proxy", ("0x07a2d13a",))
+        self.assertEqual([(c["op"], c["targets"], c["unknown_from"], c["selector"], c["forwards_input"])
+                          for c in listed["calls"]],
+                         [("DELEGATECALL", ["unknown"], [f"read:slot({self.IMPLEMENTATION_SLOT})[0:19]"], None, True)])
+        self.assertNotIn("no public functions", listed["contract"]["partial"])
 
 
 @needs_image
@@ -396,7 +414,9 @@ class Univ2Flows(unittest.TestCase):
         # The token is a storage variable, so the code fixes the selector and not the target.
         self.assertEqual(call, {
             "id": "call:7904", "pc": 7904, "op": "STATICCALL", "entrypoints": [self.SYNC],
-            "targets": ["unknown"], "selector": "0x70a08231", "signature": "balanceOf(address)"})
+            # token0, the seventh storage variable of the pair (UniswapV2ERC20 has five, then factory).
+            "targets": ["unknown"], "unknown_from": ["read:slot(0x6)[0:19]"], "selector": "0x70a08231",
+            "signature": "balanceOf(address)", "forwards_input": False})
 
 
 @needs_image
@@ -464,7 +484,8 @@ class Join(unittest.TestCase):
         "Partial_LostEdge": "block 0x2144b8\n1200\n34\n",
         "List_RuledOut": "empty\t1\n0xaaaaaaaa\t1\n",
         # slot(0x1) is read at two pcs. 0xbbbbbbbb writes it with two statements, both behind
-        # check 40 and one also behind check 50; 0xcccccccc writes it with one unchecked statement.
+        # check 40 and one also behind check 50; 0xcccccccc writes bytes of it with one unchecked
+        # statement. `other` writes slot 9, which only the unmodelled read can be a read of.
         "List_ReadSite": "read:slot(0x1)\tslot\t60\tSLOAD\t0xaaaaaaaa\n"
                          "read:slot(0x1)\tslot\t60\tSLOAD\tempty\n"
                          "read:slot(0x1)\tslot\t61\tSLOAD\t0xaaaaaaaa\n"
@@ -473,14 +494,15 @@ class Join(unittest.TestCase):
         "List_ReadKeyKind": "read:mapping(mapping(0x2))\t0\taddress\n"
                             "read:mapping(mapping(0x2))\t1\taddress\n"
                             "read:mapping(mapping(0x2))\t1\tunknown\n",
-        "List_WriterStore": "read:slot(0x1)\t0xbbbbbbbb\t70\nread:slot(0x1)\t0xbbbbbbbb\t71\n"
-                            "read:slot(0x1)\t0xcccccccc\t72\nread:unmodelled@63\tother\t73\n",
-        "List_WriterStoreCheck": "read:slot(0x1)\t0xbbbbbbbb\t70\t40\nread:slot(0x1)\t0xbbbbbbbb\t71\t40\n"
-                                 "read:slot(0x1)\t0xbbbbbbbb\t71\t50\n",
+        "List_Write": "slot(0x1)\t0xbbbbbbbb\t70\nslot(0x1)\t0xbbbbbbbb\t71\n"
+                      "slot(0x1)[0:19]\t0xcccccccc\t72\nslot(0x9)\tother\t73\n",
+        "List_WriteCheck": "0xbbbbbbbb\t70\t40\n0xbbbbbbbb\t71\t40\n0xbbbbbbbb\t71\t50\n",
         "List_CallerCheck": "40\tCALLER == slot(0x0)[0:19]\n50\tCALLER == ADDRESS\n",
         # Call 80 has one target. Call 81 has two and others the code does not fix.
         "List_Call": "80\tSTATICCALL\t0xaaaaaaaa\n80\tSTATICCALL\tempty\n81\tCALL\t0xaaaaaaaa\n",
         "List_CallTarget": "80\t0x" + "11" * 20 + "\n81\tunknown\n81\t0x" + "33" * 20 + "\n81\t0x" + "22" * 20 + "\n",
+        "List_CallTargetSource": "81\tread:slot(0x1)\n81\tCALLDATALOAD\n",
+        "List_CallForwardsInput": "",
         "List_CallSelector": "80\t0x70a08231\n81\t0xa9059cbb\n",
         "List_SelectorSignature": "0x70a08231\tbalanceOf(address)\n"
                                   "0xa9059cbb\ttransfer(address,uint256)\n"
@@ -526,14 +548,17 @@ class Join(unittest.TestCase):
                              {"selector": "0xcccccccc", "guard": None}]},
                 {"id": "read:unmodelled@63", "kind": "unmodelled",
                  "sites": [{"pc": 63, "op": "TLOAD", "entrypoints": ["empty"]}],
-                 "writers": [{"selector": "other", "guard": None}]},
+                 "writers": [{"selector": "0xbbbbbbbb", "guard": "CALLER == slot(0x0)[0:19]"},
+                             {"selector": "0xcccccccc", "guard": None}, {"selector": "other", "guard": None}]},
             ],
             "calls": [
                 {"id": "call:80", "pc": 80, "op": "STATICCALL", "entrypoints": ["0xaaaaaaaa", "empty"],
-                 "targets": ["0x" + "11" * 20], "selector": "0x70a08231", "signature": "balanceOf(address)"},
+                 "targets": ["0x" + "11" * 20], "unknown_from": [], "selector": "0x70a08231",
+                 "signature": "balanceOf(address)", "forwards_input": False},
                 {"id": "call:81", "pc": 81, "op": "CALL", "entrypoints": ["0xaaaaaaaa"],
                  "targets": ["0x" + "22" * 20, "0x" + "33" * 20, "unknown"],
-                 "selector": "0xa9059cbb", "signature": None},
+                 "unknown_from": ["CALLDATALOAD", "read:slot(0x1)"],
+                 "selector": "0xa9059cbb", "signature": None, "forwards_input": False},
             ],
             "env": [
                 {"id": "env:CALLER@85", "pc": 85, "op": "CALLER", "entrypoints": ["0xaaaaaaaa", "empty"],
@@ -545,8 +570,8 @@ class Join(unittest.TestCase):
         })
 
     def test_writer_guarded_by_two_checks(self):
-        both = self.RELATIONS["List_WriterStoreCheck"] + "read:slot(0x1)\t0xbbbbbbbb\t70\t50\n"
-        writers = self.join(List_WriterStoreCheck=both)["reads"][1]["writers"]
+        both = self.RELATIONS["List_WriteCheck"] + "0xbbbbbbbb\t70\t50\n"
+        writers = self.join(List_WriteCheck=both)["reads"][1]["writers"]
         self.assertEqual(writers[0], {"selector": "0xbbbbbbbb",
                                       "guard": "CALLER == slot(0x0)[0:19] and CALLER == ADDRESS"})
 
@@ -569,7 +594,7 @@ class Join(unittest.TestCase):
         self.assertIn("no public functions", self.join(Partial_NoPublicFunctions="()\n")["contract"]["partial"])
 
     def test_fatal_finding_writes_nothing(self):
-        with self.assertRaises(SystemExit) as raised:
+        with self.assertRaises(analyse.Unusable) as raised:
             self.join(Fatal="reached JUMPI with no feasible edge\t0xaaaaaaaa 0x40c5\n")
         self.assertIn("reached JUMPI with no feasible edge: 0xaaaaaaaa 0x40c5", str(raised.exception))
 
@@ -577,6 +602,155 @@ class Join(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, self.assertRaises(SystemExit) as raised:
             analyse.list_file(analyse.Relations(Path(directory)), {"partial": []})
         self.assertIn("did not write the relation Fatal", str(raised.exception))
+
+
+class FollowedCalls(unittest.TestCase):
+    """The call tree over contracts whose analyses are written by hand.
+
+    The root calls a pool from its input. The pool is a proxy: slot 0x5 holds the implementation. The
+    implementation reads slot 0x1, which only the admin code writes, and the implementation reaches
+    the admin code from its fallback, at a constant address."""
+
+    ROOT, POOL, IMPLEMENTATION, ADMIN = ("0x" + digit * 40 for digit in "abcd")
+    SWAP, SET_FEE = "0x11111111", "0x22222222"
+
+    def setUp(self):
+        self.calls = {
+            self.ROOT: [self.call(10, "CALL", ["CALLDATALOAD"], selector=self.SWAP)],
+            self.POOL: [self.call(20, "DELEGATECALL", ["read:slot(0x5)[0:19]"], forwards=True)],
+            self.IMPLEMENTATION: [], self.ADMIN: []}
+        self.delegates = {
+            self.ROOT: [], self.POOL: [self.call(20, "DELEGATECALL", ["read:slot(0x5)[0:19]"], forwards=True,
+                                                 keys=[self.SWAP, "other"])],
+            self.IMPLEMENTATION: [self.call(30, "DELEGATECALL", [], [self.ADMIN], forwards=True, keys=["other"])],
+            self.ADMIN: []}
+        self.reads = {self.IMPLEMENTATION: ["read:slot(0x1)"]}
+        self.writes = {self.ADMIN: [analyse.Write("slot(0x1)[0:3]", self.SET_FEE, {7: "CALLER == slot(0x0)"}),
+                                    analyse.Write("slot(0x2)", "0x33333333", {})]}
+        # The implementation's address, above it 12 bytes of another variable.
+        self.slots = {(self.POOL, 5): int("0xff" + "00" * 11 + self.IMPLEMENTATION[2:], 16)}
+        self.excluded, self.unusable = set(), set()
+        for name, value in (("analyse", self.analyse), ("fetch_code", lambda chain, address, block:
+                             b"\x01" if address in self.calls else b""),
+                            ("fetch_slot", lambda chain, address, slot, block: self.slots.get((address, slot), 0))):
+            patch = mock.patch.object(analyse, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def call(self, pc: int, op: str, sources: list[str], constant: list[str] = [], selector: str | None = None,
+             forwards: bool = False, keys: list[str] | None = None) -> dict:
+        return {"pc": pc, "op": op, "entrypoints": keys or [self.SWAP], "unknown_from": sources, "selector": selector,
+                "targets": constant + (["unknown"] if sources else []), "forwards_input": forwards}
+
+    def analyse(self, chain, address, block, code, keys) -> analyse.Analysis:
+        if address in self.unusable:
+            raise analyse.Unusable("no Gigahorse run completed")
+        return analyse.Analysis(
+            {"contract": {"partial": []}, "calls": self.calls[address],
+             "reads": [{"id": read, "kind": "slot", "writers": []} for read in self.reads.get(address, [])]},
+            self.writes.get(address, []), self.delegates[address])
+
+    def tree(self, *examples: analyse.Example) -> analyse.CallTree:
+        tree = analyse.CallTree("ethereum", 1, self.ROOT, b"\x01", [self.SWAP],
+                                {(self.ROOT, 10): set(examples)} if examples else {}, self.excluded)
+        tree.build()
+        return tree
+
+    def pool(self) -> analyse.Example:
+        return analyse.Example(self.POOL, None, "example")
+
+    def test_target_from_the_input_needs_an_example(self):
+        tree = self.tree()
+        self.assertEqual(list(tree.contracts), [self.ROOT])
+        self.assertEqual(tree.missing, {f"{self.ROOT} call 10: CALL with a target from CALLDATALOAD"})
+
+    def test_example_and_storage_slot_are_followed(self):
+        tree = self.tree(self.pool())
+        self.assertEqual(tree.missing, set())
+        self.assertEqual({a: (c.keys, c.storages) for a, c in tree.contracts.items()}, {
+            self.ROOT: ({self.SWAP}, {self.ROOT}), self.POOL: ({self.SWAP}, {self.POOL}),
+            self.IMPLEMENTATION: ({self.SWAP}, {self.POOL})})
+
+    def test_writer_in_code_no_swap_executes(self):
+        listed = self.tree(self.pool()).list_of(self.IMPLEMENTATION)
+        self.assertEqual(listed["reads"][0]["writers"], [
+            {"selector": self.SET_FEE, "guard": "CALLER == slot(0x0)", "code": self.ADMIN}])
+        self.assertEqual(listed["contract"]["partial"], [])
+
+    def test_excluded_delegate_makes_the_lists_partial(self):
+        self.excluded = {self.ADMIN}
+        tree = self.tree(self.pool())
+        self.assertEqual(tree.list_of(self.IMPLEMENTATION)["contract"]["partial"],
+                         ["writers behind DELEGATECALL at 30 not listed"])
+        self.assertEqual(tree.list_of(self.POOL)["contract"]["partial"],
+                         [f"writers behind DELEGATECALL at 30 of {self.IMPLEMENTATION} not listed"])
+        self.assertEqual(tree.list_of(self.ROOT)["contract"]["partial"], [])
+
+    def test_empty_slot_needs_an_example(self):
+        self.slots = {}
+        self.assertEqual(self.tree(self.pool()).missing,
+                         {f"{self.POOL} call 20: DELEGATECALL with a target from read:slot(0x5)[0:19]"})
+
+    def test_call_that_is_not_made(self):
+        tree = self.tree(analyse.Example("none", None, "example"))
+        self.assertEqual((list(tree.contracts), tree.missing), ([self.ROOT], set()))
+
+    def test_unknown_selector_needs_an_example(self):
+        self.calls[self.ROOT][0]["selector"] = None
+        self.assertEqual(self.tree(self.pool()).missing,
+                         {f"{self.ROOT} call 10: CALL with an unknown selector to {self.POOL}"})
+        self.assertEqual(self.tree(analyse.Example(self.POOL, self.SWAP, "transaction")).missing, set())
+
+    def test_failed_analysis_is_kept_apart(self):
+        self.unusable = {self.ADMIN}
+        tree = self.tree(self.pool())
+        self.assertEqual(tree.failed, {self.ADMIN: "no Gigahorse run completed"})
+        self.assertEqual(tree.list_of(self.IMPLEMENTATION)["contract"]["partial"],
+                         [f"writers in {self.ADMIN} not listed"])
+
+
+class Examples(unittest.TestCase):
+    A, B = "0x" + "a" * 40, "0x" + "b" * 40
+
+    def load(self, text: str):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "examples.yaml"
+            path.write_text(text)
+            return analyse.load_examples(path, "base")
+
+    def test_only_the_chain_is_read(self):
+        examples, excluded = self.load(
+            f'examples:\n'
+            f'  - {{ chain: base, code: "{self.A}", call: 12, target: "{self.B}", key: "0x022c0d9f" }}\n'
+            f'  - {{ chain: base, code: "{self.A}", call: 13, target: none }}\n'
+            f'  - {{ chain: ethereum, code: "{self.A}", call: 14, target: "{self.B}" }}\n'
+            f'excluded:\n  - {{ chain: base, address: "{self.B}", reason: token }}\n')
+        self.assertEqual(examples, {(self.A, 12): {analyse.Example(self.B, "0x022c0d9f", "example")},
+                                    (self.A, 13): {analyse.Example("none", None, "example")}})
+        self.assertEqual(excluded, {self.B})
+
+    def test_malformed_example_is_an_error(self):
+        for entry in ('{ chain: base, code: "0x12", call: 1, target: none }', '{ chain: base, call: 1, target: none }',
+                      f'{{ chain: base, code: "{self.A}", call: 1, target: none, selector: "0x022c0d9f" }}'):
+            with self.subTest(entry), self.assertRaises(SystemExit):
+                self.load(f"examples:\n  - {entry}\n")
+
+    def test_calls_of_a_transaction(self):
+        # A calls B, B delegates to C, and after both returned A calls B again without input.
+        c = "0x" + "c" * 40
+        root = {"to": self.A, "calls": [
+            {"to": self.B, "input": "0x022c0d9f" + "00" * 32, "calls": [{"to": c, "input": "0x11111111"}]},
+            {"to": self.B, "input": "0x"}]}
+        def step(depth, pc, op, to="0x0"):
+            return {"depth": depth, "pc": pc, "op": op, "stack": [to, "0x5208"]}
+        steps = [step(1, 5, "CALL", self.B), step(2, 6, "DELEGATECALL", c), step(3, 0, "STOP"), step(2, 7, "STOP"),
+                 step(1, 8, "CALL", self.B), step(2, 0, "STOP"), step(1, 9, "STOP")]
+        with mock.patch.object(analyse, "rpc_url", lambda chain: "unused"), \
+                mock.patch.object(analyse, "rpc", side_effect=[root, {"structLogs": steps}]):
+            found = analyse.traced_calls("base", "0x01")
+        self.assertEqual(found, {(self.A, 5): {analyse.Example(self.B, "0x022c0d9f", "transaction")},
+                                 (self.B, 6): {analyse.Example(c, "0x11111111", "transaction")},
+                                 (self.A, 8): {analyse.Example(self.B, "empty", "transaction")}})
 
 
 class CompiledClient(unittest.TestCase):
