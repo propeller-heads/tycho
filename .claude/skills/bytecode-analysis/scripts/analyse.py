@@ -145,6 +145,16 @@ def docker(*args: str, timeout: int | None = None) -> subprocess.CompletedProces
     return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
 
 
+def return_files(run_dir: Path):
+    """Gives the files a container wrote as root to the owner of `run_dir`, who has to delete them.
+    The owner is read inside a container, where rootless Docker shows the host user as root."""
+    finished = docker("run", "--rm", "--network", "none", "-u", "0:0", "-v", f"{run_dir}:/analysis",
+                      "-v", f"{CACHE_DIR}:/cache", "--entrypoint", "chown", IMAGE,
+                      "-hR", "--reference=/analysis", "/analysis", "/cache")
+    if finished.returncode:
+        fail(f"could not change the owner of the container's files in {run_dir}:\n{finished.stderr.strip()}")
+
+
 def run_gigahorse(run_dir: Path, depth: int, fallback: bool) -> tuple[str, Path | None, str | None]:
     """One decompiler and client run in a container. Returns the outcome (`ok`, `memory`,
     `timeout`), and for `ok` the directory with the client's relations and the decompiler mode."""
@@ -172,6 +182,7 @@ def run_gigahorse(run_dir: Path, depth: int, fallback: bool) -> tuple[str, Path 
         fail(f"the Gigahorse container ({name}) was still running after {CONTAINER_TIMEOUT} s")
     finally:
         docker("rm", "--force", container)
+        return_files(run_dir)
     log = "\n".join((finished.stdout + finished.stderr).strip().splitlines()[-30:])
 
     if out_of_memory:

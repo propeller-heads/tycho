@@ -12,6 +12,7 @@ Run from the skill directory: python3 -I -m unittest discover -s tests -t tests 
 
 import functools
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -614,6 +615,20 @@ class Join(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, self.assertRaises(SystemExit) as raised:
             analyse.list_file(analyse.Relations(Path(directory)), {"partial": []})
         self.assertIn("did not write the relation Fatal", str(raised.exception))
+
+
+@needs_image
+class ContainerFiles(unittest.TestCase):
+    def test_files_of_another_user_are_returned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["docker", "run", "--rm", "-u", "0:0", "-v", f"{directory}:/analysis", "--entrypoint", "sh",
+                            analyse.IMAGE, "-c", "mkdir -m 700 /analysis/d && touch /analysis/d/f && "
+                            "ln -s /missing /analysis/d/link && chown -hR 1234:1234 /analysis/d"], check=True)
+            written = Path(directory) / "d"
+            self.assertNotEqual(written.stat().st_uid, os.getuid())
+            analyse.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            analyse.return_files(Path(directory))
+            self.assertEqual({p.lstat().st_uid for p in (written, written / "f", written / "link")}, {os.getuid()})
 
 
 class CommandLine(unittest.TestCase):
