@@ -106,6 +106,18 @@ NotPanicGuard(pc) :- RevertTarget(pc, n0), (RegionRevertsOtherwise(n0) ; !Region
 .decl PanicGuard(pc: symbol)
 PanicGuard(pc) :- Guard(pc, _), RevertTarget(pc, _), !NotPanicGuard(pc).
 
+// The argument of the Panic(uint256), stored after the selector: what the
+// compiler checked for.
+.decl PanicCode(b: Block, code: symbol)
+PanicCode(b, code) :-
+  PanicBlock(b), MSTORE(s, addr, v), Statement_Block(s, b), Const1(addr, "0x4"), Const1(v, code).
+
+.decl PanicGuardCode(pc: symbol, code: symbol)
+PanicGuardCode(pc, code) :-
+  PanicGuard(pc), RevertTarget(pc, n0), RevertRegion(n0, b), PanicCode(b, code).
+PanicGuardCode(pc, "unknown") :-
+  PanicGuard(pc), RevertTarget(pc, n0), RevertRegion(n0, b), PanicBlock(b), !PanicCode(b, _).
+
 // Error(string) with a constant string: the selector 0x08c379a0 is stored
 // left-aligned at a base address, and constants at base + offset. The words
 // at offsets 0x24 (length) and 0x44 onwards (characters) spell the string.

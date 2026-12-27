@@ -46,9 +46,9 @@ List_RuledOut(key, edges) :- Listed(key), edges = count : { RuledOut(key, _, _) 
 .output List_Guard
 List_Guard(PC_NUMBER(pc), revertsOn) :- ListedBranch(pc), Guard(pc, revertsOn).
 
-.decl List_PanicGuard(pc: number)
+.decl List_PanicGuard(pc: number, code: symbol)
 .output List_PanicGuard
-List_PanicGuard(PC_NUMBER(pc)) :- ListedBranch(pc), PanicGuard(pc).
+List_PanicGuard(PC_NUMBER(pc), code) :- ListedBranch(pc), PanicGuardCode(pc, code).
 
 .decl List_GuardRevertTarget(pc: number, target: Block)
 .output List_GuardRevertTarget

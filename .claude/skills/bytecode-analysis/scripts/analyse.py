@@ -284,7 +284,9 @@ def branches(relations: Relations) -> list[dict]:
     for pc, key, edge in relations.rows("List_BranchEdge"):
         feasible[int(pc)][key].add(edge)
     reverts_on = {int(pc): edge for pc, edge in relations.rows("List_Guard")}
-    panics = {int(pc) for pc, in relations.rows("List_PanicGuard")}
+    panics = collections.defaultdict(set)
+    for pc, code in relations.rows("List_PanicGuard"):
+        panics[int(pc)].add(code)
 
     # A guard has one reverting edge per copy the decompiler made of it. The reason is given when
     # all of them revert with the same string.
@@ -299,7 +301,9 @@ def branches(relations: Relations) -> list[dict]:
     for pc in sorted(feasible):
         record: dict = {"pc": pc}
         if pc in reverts_on:
-            record |= {"kind": "guard", "reverts_on": reverts_on[pc], "panic": pc in panics}
+            record |= {"kind": "guard", "reverts_on": reverts_on[pc]}
+            if pc in panics:
+                record["panic"] = sorted(panics[pc])
             reasons = {error_string(words[pc, target]) if (pc, target) in words else None for target in targets[pc]}
             if len(reasons) == 1 and None not in reasons:
                 record["reason"] = reasons.pop()

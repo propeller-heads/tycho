@@ -81,6 +81,11 @@ DECISION_KEYS_OF = {
     "env": ("accepted",),
     "writer": ("accepted",),
 }
+# The codes of Solidity's Panic(uint256). A check for one of the first kind can be a limit of the
+# venue that a quote has to respect; one of the second kind says nothing about the swap.
+PANICS = {"0x1": "assertion", "0x11": "overflow", "0x12": "division by zero", "0x32": "array index"}
+EXEMPT_PANICS = {"0x0": "generic", "0x21": "enum conversion", "0x22": "storage encoding", "0x31": "pop from empty array",
+                 "0x41": "memory allocation", "0x51": "uninitialised function pointer"}
 ERC20_SELECTORS = {
     "0xa9059cbb",  # transfer(address,uint256)
     "0x23b872dd",  # transferFrom(address,address,uint256)
@@ -279,9 +284,14 @@ class Branch:
     pc: int
     kind: str
     reverts_on: str | None
-    panic: bool
+    # The codes of the panics behind the reverting edge, `unknown` for one the analysis could not read;
+    # empty when the edge can revert with anything else.
+    panic: list[str]
     reason: str | None
     feasible: dict[str, list[str]]
+
+    def exempt(self) -> bool:
+        return bool(self.panic) and all(code in EXEMPT_PANICS for code in self.panic)
 
 
 @dataclass
@@ -402,7 +412,7 @@ def load_list(path: Path) -> ListFile:
             pc=b.at("pc").integer(),
             kind=kind,
             reverts_on=b.at("reverts_on").edge() if is_guard else None,
-            panic=is_guard and panic is not None and panic.flag(),
+            panic=[code.text() for code in panic.each()] if is_guard and panic else [],
             reason=reason.text() if reason else None,
             feasible=feasible,
         ))
@@ -517,7 +527,7 @@ def merge_branch(same: list[Branch]) -> Branch:
         # A guard in one version only is no guard: its other edge does not always revert.
         kind="guard" if reverts_on else "fork",
         reverts_on=reverts_on,
-        panic=reverts_on is not None and all(b.panic for b in same),
+        panic=union(b.panic for b in same) if reverts_on and all(b.panic for b in same) else [],
         reason=agreed([b.reason for b in same]) if reverts_on else None,
         feasible={key: [edge for edge in EDGES if any(edge in b.feasible.get(key, []) for b in same)]
                   for key in union(b.feasible for b in same)},
@@ -874,15 +884,17 @@ def entry_items(entry: CodeEntry, found: ListFile, traced: Traced | None) -> lis
         feasible = {edge for key in entry.entrypoints for edge in branch.feasible.get(key, [])}
         about = "fork"
         if branch.kind == "guard":
-            about = f"{'panic ' if branch.panic else ''}guard, reverts on {branch.reverts_on}"
+            about = f"guard, reverts on {branch.reverts_on}"
             about += f" with `{branch.reason}`" if branch.reason else ""
+            named = [f"`Panic({code})` ({(PANICS | EXEMPT_PANICS).get(code, 'not named')})" for code in branch.panic]
+            about += f" with {' or '.join(named)}" if named else ""
         for edge in EDGES:
             if edge not in feasible:
                 continue
             item = Item(f"branch:{branch.pc}/{edge}", "branch", about, branch)
             if traced is not None and (branch.pc, edge) in traced.edges:
                 item.closed = "executed"
-            elif branch.panic and edge == branch.reverts_on:
+            elif branch.exempt() and edge == branch.reverts_on:
                 item.closed = "panic"
             items.append(item)
 
@@ -938,7 +950,7 @@ def decide(entry: CodeEntry, found: ListFile, declaration: Declaration, coverage
                                                            "edge"))
         elif item.closed == "panic":
             problems.append(DecisionProblem(decision.item, "the decision is not needed, the edge is the reverting edge "
-                                                           "of a panic guard"))
+                                                           "of an exempt panic guard"))
         else:
             apply_decision(item, decision, declaration, coverage, traced)
         decided.add(decision.item)
@@ -1172,6 +1184,7 @@ def render_entry(chain: str, entry: CodeEntry, found: ListFile, result: EntryRes
                      for i in result.items if not i.closed])
     section("Decision problems", [f"`{p.item}`: {p.text}" for p in result.problems])
     section("Accepted", [f"`{i.id}` ({i.about}): {i.note}{detail(i)}" for i in result.items if i.closed == "accepted"])
+    section("Exempt panics, for information", [f"`{i.id}` ({i.about})" for i in result.items if i.closed == "panic"])
     section("Not measured, for information", [f"`{i.id}` ({i.about})" for i in result.items if i.closed == "unmeasured"])
     return lines
 

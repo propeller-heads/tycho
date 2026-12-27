@@ -60,6 +60,10 @@
 
 - `env:CALLER@140` (CALLER at pc 140, flows to call:600 argument 1): the caller is the router, which holds the input tokens
 
+### Exempt panics, for information
+
+- `branch:200/taken` (guard, reverts on taken with `Panic(0x41)` (memory allocation))
+
 ## Excluded contracts on base
 
 - `0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1` (traded token): entered with `0x70a08231`, `0xa9059cbb`; standard ERC-20 selectors only

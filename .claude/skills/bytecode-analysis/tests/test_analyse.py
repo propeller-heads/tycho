@@ -137,6 +137,13 @@ class Psm3Swap(unittest.TestCase):
         self.assertEqual(branch["reason"], "PSM3/invalid-amountIn")
         self.assertEqual(branch["reverts_on"], "fallthrough")
 
+    def test_panic_codes_of_the_swap(self):
+        # In the bytecode, pc 8044 falls through to a jump to 0x1f08 and pc 8059 to pc 8060. Both
+        # places store 0x4e487b71 shifted to the top of word 0 and then a constant at 4, which is
+        # `60 11` (overflow) at 0x1f08 and `60 12` (division by zero) at pc 8071.
+        panics = {b["pc"]: (b["reverts_on"], b["panic"]) for b in self.listed["branches"] if "panic" in b}
+        self.assertEqual(panics, {8044: ("fallthrough", ["0x11"]), 8059: ("fallthrough", ["0x12"])})
+
     def test_dispatcher_edges_are_decided_by_the_selector(self):
         # The dispatcher branches on the selector alone, so all 20 recorded calls with this
         # selector took the same edge at each of its JUMPIs, and no other edge is feasible. Read
@@ -475,7 +482,7 @@ class Join(unittest.TestCase):
         "List_BranchEdge": "30\t0xaaaaaaaa\ttaken\n30\t0xaaaaaaaa\tfallthrough\n30\tempty\ttaken\n"
                            "10\t0xaaaaaaaa\tfallthrough\n20\tempty\ttaken\n",
         "List_Guard": "30\ttaken\n20\tfallthrough\n",
-        "List_PanicGuard": "20\n",
+        "List_PanicGuard": "20\t0x11\n20\t0x12\n",
         # Guard 30 has two copies. Both revert with "no" (0x6e 0x6f).
         "List_GuardRevertTarget": "30\t0x1f\n30\t0x1fB0x9\n20\t0x15\n",
         "List_GuardReasonWord": "30\t0x1f\t36\t0x2\n30\t0x1f\t68\t0x6e6f" + "00" * 30 + "\n"
@@ -540,9 +547,9 @@ class Join(unittest.TestCase):
             "entrypoints": {"0xaaaaaaaa": "foo(uint256)", "empty": None},
             "branches": [
                 {"pc": 10, "kind": "fork", "feasible": {"0xaaaaaaaa": ["fallthrough"]}},
-                {"pc": 20, "kind": "guard", "reverts_on": "fallthrough", "panic": True,
+                {"pc": 20, "kind": "guard", "reverts_on": "fallthrough", "panic": ["0x11", "0x12"],
                  "feasible": {"empty": ["taken"]}},
-                {"pc": 30, "kind": "guard", "reverts_on": "taken", "panic": False, "reason": "no",
+                {"pc": 30, "kind": "guard", "reverts_on": "taken", "reason": "no",
                  "feasible": {"0xaaaaaaaa": ["taken", "fallthrough"], "empty": ["taken"]}},
             ],
             "reads": [

@@ -39,7 +39,7 @@ what the given entry keys can reach in one contract.
   "entrypoints": { "0x1a019e37": "swapExactIn(address,address,uint256,uint256,address,uint256)",
                    "empty": null },
   "branches": [
-    { "pc": 2329, "kind": "guard", "reverts_on": "fallthrough", "panic": false,
+    { "pc": 2329, "kind": "guard", "reverts_on": "fallthrough",
       "reason": "PSM3/invalid-amountIn",
       "feasible": { "0x1a019e37": ["taken", "fallthrough"] } },
     { "pc": 5709, "kind": "fork",
@@ -114,8 +114,9 @@ what the given entry keys can reach in one contract.
   listed with what a call with an unknown selector reaches.
 - `branches` holds every JUMPI reachable from an entry key. `feasible` gives, per entry key, the
   edges the analysis could not rule out. `kind` is `guard` when exactly one edge always reverts
-  (`reverts_on`), with the decoded revert string in `reason` when there is one and `panic` set for
-  a compiler-inserted `Panic(uint256)`; otherwise `fork`. `reason` is given when the reverting
+  (`reverts_on`), with the decoded revert string in `reason` when there is one; otherwise `fork`.
+  `panic` is given when the edge only reverts with a compiler-inserted `Panic(uint256)`, and holds
+  the panic codes, `unknown` for one that is not a constant of the code. `reason` is given when the reverting
   edge ends in a single revert whose `Error(string)` is a constant of the code.
 - `reads` holds one entry per storage construct read (SLOAD or TLOAD) from an entry key. A
   construct is a variable of the storage layout, and `id` names it, stable across runs of the
@@ -269,11 +270,17 @@ Items and the decisions that close them:
 
 | Item | Closed without a decision when | Decisions |
 |---|---|---|
-| `branch:<pc>/<edge>`, for every feasible edge | a traced call executed the edge, or it is the reverting edge of a panic guard | `accepted: <reason>` |
+| `branch:<pc>/<edge>`, for every feasible edge | a traced call executed the edge, or it is the reverting edge of a guard whose panics are all exempt | `accepted: <reason>` |
 | `read:…` | never | `tracked: attribute:<name>` (the name must be in the coverage file's `attributes`), `tracked: storage` (every account that executed the read must be in `indexed_contracts`), `constant: true` (the read must have no writers), `accepted: <reason>` |
 | `call:<pc>` | never | `target: <name of a code entry>`, `target: [<name>, …]` for a call that reaches several, such as one per chain, or `target: excluded` (every target the traced calls reached from this site, and the constant target when there is one, must have the skeleton of a named entry or be an excluded address), `accepted: <reason>` |
 | `env:<op>@<pc>` | never | `accepted: <reason>` |
 | `writer:<read id>/<selector>` | never | `accepted: <reason>` |
+
+A panic is exempt when it says nothing about the swap: memory allocation (0x41), enum conversion
+(0x21), storage encoding (0x22), pop from an empty array (0x31), an uninitialised function pointer
+(0x51) and the generic code 0x0. The summary lists them. An overflow (0x11), a division by zero
+(0x12), an array index (0x32) or an assertion (0x1) can be a limit of the venue that a quote has to
+respect, and needs a test or a decision like any other revert.
 
 A decision for an item that does not exist, or for a branch edge that a traced call executed,
 fails the check when that is so on every chain of the entry: the file holds what is left over and nothing else.

@@ -41,6 +41,10 @@
 - `writer:mapping(mapping(0x3))+1/other` (no caller check found): reached by no selector that the indexer has to follow
 - `writer:slot(0x1)[0:19]/0x03fa0d0b` (guarded by `CALLER == slot(0x0)[0:19]`): indexed from the event the setter emits
 
+### Exempt panics, for information
+
+- `branch:200/taken` (guard, reverts on taken with `Panic(0x41)` (memory allocation))
+
 ## Excluded contracts on base
 
 - `0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1` (traded token): entered with `0x70a08231`, `0xa9059cbb`; standard ERC-20 selectors only

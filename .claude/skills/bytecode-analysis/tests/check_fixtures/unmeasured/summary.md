@@ -51,10 +51,14 @@
 - `writer:mapping(mapping(0x3))+1/other` (no caller check found): reached by no selector that the indexer has to follow
 - `writer:slot(0x1)[0:19]/0x03fa0d0b` (guarded by `CALLER == slot(0x0)[0:19]`): indexed from the event the setter emits
 
+### Exempt panics, for information
+
+- `branch:200/taken` (guard, reverts on taken with `Panic(0x41)` (memory allocation))
+
 ### Not measured, for information
 
 - `branch:100/taken` (guard, reverts on fallthrough with `Pool/zero-amount`)
-- `branch:200/fallthrough` (panic guard, reverts on taken)
+- `branch:200/fallthrough` (guard, reverts on taken with `Panic(0x41)` (memory allocation))
 - `branch:300/taken` (guard, reverts on fallthrough with `Pool/amount-too-low`)
 - `branch:400/taken` (fork)
 - `branch:400/fallthrough` (fork)

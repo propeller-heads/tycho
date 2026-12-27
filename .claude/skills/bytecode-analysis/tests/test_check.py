@@ -402,8 +402,37 @@ class BranchDecisionTest(CheckCase):
         lines = out.splitlines()
         self.assertIn("- result: open (0 alarms, 0 open items, 1 decision problem)", lines)
         self.assertEqual(lines[lines.index("### Decision problems") + 2],
-                         "- `branch:200/taken`: the decision is not needed, the edge is the reverting edge of a "
-                         "panic guard")
+                         "- `branch:200/taken`: the decision is not needed, the edge is the reverting edge of an "
+                         "exempt panic guard")
+
+    def panic_with(self, *codes: str):
+        self.edit_pools(lambda data: data["branches"][1].update(panic=list(codes)))
+
+    def test_panics_that_can_be_a_limit_are_open(self):
+        for code, name in (("0x1", "assertion"), ("0x11", "overflow"), ("0x12", "division by zero"),
+                           ("0x32", "array index")):
+            with self.subTest(code):
+                self.panic_with(code)
+                self.assert_open_item(f"- `branch:200/taken` (guard, reverts on taken with `Panic({code})` ({name})): "
+                                      "closes with a traced call that executes it or `accepted: <reason>`")
+
+    def test_other_panics_are_exempt(self):
+        for code in ("0x0", "0x21", "0x22", "0x31", "0x41", "0x51"):
+            with self.subTest(code):
+                self.panic_with(code)
+                code, out, _ = self.check()
+                self.assertEqual((code, out.splitlines()[2]), (0, CLOSED))
+
+    def test_one_limit_among_several_panics_is_open(self):
+        self.panic_with("0x41", "0x11")
+        self.assert_open_item("- `branch:200/taken` (guard, reverts on taken with `Panic(0x41)` (memory allocation) or "
+                              "`Panic(0x11)` (overflow)): closes with a traced call that executes it or "
+                              "`accepted: <reason>`")
+
+    def test_panic_the_analysis_could_not_read_is_open(self):
+        self.panic_with("unknown")
+        self.assert_open_item("- `branch:200/taken` (guard, reverts on taken with `Panic(unknown)` (not named)): "
+                              "closes with a traced call that executes it or `accepted: <reason>`")
 
     def test_decision_on_an_executed_edge(self):
         self.declare("      - item: branch:300/fallthrough\n",
