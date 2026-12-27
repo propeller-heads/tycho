@@ -75,7 +75,8 @@ what the given entry keys can reach in one contract.
   - `referenced unreachable block <pc>`: the decompiler found no path to the block at `pc`, and a
     block reached under a listed entry key pushes that address;
   - `lost edge at <pc>`: the jump at `pc` lacks a successor in the decompiler's output, and its
-    target is not a constant that names a block. `block <id>` stands in for the pc of a jump in a
+    target is not a constant that names a block. A JUMP among them is taken for a return of its
+    function. `block <id>` stands in for the pc of a jump in a
     block the decompiler inserted.
 - `contract.code_hash` is the SHA-256 of the runtime bytecode. Contracts with one hash are the same
   version and need one list between them. `contract.constants` holds the operand of every PUSH32 by

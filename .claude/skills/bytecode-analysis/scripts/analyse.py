@@ -28,45 +28,17 @@ The compiled client is kept in `.cache/` of the skill's directory. The first inv
 first after a change to `gigahorse/rules/*.dl` or the image, compiles it, which takes minutes and has the
 directory to itself. Analyses only read it and can run in parallel; each may use 8 GB.
 
-What makes a list unusable, and what only qualifies it. The client reports every condition under
-which its reachability could be wrong or wider than the code:
-
-- exit 1, nothing written:
-  - a reached statement uses a variable that has no possible value (`variable used without a
-    value`), or a reached JUMPI has no feasible edge (`reached JUMPI with no feasible edge`):
-    the fixpoint lost a value, so code behind it is missing from the list;
-  - a constant that is not in canonical hex form reached a comparison (`non-canonical value`);
-  - a reached JUMPI, call or environment read has no program counter (`reached JUMPI without a
-    pc`, `reached call without a pc`, `reached environment read without a pc`);
+The script exits with 1 and writes nothing when
+  - a reached statement uses a variable that has no possible value, or a reached JUMPI has no
+    feasible edge: the fixpoint lost a value, so code behind it is missing from the list;
+  - a constant that is not in canonical hex form reached a comparison;
+  - a reached JUMPI, call or environment read has no program counter;
   - a requested selector has a public function in the decompiler's output that is not entered
-    under that selector (`listed public function not entered from the dispatcher`);
+    under that selector;
   - the toolchain failed: the image is missing, a run ended in an error, the client timed out, or
     every run failed.
-- an entry of `contract.partial`; code may be missing from the list:
-  - `fallback mode`, `memory limit`: see above;
-  - `no public functions`: the code compares the call data against no selector;
-  - `referenced unreachable block <pc>`: the decompiler found no path to the block, and a block
-    reached under a listed key pushes its address;
-  - `lost edge at <pc>`: the jump at `pc` has no successor in the decompiler's output (a JUMPI:
-    lacks one of its two), and its target is not a constant that names a block. A JUMP among
-    them is taken for a return of its function.
-- an entry of `contract.diagnostics`; the list is complete but wider than the code at that point:
-  - `dynamic internal call <pc>`: a jump through a function pointer, every private function is
-    taken as its target;
-  - `value lost by the decompiler <pc>`: a use that its definition does not dominate, the value is
-    taken as unknown;
-  - `selector comparison unresolved <pc>`: an operation on the selector that the analysis does
-    not evaluate, its result is taken as unknown;
-  - `no selector variable`: the code never reads the selector, every key reaches the same code;
-  - `unmodelled storage write <pc>`: a storage write whose slot the decompiler does not name; it
-    is taken as a write of every construct read;
-  - `edge missing in the decompiler's graph <pc> -> <pc>`: a reached jump with a constant target
-    that the decompiler's output has no successor for; the edge is added, to every copy the
-    decompiler made of the target block;
-  - `arguments unknown at jump into a function <pc>`: such an edge enters a function that takes
-    arguments, which are taken as unknown;
-  - `public function not entered from the dispatcher <selector>`: as the fatal case above, for a
-    selector that was not requested.
+Conditions that leave the list usable are in its `contract.partial` and `contract.diagnostics`,
+which `formats.md` describes.
 """
 
 import argparse
@@ -100,6 +72,8 @@ COMPILED_CLIENT = "analysis.dl_compiled"  # Gigahorse's name for the compiled an
 
 DEFAULT_CONTEXT_DEPTH = 20  # Gigahorse's own default
 CONTEXT_DEPTHS = (DEFAULT_CONTEXT_DEPTH, 7, 6)
+# Most contracts need less than 5 GB. On a few the decompiler grows until it hits any limit and completes at a
+# smaller context depth. The limit is a fixed number because it decides the depth, and with it the list.
 MEMORY_LIMIT = "8g"
 # Seconds Gigahorse gives the decompiler, and again the client, on one contract.
 ANALYSIS_TIMEOUT = 300
