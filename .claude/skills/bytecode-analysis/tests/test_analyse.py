@@ -313,6 +313,33 @@ class ProxyCall(unittest.TestCase):
                          [("DELEGATECALL", ["unknown"], [f"read:slot({self.IMPLEMENTATION_SLOT})[0:19]"], None, True)])
         self.assertNotIn("no public functions", listed["contract"]["partial"])
 
+    # CALLDATACOPY(0, 0, CALLDATASIZE), then the arguments of a call to 0x11…11 with an input of
+    # CALLDATASIZE bytes from the given place, and STOP after it.
+    COPY = "366000600037"
+    TARGET = "73" + "11" * 20
+
+    def forwards(self, code: str) -> tuple[list[bool], bool]:
+        """`forwards_input` of the calls, and whether the list says that it found no public functions."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "code.hex"
+            path.write_text(code)
+            address = "0x" + "22" * 20
+            subprocess.run([sys.executable, "-I", str(SKILL / "scripts" / "analyse.py"), "--chain", "base", "--address",
+                            address, "--code", str(path), "--entry", "0x07a2d13a", "--out", directory],
+                           capture_output=True, check=True)
+            listed = json.loads((Path(directory) / f"base-{address}.json").read_text())
+        return [c["forwards_input"] for c in listed["calls"]], "no public functions" in listed["contract"]["partial"]
+
+    def test_delegatecall_with_the_copied_call_data(self):
+        self.assertEqual(self.forwards(self.COPY + "60006000" "36" "6000" + self.TARGET + "5af4" "00"), ([True], False))
+
+    def test_input_from_another_place_is_not_the_call_data(self):
+        self.assertEqual(self.forwards(self.COPY + "60006000" "36" "6020" + self.TARGET + "5af4" "00"), ([False], True))
+
+    def test_call_that_forwards_is_not_a_proxy(self):
+        self.assertEqual(self.forwards(self.COPY + "60006000" "36" "6000" "6000" + self.TARGET + "5af1" "00"),
+                         ([True], True))
+
 
 @needs_image
 class Psm3Env(unittest.TestCase):

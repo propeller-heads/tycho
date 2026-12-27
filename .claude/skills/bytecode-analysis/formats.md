@@ -71,7 +71,8 @@ what the given entry keys can reach in one contract.
   The reasons are:
   - `fallback mode`: the decompiler ran in a fallback configuration;
   - `memory limit`: a run without fallback died at the memory limit;
-  - `no public functions`: the code compares the call data against no selector;
+  - `no public functions`: the code compares the call data against no selector, and is not a proxy
+    that passes the call data on by DELEGATECALL;
   - `referenced unreachable block <pc>`: the decompiler found no path to the block at `pc`, and a
     block reached under a listed entry key pushes that address;
   - `lost edge at <pc>`: the jump at `pc` lacks a successor in the decompiler's output, and its

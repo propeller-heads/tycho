@@ -128,8 +128,8 @@ List_EnvFlow(PC_NUMBER(pc), op, to) :- EnvFlow(pc, op, to).
 
 .decl Partial_NoPublicFunctions()
 .output Partial_NoPublicFunctions
-// A proxy passes every call on and compares no selector.
-Partial_NoPublicFunctions() :- GlobalEntryBlock(_), !ContractSelector(_), !ForwardsInput(_).
+// A proxy passes every call on by DELEGATECALL and compares no selector.
+Partial_NoPublicFunctions() :- GlobalEntryBlock(_), !ContractSelector(_), !ForwardsToDelegate().
 
 // Blocks of the bytecode the decompiler found no path to, and blocks it
 // removed from its output as dead (named by their block id, which starts

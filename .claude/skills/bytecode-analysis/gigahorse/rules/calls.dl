@@ -139,13 +139,19 @@ SelectorAt(pc, selector) :- FirstWord(call, v), StmtPc(call, pc), WordSelector(v
 CallSelector(pc, selector) :-
   SelectorAt(pc, selector), !UnknownSelector(pc), 1 = count : { SelectorAt(pc, _) }.
 
-// A call that passes the call data on as it is, as a proxy does.
+// A call that passes the call data on as it is, as a proxy does: all of it is
+// copied to the place in memory where the call's input starts.
 .decl ForwardsInput(pc: symbol)
 ForwardsInput(pc) :-
-  CallKey(call, _), ExternalCall(call, _, _, _, length), CALLDATASIZE(_, length),
-  CALLDATACOPY(copy, _, offset, size), Const1(offset, "0x0"), CALLDATASIZE(_, size),
+  CallKey(call, _), ExternalCall(call, _, _, start, length), CALLDATASIZE(_, length),
+  CALLDATACOPY(copy, to, offset, size), Const1(offset, "0x0"), CALLDATASIZE(_, size),
+  (to = start ; Const1(to, address), Const1(start, address)),
   Statement_Block(copy, copyBlock), Statement_Block(call, callBlock),
   LocalBlockCanReach(copyBlock, callBlock), StmtPc(call, pc).
+
+.decl ForwardsToDelegate()
+ForwardsToDelegate() :-
+  ForwardsInput(pc), ExternalCall(s, "DELEGATECALL", _, _, _), StmtPc(s, pc).
 
 // Names from the decompiler's signature database for the selectors found.
 .decl SelectorSignature(selector: symbol, signature: symbol)
