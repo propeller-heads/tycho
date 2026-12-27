@@ -244,8 +244,6 @@ class Psm3Calls(unittest.TestCase):
     # The opcodes at these pcs of the fixture.
     STATICCALLS = (6610, 6922)
     CALL = 7547
-    # The JUMPs into safeTransferFrom from _pullAsset and from _pushAsset, and into safeTransfer.
-    PULL, PUSH_FROM_POCKET, PUSH = 5645, 5789, 5809
     # The two immutables as they stand in the fixture's bytecode, each the operand of a PUSH32.
     RATE_PROVIDER = "0x65d946e533748a998b1f0e430803e39a6388f7a1"
     USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
@@ -262,7 +260,6 @@ class Psm3Calls(unittest.TestCase):
         code = fixture_code("psm3")
         self.assertEqual([code[pc] for pc in self.STATICCALLS], [0xfa, 0xfa])
         self.assertEqual(code[self.CALL], 0xf1)
-        self.assertEqual([code[pc] for pc in (self.PULL, self.PUSH_FROM_POCKET, self.PUSH)], [0x56] * 3)
         for address in (self.RATE_PROVIDER, self.USDC):
             self.assertTrue(bytes.fromhex("7f" + "00" * 12 + address[2:]) in code, address)
         for selector in (self.GET_CONVERSION_RATE, self.TRANSFER_FROM, self.TRANSFER):
@@ -275,47 +272,15 @@ class Psm3Calls(unittest.TestCase):
         for pc in self.STATICCALLS:
             self.assertEqual(self.calls[pc], {
                 "id": f"call:{pc}", "pc": pc, "op": "STATICCALL", "entrypoints": [SWAP_EXACT_IN],
-                "target": self.RATE_PROVIDER, "selector": self.GET_CONVERSION_RATE,
-                "signature": "getConversionRate()", "arguments": []})
+                "targets": [self.RATE_PROVIDER], "selector": self.GET_CONVERSION_RATE,
+                "signature": "getConversionRate()"})
 
-    def test_transfer_call_has_a_variant_per_calling_place(self):
-        call = self.calls[self.CALL]
-        self.assertEqual((call["id"], call["op"], call["entrypoints"]), ("call:7547", "CALL", [SWAP_EXACT_IN]))
-        self.assertEqual([variant["site"] for variant in call["variants"]],
-                         [self.PULL, self.PUSH_FROM_POCKET, self.PUSH])
-
-    def test_transfer_from_the_pocket(self):
-        # usdc.safeTransferFrom(pocket, receiver, amount): the token is the immutable, the first
-        # argument the pocket, the receiver and the amount are arguments of the swap.
-        variant = self.calls[self.CALL]["variants"][1]
-        self.assertEqual(variant, {
-            "site": self.PUSH_FROM_POCKET, "entrypoints": [SWAP_EXACT_IN], "target": self.USDC,
-            "selector": self.TRANSFER_FROM, "signature": "transferFrom(address,address,uint256)",
-            "arguments": ["read:slot(0x1)[0:19]"]})
-
-    def test_transfers_of_the_swapped_asset(self):
-        # The token is the asset the caller names. In the pull the sender is the caller and the
-        # recipient is the pocket or the contract, so no argument is one storage read.
-        pull, _, push = self.calls[self.CALL]["variants"]
-        self.assertEqual(pull, {
-            "site": self.PULL, "entrypoints": [SWAP_EXACT_IN], "target": None,
-            "selector": self.TRANSFER_FROM, "signature": "transferFrom(address,address,uint256)",
-            "arguments": []})
-        self.assertEqual(push, {
-            "site": self.PUSH, "entrypoints": [SWAP_EXACT_IN], "target": None,
-            "selector": self.TRANSFER, "signature": "transfer(address,uint256)", "arguments": []})
-
-    def test_call_itself_holds_what_the_variants_share(self):
-        call = self.calls[self.CALL]
-        self.assertEqual((call["target"], call["selector"], call["signature"], call["arguments"]),
-                         (None, None, None, []))
-
-    def test_arguments_name_listed_reads(self):
-        listed = analysed("psm3", (SWAP_EXACT_IN,))
-        read_ids = {read["id"] for read in listed["reads"]}
-        for call in listed["calls"]:
-            for record in [call, *call.get("variants", [])]:
-                self.assertLessEqual({read for read in record["arguments"] if read}, read_ids)
+    def test_shared_transfer_call(self):
+        # The token is the immutable when the pocket pays, and otherwise the asset the caller
+        # names. The input is a transfer or a transferFrom, so no one selector is fixed.
+        self.assertEqual(self.calls[self.CALL], {
+            "id": "call:7547", "pc": 7547, "op": "CALL", "entrypoints": [SWAP_EXACT_IN],
+            "targets": [self.USDC, "unknown"], "selector": None, "signature": None})
 
 
 @needs_image
@@ -343,18 +308,15 @@ class Psm3Env(unittest.TestCase):
         self.assertEqual(code[self.PUSH_BRANCH], 0x57)
         self.assertEqual([code[pc] for pc in self.FORWARDED_GAS], [0x5a] * 3)
 
-    def test_caller_is_the_sender_of_the_pull(self):
+    def test_caller_is_read_for_the_pull(self):
         item = self.env["env:CALLER@5619"]
         self.assertEqual((item["pc"], item["op"], item["entrypoints"]), (5619, "CALLER", [SWAP_EXACT_IN]))
-        # `from` is the first argument of transferFrom.
-        self.assertEqual(item["flows_to"], ["call:7547 argument 0"])
 
     def test_own_address_is_compared_with_the_pocket(self):
         self.assertEqual(self.env["env:ADDRESS@5723"]["flows_to"], ["branch:5731 condition"])
 
-    def test_own_address_is_the_recipient_of_the_pull(self):
-        # `to` is the second argument of transferFrom.
-        self.assertEqual(self.env["env:ADDRESS@6410"]["flows_to"], ["call:7547 argument 1"])
+    def test_own_address_is_read_for_the_custodian(self):
+        self.assertIn("env:ADDRESS@6410", self.env)
 
     def test_gas_forwarded_to_a_call_is_left_out(self):
         self.assertEqual([item for item in self.env.values() if item["op"] == "GAS"], [])
@@ -387,8 +349,8 @@ class Univ2Flows(unittest.TestCase):
     STORES = {9297: (9254, 0x09), 9361: (9318, 0x0a), 9554: (9363, 0x08)}
     # The CALLER of transfer and the first SSTORE of _transfer, behind a hash with slot 1.
     TRANSFER_CALLER, BALANCE_STORE = 6353, 9836
-    # The ADDRESS stored 4 bytes into the input of the first balanceOf STATICCALL of sync.
-    OWN_ADDRESS, BALANCE_OF_CALL = 7830, 7904
+    # The first balanceOf STATICCALL of sync.
+    BALANCE_OF_CALL = 7904
 
     @classmethod
     def setUpClass(cls):
@@ -403,9 +365,7 @@ class Univ2Flows(unittest.TestCase):
         self.assertEqual((code[self.TRANSFER_CALLER], code[self.BALANCE_STORE]), (0x33, 0x55))
         # PUSH1 1, PUSH1 0x20, MSTORE: the mapping's slot goes into the hashed key.
         self.assertEqual(code[9823:9828], bytes.fromhex("6001602052"))
-        self.assertEqual((code[self.OWN_ADDRESS], code[self.BALANCE_OF_CALL]), (0x30, 0xfa))
-        # ADDRESS, PUSH1 4, DUP3, ADD, MSTORE.
-        self.assertEqual(code[7830:7836], bytes.fromhex("306004820152"))
+        self.assertEqual(code[self.BALANCE_OF_CALL], 0xfa)
         self.assertEqual(code[7865:7870], bytes.fromhex("6370a08231"))
 
     def test_timestamp_reaches_the_three_stores_of_update(self):
@@ -418,13 +378,12 @@ class Univ2Flows(unittest.TestCase):
         item = self.env["env:CALLER@6353"]
         self.assertEqual((item["entrypoints"], item["flows_to"]), ([self.TRANSFER], ["write:9836 key"]))
 
-    def test_own_address_is_the_argument_of_the_balance_query(self):
-        self.assertEqual(self.env["env:ADDRESS@7830"]["flows_to"], ["call:7904 argument 0"])
+    def test_balance_query(self):
         call, = (call for call in self.listed["calls"] if call["pc"] == self.BALANCE_OF_CALL)
         # The token is a storage variable, so the code fixes the selector and not the target.
         self.assertEqual(call, {
             "id": "call:7904", "pc": 7904, "op": "STATICCALL", "entrypoints": [self.SYNC],
-            "target": None, "selector": "0x70a08231", "signature": "balanceOf(address)", "arguments": []})
+            "targets": ["unknown"], "selector": "0x70a08231", "signature": "balanceOf(address)"})
 
 
 @needs_image
@@ -506,24 +465,16 @@ class Join(unittest.TestCase):
         "List_WriterStoreCheck": "read:slot(0x1)\t0xbbbbbbbb\t70\t40\nread:slot(0x1)\t0xbbbbbbbb\t71\t40\n"
                                  "read:slot(0x1)\t0xbbbbbbbb\t71\t50\n",
         "List_CallerCheck": "40\tCALLER == slot(0x0)[0:19]\n50\tCALLER == ADDRESS\n",
-        # Call 80 is fixed. Call 81 sits in a function entered from 90 and 91 and in another way;
-        # the three agree on the selector only, and 90 passes two reads as words 0 and 2.
+        # Call 80 has one target. Call 81 has two and others the code does not fix.
         "List_Call": "80\tSTATICCALL\t0xaaaaaaaa\n80\tSTATICCALL\tempty\n81\tCALL\t0xaaaaaaaa\n",
-        "List_CallValue": "80\ttarget\t0\t0x" + "11" * 20 + "\n80\tselector\t0\t0x70a08231\n"
-                          "81\tselector\t0\t0xa9059cbb\n",
-        "List_CallVariant": "81\tnone\t0xaaaaaaaa\n81\t91\t0xaaaaaaaa\n81\t90\t0xaaaaaaaa\n",
-        "List_CallVariantValue": "81\t90\ttarget\t0\t0x" + "22" * 20 + "\n"
-                                 "81\t90\tselector\t0\t0xa9059cbb\n"
-                                 "81\t90\targument\t0\tread:slot(0x1)\n"
-                                 "81\t90\targument\t2\tread:mapping(mapping(0x2))\n"
-                                 "81\t91\tselector\t0\t0xa9059cbb\n"
-                                 "81\tnone\tselector\t0\t0xa9059cbb\n",
+        "List_CallTarget": "80\t0x" + "11" * 20 + "\n81\tunknown\n81\t0x" + "33" * 20 + "\n81\t0x" + "22" * 20 + "\n",
+        "List_CallSelector": "80\t0x70a08231\n81\t0xa9059cbb\n",
         "List_SelectorSignature": "0x70a08231\tbalanceOf(address)\n"
                                   "0xa9059cbb\ttransfer(address,uint256)\n"
                                   "0xa9059cbb\tmany_msg_babbage(bytes1)\n",
         "List_Env": "85\tCALLER\t0xaaaaaaaa\n85\tCALLER\tempty\n86\tTIMESTAMP\tempty\n",
-        "List_EnvFlow": "85\tCALLER\twrite:70 key\n85\tCALLER\tcall:81 argument 10\n"
-                        "85\tCALLER\tcall:81 argument 2\n85\tCALLER\tbranch:30 condition\n"
+        "List_EnvFlow": "85\tCALLER\twrite:70 key\n85\tCALLER\tcall:101 target\n"
+                        "85\tCALLER\tcall:81 value\n85\tCALLER\tbranch:30 condition\n"
                         "85\tCALLER\tcall:81 target\n85\tCALLER\tbranch:100 condition\n",
         "List_UnreferencedUnreachableBlock": "900\n800\n",
         "List_Diagnostic": "dynamic internal call\t55\nno selector variable\t\n",
@@ -566,24 +517,15 @@ class Join(unittest.TestCase):
             ],
             "calls": [
                 {"id": "call:80", "pc": 80, "op": "STATICCALL", "entrypoints": ["0xaaaaaaaa", "empty"],
-                 "target": "0x" + "11" * 20, "selector": "0x70a08231", "signature": "balanceOf(address)",
-                 "arguments": []},
+                 "targets": ["0x" + "11" * 20], "selector": "0x70a08231", "signature": "balanceOf(address)"},
                 {"id": "call:81", "pc": 81, "op": "CALL", "entrypoints": ["0xaaaaaaaa"],
-                 "target": None, "selector": "0xa9059cbb", "signature": None, "arguments": [],
-                 "variants": [
-                     {"site": 90, "entrypoints": ["0xaaaaaaaa"], "target": "0x" + "22" * 20,
-                      "selector": "0xa9059cbb", "signature": None,
-                      "arguments": ["read:slot(0x1)", None, "read:mapping(mapping(0x2))"]},
-                     {"site": 91, "entrypoints": ["0xaaaaaaaa"], "target": None,
-                      "selector": "0xa9059cbb", "signature": None, "arguments": []},
-                     {"site": None, "entrypoints": ["0xaaaaaaaa"], "target": None,
-                      "selector": "0xa9059cbb", "signature": None, "arguments": []},
-                 ]},
+                 "targets": ["0x" + "22" * 20, "0x" + "33" * 20, "unknown"],
+                 "selector": "0xa9059cbb", "signature": None},
             ],
             "env": [
                 {"id": "env:CALLER@85", "pc": 85, "op": "CALLER", "entrypoints": ["0xaaaaaaaa", "empty"],
-                 "flows_to": ["branch:30 condition", "branch:100 condition", "call:81 argument 2",
-                              "call:81 argument 10", "call:81 target", "write:70 key"]},
+                 "flows_to": ["branch:30 condition", "branch:100 condition", "call:81 target",
+                              "call:81 value", "call:101 target", "write:70 key"]},
                 {"id": "env:TIMESTAMP@86", "pc": 86, "op": "TIMESTAMP", "entrypoints": ["empty"],
                  "flows_to": []},
             ],

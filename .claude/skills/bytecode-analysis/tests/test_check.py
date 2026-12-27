@@ -610,18 +610,18 @@ class MappingKeyTest(CheckCase):
 class CallDecisionTest(CheckCase):
     def test_target_entry_with_another_skeleton(self):
         self.declare("target: pool", "target: executor")
-        self.assert_open_item(f"- `call:50` (CALL at pc 50, `swap(uint256)`, argument 0 from `read:transient.array(0x5, 4)`, traced to `{POOL_A}`, `{POOL_B}`): "
+        self.assert_open_item(f"- `call:50` (CALL at pc 50, `swap(uint256)`, traced to `{POOL_A}`, `{POOL_B}`): "
                               f"`target: executor` fails: the traced target `{POOL_A}` has the skeleton of the code "
                               "entry `pool`")
 
     def test_target_entry_that_is_not_declared(self):
         self.declare("target: pool", "target: vault")
-        self.assert_open_item(f"- `call:50` (CALL at pc 50, `swap(uint256)`, argument 0 from `read:transient.array(0x5, 4)`, traced to `{POOL_A}`, `{POOL_B}`): "
+        self.assert_open_item(f"- `call:50` (CALL at pc 50, `swap(uint256)`, traced to `{POOL_A}`, `{POOL_B}`): "
                               "`target: vault` fails: no code entry is named `vault`")
 
     def test_target_excluded_reaching_a_contract_that_is_not_excluded(self):
         self.declare("target: pool", "target: excluded")
-        self.assert_open_item(f"- `call:50` (CALL at pc 50, `swap(uint256)`, argument 0 from `read:transient.array(0x5, 4)`, traced to `{POOL_A}`, `{POOL_B}`): "
+        self.assert_open_item(f"- `call:50` (CALL at pc 50, `swap(uint256)`, traced to `{POOL_A}`, `{POOL_B}`): "
                               f"`target: excluded` fails: the traced target `{POOL_A}` is not an excluded contract "
                               "on base")
 
@@ -631,7 +631,7 @@ class CallDecisionTest(CheckCase):
                                   "selector": "0xa9059cbb", "count": 1})
 
         self.edit("coverage.json", change)
-        self.assert_open_item(f"- `call:50` (CALL at pc 50, `swap(uint256)`, argument 0 from `read:transient.array(0x5, 4)`, traced to `{POOL_A}`, `{POOL_B}`, "
+        self.assert_open_item(f"- `call:50` (CALL at pc 50, `swap(uint256)`, traced to `{POOL_A}`, `{POOL_B}`, "
                               f"`{TOKEN_X}`): `target: pool` fails: the traced target `{TOKEN_X}` has the skeleton "
                               "of no code entry")
 
@@ -651,7 +651,7 @@ class CallDecisionTest(CheckCase):
 
     def test_constant_target_is_checked_next_to_the_traced_ones(self):
         def change(data):
-            data["calls"][0]["target"] = "0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2"
+            data["calls"][0]["targets"] = ["0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2"]
 
         self.edit_pools(change)
         self.assert_open_item(
@@ -659,17 +659,18 @@ class CallDecisionTest(CheckCase):
             f"`getConversionRate()`, traced to `{ORACLE}`): `target: excluded` fails: the constant target "
             "`0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2` is not an excluded contract on base")
 
-    def test_constant_target_of_a_variant_is_checked(self):
+    def test_one_constant_target_among_unknown_ones_is_checked(self):
         def change(data):
-            data["calls"][1]["variants"][1]["target"] = "0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2"
+            data["calls"][1]["targets"] = ["0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "unknown"]
 
         self.edit_pools(change)
         self.assert_open_item(
-            f"- `call:600` (CALL at pc 600, `transfer(address,uint256)`, traced to `{TOKEN_X}`, `{TOKEN_Y}`): "
+            f"- `call:600` (CALL at pc 600, constant target `0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2` or an "
+            f"unknown one, `transfer(address,uint256)`, traced to `{TOKEN_X}`, `{TOKEN_Y}`): "
             "`target: excluded` fails: the constant target `0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2` is not an "
             "excluded contract on base")
 
-    def test_constant_target_of_a_variant_closes_a_site_that_was_not_traced(self):
+    def test_constant_target_closes_a_site_that_was_not_traced(self):
         def change(data):
             data["calls"] = [c for c in data["calls"] if c["pc"] != 600]
 
@@ -678,39 +679,26 @@ class CallDecisionTest(CheckCase):
         self.assertEqual(code, 0)
         self.assertIn(CLOSED, out.splitlines())
 
-    def test_variant_with_a_selector_the_database_does_not_name(self):
-        def change(data):
-            data["calls"][1]["variants"][0]["signature"] = None
-
-        self.edit_pools(change)
+    def test_selector_the_database_does_not_name(self):
+        self.edit_pools(lambda data: data["calls"][1].update(signature=None))
         self.use_declaration("open")
         _, out, _ = self.check()
-        self.assertIn("  - entered at pc 520: no constant target, selector `0xa9059cbb`, argument 1 from "
-                      "`read:mapping(0x2)`", out.splitlines())
-
-    def test_key_listed_by_a_variant_only_is_a_key_of_the_site(self):
-        # 0xa2… executed the call at pc 600 under 0x2e1a7d4d, which the variant entered at pc 540 lists.
-        def change(data):
-            data["calls"][1]["entrypoints"] = ["0x1a019e37"]
-
-        self.edit_pools(change)
-        code, out, _ = self.check()
-        self.assertEqual(code, 0)
-        self.assertIn(CLOSED, out.splitlines())
+        self.assertIn(f"- `call:600` (CALL at pc 600, constant target `{TOKEN_Y}` or an unknown one, selector "
+                      f"`0xa9059cbb`, traced to `{TOKEN_X}`, `{TOKEN_Y}`): ", out)
 
     def test_constant_target_whose_code_did_not_execute(self):
         def change(data):
-            data["calls"][0]["target"] = "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"
+            data["calls"][0]["targets"] = ["0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"]
 
         self.edit(EXECUTOR_LIST, change)
         self.assert_open_item(
             "- `call:50` (CALL at pc 50, constant target `0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3`, "
-            f"`swap(uint256)`, argument 0 from `read:transient.array(0x5, 4)`, traced to `{POOL_A}`, `{POOL_B}`): `target: pool` fails: no code of the constant "
+            f"`swap(uint256)`, traced to `{POOL_A}`, `{POOL_B}`): `target: pool` fails: no code of the constant "
             "target `0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3` executed in the run")
 
 
 class DecisionShapeTest(CheckCase):
-    ENV = "- `env:CALLER@140` (CALLER at pc 140, flows to call:600 argument 1): "
+    ENV = "- `env:CALLER@140` (CALLER at pc 140, flows to call:600 target): "
     ACCEPTED = "        accepted: the caller is the router, which holds the input tokens\n"
 
     def test_decision_without_a_decision_key(self):
@@ -773,13 +761,13 @@ class CoverageRequirementTest(CheckCase):
                                       "- coverage on base: not measured, no harness test file"])
         needs_a_run = "needs a run: it is checked against a coverage file, and none was given"
         for line in (
-            f"- `call:50` (CALL at pc 50, `swap(uint256)`, argument 0 from `read:transient.array(0x5, 4)`): `target: pool` {needs_a_run}",
+            f"- `call:50` (CALL at pc 50, `swap(uint256)`): `target: pool` {needs_a_run}",
             f"- `read:mapping(0x2)` (mapping keyed by address, read at pc 160, written by `0x1a019e37`): `tracked: storage` {needs_a_run}",
             "- `read:slot(0x1)[0:19]` (slot, read at pc 150, written by `0x03fa0d0b`): `tracked: attribute:pocket` "
             + needs_a_run,
             f"- `call:500` (STATICCALL at pc 500, constant target `{ORACLE}`, `getConversionRate()`): "
             f"`target: excluded` {needs_a_run}",
-            f"- `call:600` (CALL at pc 600, `transfer(address,uint256)`): `target: excluded` {needs_a_run}",
+            f"- `call:600` (CALL at pc 600, constant target `{TOKEN_Y}` or an unknown one, `transfer(address,uint256)`): `target: excluded` {needs_a_run}",
         ):
             self.assertIn(line, lines)
         self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 2 accepted, 0 open, 5 not measured, 2 ruled out by a constant",
@@ -929,7 +917,7 @@ class ChainsTest(CheckCase):
     def test_target_that_differs_per_chain(self):
         self.split_pool()
         self.assert_open("- result: open (0 alarms, 1 open item, 0 decision problems)",
-                         "- `call:50` (CALL at pc 50, `swap(uint256)`, argument 0 from `read:transient.array(0x5, 4)`, "
+                         "- `call:50` (CALL at pc 50, `swap(uint256)`, "
                          f"traced to `{POOL_A}`, `{POOL_B}`): `target: pool` fails: the traced target `{POOL_A}` has "
                          "the skeleton of the code entry `pool-arbitrum`")
         self.declare("target: pool", "target: [pool, pool-arbitrum]")
@@ -939,7 +927,7 @@ class ChainsTest(CheckCase):
     def test_target_list_with_a_name_that_is_not_declared(self):
         self.declare("target: pool", "target: [pool, vault]")
         self.assert_open("- result: open (0 alarms, 2 open items, 0 decision problems)",
-                         "- `call:50` (CALL at pc 50, `swap(uint256)`, argument 0 from `read:transient.array(0x5, 4)`, "
+                         "- `call:50` (CALL at pc 50, `swap(uint256)`, "
                          f"traced to `{POOL_A}`, `{POOL_B}`): `target: [pool, vault]` fails: no code entry is named "
                          "`vault`")
 
@@ -1030,7 +1018,7 @@ class VersionsTest(CheckCase):
             "`tracked: storage`, `constant: true` or `accepted: <reason>`")
 
     def test_every_constant_target_is_checked(self):
-        self.edit(POOL_B_LIST, lambda data: data["calls"][0].update(target=STRANGER))
+        self.edit(POOL_B_LIST, lambda data: data["calls"][0].update(targets=[STRANGER]))
         self.assert_open_item(
             f"- `call:500` (STATICCALL at pc 500, constant target `{STRANGER}` or `{ORACLE}`, "
             f"`getConversionRate()`, traced to `{ORACLE}`): `target: excluded` fails: the constant target "
@@ -1163,12 +1151,12 @@ class InputFormatTest(CheckCase):
         self.edit(POOL_LIST, change)
         self.assert_input_error(f"{self.dir}/{POOL_LIST}: branches[0].feasible.0xdeadbeef: not a key of `entrypoints`")
 
-    def test_call_without_arguments_in_a_list(self):
+    def test_call_without_targets_in_a_list(self):
         def change(data):
-            del data["calls"][1]["variants"][2]["arguments"]
+            del data["calls"][1]["targets"]
 
         self.edit(POOL_LIST, change)
-        self.assert_input_error(f"{self.dir}/{POOL_LIST}: calls[1].variants[2].arguments: missing")
+        self.assert_input_error(f"{self.dir}/{POOL_LIST}: calls[1].targets: missing")
 
     def test_writer_key_in_a_list(self):
         def change(data):

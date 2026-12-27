@@ -58,8 +58,8 @@ Read the result in this order:
    most of a swap. Research such a contract from its source and traces, and tell the person that
    the check does not cover it.
 2. `contract.diagnostics`. The list is complete there, but wider than the code.
-3. `reads` with their `writers`, `calls` (a call made through a shared helper has one variant per
-   place it is entered from), `env` with `flows_to`, then `branches`.
+3. `reads` with their `writers`, `calls` (one entry for a shared helper, with the
+   constant targets of all its callers), `env` with `flows_to`, then `branches`.
 
 ## Coverage and the check
 

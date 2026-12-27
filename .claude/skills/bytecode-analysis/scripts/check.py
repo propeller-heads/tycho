@@ -73,6 +73,7 @@ MAPPING_SLOT_INPUT = 64  # bytes hashed for the slot of a mapping value: the key
 SHOWN_MAPPING_KEYS = 3
 EXECUTOR_ROLE = "executor"
 EXCLUDED_TARGET = "excluded"
+UNKNOWN_TARGET = "unknown"
 DECISION_KEYS = ("accepted", "tracked", "constant", "target")
 DECISION_KEYS_OF = {
     "partial": ("accepted",),
@@ -318,42 +319,29 @@ class Read:
 
 
 @dataclass
-class CallShape:
-    """What the code fixes of a call: the fields a call record and each of its variants share."""
-
-    # The address called when it is a constant; several when versions of the code differ in it.
-    targets: list[str]
-    selector: str | None
-    signature: str | None
-    # Per 32-byte word of the input after the selector, the id of the read the word is, or None.
-    arguments: list[str | None]
-
-    def describe(self) -> str:
-        parts = [f"constant target {ticks(self.targets, ' or ')}"] if self.targets else []
-        if self.signature:
-            parts.append(f"`{self.signature}`")
-        elif self.selector:
-            parts.append(f"selector `{self.selector}`")
-        parts += [f"argument {word} from `{read}`" for word, read in enumerate(self.arguments) if read]
-        return ", ".join(parts)
-
-
-@dataclass
 class Call:
     id: str
     pc: int
     op: str
-    # Every listed key that reaches the call, through any variant.
     entrypoints: list[str]
-    # What all ways into the call agree on.
-    shape: CallShape
-    # Per place the call's function is entered from, the pc of the entering jump (None for a way in that is
-    # not a jump to the function's start) and what the call is when reached through it.
-    variants: list[tuple[int | None, CallShape]]
+    # The constant addresses the call can reach, and `unknown` when it can reach others.
+    targets: list[str]
+    selector: str | None
+    signature: str | None
 
     def constant_targets(self) -> list[str]:
-        return sorted({target for shape in (self.shape, *(shape for _, shape in self.variants))
-                       for target in shape.targets})
+        return [target for target in self.targets if target != UNKNOWN_TARGET]
+
+    def describe(self) -> str:
+        parts = []
+        if constant := self.constant_targets():
+            other = " or an unknown one" if UNKNOWN_TARGET in self.targets else ""
+            parts.append(f"constant target {ticks(constant, ' or ')}{other}")
+        if self.signature:
+            parts.append(f"`{self.signature}`")
+        elif self.selector:
+            parts.append(f"selector `{self.selector}`")
+        return ", ".join(parts)
 
 
 @dataclass
@@ -437,12 +425,13 @@ def load_list(path: Path) -> ListFile:
     calls = []
     for c in root.at("calls").each():
         keys = [k.entry_key() for k in c.at("entrypoints").each()]
-        variants = []
-        for v in (found.each() if (found := c.find("variants")) else []):
-            site = v.find("site")
-            variants.append((site.integer() if site else None, call_shape(v)))
-            keys += [k.entry_key() for k in v.at("entrypoints").each() if k.value not in keys]
-        calls.append(Call(c.at("id").text(), c.at("pc").integer(), c.at("op").text(), keys, call_shape(c), variants))
+        selector, signature = c.find("selector"), c.find("signature")
+        calls.append(Call(
+            c.at("id").text(), c.at("pc").integer(), c.at("op").text(), keys,
+            targets=[UNKNOWN_TARGET if t.value == UNKNOWN_TARGET else t.address() for t in c.at("targets").each()],
+            selector=selector.selector() if selector else None,
+            signature=signature.text() if signature else None,
+        ))
 
     env = []
     for e in root.at("env").each():
@@ -472,16 +461,6 @@ def load_list(path: Path) -> ListFile:
         reads=reads,
         calls=calls,
         env=env,
-    )
-
-
-def call_shape(record: View) -> CallShape:
-    target, selector, signature = record.find("target"), record.find("selector"), record.find("signature")
-    return CallShape(
-        targets=[target.address()] if target else [],
-        selector=selector.selector() if selector else None,
-        signature=signature.text() if signature else None,
-        arguments=[None if a.value is None else a.text() for a in record.at("arguments").each()],
     )
 
 
@@ -553,18 +532,13 @@ def merge_words(same: list[list[str | None]]) -> list[str | None]:
     return [agreed(list(words)) for words in itertools.zip_longest(*same)]
 
 
-def merge_shape(same: list[CallShape]) -> CallShape:
-    return CallShape(targets=sorted(union(s.targets for s in same)), selector=agreed([s.selector for s in same]),
-                     signature=agreed([s.signature for s in same]), arguments=merge_words([s.arguments for s in same]))
-
-
 def merge_call(same: list[Call]) -> Call:
-    variants = grouped((v for c in same for v in c.variants), lambda v: v[0])
     return dataclasses.replace(
         same[0],
         entrypoints=union(c.entrypoints for c in same),
-        shape=merge_shape([c.shape for c in same]),
-        variants=[(ways[0][0], merge_shape([shape for _, shape in ways])) for ways in variants],
+        targets=sorted(union(c.targets for c in same)),
+        selector=agreed([c.selector for c in same]),
+        signature=agreed([c.signature for c in same]),
     )
 
 
@@ -910,7 +884,7 @@ def entry_items(entry: CodeEntry, found: ListFile, traced: Traced | None) -> lis
                           (f"written by {writers}" if read.writers else "no writers"), read))
 
     for call in sorted(found.calls, key=lambda c: (c.pc, c.id)):
-        about = ", ".join(filter(None, [f"{call.op} at pc {call.pc}", call.shape.describe()]))
+        about = ", ".join(filter(None, [f"{call.op} at pc {call.pc}", call.describe()]))
         if traced is not None:
             reached = sorted(traced.call_targets.get(call.pc, ()))
             about += f", traced to {ticks(reached)}" if reached else ", not traced"
@@ -1123,16 +1097,6 @@ def traced_mapping_keys(read: Read, coverage: Coverage, traced: Traced) -> str:
     return f"\n  - traced mapping keys, as slot[key]: {shown}{more}"
 
 
-def call_variants(call: Call) -> str:
-    """One sub-item per variant of a call: what the call is when its function is entered from that place."""
-    lines = []
-    for site, shape in call.variants:
-        entered = f"entered at pc {site}" if site is not None else "entered without a jump to the function's start"
-        parts = [None if shape.targets else "no constant target", shape.describe()]
-        lines.append(f"\n  - {entered}: " + ", ".join(filter(None, parts)))
-    return "".join(lines)
-
-
 def render_constants(entry: CodeEntry, lists: Lists) -> list[str]:
     """The constants in which the versions of the entry differ, on all chains, equal rows together."""
     versions = {found.code_hash: found for by_name in lists.values() for found in by_name[entry.name]}
@@ -1182,8 +1146,6 @@ def render_entry(chain: str, entry: CodeEntry, found: ListFile, result: EntryRes
             lines.extend(["", f"### {title}", "", *(f"- {e}" for e in entries)])
 
     def detail(item: Item) -> str:
-        if item.kind == "call":
-            return call_variants(item.record)
         return traced_mapping_keys(item.record, coverage, traced) if item.kind == "read" and measured else ""
 
     section("Open", [f"`{i.id}` ({i.about}): {i.note or closing(i, found, traced)}{detail(i)}"

@@ -27,10 +27,9 @@
   ],
   "calls": [
     { "id": "call:50", "pc": 50, "op": "CALL", "entrypoints": ["0x01020304"],
-      "target": null, "selector": "0x1a019e37", "signature": "swap(uint256)",
-      "arguments": ["read:transient.array(0x5, 4)"] },
+      "targets": ["unknown"], "selector": "0x1a019e37", "signature": "swap(uint256)" },
     { "id": "call:60", "pc": 60, "op": "CALL", "entrypoints": ["0x01020304"],
-      "target": null, "selector": null, "signature": null, "arguments": [] }
+      "targets": ["unknown"], "selector": null, "signature": null }
   ],
   "env": []
 }

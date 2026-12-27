@@ -52,25 +52,13 @@ what the given entry keys can reach in one contract.
   ],
   "calls": [
     { "id": "call:6610", "pc": 6610, "op": "STATICCALL", "entrypoints": ["0x1a019e37"],
-      "target": "0x…", "selector": "0xf36089ec", "signature": "getConversionRate()",
-      "arguments": [] },
+      "targets": ["0x…"], "selector": "0xf36089ec", "signature": "getConversionRate()" },
     { "id": "call:7547", "pc": 7547, "op": "CALL", "entrypoints": ["0x1a019e37"],
-      "target": null, "selector": null, "signature": null, "arguments": [],
-      "variants": [
-        { "site": 5645, "entrypoints": ["0x1a019e37"], "target": null,
-          "selector": "0x23b872dd", "signature": "transferFrom(address,address,uint256)",
-          "arguments": [] },
-        { "site": 5789, "entrypoints": ["0x1a019e37"], "target": "0x…",
-          "selector": "0x23b872dd", "signature": "transferFrom(address,address,uint256)",
-          "arguments": ["read:slot(0x1)[0:19]"] },
-        { "site": 5809, "entrypoints": ["0x1a019e37"], "target": null,
-          "selector": "0xa9059cbb", "signature": "transfer(address,uint256)",
-          "arguments": [] }
-      ] }
+      "targets": ["0x…", "unknown"], "selector": null, "signature": null }
   ],
   "env": [
-    { "id": "env:CALLER@5619", "pc": 5619, "op": "CALLER", "entrypoints": ["0x1a019e37"],
-      "flows_to": ["call:7547 argument 0"] }
+    { "id": "env:ADDRESS@5723", "pc": 5723, "op": "ADDRESS", "entrypoints": ["0x1a019e37"],
+      "flows_to": ["branch:5731 condition"] }
   ]
 }
 ```
@@ -139,31 +127,20 @@ what the given entry keys can reach in one contract.
   `CALLER == ADDRESS`, with `ORIGIN` in place of `CALLER` for the origin, several joined by
   ` and `. Only a check whose two operands are computed in the function of the JUMPI is found.
 - `calls` holds one entry per CALL, STATICCALL, DELEGATECALL and CALLCODE reachable from an entry
-  key, `id` `call:<pc>`. `target` is the address called when it is a constant of the code.
-  `selector` is the first four bytes of the call's input when they are a constant of the code, and
-  `signature` its name in the decompiler's signature database, null when the selector is null or
-  the database has none or several names for it. `arguments` describes the 32-byte words of the
-  input that follow the selector, word 0 first: an entry is the `id` of the item in `reads` whose
-  value the word is, null for a word with another source, and the list ends at the last word that
-  is a storage read (it is empty when none is). A null `target` or `selector` says that the
-  analysis found no single constant, not that the value varies.
-  `variants` is present when the call sits in an internal function, takes its target or its input
-  from that function's arguments, and the listed entry keys reach the function from more than one
-  place. It has one entry per such place: `site` is the pc of the jump that enters the function,
-  and one entry with `site` null stands for the ways in that have no such pc (a call through a
-  function pointer, a jump the decompiler did not take for a call); `entrypoints` are the listed
-  keys that reach the call through it; `target`, `selector`, `signature` and `arguments` are those
-  of the call when it is reached through it. A value the calling code received as an argument
-  itself is followed through every caller, and given when all of them agree. The fields of the
-  call itself hold what all its variants agree on, null where they differ.
+  key, `id` `call:<pc>`. `targets` holds every constant address it can call, over all
+  places a shared helper is called from, and `unknown` when it can call an address that is not a
+  constant of the code. `selector` is the first four bytes of the call's input when they are one
+  constant of the code, and `signature` its name in the decompiler's signature database, null when
+  the selector is null or the database has none or several names for it. A null `selector` says
+  that the analysis found no single constant, not that the value varies. What the call passes, and
+  which place passes what, is in the source or a trace.
 - `env` holds one entry per reachable read of the caller, the origin, the block, the gas left, the
   contract's own address or balance, or another account's code or balance: `op` is CALLER, ORIGIN,
   ADDRESS, BALANCE, SELFBALANCE, EXTCODESIZE, EXTCODEHASH, EXTCODECOPY, TIMESTAMP, NUMBER,
   COINBASE, PREVRANDAO, GASLIMIT, CHAINID, BASEFEE, GASPRICE, BLOCKHASH, BLOBHASH, BLOBBASEFEE or
   GAS, and `id` is `env:<op>@<pc>`. `flows_to` names what the value read, or a value computed from
   it, reaches under the listed keys: `branch:<pc> condition` (the condition of the JUMPI at `pc`),
-  `call:<pc> target`, `call:<pc> value`, `call:<pc> gas`, `call:<pc> argument <n>` (word `n` of
-  the input after the selector, counted as in `arguments`), `write:<pc> value` (the value an
+  `call:<pc> target`, `call:<pc> value`, `call:<pc> gas`, `write:<pc> value` (the value an
   SSTORE or TSTORE stores) and `write:<pc> key` (a mapping key or array index of the construct it
   writes). A value is followed through arithmetic and through the arguments and results of
   internal functions, not through memory, storage or hashing, so a missing entry does not show

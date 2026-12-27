@@ -15,7 +15,7 @@
 ### Accepted
 
 - `read:transient.array(0x5, 4)` (array keyed by unknown, read at pc 30, written by `0x01020304`): scratch values that the executor writes before it reads them
-- `call:50` (CALL at pc 50, `swap(uint256)`, argument 0 from `read:transient.array(0x5, 4)`): the encoder only ever passes a pool of the component
+- `call:50` (CALL at pc 50, `swap(uint256)`): the encoder only ever passes a pool of the component
 - `call:60` (CALL at pc 60): callback path that the encoder never selects
 - `writer:transient.array(0x5, 4)/0x01020304` (no caller check found): written and read within the same swap
 
@@ -41,11 +41,8 @@
 - `read:mapping(mapping(0x3))+1` (mapping keyed by address then unknown, read at pc 180, written by `empty`, `other`): an allowance that only a withdrawal spends
 - `read:slot(0x1)[0:19]` (slot, read at pc 150, written by `0x03fa0d0b`): indexed as the attribute pocket
 - `call:500` (STATICCALL at pc 500, constant target `0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1`, `getConversionRate()`): the oracle returns a fixed rate
-- `call:600` (CALL at pc 600, `transfer(address,uint256)`): transfers of the traded tokens
-  - entered at pc 520: no constant target, `transfer(address,uint256)`, argument 1 from `read:mapping(0x2)`
-  - entered at pc 540: constant target `0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2`, `transfer(address,uint256)`
-  - entered without a jump to the function's start: no constant target, `transfer(address,uint256)`
-- `env:CALLER@140` (CALLER at pc 140, flows to call:600 argument 1): the caller is the router, which holds the input tokens
+- `call:600` (CALL at pc 600, constant target `0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2` or an unknown one, `transfer(address,uint256)`): transfers of the traded tokens
+- `env:CALLER@140` (CALLER at pc 140, flows to call:600 target): the caller is the router, which holds the input tokens
 - `writer:mapping(0x2)/0x1a019e37` (no caller check found): the swap writes the balances, which the indexer tracks as storage
 - `writer:mapping(mapping(0x3))+1/empty` (guarded by `CALLER == 0xf1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1`): only the router sends a call without input
 - `writer:mapping(mapping(0x3))+1/other` (no caller check found): reached by no selector that the indexer has to follow

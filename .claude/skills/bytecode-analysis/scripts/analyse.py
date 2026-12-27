@@ -354,59 +354,36 @@ def reads(relations: Relations) -> list[dict]:
     return records
 
 
-def call_fields(values: dict[tuple[str, int], str], signatures: dict[str, set[str]]) -> dict:
-    """What a call, or one variant of it, calls. `values` holds the one value the client found
-    for the target, the selector and each argument, by name and argument position."""
-    selector = values.get(("selector", 0))
-    names = signatures[selector] if selector else set()
-    read_ids = {index: value for (what, index), value in values.items() if what == "argument"}
-    return {
-        "target": values.get(("target", 0)),
-        "selector": selector,
-        # A selector with several known signatures has none that can be named.
-        "signature": next(iter(names)) if len(names) == 1 else None,
-        "arguments": [read_ids.get(index) for index in range(max(read_ids, default=-1) + 1)],
-    }
-
-
 def calls(relations: Relations) -> list[dict]:
     ops = {}
     keys = collections.defaultdict(set)
     for pc, op, key in relations.rows("List_Call"):
         ops[int(pc)] = op
         keys[int(pc)].add(key)
-    values: dict[int, dict[tuple[str, int], str]] = collections.defaultdict(dict)
-    for pc, what, index, value in relations.rows("List_CallValue"):
-        values[int(pc)][what, int(index)] = value
+    targets = collections.defaultdict(set)
+    for pc, target in relations.rows("List_CallTarget"):
+        targets[int(pc)].add(target)
+    selectors = {int(pc): selector for pc, selector in relations.rows("List_CallSelector")}
     signatures = collections.defaultdict(set)
     for selector, signature in relations.rows("List_SelectorSignature"):
         signatures[selector].add(signature)
 
-    # A site is the pc of the jump into the function of the call, or `none`.
-    site_keys: dict[int, dict[int | None, set[str]]] = collections.defaultdict(lambda: collections.defaultdict(set))
-    for pc, site, key in relations.rows("List_CallVariant"):
-        site_keys[int(pc)][None if site == "none" else int(site)].add(key)
-    site_values: dict[tuple[int, int | None], dict[tuple[str, int], str]] = collections.defaultdict(dict)
-    for pc, site, what, index, value in relations.rows("List_CallVariantValue"):
-        site_values[int(pc), None if site == "none" else int(site)][what, int(index)] = value
-
     records = []
     for pc in sorted(ops):
-        record = {"id": f"call:{pc}", "pc": pc, "op": ops[pc], "entrypoints": sorted(keys[pc], key=key_order)}
-        record |= call_fields(values[pc], signatures)
-        if pc in site_keys:
-            record["variants"] = [
-                {"site": site, "entrypoints": sorted(site_keys[pc][site], key=key_order)}
-                | call_fields(site_values[pc, site], signatures)
-                for site in sorted(site_keys[pc], key=lambda site: (site is None, site or 0))]
-        records.append(record)
+        selector = selectors.get(pc)
+        names = signatures[selector] if selector else set()
+        records.append({
+            "id": f"call:{pc}", "pc": pc, "op": ops[pc], "entrypoints": sorted(keys[pc], key=key_order),
+            "targets": sorted(targets[pc]), "selector": selector,
+            # A selector with several known signatures has none that can be named.
+            "signature": next(iter(names)) if len(names) == 1 else None})
     return records
 
 
-def flow_order(flow: str) -> tuple[str, int, str, int]:
-    """Orders `call:7547 argument 2` by kind, pc, operand and argument position."""
-    kind, pc, operand, position = re.fullmatch(r"(\w+):(\d+) (\w+) ?(\d*)", flow).groups()
-    return kind, int(pc), operand, int(position or 0)
+def flow_order(flow: str) -> tuple[str, int, str]:
+    """Orders `call:7547 target` by kind, pc and operand."""
+    kind, pc, operand = re.fullmatch(r"(\w+):(\d+) (\w+)", flow).groups()
+    return kind, int(pc), operand
 
 
 def env(relations: Relations) -> list[dict]:

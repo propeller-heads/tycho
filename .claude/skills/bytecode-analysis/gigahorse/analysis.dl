@@ -88,20 +88,13 @@ List_CallerCheck(PC_NUMBER(pc), text) :- CallerCheck(pc, text).
 List_Call(PC_NUMBER(pc), op, key) :-
   ExternalCall(s, op, _, _, _), ListedStatement(s, key), StmtPc(s, pc).
 
-// `what` is target, selector or argument; `index` is the argument's position.
-.decl List_CallValue(pc: number, what: symbol, index: number, value: symbol)
-.output List_CallValue
-List_CallValue(PC_NUMBER(pc), what, index, value) :- CallFixed(pc, what, index, value).
+.decl List_CallTarget(pc: number, target: symbol)
+.output List_CallTarget
+List_CallTarget(PC_NUMBER(pc), target) :- CallTarget(pc, target).
 
-// A call with variants has one per site: a decimal pc, or `none`.
-.decl List_CallVariant(pc: number, site: symbol, key: symbol)
-.output List_CallVariant
-List_CallVariant(PC_NUMBER(pc), site, key) :- HasVariants(pc), SiteKey(pc, site, key).
-
-.decl List_CallVariantValue(pc: number, site: symbol, what: symbol, index: number, value: symbol)
-.output List_CallVariantValue
-List_CallVariantValue(PC_NUMBER(pc), site, what, index, value) :-
-  HasVariants(pc), SiteFixed(pc, site, what, index, value).
+.decl List_CallSelector(pc: number, selector: symbol)
+.output List_CallSelector
+List_CallSelector(PC_NUMBER(pc), selector) :- CallSelector(pc, selector).
 
 .decl List_SelectorSignature(selector: symbol, signature: symbol)
 .output List_SelectorSignature

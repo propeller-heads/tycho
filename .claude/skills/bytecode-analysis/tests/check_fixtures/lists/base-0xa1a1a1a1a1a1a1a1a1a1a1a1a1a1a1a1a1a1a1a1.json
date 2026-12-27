@@ -42,24 +42,14 @@
   ],
   "calls": [
     { "id": "call:500", "pc": 500, "op": "STATICCALL", "entrypoints": ["0x1a019e37"],
-      "target": "0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "selector": "0xf36089ec",
-      "signature": "getConversionRate()", "arguments": [] },
+      "targets": ["0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"], "selector": "0xf36089ec",
+      "signature": "getConversionRate()" },
     { "id": "call:600", "pc": 600, "op": "CALL", "entrypoints": ["0x1a019e37", "0x2e1a7d4d"],
-      "target": null, "selector": "0xa9059cbb", "signature": "transfer(address,uint256)", "arguments": [],
-      "variants": [
-        { "site": 520, "entrypoints": ["0x1a019e37"], "target": null,
-          "selector": "0xa9059cbb", "signature": "transfer(address,uint256)",
-          "arguments": [null, "read:mapping(0x2)"] },
-        { "site": 540, "entrypoints": ["0x2e1a7d4d"], "target": "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
-          "selector": "0xa9059cbb", "signature": "transfer(address,uint256)",
-          "arguments": [] },
-        { "site": null, "entrypoints": ["0x1a019e37"], "target": null,
-          "selector": "0xa9059cbb", "signature": "transfer(address,uint256)",
-          "arguments": [] }
-      ] }
+      "targets": ["0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2", "unknown"],
+      "selector": "0xa9059cbb", "signature": "transfer(address,uint256)" }
   ],
   "env": [
     { "id": "env:CALLER@140", "pc": 140, "op": "CALLER", "entrypoints": ["0x1a019e37"],
-      "flows_to": ["call:600 argument 1"] }
+      "flows_to": ["call:600 target"] }
   ]
 }
