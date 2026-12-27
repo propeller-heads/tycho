@@ -3,9 +3,9 @@
 #
 # The image is built from the Gigahorse sources at a fixed commit with the Dockerfile of that
 # commit, because the image published by the Gigahorse project predates the storage-modelling
-# client libraries that gigahorse/analysis.dl includes. The commit is part of the image tag, and
+# client libraries that gigahorse/rules/analysis.dl includes. The commit is part of the image tag, and
 # analyse.py records it in every list file. The Dockerfile next to this script adds Gigahorse's own
-# Datalog programs in compiled form, so that analyse.py compiles only gigahorse/analysis.dl.
+# Datalog programs in compiled form, so that analyse.py compiles only gigahorse/rules/analysis.dl.
 #
 # usage: build_image.sh
 

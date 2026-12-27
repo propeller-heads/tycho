@@ -2,7 +2,7 @@
 """Write the list file of one contract: what the given entry keys can reach in its runtime bytecode.
 
 The bytecode is decompiled by Gigahorse in a container (image built by `gigahorse/build_image.sh`)
-and queried by the Datalog client `gigahorse/analysis.dl`. Every fact of the list file is derived
+and queried by the Datalog client `gigahorse/rules/analysis.dl`. Every fact of the list file is derived
 there; this script fetches the code, runs the toolchain, joins the client's output relations and
 writes `<out>/<chain>-<address>.json` in the list-file format of `formats.md`.
 
@@ -25,7 +25,7 @@ is marked `fallback mode` in `contract.partial`, and `memory limit` too when a r
 fallback died at the memory limit. Each run is reported on stderr with its outcome and duration.
 
 The compiled client is kept in `.cache/` of the skill's directory. The first invocation, and the
-first after a change to `gigahorse/*.dl` or the image, compiles it, which takes minutes and has the
+first after a change to `gigahorse/rules/*.dl` or the image, compiles it, which takes minutes and has the
 directory to itself. Analyses only read it and can run in parallel; each may use 8 GB.
 
 What makes a list unusable, and what only qualifies it. The client reports every condition under
@@ -92,7 +92,7 @@ from skeleton import code_hash, constants, parse_hex, skeleton  # noqa: E402
 
 GIGAHORSE_COMMIT = "e5a3a26a13bb6684bf66dad68a78546bbd623473"
 IMAGE = f"tycho-gigahorse:{GIGAHORSE_COMMIT[:7]}"
-CLIENT_DIR = Path(__file__).resolve().parents[1] / "gigahorse"
+CLIENT_DIR = Path(__file__).resolve().parents[1] / "gigahorse" / "rules"
 TOOLCHAIN = "/opt/gigahorse/gigahorse-toolchain"  # where the image holds Gigahorse
 IMAGE_PROGRAMS = f"{TOOLCHAIN}/cache"  # where gigahorse/Dockerfile puts Gigahorse's own compiled programs
 CACHE_DIR = Path(__file__).resolve().parents[1] / ".cache"
@@ -181,7 +181,7 @@ def compile_client():
     """Compiles the client by a run on a contract of one STOP and copies the program into the cache."""
     container = f"tycho-bytecode-analysis-{os.getpid()}-compile"
     started = time.monotonic()
-    print("analyse.py: compiling gigahorse/analysis.dl, this takes minutes", file=sys.stderr)
+    print("analyse.py: compiling gigahorse/rules/analysis.dl, this takes minutes", file=sys.stderr)
     with tempfile.TemporaryDirectory(prefix="tycho-bytecode-analysis-") as directory:
         run_dir = Path(directory)
         (run_dir / "contract.hex").write_text("00")
@@ -191,14 +191,14 @@ def compile_client():
             copied = docker("cp", f"{container}:{IMAGE_PROGRAMS}/{COMPILED_CLIENT}", str(CACHE_DIR / COMPILED_CLIENT))
         except subprocess.TimeoutExpired:
             docker("kill", container)
-            fail(f"compiling gigahorse/analysis.dl took more than {COMPILE_TIMEOUT} s")
+            fail(f"compiling gigahorse/rules/analysis.dl took more than {COMPILE_TIMEOUT} s")
         finally:
             docker("rm", "--force", container)
             return_files(run_dir)
     if finished.returncode or copied.returncode:
         log = "\n".join((finished.stdout + finished.stderr + copied.stderr).strip().splitlines()[-30:])
-        fail(f"compiling gigahorse/analysis.dl failed:\n{log}")
-    print(f"analyse.py: compiled gigahorse/analysis.dl ({time.monotonic() - started:.0f} s)", file=sys.stderr)
+        fail(f"compiling gigahorse/rules/analysis.dl failed:\n{log}")
+    print(f"analyse.py: compiled gigahorse/rules/analysis.dl ({time.monotonic() - started:.0f} s)", file=sys.stderr)
 
 
 @contextlib.contextmanager
@@ -281,7 +281,7 @@ def decompile(run_dir: Path) -> tuple[Path, dict, list[str]]:
     """Runs Gigahorse by the policy in the module docstring. Returns the directory with the
     client's relations, the `contract.gigahorse` record and the partial reasons of the run."""
     if docker("image", "inspect", IMAGE).returncode:
-        fail(f"the image {IMAGE} does not exist; build it with {CLIENT_DIR / 'build_image.sh'}")
+        fail(f"the image {IMAGE} does not exist; build it with {CLIENT_DIR.parent / 'build_image.sh'}")
     with compiled_client():
         outcomes = []
         for depth in CONTEXT_DEPTHS:
@@ -527,7 +527,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="tycho-bytecode-analysis-") as directory:
         run_dir = Path(directory)
         (run_dir / "contract.hex").write_text(code.hex())
-        # Read by gigahorse/reach.dl, which names this path.
+        # Read by gigahorse/rules/reach.dl, which names this path.
         (run_dir / "entry_keys.facts").write_text("".join(f"{key}\n" for key in requested or ["all-public"]))
         relations_dir, gigahorse, partial = decompile(run_dir)
         contract = {"chain": args.chain, "address": address, "block": block, "code_hash": code_hash(code),
