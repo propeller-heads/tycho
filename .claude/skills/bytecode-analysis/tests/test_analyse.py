@@ -52,7 +52,7 @@ DEPLOYED = {"jump_to_fallback": ("base", "0x96386042b06da6886a0d815c56dc52f5500c
 
 @functools.cache
 def analysed(name: str, keys: tuple[str, ...]) -> dict:
-    """The list file analyse.py writes for a fixture under the given entry keys."""
+    """The list file analyse.py writes for a fixture under the given entry keys, or all public ones for none."""
     if name in DEPLOYED:
         chain, address = DEPLOYED[name]
     else:
@@ -60,7 +60,7 @@ def analysed(name: str, keys: tuple[str, ...]) -> dict:
     with tempfile.TemporaryDirectory() as out:
         run = subprocess.run(
             [sys.executable, "-I", str(SKILL / "scripts" / "analyse.py"), "--chain", chain, "--address", address,
-             "--code", str(FIXTURES / f"{name}.hex"), "--out", out, "--entry", *keys],
+             "--code", str(FIXTURES / f"{name}.hex"), "--out", out, *(("--entry", *keys) if keys else ("--all-public",))],
             capture_output=True, text=True)
         if run.returncode:
             raise AssertionError(f"analyse.py failed on {name}:\n{run.stderr}")
@@ -97,6 +97,18 @@ class ExecutedEdgesAreFeasible(unittest.TestCase):
 
     def test_balv3vault(self):
         self.check("balv3vault")
+
+    def test_ekubo_v3_core(self):
+        self.check("ekubo_v3_core")
+
+
+@needs_image
+class ZeroSelector(unittest.TestCase):
+    """The swap of the Ekubo V3 core is `swap_6269342730()`, whose selector is 0x00000000 (`cast sig`).
+    The recorded transactions are swaps that call it."""
+
+    def test_it_is_a_public_entry_key(self):
+        self.assertIn("0x00000000", analysed("ekubo_v3_core", ())["entrypoints"])
 
 
 @needs_image

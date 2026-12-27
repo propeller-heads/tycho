@@ -232,8 +232,18 @@ SelTaint(v) :-
 .input EntryRequest(IO="file", filename="/analysis/entry_keys.facts", delimiter="\t")
 
 // Constants the code compares the selector with, and the selectors of the
-// decompiler's public functions ("0x00000000" and "0xeeeeeeee" are its names
-// for the fallback and receive pseudo-functions, not selectors).
+// decompiler's public functions. Those functions alone are not enough:
+// - The list can miss a selector, and then a writer is missing without a
+//   sign. "0x00000000" and "0xeeeeeeee" are the decompiler's names for the
+//   fallback and receive functions, so a function whose selector is
+//   0x00000000 is not told apart; the swap of the Ekubo V3 core is one.
+// - It has one selector per function body, which several selectors can share.
+// - It gives the block a function starts at. A list also needs the branches
+//   before that block, which every call executes, and the selector's value
+//   wherever the code reads it again.
+// So reachability starts at the first block of the contract for every
+// selector, and the decompiler's list serves to find more selectors and as a
+// check (DiagPublicNotEntered).
 .decl ContractSelector(val: symbol)
 ContractSelector(val) :-
   Statement_Opcode(s, op), (op = "EQ" ; op = "SUB" ; op = "XOR"),
