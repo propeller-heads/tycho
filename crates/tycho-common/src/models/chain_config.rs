@@ -1,11 +1,12 @@
 //! Value types describing a blockchain's configuration: token metadata, TVL thresholds, and the
 //! full `CustomChainConfig` used to describe user-defined chains. Re-exported from `models`.
 
-use std::{collections::HashMap, sync::OnceLock};
+use std::{collections::HashMap, sync::OnceLock, time::Duration};
 
 use arrayvec::ArrayString;
 use deepsize::DeepSizeOf;
 use serde::{Deserialize, Serialize};
+use serde_with::{serde_as, DeserializeAs, DurationMilliSeconds, SerializeAs};
 use thiserror::Error;
 use utoipa::ToSchema;
 
@@ -68,9 +69,12 @@ pub enum ChainConfigError {
     Io(String),
     #[error("failed to parse chain config: {0}")]
     Parse(String),
+    #[error("{BLOCK_INTERVAL_RANGE}, got {0:?}")]
+    InvalidBlockInterval(Duration),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ChainTokenConfig {
     #[schema(value_type = String)]
     pub(crate) address: ChainAddress,
@@ -95,6 +99,7 @@ impl ChainTokenConfig {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TvlThresholds {
     pub(crate) low: f64,
     pub(crate) medium: f64,
@@ -121,16 +126,129 @@ impl std::hash::Hash for TvlThresholds {
     }
 }
 
+/// How a chain spaces its blocks in time.
+///
+/// A chain config file spells it with the duration in milliseconds, e.g.
+/// `block_timing: { type: minimum, interval_ms: 2000 }`.
+#[serde_as]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
-#[expect(
-    clippy::partial_pub_fields,
-    reason = "public API; the private fields are validated by `try_new`, and making `block_time_secs` private is a breaking change"
-)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BlockTiming {
+    /// Each block comes exactly `interval` after its parent, never later: its timestamp follows
+    /// from its number.
+    Exact {
+        #[serde(rename = "interval_ms")]
+        #[serde_as(as = "DurationMilliSeconds")]
+        #[schema(value_type = u64)]
+        interval: BlockInterval,
+    },
+    /// Blocks fall on a grid of `interval`-long slots, and a slot can stay empty: each block comes
+    /// a whole number of intervals after its parent.
+    Slotted {
+        #[serde(rename = "interval_ms")]
+        #[serde_as(as = "DurationMilliSeconds")]
+        #[schema(value_type = u64)]
+        interval: BlockInterval,
+    },
+    /// Each block comes at least `interval` after its parent, and exactly `interval` unless it is
+    /// late, when a producer misses its turn.
+    Minimum {
+        #[serde(rename = "interval_ms")]
+        #[serde_as(as = "DurationMilliSeconds")]
+        #[schema(value_type = u64)]
+        interval: BlockInterval,
+    },
+    /// The time between blocks varies and can be zero. `average` is its mean.
+    Variable {
+        #[serde(rename = "average_ms")]
+        #[serde_as(as = "DurationMilliSeconds")]
+        #[schema(value_type = u64)]
+        average: BlockInterval,
+    },
+}
+
+/// The time between blocks a [`BlockTiming`] states, from 1 µs to 1 h. The bounds reject only a
+/// value off by orders of magnitude, and keep the arithmetic of every consumer in range: the
+/// indexer divides elapsed time by it in nanoseconds, and tycho-simulation steps by it in
+/// microseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockInterval(Duration);
+
+const BLOCK_INTERVAL_RANGE: &str = "a block interval must be from 1 µs to 1 h";
+
+impl BlockInterval {
+    const MIN: Duration = Duration::from_micros(1);
+    const MAX: Duration = Duration::from_secs(60 * 60);
+
+    /// `None` outside 1 µs to 1 h.
+    pub const fn new(interval: Duration) -> Option<Self> {
+        let nanos = interval.as_nanos();
+        if nanos >= Self::MIN.as_nanos() && nanos <= Self::MAX.as_nanos() {
+            Some(Self(interval))
+        } else {
+            None
+        }
+    }
+
+    /// An interval of `millis` milliseconds. Panics outside 1 µs to 1 h, which in a `const` block
+    /// fails the build.
+    pub(crate) const fn from_millis(millis: u64) -> Self {
+        Self::new(Duration::from_millis(millis)).expect("a block interval must be from 1 µs to 1 h")
+    }
+
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+}
+
+/// A block interval as whole milliseconds, the unit of a chain config file.
+impl SerializeAs<BlockInterval> for DurationMilliSeconds {
+    fn serialize_as<S: serde::Serializer>(
+        source: &BlockInterval,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Self::serialize_as(&source.0, serializer)
+    }
+}
+
+impl<'de> DeserializeAs<'de, BlockInterval> for DurationMilliSeconds {
+    fn deserialize_as<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BlockInterval, D::Error> {
+        let interval: Duration = Self::deserialize_as(deserializer)?;
+        BlockInterval::try_from(interval).map_err(serde::de::Error::custom)
+    }
+}
+
+impl TryFrom<Duration> for BlockInterval {
+    type Error = ChainConfigError;
+
+    /// Fails with [`ChainConfigError::InvalidBlockInterval`] outside 1 µs to 1 h.
+    fn try_from(interval: Duration) -> Result<Self, Self::Error> {
+        Self::new(interval).ok_or(ChainConfigError::InvalidBlockInterval(interval))
+    }
+}
+
+impl BlockTiming {
+    /// The time a block is expected after its parent: the interval of an exact, slotted or
+    /// minimum schedule, or the average of a variable one.
+    pub fn expected_interval(&self) -> BlockInterval {
+        match *self {
+            Self::Exact { interval } | Self::Slotted { interval } | Self::Minimum { interval } => {
+                interval
+            }
+            Self::Variable { average } => average,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CustomChainConfig {
     #[schema(value_type = String)]
     pub(crate) name: ArrayString<32>,
     pub(crate) chain_id: u64,
-    pub block_time_secs: u64,
+    pub(crate) block_timing: BlockTiming,
     pub(crate) native: ChainTokenConfig,
     pub(crate) wrapped_native: ChainTokenConfig,
     pub(crate) default_tvl_thresholds: TvlThresholds,
@@ -140,14 +258,14 @@ impl CustomChainConfig {
     pub fn try_new(
         name: &str,
         chain_id: u64,
-        block_time_secs: u64,
+        block_timing: BlockTiming,
         native: ChainTokenConfig,
         wrapped_native: ChainTokenConfig,
         default_tvl_thresholds: TvlThresholds,
     ) -> Result<Self, ChainConfigError> {
         let name = ArrayString::from(name)
             .map_err(|e| ChainConfigError::NameTooLong(e.element().to_owned()))?;
-        Ok(Self { name, chain_id, block_time_secs, native, wrapped_native, default_tvl_thresholds })
+        Ok(Self { name, chain_id, block_timing, native, wrapped_native, default_tvl_thresholds })
     }
 
     pub fn name(&self) -> &str {
@@ -211,6 +329,7 @@ const TYCHO_CHAINS_CONFIG_ENV: &str = "TYCHO_CHAINS_CONFIG";
 /// the indexer's `chains.yaml` (its `--chain-config` file), so a consumer can point
 /// `TYCHO_CHAINS_CONFIG` at the same file the indexer uses.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ChainConfigFile {
     #[serde(default)]
     chains: Vec<CustomChainConfig>,
@@ -335,7 +454,9 @@ mod tests {
 chains:
   - name: testchain
     chain_id: 9999
-    block_time_secs: 5
+    block_timing:
+      type: minimum
+      interval_ms: 5000
     native:
       address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       symbol: TST
@@ -358,7 +479,145 @@ chains:
             .expect("testchain present");
         assert_eq!(cfg.name(), "testchain");
         assert_eq!(cfg.chain_id, 9999);
-        assert_eq!(cfg.block_time_secs, 5);
+        assert_eq!(
+            cfg.block_timing,
+            BlockTiming::Minimum { interval: BlockInterval::from_millis(5000) }
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::exact(
+        "type: exact\n      interval_ms: 200",
+        BlockTiming::Exact { interval: BlockInterval::from_millis(200) }
+    )]
+    #[case::slotted(
+        "type: slotted\n      interval_ms: 12000",
+        BlockTiming::Slotted { interval: BlockInterval::from_millis(12_000) }
+    )]
+    #[case::variable(
+        "type: variable\n      average_ms: 250",
+        BlockTiming::Variable { average: BlockInterval::from_millis(250) }
+    )]
+    fn parses_each_block_timing(#[case] spelled: &str, #[case] expected: BlockTiming) {
+        let yaml = SAMPLE_YAML.replace("type: minimum\n      interval_ms: 5000", spelled);
+
+        let registry = ChainConfigRegistry::from_yaml_str(&yaml).unwrap();
+
+        assert_eq!(
+            registry
+                .get("testchain")
+                .unwrap()
+                .block_timing,
+            expected
+        );
+    }
+
+    #[test]
+    fn a_block_timing_with_the_other_variants_field_is_rejected() {
+        let yaml = SAMPLE_YAML.replace(
+            "      interval_ms: 5000\n",
+            "      interval_ms: 5000\n      average_ms: 250\n",
+        );
+        let error = ChainConfigRegistry::from_yaml_str(&yaml).unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("unknown field `average_ms`"));
+    }
+
+    #[rstest::rstest]
+    #[case::zero_minimum("      interval_ms: 5000\n", "      interval_ms: 0\n", "got 0ns")]
+    #[case::zero_variable(
+        "      type: minimum\n      interval_ms: 5000\n",
+        "      type: variable\n      average_ms: 0\n",
+        "got 0ns"
+    )]
+    #[case::over_an_hour(
+        "      interval_ms: 5000\n",
+        "      interval_ms: 3600001\n",
+        "got 3600.001s"
+    )]
+    fn a_block_interval_out_of_range_is_rejected(
+        #[case] from: &str,
+        #[case] to: &str,
+        #[case] got: &str,
+    ) {
+        let yaml = SAMPLE_YAML.replace(from, to);
+
+        let error = ChainConfigRegistry::from_yaml_str(&yaml).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("a block interval must be from 1 µs to 1 h, {got}")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_block_interval_of_an_hour_is_accepted() {
+        let yaml = SAMPLE_YAML.replace("      interval_ms: 5000\n", "      interval_ms: 3600000\n");
+
+        let registry = ChainConfigRegistry::from_yaml_str(&yaml).unwrap();
+
+        assert_eq!(
+            registry
+                .get("testchain")
+                .unwrap()
+                .block_timing,
+            BlockTiming::Minimum { interval: BlockInterval::from_millis(3_600_000) }
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::zero(Duration::ZERO, Err("got 0ns"))]
+    #[case::under_a_microsecond(Duration::from_nanos(999), Err("got 999ns"))]
+    #[case::a_microsecond(Duration::from_micros(1), Ok(()))]
+    #[case::fractional_milliseconds(Duration::from_micros(1_500), Ok(()))]
+    #[case::an_hour(Duration::from_secs(3_600), Ok(()))]
+    #[case::over_an_hour(Duration::from_secs(3_601), Err("got 3601s"))]
+    fn a_block_interval_lies_from_a_microsecond_to_an_hour(
+        #[case] interval: Duration,
+        #[case] expected: Result<(), &str>,
+    ) {
+        let built = BlockInterval::try_from(interval);
+
+        match expected {
+            Ok(()) => assert_eq!(built.map(BlockInterval::get).ok(), Some(interval)),
+            Err(got) => assert_eq!(
+                built
+                    .map(|_| ())
+                    .unwrap_err()
+                    .to_string(),
+                format!("a block interval must be from 1 µs to 1 h, {got}")
+            ),
+        }
+    }
+
+    #[test]
+    fn an_unknown_top_level_key_is_rejected() {
+        let yaml = SAMPLE_YAML.replacen("chains:", "chain:", 1);
+
+        let error = ChainConfigRegistry::from_yaml_str(&yaml).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("unknown field `chain`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_leftover_block_time_secs_is_rejected() {
+        let yaml = SAMPLE_YAML
+            .replace("    block_timing:\n", "    block_time_secs: 5\n    block_timing:\n");
+
+        let error = ChainConfigRegistry::from_yaml_str(&yaml).unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("unknown field `block_time_secs`"));
     }
 
     #[test]
@@ -378,7 +637,7 @@ chains:
         let cfg = CustomChainConfig::try_new(
             "mychain",
             42,
-            2,
+            BlockTiming::Minimum { interval: BlockInterval::from_millis(2000) },
             ChainTokenConfig::try_new("0x00", "AAA", 18).unwrap(),
             ChainTokenConfig::try_new("0x01", "WAAA", 18).unwrap(),
             TvlThresholds::new(1.0, 2.0),
@@ -453,7 +712,7 @@ chains:
         let first = CustomChainConfig::try_new(
             "dup",
             1,
-            2,
+            BlockTiming::Minimum { interval: BlockInterval::from_millis(2000) },
             ChainTokenConfig::try_new("0x00", "AAA", 18).unwrap(),
             ChainTokenConfig::try_new("0x01", "WAAA", 18).unwrap(),
             TvlThresholds::new(1.0, 2.0),
@@ -462,7 +721,7 @@ chains:
         let second = CustomChainConfig::try_new(
             "dup",
             2,
-            2,
+            BlockTiming::Minimum { interval: BlockInterval::from_millis(2000) },
             ChainTokenConfig::try_new("0x00", "AAA", 18).unwrap(),
             ChainTokenConfig::try_new("0x01", "WAAA", 18).unwrap(),
             TvlThresholds::new(1.0, 2.0),

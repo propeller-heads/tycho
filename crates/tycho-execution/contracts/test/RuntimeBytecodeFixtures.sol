@@ -96,6 +96,7 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         _executor("EkuboV3", "ethereum", "ekubo_v3");
         _executor("EkuboV3Robinhood", "robinhood", "ekubo_v3");
         _executor("Elfomofi", "base", "pamm:elfomofi");
+        _executor("ERC4626", "ethereum", "erc4626");
         _executor("FermiSwap", "ethereum", "vm:fermiswap");
         _executor("FluidV1", "ethereum", "fluid_v1");
         _executor("Hanji", "base", "pamm:hanji");
@@ -113,6 +114,7 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         );
         _executor("RingSwapV2", "ethereum", "ring_swap_v2");
         _executor("RingSwapV2Bsc", "bsc", "ring_swap_v2");
+        _executor("Rocketpool", "ethereum", "rocketpool");
         _executor("Sky", "ethereum", "sky");
         _executor("Slipstreams", "base", "aerodrome_slipstreams");
         _executor("UniswapV2", "ethereum", "uniswap_v2");

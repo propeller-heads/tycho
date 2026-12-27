@@ -20,7 +20,10 @@ use super::{
     fixtures::{decode_at, healthy_pair, link_queue, listed_asset, snapshot_of, NOW},
     state::{Asset, DollarStoreState, FeedRound, Queue, Spoke, SETTLE_GAS, SWAP_GAS},
 };
-use crate::protocol::errors::InvalidSnapshotError;
+use crate::{
+    evm::query_pool_swap::test_helpers::{assert_zero_swap, target_price_params},
+    protocol::errors::InvalidSnapshotError,
+};
 
 // Sorted: USDC < USDS < USDG.
 const USDC: &str = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
@@ -625,8 +628,9 @@ fn test_a_listed_asset_without_a_scaling_factor_is_a_broken_state() {
             .spot_price(&usdc(), &usds())
             .map(|_| ()),
     );
-    let par = Price::new(BigUint::from(UNIT6), BigUint::from(10u128.pow(18)));
+    let par = usds_usdc_price(1, 1);
     fatal(usds_for_usdc_at_limit(&state, par).map(|_| ()));
+    fatal(usds_for_usdc_to_target(&state, usds_usdc_price(99, 100), 1e-4, None, None).map(|_| ()));
 }
 
 /// Amounts past 256 bits, which no token supply reaches, are a broken state, not wrapped.
@@ -713,11 +717,7 @@ fn usds_for_usdc_at_limit(
 fn test_a_trade_limit_price_takes_whole_units_at_the_flat_price() {
     let state = hub_pair(100 * UNIT6, 0);
     // A limit of exactly 1 USDC per USDS: the whole limit, priced at exactly 1.
-    let at_par = usds_for_usdc_at_limit(
-        &state,
-        Price::new(BigUint::from(UNIT6), BigUint::from(10u128.pow(18))),
-    )
-    .unwrap();
+    let at_par = usds_for_usdc_at_limit(&state, usds_usdc_price(1, 1)).unwrap();
     assert_eq!(at_par.amount_in(), &BigUint::from(100u128 * 10u128.pow(18)));
     assert_eq!(at_par.amount_out(), &BigUint::from(100 * UNIT6));
     // The new state paid the USDC reserve out and took the USDS in.
@@ -895,4 +895,126 @@ async fn test_deleted_round_and_spoke_attributes_match_a_snapshot_without_them()
     assert!(from_deltas.tokens[1].feed.is_none());
     assert!(from_deltas.spoke.is_none());
     assert_eq!(from_deltas, from_snapshot);
+}
+
+/// A price of `numerator / denominator` USDC per USDS, in raw amounts.
+fn usds_usdc_price(numerator: u64, denominator: u64) -> Price {
+    Price::new(BigUint::from(UNIT6) * numerator, BigUint::from(10u128.pow(18)) * denominator)
+}
+
+/// `query_pool_swap` of USDS -> USDC at a pool target price of `target`.
+fn usds_for_usdc_to_target(
+    state: &DollarStoreState,
+    target: Price,
+    tolerance: f64,
+    min_amount_in: Option<BigUint>,
+    max_amount_in: Option<BigUint>,
+) -> Result<PoolSwap, SimulationError> {
+    state.query_pool_swap(&QueryPoolSwapParams::new(
+        usds(),
+        usdc(),
+        SwapConstraint::PoolTargetPrice { target, tolerance, min_amount_in, max_amount_in },
+    ))
+}
+
+#[rstest::rstest]
+#[case::no_cap(None, 100)]
+// 40 USDS and half a unit: the half stays with the caller.
+#[case::cap_with_a_sub_unit_remainder(
+    Some(BigUint::from(40u128 * 10u128.pow(18) + 5 * 10u128.pow(11))),
+    40
+)]
+// The cap must be compared before it is narrowed.
+#[case::cap_past_256_bits(Some(BigUint::from(1u8) << 400), 100)]
+fn test_a_target_below_par_fills_the_capped_limit_in_whole_units(
+    #[case] max_amount_in: Option<BigUint>,
+    #[case] filled: u64,
+) {
+    let state = hub_pair(100 * UNIT6, 0);
+    let swap = usds_for_usdc_to_target(&state, usds_usdc_price(99, 100), 1e-4, None, max_amount_in)
+        .unwrap();
+    let amount_in = u128::from(filled) * 10u128.pow(18);
+    assert_eq!(swap.amount_in(), &BigUint::from(amount_in));
+    assert_eq!(swap.amount_out(), &BigUint::from(filled * UNIT6));
+    assert!(swap
+        .new_state()
+        .eq(&new_state(&state, amount_in, &usds(), &usdc())));
+}
+
+#[test]
+fn test_a_target_below_par_fills_the_limit_from_6_to_18_decimals() {
+    let state = hub_pair(0, 100 * UNIT6);
+    // 0.99 USDS per USDC.
+    let target = Price::new(BigUint::from(99u128 * 10u128.pow(16)), BigUint::from(UNIT6));
+    let swap = state
+        .query_pool_swap(&target_price_params(&usdc(), &usds(), target, 1e-4))
+        .unwrap();
+    assert_eq!(swap.amount_in(), &BigUint::from(100 * UNIT6));
+    assert_eq!(swap.amount_out(), &BigUint::from(100u128 * 10u128.pow(18)));
+}
+
+#[rstest::rstest]
+#[case::at_par_with_zero_tolerance(usds_usdc_price(1, 1), 0.0)]
+#[case::inside_the_zero_tolerance_band(usds_usdc_price(9_999_999_999_995, 10_000_000_000_000), 0.0)]
+#[case::within_the_tolerance(usds_usdc_price(999_999, 1_000_000), 1e-4)]
+fn test_a_target_the_price_already_meets_is_a_zero_swap(
+    #[case] target: Price,
+    #[case] tolerance: f64,
+) {
+    let state = hub_pair(100 * UNIT6, 0);
+    let swap = usds_for_usdc_to_target(&state, target, tolerance, None, None).unwrap();
+    assert_zero_swap(&swap, &state);
+}
+
+#[test]
+fn test_a_target_above_par_is_an_error() {
+    let state = hub_pair(100 * UNIT6, 0);
+    assert!(matches!(
+        usds_for_usdc_to_target(&state, usds_usdc_price(1_000_001, 1_000_000), 1e-4, None, None),
+        Err(SimulationError::InvalidInput(..))
+    ));
+}
+
+#[rstest::rstest]
+#[case::no_capacity(0, None, None)]
+#[case::max_amount_in_below_one_unit(100, None, Some(BigUint::from(10u128.pow(12) - 1)))]
+// Below `get_limits`' input, whose sub-unit dust the store does not take.
+#[case::whole_units_below_min_amount_in(100, Some(BigUint::from(100u128 * 10u128.pow(18) + 1)), None)]
+fn test_a_target_that_no_fill_can_serve_is_a_zero_swap(
+    #[case] usdc_reserve: u64,
+    #[case] min_amount_in: Option<BigUint>,
+    #[case] max_amount_in: Option<BigUint>,
+) {
+    let state = hub_pair(usdc_reserve * UNIT6, 0);
+    let swap = usds_for_usdc_to_target(
+        &state,
+        usds_usdc_price(99, 100),
+        1e-4,
+        min_amount_in,
+        max_amount_in,
+    )
+    .unwrap();
+    assert_zero_swap(&swap, &state);
+}
+
+#[test]
+fn test_a_target_on_a_refused_direction_is_the_refusal() {
+    let mut state = hub_pair(100 * UNIT6, 100 * UNIT6);
+    // Stops USDS -> USDC only.
+    state.tokens[1].deposit_paused = true;
+    assert!(matches!(
+        usds_for_usdc_to_target(&state, usds_usdc_price(99, 100), 1e-4, None, None),
+        Err(SimulationError::RecoverableError(_))
+    ));
+}
+
+// `flat_price_target_swap` checks the bounds; Sky's tests cover each check.
+#[test]
+fn test_a_target_with_invalid_bounds_is_an_error() {
+    let state = hub_pair(100 * UNIT6, 0);
+    let (min, max) = (BigUint::from(2u8), BigUint::from(1u8));
+    assert!(matches!(
+        usds_for_usdc_to_target(&state, usds_usdc_price(99, 100), 1e-4, Some(min), Some(max)),
+        Err(SimulationError::InvalidInput(..))
+    ));
 }

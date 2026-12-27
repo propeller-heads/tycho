@@ -1108,7 +1108,7 @@ async fn process_update(
         StreamUpdatePayload::Book { books, .. } => priced_block(books),
         StreamUpdatePayload::Protocol(_) | StreamUpdatePayload::PriceLevelStream(_) => None,
     };
-    let block = match &update.payload {
+    let (block, next_block) = match &update.payload {
         StreamUpdatePayload::Protocol(protocol_update) => {
             // Update state cache before block alignment check
             let update_seq = {
@@ -1153,6 +1153,25 @@ async fn process_update(
                 metrics::record_protocol_update_sampled_out();
                 return Ok(());
             }
+
+            // A full block's states are priced for the block after it. A round that advanced
+            // nothing names a lagging block while its states stay priced for an earlier
+            // projection, so no block's state matches the next-block protocols' quotes.
+            let next_block = match protocol_update.execution_block {
+                _ if protocol_update.is_partial => NextBlockPricing::NotFullBlock,
+                Some(block) if block.number() == update_block_number + 1 => {
+                    NextBlockPricing::At(block.timestamp())
+                }
+                execution_block => {
+                    info!(
+                        update_block_number,
+                        ?execution_block,
+                        "Update is priced for another block than the next, skipping its \
+                         next-block swaps."
+                    );
+                    NextBlockPricing::Unpriced
+                }
+            };
 
             let poll_interval = Duration::from_millis(cli.rpc_poll_interval_ms);
 
@@ -1256,7 +1275,7 @@ async fn process_update(
                 stats.record_block_processed(protocol_update.block_number);
             }
 
-            block
+            (block, next_block)
         }
         StreamUpdatePayload::Book { .. } => {
             // Book updates: fetch the latest block without alignment checks, or, for a book set
@@ -1272,7 +1291,13 @@ async fn process_update(
                 .ok()
                 .flatten()
             {
-                Some(b) => Arc::new(b),
+                Some(b) => (
+                    Arc::new(b),
+                    match priced.as_ref() {
+                        Some(p) => NextBlockPricing::At(p.timestamp),
+                        None => NextBlockPricing::NotFullBlock,
+                    },
+                ),
                 None => {
                     warn!("Failed to retrieve block {id}, continuing to next message...");
                     return Ok(());
@@ -1297,7 +1322,7 @@ async fn process_update(
                             .expect("Failed to get write lock for statistics (record block)");
                         stats.record_block_processed(target_block);
                     }
-                    Arc::new(b)
+                    (Arc::new(b), NextBlockPricing::NotFullBlock)
                 }
                 None => {
                     metrics::record_price_level_target_block_miss();
@@ -1522,12 +1547,11 @@ async fn process_update(
     // A book set priced for the block after the one fetched (Efficient PropAMM on Ethereum) runs
     // in that block's context, at the time its block override set, under the state override its
     // poll took from the map (each swap's `account_overwrites`, see `simulation_overwrites`).
-    let (next_block, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
+    let (next_block_swaps, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
         .into_iter()
         .partition(|(_, info)| {
             runs_in_next_block(priced.is_some(), full_block_update, chain, &info.protocol_system)
         });
-    let next_block_secs = secs_past_fetched_block(priced.as_ref(), chain, block.header.timestamp);
     record_swaps_without_simulation_overrides(&before_block);
     // A batch that fails ends the update: the probes of the batches before it are judged, and
     // the others' checks are recorded as not run.
@@ -1547,17 +1571,25 @@ async fn process_update(
         .map_err(|(e, _, _)| batch_failed(e, &results))?;
         results.extend(batch);
     }
-    if !next_block.is_empty() {
-        let batch = simulate_swap_transaction_next_block(
-            &rpc_tools,
-            next_block,
-            &block,
-            router_overwrites_data.clone(),
-            next_block_secs,
-        )
-        .await
-        .map_err(|(e, _, _)| batch_failed(e, &results))?;
-        results.extend(batch);
+    match next_block {
+        NextBlockPricing::At(timestamp) if !next_block_swaps.is_empty() => {
+            let batch = simulate_swap_transaction_next_block(
+                &rpc_tools,
+                next_block_swaps,
+                &block,
+                router_overwrites_data.clone(),
+                timestamp,
+            )
+            .await
+            .map_err(|(e, _, _)| batch_failed(e, &results))?;
+            results.extend(batch);
+        }
+        NextBlockPricing::Unpriced => {
+            for info in next_block_swaps.values() {
+                metrics::record_next_block_swap_unpriced(&info.protocol_system);
+            }
+        }
+        NextBlockPricing::At(_) | NextBlockPricing::NotFullBlock => {}
     }
     if !after_block.is_empty() {
         let batch =
@@ -2365,8 +2397,8 @@ fn simulates_before_block(protocol_system: &str) -> bool {
 /// (`unprobeable`), and its limits are strict. Out of the list, the simulation can refuse a feed
 /// within about one block of `max_staleness` that execution still accepts, which skips a swap but
 /// never fails one.
-const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
-    ["aerodrome_slipstreams", "biconomy", "etherfi", "lido_v4", "lunarbase"];
+const NEXT_BLOCK_PROTOCOLS: [&str; 6] =
+    ["aerodrome_slipstreams", "biconomy", "erc4626", "etherfi", "lido_v4", "lunarbase"];
 
 /// Protocol systems that execute in the next block on one chain only. A protocol whose state
 /// implements `apply_block` on every chain, and whose pools carry no VM hooks, belongs in
@@ -2375,6 +2407,19 @@ const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
 /// the native handlers registered for Elysium in `hook_handler_creator.rs`, whose quotes depend on
 /// the block timestamp. Revisit the entry when either changes.
 const NEXT_BLOCK_CHAIN_PROTOCOLS: [(Chain, &str); 1] = [(Chain::Elysium, "uniswap_v4_hooks")];
+
+/// The block a full block's update prices its next-block protocols' states for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextBlockPricing {
+    /// A partial block's update, a book update not priced for the next block, or a price level
+    /// update: no swap runs in the next block.
+    NotFullBlock,
+    /// The block after the update's, at this timestamp.
+    At(u64),
+    /// A block other than the one after the update's: no block's state matches their quotes,
+    /// so their swaps are skipped.
+    Unpriced,
+}
 
 /// Whether a swap of `protocol_system` from a full block's update is simulated in the next block's
 /// context, the block its quote priced.
@@ -2428,21 +2473,6 @@ fn fetched_block_id(priced: Option<&PricedBlock>) -> BlockId {
             None => BlockId::number(priced.number.saturating_sub(1)),
         },
         None => BlockId::latest(),
-    }
-}
-
-/// The seconds a next-block simulation sets the block's time past the fetched block's, whose time
-/// is `block_timestamp`: to the time the feed priced a book set at, or one block time of `chain`.
-fn secs_past_fetched_block(
-    priced: Option<&PricedBlock>,
-    chain: Chain,
-    block_timestamp: u64,
-) -> u64 {
-    match priced {
-        Some(priced) => priced
-            .timestamp
-            .saturating_sub(block_timestamp),
-        None => chain.block_time_secs(),
     }
 }
 
@@ -2655,8 +2685,8 @@ mod tests {
     use super::{
         book_swap_directions, categorize_error, executes_in_next_block, fetched_block_id,
         is_oracle_stale_revert, is_stale_quote, needs_prev_randao, pamm_venue, runs_in_next_block,
-        sample_swap_directions, secs_past_fetched_block, should_fetch_block_by_number,
-        simulation_overwrites, Cli, ErrorCategory, PammVenue, TychoState,
+        sample_swap_directions, should_fetch_block_by_number, simulation_overwrites, Cli,
+        ErrorCategory, PammVenue, TychoState,
     };
 
     #[test]
@@ -2689,6 +2719,7 @@ mod tests {
     #[case::aerodrome_slipstreams(Chain::Ethereum, "aerodrome_slipstreams", true)]
     #[case::biconomy(Chain::Ethereum, "biconomy", true)]
     #[case::dollarstore(Chain::Ethereum, "dollarstore", false)]
+    #[case::erc4626(Chain::Ethereum, "erc4626", true)]
     #[case::etherfi(Chain::Ethereum, "etherfi", true)]
     #[case::lido_v4(Chain::Ethereum, "lido_v4", true)]
     #[case::lunarbase(Chain::Ethereum, "lunarbase", true)]
@@ -2786,20 +2817,6 @@ mod tests {
         let priced = priced.then(|| priced_block(head_hash));
 
         assert_eq!(fetched_block_id(priced.as_ref()), expected);
-    }
-
-    /// The next-block context of a priced book set is at the time the feed priced it, past the
-    /// fetched block's; any other next-block swap is one block time on.
-    #[test]
-    fn a_priced_book_sets_block_time_is_the_time_the_feed_priced_it_at() {
-        let priced = priced_block(None);
-
-        assert_eq!(secs_past_fetched_block(Some(&priced), Chain::Ethereum, 1_200), 12);
-        assert_eq!(secs_past_fetched_block(Some(&priced), Chain::Ethereum, 1_212), 0);
-        assert_eq!(
-            secs_past_fetched_block(None, Chain::Ethereum, 1_200),
-            Chain::Ethereum.block_time_secs()
-        );
     }
 
     /// A swap runs in the next block's context where its protocol executes there on a full

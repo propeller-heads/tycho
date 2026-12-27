@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 
+use alloy::primitives::Address;
+use itertools::Itertools;
 use miette::{IntoDiagnostic, WrapErr};
 use tempfile::NamedTempFile;
 use tracing::{debug, info, warn};
@@ -15,6 +17,7 @@ pub struct TychoRunner {
     db_url: String,
     server_port: u16,
     initialized_accounts: Vec<String>,
+    dci_blacklist_addresses: Vec<Address>,
 }
 
 pub struct TychoRpcServer {
@@ -28,8 +31,31 @@ impl TychoRunner {
         db_url: String,
         server_port: u16,
         initialized_accounts: Vec<String>,
+        dci_blacklist_addresses: Vec<Address>,
     ) -> Self {
-        Self { chain, db_url, server_port, initialized_accounts }
+        Self { chain, db_url, server_port, initialized_accounts, dci_blacklist_addresses }
+    }
+
+    /// A `tycho-indexer` command with the environment every run shares.
+    fn indexer_command(&self) -> Command {
+        let mut cmd = Command::new("tycho-indexer");
+        cmd.env(
+            "RUST_LOG",
+            std::env::var("RUST_LOG").unwrap_or_else(|_| "tycho_indexer=info".to_string()),
+        )
+        .env("AUTH_API_KEY", "dummy");
+        // Set or cleared on every run, so an inherited value never changes what is indexed.
+        if self.dci_blacklist_addresses.is_empty() {
+            cmd.env_remove("DCI_BLACKLIST_ADDRESSES");
+        } else {
+            cmd.env(
+                "DCI_BLACKLIST_ADDRESSES",
+                self.dci_blacklist_addresses
+                    .iter()
+                    .join(","),
+            );
+        }
+        cmd
     }
 
     pub fn run_tycho(
@@ -43,12 +69,7 @@ impl TychoRunner {
     ) -> miette::Result<()> {
         info!("Running Tycho indexer from block {start_block} to {end_block}...");
 
-        let mut cmd = Command::new("tycho-indexer");
-        cmd.env(
-            "RUST_LOG",
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "tycho_indexer=info".to_string()),
-        )
-        .env("AUTH_API_KEY", "dummy");
+        let mut cmd = self.indexer_command();
 
         let all_accounts = self.initialized_accounts.clone();
 
@@ -123,10 +144,11 @@ impl TychoRunner {
         let db_url = self.db_url.clone();
         let server_port = self.server_port.to_string();
         let chain = self.chain.to_string();
+        let mut command = self.indexer_command();
 
         // Start the RPC server in a separate thread
         let thread_handle = thread::spawn(move || {
-            let mut cmd = Command::new("tycho-indexer")
+            let mut cmd = command
                 .args([
                     "--database-url",
                     db_url.as_str(),
@@ -138,11 +160,6 @@ impl TychoRunner {
                 ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .env(
-                    "RUST_LOG",
-                    std::env::var("RUST_LOG").unwrap_or_else(|_| "tycho_indexer=info".to_string()),
-                )
-                .env("AUTH_API_KEY", "dummy")
                 .spawn()
                 .expect("Failed to start RPC server");
 
@@ -223,12 +240,7 @@ impl TychoRunner {
             .to_str()
             .ok_or_else(|| miette::miette!("Invalid temp file path"))?;
 
-        let mut cmd = Command::new("tycho-indexer");
-        cmd.env(
-            "RUST_LOG",
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "tycho_indexer=info".to_string()),
-        )
-        .env("AUTH_API_KEY", "dummy");
+        let mut cmd = self.indexer_command();
 
         cmd.args([
             "--database-url",
@@ -350,5 +362,48 @@ pub fn get_default_endpoint(chain: &Chain) -> Option<String> {
         Chain::Elysium => Some("https://mainnet.elysium.streamingfast.io:443".to_string()),
         Chain::Arbitrum => Some("https://arb-one.streamingfast.io:443".to_string()),
         Chain::Starknet | Chain::ZkSync | Chain::Plasma | Chain::Custom(_) | _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use alloy::primitives::address;
+
+    use super::*;
+
+    /// What the indexer command does with `DCI_BLACKLIST_ADDRESSES`: one entry per setting, the
+    /// value it sets or `None` where it removes the variable.
+    fn blacklist_env(addresses: Vec<Address>) -> Vec<Option<String>> {
+        let runner = TychoRunner::new(Chain::Ethereum, String::new(), 0, Vec::new(), addresses);
+        let command = runner.indexer_command();
+        command
+            .get_envs()
+            .filter(|(key, _)| *key == OsStr::new("DCI_BLACKLIST_ADDRESSES"))
+            .map(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn indexer_command_sets_the_dci_blacklist_to_exactly_the_list() {
+        let addresses = vec![
+            address!("0x35d1b3f3d7966a1dfe207aa4514c12a259a0492b"),
+            address!("0x19c0976f590d67707e62397c87829d896dc0f1f1"),
+        ];
+
+        assert_eq!(
+            blacklist_env(addresses),
+            [Some(
+                "0x35D1b3F3D7966A1DFe207aa4514C12a259A0492B,\
+                 0x19c0976f590D67707E62397C87829d896Dc0f1F1"
+                    .to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn indexer_command_clears_the_dci_blacklist_when_the_list_is_empty() {
+        assert_eq!(blacklist_env(Vec::new()), [None]);
     }
 }
