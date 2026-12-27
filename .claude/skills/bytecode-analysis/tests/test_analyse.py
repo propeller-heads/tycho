@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SKILL = Path(__file__).resolve().parents[1]
 FIXTURES = SKILL / "tests" / "fixtures"
@@ -106,7 +107,7 @@ class Psm3Swap(unittest.TestCase):
 
     def test_contract_record(self):
         contract = self.listed["contract"]
-        self.assertEqual(contract["gigahorse"], {"commit": "1b06cef82f0a29790e87f576eba6d6d793170d70",
+        self.assertEqual(contract["gigahorse"], {"commit": "e5a3a26a13bb6684bf66dad68a78546bbd623473",
                                                  "mode": "default", "context_depth": 20})
         self.assertEqual(contract["partial"], [])
         self.assertEqual(contract["diagnostics"], [])
@@ -575,9 +576,49 @@ class ContainerFiles(unittest.TestCase):
                             "ln -s /missing /analysis/d/link && chown -hR 1234:1234 /analysis/d"], check=True)
             written = Path(directory) / "d"
             self.assertNotEqual(written.stat().st_uid, os.getuid())
-            analyse.CACHE_DIR.mkdir(parents=True, exist_ok=True)
             analyse.return_files(Path(directory))
             self.assertEqual({p.lstat().st_uid for p in (written, written / "f", written / "link")}, {os.getuid()})
+
+
+class CompiledClient(unittest.TestCase):
+    """When the client is compiled; the compiler is replaced by one that writes a file."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.rules, self.cache = Path(directory.name) / "rules", Path(directory.name) / "cache"
+        self.rules.mkdir()
+        (self.rules / "a.dl").write_text("A(1).")
+        self.compiled = 0
+        for name, value in (("CLIENT_DIR", self.rules), ("CACHE_DIR", self.cache), ("compile_client", self.compile)):
+            patch = mock.patch.object(analyse, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def compile(self):
+        self.compiled += 1
+        (self.cache / analyse.COMPILED_CLIENT).write_text(f"client {self.compiled}")
+
+    def client(self) -> str:
+        with analyse.compiled_client():
+            return (self.cache / analyse.COMPILED_CLIENT).read_text()
+
+    def test_compiled_once_for_the_same_rules(self):
+        self.assertEqual([self.client(), self.client()], ["client 1", "client 1"])
+
+    def test_changed_rules_replace_the_client(self):
+        self.client()
+        (self.rules / "a.dl").write_text("A(2).")
+        self.assertEqual(self.client(), "client 2")
+
+    def test_failed_compile_is_repeated(self):
+        with mock.patch.object(analyse, "compile_client", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.client()
+        self.assertEqual(self.client(), "client 1")
+
+    def test_two_analyses_hold_the_client_at_once(self):
+        with analyse.compiled_client(), analyse.compiled_client():
+            self.assertEqual(self.compiled, 1)
 
 
 class CommandLine(unittest.TestCase):

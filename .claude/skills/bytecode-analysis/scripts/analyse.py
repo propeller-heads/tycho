@@ -22,10 +22,11 @@ context depth first, then at depth 7, then at depth 6; a run that hits the memor
 timeout is followed by the next. The first run that completes is used and `contract.gigahorse`
 records its depth. When none completes, one more run allows the fallback configurations; its list
 is marked `fallback mode` in `contract.partial`, and `memory limit` too when a run without
-fallback died at the memory limit. All runs of one user share a cache of compiled Datalog
-programs under `~/.cache/tycho-bytecode-analysis`, held under an exclusive lock for the length of
-a run, so parallel invocations wait for each other. Each run is reported on stderr with its
-outcome and duration.
+fallback died at the memory limit. Each run is reported on stderr with its outcome and duration.
+
+The compiled client is kept in `.cache/` of the skill's directory. The first invocation, and the
+first after a change to `gigahorse/*.dl` or the image, compiles it, which takes minutes and has the
+directory to itself. Analyses only read it and can run in parallel; each may use 8 GB.
 
 What makes a list unusable, and what only qualifies it. The client reports every condition under
 which its reachability could be wrong or wider than the code:
@@ -70,8 +71,10 @@ which its reachability could be wrong or wider than the code:
 
 import argparse
 import collections
+import contextlib
 import csv
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -87,20 +90,22 @@ from typing import NoReturn
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from skeleton import code_hash, constants, parse_hex, skeleton  # noqa: E402
 
-GIGAHORSE_COMMIT = "1b06cef82f0a29790e87f576eba6d6d793170d70"
+GIGAHORSE_COMMIT = "e5a3a26a13bb6684bf66dad68a78546bbd623473"
 IMAGE = f"tycho-gigahorse:{GIGAHORSE_COMMIT[:7]}"
 CLIENT_DIR = Path(__file__).resolve().parents[1] / "gigahorse"
 TOOLCHAIN = "/opt/gigahorse/gigahorse-toolchain"  # where the image holds Gigahorse
-CACHE_DIR = Path.home() / ".cache" / "tycho-bytecode-analysis" / f"gigahorse-{GIGAHORSE_COMMIT[:7]}"
+IMAGE_PROGRAMS = f"{TOOLCHAIN}/cache"  # where gigahorse/Dockerfile puts Gigahorse's own compiled programs
+CACHE_DIR = Path(__file__).resolve().parents[1] / ".cache"
+COMPILED_CLIENT = "analysis.dl_compiled"  # Gigahorse's name for the compiled analysis.dl
 
 DEFAULT_CONTEXT_DEPTH = 20  # Gigahorse's own default
 CONTEXT_DEPTHS = (DEFAULT_CONTEXT_DEPTH, 7, 6)
 MEMORY_LIMIT = "8g"
 # Seconds Gigahorse gives the decompiler, and again the client, on one contract.
 ANALYSIS_TIMEOUT = 300
-# Seconds until a container is killed: both phases of a run, plus compiling the decompiler and the
-# client into an empty cache, which takes most of it.
-CONTAINER_TIMEOUT = 2 * ANALYSIS_TIMEOUT + 1800
+# Seconds until a container is killed: both phases of a run and some slack.
+CONTAINER_TIMEOUT = 2 * ANALYSIS_TIMEOUT + 60
+COMPILE_TIMEOUT = 1800
 
 KEY = re.compile(r"0x[0-9a-f]{8}|empty")
 EDGES = ("taken", "fallthrough")
@@ -145,14 +150,78 @@ def docker(*args: str, timeout: int | None = None) -> subprocess.CompletedProces
     return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
 
 
-def return_files(run_dir: Path):
-    """Gives the files a container wrote as root to the owner of `run_dir`, who has to delete them.
+def return_files(directory: Path):
+    """Gives the files a container wrote as root to the owner of `directory`, who has to delete them.
     The owner is read inside a container, where rootless Docker shows the host user as root."""
-    finished = docker("run", "--rm", "--network", "none", "-u", "0:0", "-v", f"{run_dir}:/analysis",
-                      "-v", f"{CACHE_DIR}:/cache", "--entrypoint", "chown", IMAGE,
-                      "-hR", "--reference=/analysis", "/analysis", "/cache")
+    finished = docker("run", "--rm", "--network", "none", "-u", "0:0", "-v", f"{directory}:/files",
+                      "--entrypoint", "chown", IMAGE, "-hR", "--reference=/files", "/files")
     if finished.returncode:
-        fail(f"could not change the owner of the container's files in {run_dir}:\n{finished.stderr.strip()}")
+        fail(f"could not change the owner of the container's files in {directory}:\n{finished.stderr.strip()}")
+
+
+def gigahorse_command(container: str, run_dir: Path, name: str, mounts: tuple[str, ...] = ()) -> list[str]:
+    """The arguments of `docker` for Gigahorse on `contract.hex` in `run_dir`; options may follow.
+    Gigahorse compiles the programs that are missing in the image's directory."""
+    return ["run", "--name", container, "--network", "none", "--memory", MEMORY_LIMIT, "-u", "0:0",
+            "-v", f"{run_dir}:/analysis", "-v", f"{CLIENT_DIR}:{TOOLCHAIN}/tycho:ro", *mounts,
+            "-w", "/analysis", IMAGE, "/analysis/contract.hex",
+            "--cache_dir", IMAGE_PROGRAMS, "-w", f"/analysis/{name}", "-r", f"/analysis/{name}.json",
+            "--reuse_datalog_bin", "-j", "1", "-T", str(ANALYSIS_TIMEOUT), "-C", f"{TOOLCHAIN}/tycho/analysis.dl"]
+
+
+def rules_version() -> str:
+    """Identifies what the compiled client depends on: the image and the client's rules."""
+    version = hashlib.sha256(IMAGE.encode())
+    for path in sorted(CLIENT_DIR.glob("*.dl")):
+        version.update(f"\n{path.name}\n".encode() + path.read_bytes())
+    return version.hexdigest()
+
+
+def compile_client():
+    """Compiles the client by a run on a contract of one STOP and copies the program into the cache."""
+    container = f"tycho-bytecode-analysis-{os.getpid()}-compile"
+    started = time.monotonic()
+    print("analyse.py: compiling gigahorse/analysis.dl, this takes minutes", file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix="tycho-bytecode-analysis-") as directory:
+        run_dir = Path(directory)
+        (run_dir / "contract.hex").write_text("00")
+        (run_dir / "entry_keys.facts").write_text("empty\n")
+        try:
+            finished = docker(*gigahorse_command(container, run_dir, "compile"), timeout=COMPILE_TIMEOUT)
+            copied = docker("cp", f"{container}:{IMAGE_PROGRAMS}/{COMPILED_CLIENT}", str(CACHE_DIR / COMPILED_CLIENT))
+        except subprocess.TimeoutExpired:
+            docker("kill", container)
+            fail(f"compiling gigahorse/analysis.dl took more than {COMPILE_TIMEOUT} s")
+        finally:
+            docker("rm", "--force", container)
+            return_files(run_dir)
+    if finished.returncode or copied.returncode:
+        log = "\n".join((finished.stdout + finished.stderr + copied.stderr).strip().splitlines()[-30:])
+        fail(f"compiling gigahorse/analysis.dl failed:\n{log}")
+    print(f"analyse.py: compiled gigahorse/analysis.dl ({time.monotonic() - started:.0f} s)", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def compiled_client():
+    """Keeps the client compiled from the current rules in the cache, compiling it when it is not there."""
+    CACHE_DIR.mkdir(exist_ok=True)
+    version_file = CACHE_DIR / "version"
+
+    def current() -> bool:
+        return version_file.is_file() and version_file.read_text() == rules_version()
+
+    with open(CACHE_DIR / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        # Changing the kind of a lock gives it up in between, so the version is read again after each change.
+        while not current():
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not current():
+                version = rules_version()
+                version_file.unlink(missing_ok=True)
+                compile_client()
+                version_file.write_text(version)
+            fcntl.flock(lock, fcntl.LOCK_SH)
+        yield
 
 
 def run_gigahorse(run_dir: Path, depth: int, fallback: bool) -> tuple[str, Path | None, str | None]:
@@ -160,18 +229,10 @@ def run_gigahorse(run_dir: Path, depth: int, fallback: bool) -> tuple[str, Path 
     `timeout`), and for `ok` the directory with the client's relations and the decompiler mode."""
     name = f"depth-{depth}" + ("-fallback" if fallback else "")
     container = f"tycho-bytecode-analysis-{os.getpid()}-{name}"
-    command = [
-        "run", "--name", container, "--network", "none", "--memory", MEMORY_LIMIT, "-u", "0:0",
-        "-v", f"{run_dir}:/analysis", "-v", f"{CACHE_DIR}:/cache",
-        "-v", f"{CLIENT_DIR}:{TOOLCHAIN}/tycho:ro",
-        "-w", "/analysis", IMAGE,
-        "--cache_dir", "/cache", "-w", f"/analysis/{name}", "-r", f"/analysis/{name}.json",
-        "-j", "1", "-T", str(ANALYSIS_TIMEOUT), "-cd", str(depth),
-        "-C", f"{TOOLCHAIN}/tycho/analysis.dl",
-    ]
+    client = ("-v", f"{CACHE_DIR / COMPILED_CLIENT}:{IMAGE_PROGRAMS}/{COMPILED_CLIENT}:ro")
+    command = [*gigahorse_command(container, run_dir, name, client), "-cd", str(depth)]
     if not fallback:
         command.append("--disable_scalable_fallback")
-    command.append("/analysis/contract.hex")
     try:
         finished = docker(*command, timeout=CONTAINER_TIMEOUT)
         # The kernel kills the Datalog process that exceeds the limit, not the container, so the
@@ -221,9 +282,7 @@ def decompile(run_dir: Path) -> tuple[Path, dict, list[str]]:
     client's relations, the `contract.gigahorse` record and the partial reasons of the run."""
     if docker("image", "inspect", IMAGE).returncode:
         fail(f"the image {IMAGE} does not exist; build it with {CLIENT_DIR / 'build_image.sh'}")
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(CACHE_DIR / "lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with compiled_client():
         outcomes = []
         for depth in CONTEXT_DEPTHS:
             outcome, relations, mode = reported_run(run_dir, depth, fallback=False)

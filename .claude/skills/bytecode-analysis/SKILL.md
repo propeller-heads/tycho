@@ -29,8 +29,9 @@ test executed. They do not prove that a quote executes.
 .claude/skills/bytecode-analysis/gigahorse/build_image.sh
 ```
 
-The first analysis after that compiles the Datalog programs, which takes minutes; later ones
-take seconds for most contracts.
+The first analysis in a worktree, and the first after a change to the rules, compiles the rules
+into `.cache/` of this directory, which takes minutes; later ones take seconds for most
+contracts. Analyses can run in parallel; each may use 8 GB of memory, so start only as many as fit.
 
 ## Static lists
 

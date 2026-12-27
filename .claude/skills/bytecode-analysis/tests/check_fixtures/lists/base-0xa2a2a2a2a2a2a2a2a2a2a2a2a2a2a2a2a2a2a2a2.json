@@ -6,7 +6,7 @@
     "code_hash": "0x32ecd731c7ee821192db79b6d74d1abaece3ca7d6d22254cd206efc890d0b7b0",
     "skeleton": "0x1bcacc8e11afbf0ce76e1326b4fa40b7ad941917b652defe7bda194f95518e8f",
     "constants": { "0": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" },
-    "gigahorse": { "commit": "1b06cef82f0a29790e87f576eba6d6d793170d70", "mode": "default", "context_depth": 20 },
+    "gigahorse": { "commit": "e5a3a26a13bb6684bf66dad68a78546bbd623473", "mode": "default", "context_depth": 20 },
     "partial": [],
     "ruled_out": { "0x1a019e37": 3, "0x2e1a7d4d": 1 },
     "unreferenced_unreachable_blocks": [],
