@@ -1,9 +1,16 @@
+harness: strict
 substreams_yaml_path: ./ethereum-maverick-v2.yaml
 protocol_system: "vm:maverick_v2"
 adapter_contract: "MaverickV2SwapAdapter"
 adapter_build_signature: "constructor(address,address)"
 adapter_build_args: "0x0A7e848Aca42d879EF06507Fca0E7b33A0a63c1e,0xb40AfdB85a07f37aE217E7D6462e609900dD8D7A"
-skip_balance_check: false
+balance_lens: ComponentIdBalances
+# Hard for a pool without liquidity further than 100 ticks from its price, which the adapter does
+# not offer. In December 2026 one of the 73 pools had some, in one direction
+# (0xe05a157700fd5a35048cef0f8088383cd35a2fc8), and its limit was a third below what it could fill.
+# No kind describes that limit: past it the quote errors and the swap executes, so a `full` run
+# fails `limits.past_limit` for that pool.
+limits: {kind: hard}
 initialized_accounts:
   - "0x0A7e848Aca42d879EF06507Fca0E7b33A0a63c1e" # Factory
   - "0xb40AfdB85a07f37aE217E7D6462e609900dD8D7A" # Quoter
@@ -39,3 +46,28 @@ tests:
           tick_spacing: "0x2"
           kinds: "0xf"
         creation_tx: "0xa1c5c6a7d5886caefa4ab660575f0d3a63297d4859644039fe656edcd031a9dc"
+
+  # 162 WETH against 10 ezETH: a large pool whose limits differ from its reserves.
+  - name: test_ezeth_weth_pool_large
+    start_block: 20332269
+    stop_block: 20332369
+    expected_components:
+      - &ezeth_weth
+        id: "0xb72d7b30e7c1B1b002c1D400B8CBf1D16FB12942"
+        tokens:
+          - "0xbf5495Efe5DB9ce00f80364C8B423567e58d2110" # ezETH
+          - "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" # WETH
+        static_attributes:
+          fee_a_in: "0x016bcc41e90000"
+          fee_b_in: "0x016bcc41e90000"
+          tick_spacing: "0x01"
+          kinds: "0x0f"
+        creation_tx: "0x73b1ba21e59784bd5eeb9ae30337efc7f40adbc11e840aee263214d726b3f555"
+
+  # The same pool with its ezETH sold out: WETH cannot be sold to it, and the pool still needs a
+  # price in that direction to be decoded.
+  - name: test_ezeth_weth_pool_one_sided
+    start_block: 20332269
+    stop_block: 20332469
+    expected_components:
+      - *ezeth_weth
