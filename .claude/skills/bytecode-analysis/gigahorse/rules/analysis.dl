@@ -36,24 +36,27 @@ KeySignature(key, signature) :-
 RuledOut(key, pc, edge) :-
   BranchEdge(pc, key, _), (edge = "taken" ; edge = "fallthrough"), !BranchEdge(pc, key, edge).
 
+// The number of edges ruled out under a listed key.
 .decl RuledOutEdges(key: symbol, edges: number)
 RuledOutEdges(key, edges) :- Listed(key), edges = count : { RuledOut(key, _, _) }.
 
 // ------------------------------------------------- reasons for a partial list
 
+// The code compares no selector with a constant, and the contract is not a proxy.
 .decl Partial_NoPublicFunctions()
 // A proxy passes every call on by DELEGATECALL and compares no selector.
 Partial_NoPublicFunctions() :- GlobalEntryBlock(_), !ContractSelector(_), !ForwardsToDelegate().
 
-// Blocks of the bytecode the decompiler found no path to, and blocks it
-// removed from its output as dead (named by their block id, which starts
-// with the address of the block).
+// The blocks of the bytecode the decompiler found no path to.
 .decl DecompilerUnreachableBlock(address: symbol)
 .input DecompilerUnreachableBlock(IO="file", filename="Analytics_UnreachableBlock.csv", delimiter="\t")
 
+// The blocks the decompiler removed from its output as dead, by their block ids. An id starts
+// with the address of the block.
 .decl DecompilerDeadBlock(block: symbol)
 .input DecompilerDeadBlock(IO="file", filename="Analytics_DeadBlocks.csv", delimiter="\t")
 
+// The block at `address` is missing from the decompiled code for one of these two reasons.
 .decl UnreachableAddress(address: symbol)
 UnreachableAddress(address) :- DecompilerUnreachableBlock(address).
 UnreachableAddress(address) :- DecompilerDeadBlock(address), RawOpcode(address, _).
@@ -70,16 +73,18 @@ Partial_ReferencedUnreachableBlock(address) :-
   UnreachableAddress(address), RawPushValue(push, address), OriginalStatement_Block(push, b),
   Listed(k), Reach(k, b).
 
+// An unreachable block that no block reached under a listed key refers to.
 .decl UnreferencedUnreachableBlock(pc: symbol)
 UnreferencedUnreachableBlock(address) :-
   UnreachableAddress(address), !Partial_ReferencedUnreachableBlock(address).
 
 // The blocks the decompiler reports as lacking a successor, by the block ids
-// it had before inlining. A block of its output comes from one of them when
-// it has that id, or that id followed by the marker of a copy.
+// it had before inlining.
 .decl DecompilerMissingEdge(block: symbol)
 .input DecompilerMissingEdge(IO="file", filename="Analytics_MissingEdgeInTAC.csv", delimiter="\t")
 
+// The block `b` of the decompiler's output comes from the reported `block`: it has that id, or
+// that id followed by the marker of a copy.
 .decl OutputBlockOf(block: symbol, b: Block)
 OutputBlockOf(block, b) :- DecompilerMissingEdge(block), InFunction(b, _), b = as(block, Block).
 OutputBlockOf(block, b) :-
@@ -105,6 +110,7 @@ Partial_UnreachedWrite(op, pc) :-
 // Over-approximations the reader should know about. Each row becomes one
 // entry of `contract.diagnostics`.
 
+// One entry of `contract.diagnostics`: what was found, and where.
 .decl Diagnostic(name: symbol, detail: symbol)
 Diagnostic("no selector variable", "") :- DiagNoSelVar(_).
 Diagnostic("selector comparison unresolved", pc) :-
@@ -125,6 +131,7 @@ Diagnostic("public function not entered from the dispatcher", key) :-
 
 // ------------------------------------------------------------------- fatal
 
+// A finding that makes the result unusable.
 .decl Fatal(what: symbol, detail: symbol)
 Fatal("variable used without a value", cat(cat(k, " "), cat(s, cat(" ", v)))) :-
   DiagUseNoValue(k, s, v).

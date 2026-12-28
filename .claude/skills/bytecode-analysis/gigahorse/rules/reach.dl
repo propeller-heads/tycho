@@ -35,10 +35,11 @@
 
 // ------------------------------------------------------ selector and calldata
 
-// CALLDATALOAD at constant offset 0, and the selector taken from its top 4 bytes.
+// `v` is the first word of the calldata: a CALLDATALOAD at the constant offset 0.
 .decl Cdl0(v: Variable)
 Cdl0(v) :- Def(_, s, v, "CALLDATALOAD"), Statement_Uses(s, a, 0), Const1(a, "0x0").
 
+// `v` holds the selector: the first 4 bytes of the calldata.
 .decl SelVar(v: Variable)
 SelVar(v) :-
   Def(_, s, v, "SHR"), Statement_Uses(s, a, 0), Const1(a, "0xe0"), Statement_Uses(s, x, 1), Cdl0(x).
@@ -109,6 +110,7 @@ SelKey("other", UNKNOWN_SELECTOR).
 .decl DataKey(key: symbol)
 DataKey(key) :- SelKey(key, _).
 
+// The entry keys reachability is computed for.
 .decl Key(key: symbol)
 Key(key) :- DataKey(key).
 Key("empty").
@@ -122,16 +124,20 @@ Listed("empty") :- EntryRequest("all-public").
 
 // ------------------------------------------- per-block value definitions
 
+// Block `b` defines `v` with the constant value `val`.
 .decl ConstDef(b: Block, v: Variable, val: symbol)
 ConstDef(b, v, val) :- Def(b, _, v, _), TrustedValue(v, val).
 
+// Block `b` defines `r` by a PHI, and `a` is one of the values it merges.
 .decl PhiDef(b: Block, r: Variable, a: Variable)
 PhiDef(b, r, a) :- Def(b, s, r, "PHI"), !Trusted(r), Statement_Uses(s, a, _).
 
+// Block `b` defines `r` by the modelled operation `op` on `a`.
 .decl UnDef(b: Block, op: Opcode, r: Variable, a: Variable)
 UnDef(b, op, r, a) :-
   Def(b, s, r, op), UnaryModelled(op), !Trusted(r), Statement_Uses(s, a, 0).
 
+// Block `b` defines `r` by the modelled operation `op` on `a` and `c`, in this order.
 .decl BinDef(b: Block, op: Opcode, r: Variable, a: Variable, c: Variable)
 BinDef(b, op, r, a, c) :-
   Def(b, s, r, op), BinaryModelled(op), !Trusted(r),
@@ -162,12 +168,25 @@ UndominatedUse(b, s, v) :-
 
 // ------------------------------------------------------------- the fixpoint
 
+// Block `b` can be executed under the entry key `e`.
 .decl Reach(e: symbol, b: Block)
+
+// `v` can have the value `val` under the entry key `e`: a constant, TOP or GE4.
 .decl May(e: symbol, v: Variable, val: symbol)
+
+// The JUMPI of block `b` can jump under the entry key `e`.
 .decl CondMayBeNonZero(e: symbol, b: Block)
+
+// The JUMPI of block `b` can fall through under the entry key `e`.
 .decl CondMayBeZero(e: symbol, b: Block)
+
+// The function `fn` can return to its caller under the entry key `e`.
 .decl FnMayReturn(e: symbol, fn: Function)
+
+// Block `b` is reached under the entry key `e` and ends in a call through a function pointer.
 .decl ReachDynCall(e: symbol, b: Block)
+
+// The operands of `op`, which defines `r`, can have the constant values `x` and `y`.
 .decl BinVals(e: symbol, r: Variable, op: Opcode, x: symbol, y: symbol)
 
 Reach(k, b) :- Key(k), GlobalEntryBlock(b).
@@ -233,6 +252,9 @@ May(e, r, "TOP") :-
   Reach(e, b), SelBinDef(b, _, r, a, _), May(e, a, x), (x = "TOP" ; x = "GE4").
 May(e, r, "TOP") :-
   Reach(e, b), SelBinDef(b, _, r, _, c), May(e, c, x), (x = "TOP" ; x = "GE4").
+
+// The operands of a SUB or XOR on the selector variable, which defines `r`, can have the
+// constant values `x` and `y`.
 .decl SelBinVals(e: symbol, r: Variable, op: Opcode, x: symbol, y: symbol)
 SelBinVals(e, r, op, x, y) :-
   Reach(e, b), SelBinDef(b, op, r, a, c), May(e, a, x), May(e, c, y),
@@ -313,13 +335,14 @@ DiagJumpIntoFunctionWithArguments(k, s) :-
 .decl DiagUnmappedJumpi(s: Statement)
 DiagUnmappedJumpi(s) :- Reach(_, b), JumpiBlock(b, s, _), !StmtPc(s, _).
 
-// The selector of a public function of the decompiler under whose key no
-// function with that selector is entered.
+// The decompiler's public function with the selector `val` is entered under the key of `val`.
 .decl EnteredUnderOwnKey(val: symbol)
 EnteredUnderOwnKey(val) :-
   SelKey(k, val), PublicFunctionSelector(fn, sel), val = @hex_normalized(sel),
   FnEntry(fn, en), Reach(k, en).
 
+// The selector of a public function of the decompiler under whose key no
+// function with that selector is entered.
 .decl DiagPublicNotEntered(key: symbol)
 DiagPublicNotEntered(PAD_SELECTOR(val)) :-
   PublicFunctionSelector(_, sel), sel != "0x00000000", sel != "0xeeeeeeee",

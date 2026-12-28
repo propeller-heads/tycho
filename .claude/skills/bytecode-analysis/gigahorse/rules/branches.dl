@@ -9,11 +9,13 @@
 #include "code.dl"
 #include "reach.dl"
 
+// The JUMPI `s` at the end of block `b` comes from the instruction at `pc`.
 .decl BranchStmt(s: Statement, b: Block, pc: symbol)
 BranchStmt(s, b, pc) :- JumpiBlock(b, s, _), StmtPc(s, pc).
 
 // ----------------------------------------------------- feasible edges
 
+// The JUMPI at `pc` can take `edge`, "taken" or "fallthrough", under the listed `key`.
 .decl BranchEdge(pc: symbol, key: symbol, edge: symbol)
 BranchEdge(pc, k, "taken") :- Listed(k), CondMayBeNonZero(k, b), BranchStmt(_, b, pc).
 BranchEdge(pc, k, "fallthrough") :- Listed(k), CondMayBeZero(k, b), BranchStmt(_, b, pc).
@@ -22,10 +24,12 @@ BranchEdge(pc, k, "fallthrough") :- Listed(k), CondMayBeZero(k, b), BranchStmt(_
 // Key-independent: an edge always reverts when no path from its target block
 // can halt successfully or return to the caller of the function it is in.
 
+// Block `b` ends the call with a revert.
 .decl RevertBlock(b: Block)
 RevertBlock(b) :-
   Statement_Block(s, b), Statement_Opcode(s, op), (op = "REVERT" ; op = "THROW" ; op = "INVALID").
 
+// Block `b` ends the call successfully.
 .decl HaltBlock(b: Block)
 HaltBlock(b) :-
   Statement_Block(s, b), Statement_Opcode(s, op),
@@ -48,6 +52,7 @@ MayHalt(b) :- ConstantTargetEdge(b, n), MayHalt(n).
 // The callee of a call through a function pointer is unknown.
 MayHalt(b) :- DynamicPrivateCall(b, _).
 
+// Block `b` can reach a return to its caller or a successful halt.
 .decl MayEndWell(b: Block)
 MayEndWell(b) :- MayReturn(b) ; MayHalt(b).
 
@@ -57,13 +62,16 @@ TakenMayEndWell(b) :- StrictTakenEdge(b, n), MayEndWell(n).
 TakenMayEndWell(b) :- JumpiBlock(b, _, _), ConstantTargetEdge(b, n), MayEndWell(n).
 TakenMayEndWell(b) :- JumpiBlock(b, _, _), !StrictTakenEdge(b, _), !ConstantTargetEdge(b, _).
 
+// The same for the edge to the block after the JUMPI.
 .decl FallMayEndWell(b: Block)
 FallMayEndWell(b) :- StrictFallEdge(b, n), MayEndWell(n).
 FallMayEndWell(b) :- JumpiBlock(b, _, _), !StrictFallEdge(b, _).
 
+// In some statement of the JUMPI at `pc`, the taken edge may end well.
 .decl PcTakenMayEndWell(pc: symbol)
 PcTakenMayEndWell(pc) :- BranchStmt(_, b, pc), TakenMayEndWell(b).
 
+// In some statement of the JUMPI at `pc`, the fallthrough edge may end well.
 .decl PcFallMayEndWell(pc: symbol)
 PcFallMayEndWell(pc) :- BranchStmt(_, b, pc), FallMayEndWell(b).
 
@@ -74,13 +82,13 @@ Guard(pc, "fallthrough") :- BranchStmt(_, _, pc), PcTakenMayEndWell(pc), !PcFall
 
 // ------------------------------------------------------ why a guard reverts
 
-// The target block of the reverting edge of a guard statement, and the
-// blocks reachable from it.
+// The reverting edge of a statement of the guard at `pc` leads to block `n`.
 .decl RevertTarget(pc: symbol, n: Block)
 RevertTarget(pc, n) :- Guard(pc, "taken"), BranchStmt(_, b, pc), StrictTakenEdge(b, n).
 RevertTarget(pc, n) :- Guard(pc, "taken"), BranchStmt(_, b, pc), ConstantTargetEdge(b, n).
 RevertTarget(pc, n) :- Guard(pc, "fallthrough"), BranchStmt(_, b, pc), StrictFallEdge(b, n).
 
+// Block `b` can be reached from `n0`, the target of a reverting edge.
 .decl RevertRegion(n0: Block, b: Block)
 RevertRegion(n, n) :- RevertTarget(_, n).
 RevertRegion(n0, m) :- RevertRegion(n0, b), LocalBlockEdge(b, m).
@@ -94,16 +102,19 @@ PanicBlock(b) :-
   RevertBlock(b), MSTORE(s, _, v), Statement_Block(s, b),
   Const1(v, "0x4e487b7100000000000000000000000000000000000000000000000000000000").
 
+// A block reachable from `n0` reverts with Panic(uint256).
 .decl RegionPanics(n0: Block)
 RegionPanics(n0) :- RevertRegion(n0, b), PanicBlock(b).
 
+// A block reachable from `n0` reverts with something else than Panic(uint256).
 .decl RegionRevertsOtherwise(n0: Block)
 RegionRevertsOtherwise(n0) :- RevertRegion(n0, b), RevertBlock(b), !PanicBlock(b).
 
-// A panic guard: every revert behind the reverting edge is a Panic(uint256).
+// A reverting edge of the guard at `pc` has another revert behind it, or no Panic(uint256).
 .decl NotPanicGuard(pc: symbol)
 NotPanicGuard(pc) :- RevertTarget(pc, n0), (RegionRevertsOtherwise(n0) ; !RegionPanics(n0)).
 
+// A panic guard: every revert behind the reverting edge is a Panic(uint256).
 .decl PanicGuard(pc: symbol)
 PanicGuard(pc) :- Guard(pc, _), RevertTarget(pc, _), !NotPanicGuard(pc).
 
@@ -113,6 +124,7 @@ PanicGuard(pc) :- Guard(pc, _), RevertTarget(pc, _), !NotPanicGuard(pc).
 PanicCode(b, code) :-
   PanicBlock(b), MSTORE(s, addr, v), Statement_Block(s, b), Const1(addr, "0x4"), Const1(v, code).
 
+// The panic guard at `pc` reverts with the panic code `code`, or "unknown".
 .decl PanicGuardCode(pc: symbol, code: symbol)
 PanicGuardCode(pc, code) :-
   PanicGuard(pc), RevertTarget(pc, n0), RevertRegion(n0, b), PanicCode(b, code).
@@ -139,6 +151,7 @@ ErrorStringAddress(base, formal, offset) :-
   ErrorStringAddress(base, actual, offset), ActualArgs(cb, actual, n),
   CallGraphEdge(cb, fn), FormalArgs(fn, formal, n).
 
+// The constant `val` is stored at `base` + `offset`.
 .decl ErrorStringWord(base: Variable, offset: number, val: symbol)
 ErrorStringWord(base, offset, val) :-
   ErrorStringAddress(base, addr, offset), offset > 0, MSTORE(_, addr, v), Const1(v, val).

@@ -22,6 +22,7 @@
 // A byte range follows any of them; `transient.` precedes a construct of
 // transient storage.
 
+// The constructs of the storage model, and the constructs they lie in.
 .decl NamedConstruct(cons: StorageConstruct)
 NamedConstruct(cons) :-
   StorageStmtToIndexAndConstruct(_, _, _, _, cons) ;
@@ -32,9 +33,11 @@ NamedConstruct(parent) :-
     cons = $Mapping(parent) ; cons = $Array(parent) ; cons = $StaticArray(parent, _) ;
     cons = $Offset(parent, _) ).
 
+// `cons` is the constant slot number `slot`.
 .decl SlotNumber(cons: StorageConstruct, slot: symbol)
 SlotNumber(cons, slot) :- NamedConstruct(cons), cons = $Constant(slot).
 
+// `cons` is an array as a whole, not one of its elements.
 .decl ArrayStructure(cons: StorageConstruct)
 ArrayStructure(cons) :- NamedConstruct(cons), NamedConstruct(parent), cons = $Array(parent).
 ArrayStructure(cons) :-
@@ -66,6 +69,7 @@ ConstructBytes(cons, unit, low, high) :-
 // The length slot of an array, which a statement on the array itself touches.
 ConstructBytes(cons, cons, 0, 31) :- ArrayStructure(cons).
 
+// The list file's name and kind of the variable `cons` in the storage `loc`.
 .decl ConstructName(loc: StorageLocation, cons: StorageConstruct, name: symbol, kind: symbol)
 ConstructName($Storage(), cons, name, kind) :-
   ConstructBytes(cons, unit, 0, 31), cons = $Variable(unit), VariableName(unit, name, kind).
@@ -80,10 +84,12 @@ ConstructName($TransientStorage(), cons, cat("transient.", name), kind) :-
 
 // ------------------------------------------------- constructs of statements
 
+// `s` reads storage or transient storage by the opcode `op`.
 .decl StorageRead(s: Statement, op: symbol)
 StorageRead(s, "SLOAD") :- SLOAD(s, _, _).
 StorageRead(s, "TLOAD") :- TLOAD(s, _, _).
 
+// `s` writes storage or transient storage.
 .decl StorageWrite(s: Statement)
 StorageWrite(s) :- SSTORE(s, _, _) ; TSTORE(s, _, _).
 
@@ -107,6 +113,7 @@ AccessConstruct(s, loc, cons) :-
   (StorageRead(s, _) ; StorageWrite(s)), !ModelledAccess(s, _, _),
   InitialStorageStmtToIndexAndConstruct(s, _, loc, _, cons).
 
+// The model has no construct for what `s` reads or writes.
 .decl UnmodelledAccess(s: Statement)
 UnmodelledAccess(s) :- (StorageRead(s, _) ; StorageWrite(s)), !AccessConstruct(s, _, _).
 
@@ -125,6 +132,7 @@ StatementRead(s, cat("read:unmodelled@", pc), "unmodelled") :-
 ReadSite(id, kind, pc, op, k) :-
   StatementRead(s, id, kind), StorageRead(s, op), ListedStatement(s, k), StmtPc(s, pc).
 
+// The construct behind the read item `id`.
 .decl ListedReadConstruct(id: symbol, loc: StorageLocation, cons: StorageConstruct)
 ListedReadConstruct(cat("read:", name), loc, cons) :-
   StorageRead(s, _), ListedStatement(s, _), AccessConstruct(s, loc, cons),
@@ -134,9 +142,8 @@ ListedReadConstruct(cat("read:", name), loc, cons) :-
 .decl UnnamedAccess(s: Statement)
 UnnamedAccess(s) :- AccessConstruct(s, loc, cons), !ConstructName(loc, cons, _, _).
 
-// What a mapping key or array index is, per nesting level, when every access
-// of the construct in the contract agrees. A key is an address when it is the
-// caller or was cut or checked to 160 bits.
+// `v` is an address: it is the caller, the origin or the contract itself, or was cut or
+// checked to 160 bits.
 .decl AddressLike(v: Variable)
 AddressLike(v) :- CALLER(_, v) ; ORIGIN(_, v) ; ADDRESS(_, v).
 AddressLike(v) :-
@@ -147,10 +154,13 @@ AddressLike(v) :-
   Const1(mask, "0xffffffffffffffffffffffffffffffffffffffff"),
   (EQ(_, v, cut, _) ; EQ(_, cut, v, _)).
 
+// An access of the construct uses `v` as mapping key or array index at the nesting `level`.
 .decl ConstructKey(loc: StorageLocation, cons: StorageConstruct, level: number, v: Variable)
 ConstructKey(loc, cons, level, v) :-
   StorageStmtToIndexAndConstruct(s, _, loc, _, cons), StorageStmt_HighLevelUses(s, v, _, level, _).
 
+// What the mapping key or array index of a read item is at the nesting `level`: "address"
+// when every access of the construct in the contract uses an address, else "unknown".
 .decl ReadKeyKind(id: symbol, level: number, kind: symbol)
 ReadKeyKind(id, level, "address") :-
   ListedReadConstruct(id, loc, cons), ConstructKey(loc, cons, level, _),
@@ -161,6 +171,7 @@ ReadKeyKind(id, level, "unknown") :-
 // ------------------------------------------------------------------ writers
 // Looked for under every entry key of the contract, not only the listed ones.
 
+// The storage write `s` is reached under `key`.
 .decl ReachedWrite(s: Statement, key: symbol)
 ReachedWrite(s, k) :- StorageWrite(s), Reach(k, b), Statement_Block(s, b).
 

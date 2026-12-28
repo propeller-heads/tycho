@@ -10,6 +10,8 @@
 #include "reach.dl"
 #include "storage.dl"
 
+// `s` calls the address `target` by the opcode `op`. The call's input is the `length` bytes of
+// memory from `start`.
 .decl ExternalCall(s: Statement, op: symbol, target: Variable, start: Variable, length: Variable)
 ExternalCall(s, "CALL", target, start, length) :- CALL(s, _, target, _, start, length, _, _, _).
 ExternalCall(s, "CALLCODE", target, start, length) :-
@@ -19,9 +21,11 @@ ExternalCall(s, "STATICCALL", target, start, length) :-
 ExternalCall(s, "DELEGATECALL", target, start, length) :-
   DELEGATECALL(s, _, target, start, length, _, _, _).
 
+// The external call `s` is reached under a listed key.
 .decl ListedCall(s: Statement)
 ListedCall(s) :- ExternalCall(s, _, _, _, _), ListedStatement(s, _).
 
+// The opcodes that run another contract's code on this contract's storage.
 .decl SharesStorage(op: symbol)
 SharesStorage("DELEGATECALL"). SharesStorage("CALLCODE").
 
@@ -31,6 +35,7 @@ CallKey(s, k) :- ExternalCall(s, _, _, _, _), ListedStatement(s, k).
 CallKey(s, k) :-
   ExternalCall(s, op, _, _, _), SharesStorage(op), Statement_Block(s, b), Reach(k, b).
 
+// The external call at `pc` is reached under the listed `key`.
 .decl CallSite(pc: symbol, op: symbol, key: symbol)
 CallSite(pc, op, k) :- ExternalCall(s, op, _, _, _), ListedStatement(s, k), StmtPc(s, pc).
 
@@ -45,10 +50,12 @@ DelegateSite(pc, op, k) :-
 // The values the target may have, as reach.dl computes them: through internal
 // calls, over all places a shared helper is called from.
 
+// The target of the call at `pc` can have the value `val`: a constant, TOP or GE4.
 .decl TargetValue(pc: symbol, val: symbol)
 TargetValue(pc, val) :-
   ExternalCall(s, _, target, _, _), CallKey(s, k), StmtPc(s, pc), May(k, target, val).
 
+// The call at `pc` has a target that is not fully known.
 .decl OpenTarget(pc: symbol)
 OpenTarget(pc) :- TargetValue(pc, val), (val = "TOP" ; val = "GE4").
 
@@ -63,6 +70,7 @@ ConstantTarget(pc, val) :-
   TargetValue(pc, val), IS_CONCRETE(val), HEX_DIGITS(val) > 16, HEX_DIGITS(val) <= 40,
   substr(val, 2, 16) != "ffffffffffffffff".
 
+// The call at `pc` can go to `target`: an address of 20 bytes, or "unknown".
 .decl CallTarget(pc: symbol, target: symbol)
 CallTarget(pc, cat("0x", cat(substr("0000000000000000000000000000000000000000", 0, 40 - HEX_DIGITS(val)),
                              substr(val, 2, 40)))) :-
@@ -77,10 +85,12 @@ CallTarget(pc, "unknown") :- OpenTarget(pc).
 // arguments and results of internal functions, to the variables that are none
 // of these. A value that went through memory ends at the MLOAD.
 
+// `v` is the value of a storage construct, which the read item `id` stands for.
 .decl StoredValue(v: Variable, id: symbol)
 StoredValue(v, cat("read:", name)) :-
   StorageLoadWithLoc(_, loc, cons, v), ConstructName(loc, cons, name, _).
 
+// The target of the call at `pc` can come from `v` under `key`.
 .decl TargetSlice(pc: symbol, key: symbol, v: Variable)
 TargetSlice(pc, k, v) :- CallKey(s, k), ExternalCall(s, _, v, _, _), StmtPc(s, pc).
 TargetSlice(pc, k, from) :-
@@ -96,6 +106,7 @@ SliceStep(b, v, from) :- FormalArgs(fn, v, n), CallGraphEdge(b, fn), ActualArgs(
 SliceStep(b, v, from) :-
   ActualReturnArgs(b, v, n), FunctionCallReturn(b, fn, _), FormalReturnArgs(fn, from, n).
 
+// The search for the source of the target ends at `v`: it cannot be followed further back.
 .decl SliceEnd(pc: symbol, v: Variable)
 SliceEnd(pc, v) :- TargetSlice(pc, _, v), !StoredValue(v, _), !Const1(v, _), !SliceStep(_, v, _).
 
@@ -121,9 +132,11 @@ TargetSource(pc, "unknown") :- OpenTarget(pc), !TargetSlice(pc, _, _).
 // what an MSTORE writes at the input's start, in a block from which the call
 // can be reached.
 
+// The input of `call` is shorter than 4 bytes, so it holds no selector.
 .decl ShortInput(call: Statement)
 ShortInput(call) :- ExternalCall(call, _, _, _, length), Variable_NumericValue(length, n), n < 4.
 
+// `v` can be the first word of the call's input.
 .decl FirstWord(call: Statement, v: Variable)
 FirstWord(call, v) :-
   CallKey(call, _), !ShortInput(call), ExternalCall(call, _, _, start, _),
@@ -132,6 +145,7 @@ FirstWord(call, v) :-
   MSTORE(write, at, v), Statement_Block(write, writeBlock), Statement_Block(call, callBlock),
   LocalBlockCanReach(writeBlock, callBlock).
 
+// `selector` is the first 4 bytes of the constant `v`, the first word of a call's input.
 // A constant with four zero bytes on top is taken for data, as in the input
 // of a precompile, and gives no selector.
 .decl WordSelector(v: Variable, selector: symbol)
@@ -139,13 +153,16 @@ WordSelector(v, cat("0x", cat(substr("00000000", 0, 64 - HEX_DIGITS(val)),
                               substr(val, 2, HEX_DIGITS(val) - 56)))) :-
   FirstWord(_, v), Const1(v, val), HEX_DIGITS(val) > 56.
 
+// The call at `pc` can have a selector that is not known.
 .decl UnknownSelector(pc: symbol)
 UnknownSelector(pc) :- CallKey(call, _), StmtPc(call, pc), !FirstWord(call, _).
 UnknownSelector(pc) :- FirstWord(call, v), StmtPc(call, pc), !WordSelector(v, _).
 
+// The call at `pc` can have this selector.
 .decl SelectorAt(pc: symbol, selector: symbol)
 SelectorAt(pc, selector) :- FirstWord(call, v), StmtPc(call, pc), WordSelector(v, selector).
 
+// The call at `pc` always has this selector.
 .decl CallSelector(pc: symbol, selector: symbol)
 CallSelector(pc, selector) :-
   SelectorAt(pc, selector), !UnknownSelector(pc), 1 = count : { SelectorAt(pc, _) }.
@@ -160,6 +177,7 @@ ForwardsInput(pc) :-
   Statement_Block(copy, copyBlock), Statement_Block(call, callBlock),
   LocalBlockCanReach(copyBlock, callBlock), StmtPc(call, pc).
 
+// The contract passes its call data on as it is in a DELEGATECALL, as a proxy does.
 .decl ForwardsToDelegate()
 ForwardsToDelegate() :-
   ForwardsInput(pc), ExternalCall(s, "DELEGATECALL", _, _, _), StmtPc(s, pc).
