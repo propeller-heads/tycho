@@ -29,9 +29,7 @@ use crate::{
                 lagging, DoorRead, DoorsRead, DoorsReader, Hold, RungGasMap, Samples,
                 MAX_TOKEN_DECIMALS, POOL_VERSION,
             },
-            state::{
-                fallback_measured_on, Deadline, EfficientPropState, GAS_LIMIT_ADDITION, ROUTE_GAS,
-            },
+            state::{Deadline, EfficientPropState, GAS_LIMIT_ADDITION, ROUTE_GAS},
             telemetry::{self, Fault, PollOutcome},
             walk::SideWalk,
             EfficientPropDeployment, ASK_VALID_UNTIL_MS_ATTRIBUTE, BID_VALID_UNTIL_MS_ATTRIBUTE,
@@ -132,30 +130,49 @@ pub struct EfficientPropFeedBuilder {
     fallback_router: bool,
 }
 
+/// The protocol's API, which answers under a chain's id its approved desks and, on Ethereum and BNB
+/// Chain, the next block's state map.
+const API_URL: &str = "https://api.efficientdex.com/v1";
+
+/// The URL of `answer` for `chain` at the protocol's API; none for a chain with no id, which no
+/// feed builds for.
+fn api_url(chain: Chain, answer: &str) -> Option<String> {
+    let id = chain.try_id().ok()?;
+    Some(format!("{API_URL}/{id}/{answer}"))
+}
+
+/// The lowest taker tip cap served by default, wei per gas: 0.1 gwei everywhere but on Ethereum.
+/// A listing with a lower one refuses swaps an ordinary transaction there would send.
+fn default_min_tip_cap_wei(chain: Chain) -> U256 {
+    if chain == Chain::Ethereum {
+        U256::ZERO
+    } else {
+        U256::from(100_000_000u64)
+    }
+}
+
 impl EfficientPropFeedBuilder {
     /// A feed of the front on `book_config`'s chain, one of Ethereum, BNB Chain, Base, Arbitrum
     /// and Robinhood, polling the node at `rpc_url`: an http or https URL that answers for itself,
     /// as a redirect is not followed. The front and its listing-door factory have the same two
-    /// addresses on all five ([`EfficientPropDeployment::default`]). What is left to set is whose
-    /// listings to serve ([`Self::with_approved_desks`]: the feed serves nothing without) and, on
-    /// Ethereum and BNB Chain, where the next block's state comes from ([`Self::state_urls`], one
-    /// URL at least: it does not build without).
+    /// addresses on all five ([`EfficientPropDeployment::default`]). Nothing else needs setting: by
+    /// default the protocol's API names the approved desks ([`Self::with_approved_desks_url`]),
+    /// which decides whose listings are served, and on Ethereum and BNB Chain answers the next
+    /// block's state ([`Self::state_urls`]).
     ///
     /// ```
     /// # use tycho_simulation::{
     /// #     book::BookFeedConfig,
     /// #     pamm::protocols::efficient_prop::{EfficientPropFeed, EfficientPropFeedBuilder},
     /// #     snapshot_feed::errors::FeedError,
-    /// #     tycho_common::Bytes,
     /// # };
     /// # fn feed(
     /// #     book_config: BookFeedConfig,
     /// #     (rpc_url, state_url): (String, String),
-    /// #     approved_desks: Vec<Bytes>,
     /// # ) -> Result<EfficientPropFeed, FeedError> {
     /// EfficientPropFeedBuilder::new(book_config, rpc_url)
+    ///     // On Ethereum and BNB Chain, a builder's own URL answers sooner than the default.
     ///     .state_urls([state_url])
-    ///     .with_approved_desks(approved_desks)
     ///     .build()
     /// # }
     /// ```
@@ -173,14 +190,18 @@ impl EfficientPropFeedBuilder {
             rpc_url,
             deployment: EfficientPropDeployment::default(),
             rungs: DEFAULT_RUNGS,
-            min_tip_cap_wei: U256::ZERO,
+            min_tip_cap_wei: default_min_tip_cap_wei(chain),
             price_sources: BTreeSet::new(),
             versions_read_as_5: Vec::new(),
             approved_desks: Vec::new(),
-            approved_desks_url: None,
+            approved_desks_url: api_url(chain, "approved-desks"),
             approved_desks_max_age: DEFAULT_MAX_AGE,
             landing_allowance: None,
-            state_urls: Vec::new(),
+            state_urls: if matches!(chain, Chain::Ethereum | Chain::Bsc) {
+                Vec::from_iter(api_url(chain, "state"))
+            } else {
+                Vec::new()
+            },
             usd_quote_tokens,
             feed_config: Self::default_feed_config(chain),
             fallback_router: false,
@@ -205,14 +226,14 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// The lowest taker tip cap, wei per gas above the base fee, of a listing served (0 by
-    /// default, every listing). A listing refuses a swap sent with a priority fee above its cap,
-    /// which no book can enforce, so a caller who sends at a known priority fee sets it here to
-    /// leave out the listings that would refuse its swaps. A listing with no cap is always served.
+    /// The lowest taker tip cap, wei per gas above the base fee, of a listing served: by default 0,
+    /// every listing, on Ethereum and 0.1 gwei on the other chains. A listing refuses a swap sent
+    /// with a priority fee above its cap, which no book can enforce, so a caller who sends at a
+    /// known priority fee sets it here to leave out the listings that would refuse its swaps. A
+    /// listing with no cap is always served.
     ///
-    /// On BNB Chain the floor is at least the node's gas price, read at every poll: the chain's
-    /// base fee is zero, so a swap's whole gas price is its tip, and a listing capping it under
-    /// the price a swap is sent at refuses every swap.
+    /// On BNB Chain the base fee is zero, so a swap's whole gas price is its tip: a listing capping
+    /// it under the price a swap is sent at refuses every swap.
     pub fn min_tip_cap_wei(mut self, min_tip_cap_wei: U256) -> Self {
         self.min_tip_cap_wei = min_tip_cap_wei;
         self
@@ -258,9 +279,9 @@ impl EfficientPropFeedBuilder {
 
     /// The desk contracts whose listings are served, replacing any given before. Anyone can
     /// reserve a listing and post quotes to it, so a listing is served only where its maker's
-    /// desk contract (the front's `deskCellOf` of the listing's desk id) is one of these. Empty by
-    /// default: a feed built without them, and without a list from
-    /// [`Self::with_approved_desks_url`], serves nothing.
+    /// desk contract (the front's `deskCellOf` of the listing's desk id) is approved. Empty by
+    /// default. The list of [`Self::with_approved_desks_url`], read by default, replaces this set
+    /// while it is fresh; [`Self::without_approved_desks_url`] makes this set the only one.
     ///
     /// Approve a desk on each chain by itself. A desk contract's address follows from its desk's id
     /// and the front's desk code, and each front gives the ids in the order its desks are opened,
@@ -272,12 +293,13 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// A URL answering a GET with the approved desk contracts,
+    /// A URL answering a GET with the approved desk contracts, by default the protocol's own for
+    /// the chain, `https://api.efficientdex.com/v1/<chain id>/approved-desks`:
     /// `{"chainId": 1, "updatedAt": <Unix seconds>, "desks": ["0x…"]}` (`updatedAt` when the list
     /// last changed; other fields are ignored). The list is read every 15 s at most, each read
     /// given 5 s beside the polls: only the first poll waits for it, for half the request timeout
     /// at most. The last one taken replaces [`Self::with_approved_desks`]'s set, an empty list
-    /// approving nobody, until its read is ten minutes old
+    /// approving nobody, until its read is a day old
     /// ([`Self::with_approved_desks_max_age`]): whoever serves the list decides whose listings are
     /// quoted, also of desks that set does not name. Past that age that set rules less every desk
     /// the list left out. Before this process has read a list that set rules alone, after a restart
@@ -291,15 +313,22 @@ impl EfficientPropFeedBuilder {
     /// The URL must be https, or http to a loopback host, and a redirect it answers is not
     /// followed: it is a failed read.
     ///
-    /// Without a list URL, the desks given to [`Self::with_approved_desks`] are the whole set, and
-    /// they rule.
+    /// Without a list URL ([`Self::without_approved_desks_url`]), the desks given to
+    /// [`Self::with_approved_desks`] are the whole set, and they rule.
     pub fn with_approved_desks_url(mut self, url: impl Into<String>) -> Self {
         self.approved_desks_url = Some(url.into());
         self
     }
 
+    /// Reads no list of approved desks: the feed serves the desks given to
+    /// [`Self::with_approved_desks`] and no other, and nothing where none is given.
+    pub fn without_approved_desks_url(mut self) -> Self {
+        self.approved_desks_url = None;
+        self
+    }
+
     /// How old the read of [`Self::with_approved_desks_url`]'s list may be while the list rules:
-    /// ten minutes by default, and 30 s, two reads, at the least, under which the feed does not
+    /// a day by default, and 30 s, two reads, at the least, under which the feed does not
     /// build. It bounds how long a list rules while its URL fails. While the URL answers, a desk
     /// the list drops leaves with the next read, whatever this is.
     pub fn with_approved_desks_max_age(mut self, max_age: Duration) -> Self {
@@ -312,15 +341,13 @@ impl EfficientPropFeedBuilder {
     /// the pool the solver names in the swap's `user_data` where the door quotes less or cannot
     /// fill, as in a block without the maker's update, where the direct path reverts the route.
     /// Components then carry [`FALLBACK_PROTOCOL_SYSTEM`] rather than [`PROTOCOL_SYSTEM`], which is
-    /// what selects the fallback encoder, and every swap is charged the cheaper of the router's two
-    /// branches. On Ethereum only, whose router its figures were measured through, and only for a
-    /// deployment that names its front's implementations, each one they were measured on
-    /// (`FALLBACK_MEASURED_ON`, none yet): any other feed given it does not build.
+    /// what selects the fallback encoder. tycho-execution encodes such a swap on a chain whose
+    /// `fallback` executor its config names: Ethereum and Base today.
     ///
-    /// The books are the direct path's, and tycho-execution adds the router's own work to a
-    /// `fallback:` swap. A listing with a credit mode is published direct whatever this says,
-    /// under [`PROTOCOL_SYSTEM`]: the router's quote runs the listing's route once more, which no
-    /// figure covers.
+    /// The books are the direct path's, a swap is charged what its fill at the door is charged
+    /// sent direct, and tycho-execution adds the router's own work. A swap that falls back is
+    /// charged the same, whatever the solver's pool costs. A listing with a credit mode names twice
+    /// the gas limit addition, since the router's quote runs the listing's route once more.
     pub fn with_fallback_router(mut self) -> Self {
         self.fallback_router = true;
         self
@@ -335,9 +362,9 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// How long a route priced from a book may take to land after the book stops being served:
-    /// a side is published only while its word and depth stand that long past the snapshot's
-    /// life. Two seconds by default on Base, Arbitrum and Robinhood.
+    /// How long a route priced from a book may take to land after the book stops being served: a
+    /// side quotes only until that long before its word, or the print it reads, runs out. Two
+    /// seconds by default on Base, Arbitrum and Robinhood.
     ///
     /// On Ethereum a side quotes until its life's last block's time less this, one second by
     /// default: a shorter allowance quotes a block's book for longer, and leaves a route sent
@@ -355,16 +382,16 @@ impl EfficientPropFeedBuilder {
     }
 
     /// The state endpoints to read the next block's state map from, on Ethereum and BNB Chain
-    /// (required there, refused elsewhere): URLs answering the JSON-RPC method
-    /// `titan_getPammStateOverrides` for the chain: a builder's data hosts, or the protocol api's
-    /// `/v1/<chain id>/state` where it serves the chain. On BNB Chain a map names its block
+    /// (refused elsewhere), in place of the default one, the protocol's own,
+    /// `https://api.efficientdex.com/v1/<chain id>/state`: URLs answering the JSON-RPC method
+    /// `titan_getPammStateOverrides` for the chain. Name the builders' own URLs first: they are
+    /// nearer than the protocol's, which can stand last. On BNB Chain a map names its block
     /// (`blockNumber`) and no slot, and until a URL answers one the feed serves nothing there.
     /// Every poll asks each and keeps only the maps for the block after the latest one. Each
-    /// listing is quoted from one answer, the first URL's in this order that writes its quote's
-    /// stamp slot with a stamp that block fills, and only when that answer also writes the price
-    /// contract it reads. Name the fastest URL first: where two answers for the block carry
-    /// different updates, the first URL's is quoted even if the other's is newer. A URL may carry a
-    /// key, in its query or its userinfo; it is never logged, nor is any part of it.
+    /// listing is quoted from one answer, the one with its maker's newest quote among those that
+    /// write it for that block and also write the price contract it reads; the order here settles
+    /// only a tie. A URL may carry a key, in its query or its userinfo; it is never logged, nor is
+    /// any part of it.
     ///
     /// Each URL must be https, or http to a loopback host (a local proxy), and a redirect it
     /// answers is not followed: it is a failed read.
@@ -375,11 +402,10 @@ impl EfficientPropFeedBuilder {
 
     /// Tune the poll loop (poll cadence, request timeout, failure limit). On Base, Arbitrum and
     /// Robinhood `request_timeout`, `max_snapshot_age` and [`Self::landing_allowance`] together are
-    /// how long a maker's word must still stand for its listing to be served, unless it reads a
-    /// print: a word stands 30 s at most, so the feed does not build where they come to that. By
-    /// default they come to 8 s. A maker that posts every second is then quoted on every poll with
-    /// a word of 11 s: the 8 s, the second until the next post, the time a post takes to land, and
-    /// the small allowance the front takes off a word's life.
+    /// a book's life: a maker's word stands 30 s at most, so the feed does not build where they
+    /// come to that. By default they come to 8 s. A side whose word runs out sooner quotes until a
+    /// route sent then still lands on it, so a maker posting every second is quoted at every moment
+    /// with a word of about 4 s.
     pub fn feed_config(mut self, feed_config: HttpFeedConfig) -> Self {
         self.feed_config = feed_config;
         self
@@ -405,7 +431,9 @@ impl EfficientPropFeedBuilder {
     ///   of the front's storage (about 0.54M gas, and 16 KB of hex each way), `ceil(5n / 48)`
     ///   asking each door's front, listing, base and fills, `ceil(34n / 48)` for the quotes at the
     ///   read's block, with two calls to each listing's pool, its code version and its compliance
-    ///   hook, and `ceil(32n / 45)` for the quotes at the life's end, under a block override;
+    ///   hook, and `ceil(32n / 45)` for the quotes at the life's end, under a block override
+    ///   (listings whose words end at another block within the life are asked there, in `eth_call`s
+    ///   of their own);
     /// - where `p` of the listings read a price print, `ceil(4p / 45)` more under each block
     ///   override at the last block of each second of the life between the read's block and its
     ///   last, asking each of their sides two quotes: `4p` quotes for each second asked. That is
@@ -427,14 +455,18 @@ impl EfficientPropFeedBuilder {
     ///   each block between it and the next ask, five blocks where the front's clock steps 200 ms
     ///   and one where it steps a second, each asking every size of their sides.
     ///
-    /// A credit listing served is sampled at up to seven sizes more a side, asks the front's plan
-    /// beside each of its quotes, twice its calls, and its pool thirteen calls more, nine for its
-    /// lenders, two for what it holds of the pair and two for what its direct lane pays of that.
+    /// A credit listing served is sampled at up to ten sizes more a side, seven even steps and
+    /// three about the end of its pool's own tokens. It asks the front's plan beside each of its
+    /// quotes, and its pool's `swapSteps` where the pool answers that: two or three calls a size.
+    /// Its pool is asked fifteen calls more, nine for its lenders, two for what it holds of the
+    /// pair, two for what its direct lane pays of that and two for the lender steps it can take.
     /// Where a side of it may route, a request before the doors' asks its door at the read's block
-    /// across its token's scale, 17 to 34 sizes, how far the route reaches. A side whose route
-    /// reaches past its pool's own tokens is then sampled at those of them it fills and at seven
-    /// sizes between the last and the next, up to about 30 more. Each is a door quote and a plan at
-    /// a routed fill's gas, several times a plain quote's.
+    /// across its token's scale, 17 to 34 sizes, how far the route reaches, and the pool's
+    /// `swapSteps` beside them where a swap can take two lender steps. A side whose route reaches
+    /// past its pool's own tokens is then sampled at those of them it fills and at eight sizes up
+    /// to the next, up to about 31 more, at two about the end of the first of two steps, and at up
+    /// to twelve that narrow the gaps the last poll left. Each is asked at a routed fill's gas,
+    /// several times a plain quote's.
     ///
     /// Where the listings are of several pools, each pool's doors are asked in requests of their
     /// own, 64 pools at a time: past the listings' read, the counts above are each pool's. A poll's
@@ -447,8 +479,9 @@ impl EfficientPropFeedBuilder {
     /// only part of the pools and each of those took longer twice in a row, all of those are left
     /// out so. Makers whose books must not wait for one another's can each be given a feed of their
     /// own, by a builder each with its own approved desks, added under a label of its own: name the
-    /// desks with [`Self::with_approved_desks`] and give these feeds no list URL, since a list
-    /// replaces that set and feeds that share one each serve every maker on it. Two feeds can then
+    /// desks with [`Self::with_approved_desks`] and build these feeds
+    /// [`Self::without_approved_desks_url`], since a list replaces that set and feeds that share
+    /// one each serve every maker on it. Two feeds can then
     /// hold books of one pool: each book names its pool in its `pool_address` static attribute.
     ///
     /// One listing reading no print makes 12 calls a poll, 8 `eth_getStorageAt` and 4 `eth_call`,
@@ -462,33 +495,31 @@ impl EfficientPropFeedBuilder {
     /// 4 s after the last refresh. For such an endpoint, set a longer `poll_interval` with
     /// [`Self::feed_config`].
     ///
-    /// On Ethereum a poll that samples is four requests to the node and one POST to each state
-    /// URL, sent with the first: four POSTs a second to each URL at 250 ms. The first request is
-    /// the latest header (`eth_getBlockByNumber`), and every request after it names its block by
-    /// that header's hash where the node answers it (EIP-1898), at the latest block or by its
-    /// number where it does not. The node is asked as on Base, less BaseTime, and, before the
-    /// doors, each listing's quote contract (`ceil(n / 48)` `eth_call`s) and its settings and
-    /// live-source words (`2n` `eth_getStorageAt` calls, and one for each desk contract and two a
-    /// listing from it) at the latest block, from which the accounts each listing is asked under
-    /// are picked. Every quote is asked at one block, the next, and again at the block after for
-    /// the listings that carry: `ceil(34n / 46)` `eth_call`s for the quotes and the pools' two
-    /// calls, at each time that block is asked at, and `ceil(32c / 46)` more for `c` carrying
-    /// listings. No print or hold asks are made. On BNB Chain the second request, the listings',
-    /// also reads the head's parent's header (`eth_getBlockByNumber`), for the time between the
-    /// two, and the node's gas price (`eth_gasPrice`).
+    /// On Ethereum a poll that samples is four requests to the node and one POST to each state URL,
+    /// sent with the first: four POSTs a second to each URL at 250 ms. The first request is the
+    /// latest header (`eth_getBlockByNumber`), and every request after it names its block by that
+    /// header's hash where the node answers it (EIP-1898), at the latest block or by its number
+    /// where it does not. The node is asked as on Base, less BaseTime, and, before the doors, each
+    /// listing's quote contract (`ceil(n / 48)` `eth_call`s) and its settings and live-source words
+    /// (`2n` `eth_getStorageAt` calls, and one for each desk contract and two a listing from it) at
+    /// the latest block, from which the accounts each listing is asked under are picked. Every
+    /// quote is asked at one block, the next, and again at the block after for the listings that
+    /// carry: `ceil(34n / 46)` `eth_call`s for the quotes and the pools' two calls, at each time
+    /// that block is asked at, and `ceil(32c / 46)` more for `c` carrying listings. No print or
+    /// hold asks are made. On BNB Chain the second request, the listings', also reads the head's
+    /// parent's header (`eth_getBlockByNumber`), for the time between the two.
     ///
-    /// What the node answered at a head by its hash with no override is not asked again there:
-    /// the listings, the implementation and every storage word are read once a head, the
-    /// listings' words in the listings' request at a head not read yet. A poll that finds nothing
-    /// the doors read changed since the last poll that sampled them asks no door: it is the
-    /// header alone, one call, and the POSTs, and publishes that poll's samples (see the module
-    /// doc of `efficient_prop`, "On Ethereum"); so is a poll finding no state map for the next
-    /// block. Between two blocks that is every poll but the ones a state URL answers a new update
-    /// on, and each of those is the header and the doors' `eth_call`s alone. On BNB Chain every
-    /// poll reads the gas price beside, and with more than eight approved desks a poll reads the
-    /// words of the next eight until it has read each desk's at that head. At 100 ms the polls that
-    /// find nothing changed there make up to 20 calls a second, and each state URL is sent ten
-    /// POSTs a second.
+    /// What the node answered at a head by its hash with no override is not asked again there: the
+    /// listings, the implementation and every storage word are read once a head, the listings'
+    /// words in the listings' request at a head not read yet. A poll that finds nothing the doors
+    /// read changed since the last poll that sampled them asks no door: it is the header alone, one
+    /// call, and the POSTs, and publishes that poll's samples (see the module doc of
+    /// `efficient_prop`, "On Ethereum"); so is a poll finding no state map for the next block.
+    /// Between two blocks that is every poll but the ones a state URL answers a new update on, and
+    /// each of those is the header and the doors' `eth_call`s alone. With more than eight approved
+    /// desks a poll reads the words of the next eight until it has read each desk's at that head.
+    /// At BNB Chain's 100 ms the polls that find nothing changed make ten calls a second, and each
+    /// state URL is sent ten POSTs a second.
     pub fn default_feed_config(chain: Chain) -> HttpFeedConfig {
         HttpFeedConfig {
             poll_interval: if chain == Chain::Bsc {
@@ -509,17 +540,16 @@ impl EfficientPropFeedBuilder {
     /// The feed of the chain's own path.
     ///
     /// Fails for a chain other than Ethereum, Base, BNB Chain, Arbitrum and Robinhood, for Ethereum
-    /// or BNB Chain without a state URL or another with one, for an RPC URL, a state URL or a desk
+    /// or BNB Chain given no state URL or another given one, for an RPC URL, a state URL or a desk
     /// list URL that is not one, for an RPC URL that is neither http nor https, for a state URL or
     /// a desk list URL that is neither https nor http to a loopback host, for a desk list's largest
     /// age under 30 s, for a `min_tvl_usd` that is negative or not finite, for a front, factory or
     /// implementation that is not an address or is the zero address, for a pool code version that
     /// cannot be read as 5, for a feed config that never withdraws a snapshot, for one whose books
-    /// must hold for as long as a maker's word stands or longer ([`Self::feed_config`]), for a
-    /// number of sizes outside 1 to 64, and for the fallback router off Ethereum or on a front its
-    /// figures were not measured on. The node's chain is checked on every poll, which fails fatally
-    /// when the node serves another one the front stands on; where no front stands there, each poll
-    /// fails and is retried.
+    /// must hold for as long as a maker's word stands or longer ([`Self::feed_config`]), and for a
+    /// number of sizes outside 1 to 64. The node's chain is checked on every poll, which fails
+    /// fatally when the node serves another one the front stands on; where no front stands there,
+    /// each poll fails and is retried.
     pub fn build(self) -> Result<EfficientPropFeed, FeedError> {
         telemetry::init();
         let chain = self.book_config.chain;
@@ -569,12 +599,6 @@ impl EfficientPropFeedBuilder {
                 Some(NextBlockReader::new_in(urls, self.feed_config.request_timeout / 2, cadence)?)
             }
         };
-        if self.fallback_router && chain != Chain::Ethereum {
-            return Err(FeedError::InvalidInput(format!(
-                "Efficient PropAMM through the fallback router is served on Ethereum only, where \
-                 its gas was measured, not {chain}"
-            )));
-        }
         let mut versions = BTreeSet::from([POOL_VERSION]);
         for version in self.versions_read_as_5 {
             if version <= 3 || !versions.insert(version) {
@@ -637,22 +661,6 @@ impl EfficientPropFeedBuilder {
             return Err(FeedError::InvalidInput(
                 "Efficient PropAMM front, factory or implementation is the zero address: a \
                  deployment left unset"
-                    .into(),
-            ));
-        }
-        // The fallback router's figures were measured on builds of the front listed in
-        // `FALLBACK_MEASURED_ON`: a feed through the router for any other front, or for one whose
-        // implementations the deployment does not name, does not build, because every swap would
-        // be charged a figure whose relation to its cost is unknown.
-        let measured = !implementations.is_empty() &&
-            implementations
-                .iter()
-                .all(fallback_measured_on);
-        if self.fallback_router && !measured {
-            return Err(FeedError::InvalidInput(
-                "Efficient PropAMM fallback charge is unmeasured for this build: a feed through \
-                 the fallback router builds only where the deployment names its front's \
-                 implementations, each one the router's gas figures were measured on"
                     .into(),
             ));
         }
@@ -900,8 +908,7 @@ fn unix_now_ms() -> u64 {
 /// one side and clears the TVL floor.
 #[derive(Debug, Clone)]
 pub(super) struct EfficientPropBookAssembler {
-    /// Whether the listings settle through the fallback router, as the caller asks. A listing with
-    /// a credit mode is published direct whatever this says.
+    /// Whether the listings settle through the fallback router, as the caller asks.
     pub(super) through_fallback: bool,
     pub(super) book_config: BookFeedConfig,
     pub(super) usd_quote_tokens: Arc<HashSet<Bytes>>,
@@ -945,7 +952,7 @@ impl EfficientPropBookAssembler {
             // By the listing's credit mode, not by the sizes this book serves: a credit listing cut
             // to its custody sizes still fills through the route where custody falls short at the
             // fill.
-            let expected_gas = state.expected_gas(door.credit.is_some());
+            let expected_gas = EfficientPropState::expected_gas(door.credit.is_some());
             let mut book = pair_book(
                 system,
                 PROTOCOL_TYPE,
@@ -984,10 +991,13 @@ impl EfficientPropBookAssembler {
                         .insert(attribute.to_string(), number(until.unix_ms));
                 }
             }
+            // The fallback router asks the door for its quote ahead of the fill, which runs a
+            // credit listing's route twice.
+            let runs = if self.through_fallback { 2 } else { 1 };
             let gas_limit_addition = door
                 .credit
                 .as_ref()
-                .map_or(GAS_LIMIT_ADDITION, |credit| credit.gas_limit_addition);
+                .map_or(GAS_LIMIT_ADDITION, |credit| credit.gas_limit_addition * runs);
             for (attribute, gas) in [
                 (EXPECTED_GAS_ATTRIBUTE, expected_gas),
                 (GAS_LIMIT_ADDITION_ATTRIBUTE, Some(gas_limit_addition)),
@@ -1004,26 +1014,27 @@ impl EfficientPropBookAssembler {
     }
 
     /// The door's state, or `None` when its tokens are not served or neither side quotes. A side
-    /// quotes nothing when its word or depth runs out before the end of its life on the front's
-    /// clock (the book's, or sooner where its print lapses within it), since a route priced from
-    /// it could not land before the listing stops filling; or when its samples do not hold until
-    /// then.
+    /// quotes nothing when its samples do not hold until the end of its life on the front's clock:
+    /// the book's, or sooner where its word or its print runs out within it.
     ///
-    /// A side whose print lapses within the book's life quotes only until the last moment a route
-    /// sent then lands while the print lives: its life's end, less the landing allowance and how
-    /// far the front's clock leads the wall clock. A side that would quote for less than
-    /// [`MIN_SIDE_SERVED_MS`] from now quotes nothing.
+    /// A side whose life ends within the book's quotes only until the last moment a route sent then
+    /// lands before it: its life's end, less the landing allowance and how far the front's clock
+    /// leads the wall clock. A side that would quote for less than [`MIN_SIDE_SERVED_MS`] from now
+    /// quotes nothing.
     fn state(&self, door: &DoorRead, read: &DoorsRead, now_ms: u64) -> Option<EfficientPropState> {
         let base = Bytes::from(door.base.to_vec());
         let quote = Bytes::from(door.quote.to_vec());
         let (base_token, quote_token) = self
             .book_config
             .pair_tokens(&base, &quote)?;
+        let holes = door
+            .credit
+            .as_ref()
+            .is_some_and(|credit| credit.holes);
         let side = |samples: &Samples,
                     route_from: Option<U256>,
                     rung_gas: Option<&RungGasMap>,
                     walk: Option<SideWalk>,
-                    runs_out_ms: u64,
                     holds: bool,
                     side_until_ms: u64,
                     name: &str|
@@ -1052,17 +1063,6 @@ impl EfficientPropBookAssembler {
                 }
                 deadline = Some(Deadline::at_unix_ms(deadline_ms, now_ms));
             }
-            if quotes && runs_out_ms < until_ms {
-                debug!(
-                    listing = door.listing,
-                    door = %door.door,
-                    side = name,
-                    runs_out_ms,
-                    until_ms,
-                    "skipping side whose word or depth runs out before a route could land"
-                );
-                return (Ladder::from_samples(&[], None), None);
-            }
             if quotes && !holds {
                 debug!(
                     listing = door.listing,
@@ -1073,10 +1073,7 @@ impl EfficientPropBookAssembler {
                 );
                 return (Ladder::from_samples(&[], None), None);
             }
-            let ladder = match rung_gas {
-                Some(rung_gas) => Ladder::from_stepped_samples(samples, route_from, rung_gas),
-                None => Ladder::from_samples(samples, route_from),
-            };
+            let ladder = Ladder::of(samples, route_from, rung_gas, holes);
             // A side with no limit has nothing to hand a solver: it fills nothing, or at one size
             // alone.
             if ladder.limit().is_none() {
@@ -1108,7 +1105,6 @@ impl EfficientPropBookAssembler {
             credit.and_then(|credit| credit.bid_route_from),
             credit.and_then(|credit| credit.bid_rung_gas.as_ref()),
             door.bid_walk,
-            door.runs_out_ms,
             door.bid_holds,
             door.bid_until_ms,
             "bid",
@@ -1118,7 +1114,6 @@ impl EfficientPropBookAssembler {
             credit.and_then(|credit| credit.ask_route_from),
             credit.and_then(|credit| credit.ask_rung_gas.as_ref()),
             door.ask_walk,
-            door.runs_out_ms,
             door.ask_holds,
             door.ask_until_ms,
             "ask",
@@ -1142,9 +1137,7 @@ impl EfficientPropBookAssembler {
                 bid,
                 ask,
             )
-            // A listing with a credit mode is sent direct: the router's quote of its door would run
-            // its route once more, which no figure counts.
-            .with_fallback_router(self.through_fallback && credit.is_none())
+            .with_fallback_router(self.through_fallback)
             .with_route_gas(
                 credit
                     .and_then(|credit| credit.route_gas)
@@ -1157,8 +1150,8 @@ impl EfficientPropBookAssembler {
     }
 }
 
-/// The protocol system a listing's book is published under: the fallback router's where its
-/// state is charged as settling through it, the listings' own where it is sent direct.
+/// The protocol system a listing's book is published under: the fallback router's where it settles
+/// through it, the listings' own where it is sent direct.
 fn protocol_system(state: &EfficientPropState) -> &'static str {
     if state.through_fallback {
         FALLBACK_PROTOCOL_SYSTEM
@@ -1271,6 +1264,7 @@ mod tests {
     fn feed_builder(book_config: BookFeedConfig, node_url: String) -> EfficientPropFeedBuilder {
         EfficientPropFeedBuilder::new(book_config, node_url)
             .with_deployment(deployment())
+            .without_approved_desks_url()
             .with_approved_desks(approved_desks())
     }
 
@@ -1395,21 +1389,6 @@ mod tests {
             let chords = Ladder::new(side.points().to_vec(), None).unwrap();
             assert_eq!(*side != chords, walked, "{direction:?}: {side:?}");
         }
-    }
-
-    /// The fallback router's figures were measured through Ethereum's router alone, so a feed on
-    /// Base refuses it.
-    #[test]
-    fn the_builder_refuses_the_fallback_router_on_base() {
-        let error = feed_builder(book_config(), "http://node".to_string())
-            .with_fallback_router()
-            .build()
-            .unwrap_err();
-
-        assert!(
-            matches!(&error, FeedError::InvalidInput(m) if m.contains("Ethereum only")),
-            "{error}"
-        );
     }
 
     /// A token whose probe, ten to its decimals and twelve more, passes 256 bits is taken as one
@@ -1538,25 +1517,28 @@ mod tests {
     }
 
     /// A poll may take two seconds, a published snapshot may then be served for four, and a route
-    /// priced from it needs two more to land, so a word that stops standing sooner than eight
-    /// seconds after the wall clock at the poll's start publishes no book; one that stands
-    /// exactly that long does. The wall clock counts to the millisecond, however far into the
-    /// block's second the read lands.
+    /// priced from it needs two more to land, so a word standing eight seconds after the wall clock
+    /// at the poll's start is served for as long as its book. One that stops standing sooner, such
+    /// as a word of four seconds, is served until the last moment a route then sent lands on it,
+    /// and left out where that is under 200 ms away. The wall clock counts to the millisecond,
+    /// however far into the block's second the read lands.
     #[rstest]
-    #[case::standing_past_the_books_life(0, 0, true)]
-    #[case::running_out_within_it(0, 1, false)]
-    #[case::read_late_in_the_second_standing(999, 0, true)]
-    #[case::read_late_in_the_second_running_out(999, 1, false)]
+    #[case::the_books_life(BOOK_LIFE_MS, true, None)]
+    #[case::a_millisecond_less(BOOK_LIFE_MS - 1, true, Some(BOOK_LIFE_MS - 1 - LANDING_MS))]
+    #[case::four_seconds(4_000, true, Some(4_000 - LANDING_MS))]
+    #[case::the_least_served(LANDING_MS + MIN_SIDE_SERVED_MS, true, Some(MIN_SIDE_SERVED_MS))]
+    #[case::less(LANDING_MS + MIN_SIDE_SERVED_MS - 1, false, None)]
     #[tokio::test]
-    async fn a_word_running_out_before_a_route_could_land_is_left_out(
-        #[case] into_the_second_ms: u64,
-        #[case] older_ms: u64,
+    async fn a_word_is_served_for_as_long_as_a_route_sent_lands_on_it(
+        #[case] stands_ms: u64,
         #[case] served: bool,
+        #[case] ends_in_ms: Option<u64>,
+        #[values(0, 999)] into_the_second_ms: u64,
     ) {
         let now_ms = NODE_TIMESTAMP * 1000 + into_the_second_ms;
         let mut listing = FakeListing::weth_usdc(1);
         // The word's first millisecond out is its maker time plus its life plus one.
-        listing.maker_ms = now_ms + BOOK_LIFE_MS - MAX_TTL_MS - 1 - older_ms;
+        listing.maker_ms = now_ms + stands_ms - MAX_TTL_MS - 1;
         let server = FakeNode::new(vec![listing])
             .spawn()
             .await;
@@ -1568,11 +1550,57 @@ mod tests {
             .books;
 
         assert_eq!(books.len(), usize::from(served));
+        if served {
+            assert_eq!(ends_of(state_of(&books, 1)), [ends_in_ms.map(|ms| now_ms + ms); 2]);
+        }
     }
 
     /// How long past the read, by default, a book must hold: a poll's request timeout, the
     /// snapshot's age limit and the landing allowance, 2 + 4 + 2 seconds.
     const BOOK_LIFE_MS: u64 = 8_000;
+
+    /// Beside a node, a chain is all a builder is given: by default the protocol's API names its
+    /// approved desks and, where makers' updates land in the block that fills them, answers its
+    /// next block's state, and a tip cap under 0.1 gwei is not served off Ethereum.
+    #[rstest]
+    #[case::ethereum(Chain::Ethereum, 1, true, 0)]
+    #[case::bnb(Chain::Bsc, 56, true, 100_000_000)]
+    #[case::base(Chain::Base, 8453, false, 100_000_000)]
+    #[case::arbitrum(Chain::Arbitrum, 42161, false, 100_000_000)]
+    #[case::robinhood(Chain::Robinhood, 4663, false, 100_000_000)]
+    fn a_chain_alone_sets_up_its_feed(
+        #[case] chain: Chain,
+        #[case] number: u64,
+        #[case] has_state: bool,
+        #[case] min_tip_cap_wei: u64,
+    ) {
+        let url = |answer: &str| format!("https://api.efficientdex.com/v1/{number}/{answer}");
+        let given_a_chain = || {
+            let config = BookFeedConfig { chain, ..book_config() };
+            EfficientPropFeedBuilder::new(config, "http://node".to_string())
+        };
+
+        let builder = given_a_chain();
+
+        assert_eq!(builder.approved_desks_url, Some(url("approved-desks")));
+        assert_eq!(builder.state_urls, Vec::from_iter(has_state.then(|| url("state"))));
+        assert_eq!(builder.min_tip_cap_wei, U256::from(min_tip_cap_wei));
+        assert_eq!(builder.approved_desks_max_age, Duration::from_secs(86_400));
+        assert!(builder.build().is_ok());
+        // What the caller sets stands in the defaults' place.
+        let set = given_a_chain()
+            .state_urls(["https://builder".to_string()])
+            .with_approved_desks_url("https://desks")
+            .min_tip_cap_wei(U256::ZERO);
+        assert_eq!(set.state_urls, ["https://builder"]);
+        assert_eq!(set.approved_desks_url.as_deref(), Some("https://desks"));
+        assert_eq!(set.min_tip_cap_wei, U256::ZERO);
+        assert_eq!(
+            set.without_approved_desks_url()
+                .approved_desks_url,
+            None
+        );
+    }
 
     /// The book of `listing` that `books` publishes.
     fn state_of(books: &HashMap<String, Book>, listing: u32) -> &EfficientPropState {
@@ -3038,17 +3066,27 @@ mod tests {
         );
     }
 
+    /// When each side of `state` stops quoting, Unix ms: its bid, then its ask.
+    fn ends_of(state: &EfficientPropState) -> [Option<u64>; 2] {
+        [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase].map(|direction| {
+            state
+                .side_until(direction)
+                .map(|until| until.unix_ms)
+        })
+    }
+
     /// The word's life is capped at the front's: a word posted with a longer one runs out as
     /// if it had the cap.
     #[tokio::test]
     async fn a_word_lives_no_longer_than_the_fronts_cap() {
+        let now_ms = NODE_TIMESTAMP * 1000;
         let mut listing = FakeListing::weth_usdc(1);
-        listing.maker_ms = NODE_TIMESTAMP * 1000 - MAX_TTL_MS + 3_000;
+        listing.maker_ms = now_ms - MAX_TTL_MS + 3_000;
         listing.life_s = 600;
 
-        assert!(books(FakeNode::new(vec![listing]))
-            .await
-            .is_empty());
+        let books = books(FakeNode::new(vec![listing.clone()])).await;
+
+        assert_eq!(ends_of(state_for(&books, &listing)), [Some(now_ms + 3_001 - LANDING_MS); 2]);
     }
 
     /// The gas `state` charges a swap of `amount` in `direction`, or its refusal.
@@ -3290,16 +3328,16 @@ mod tests {
 
         let books = books(FakeNode::new(vec![listing])).await;
 
-        assert_names_gas(&books[&id(1).to_string()], expected);
+        assert_names_gas(&books[&id(1).to_string()], expected, 3_500_000);
     }
 
     /// Holds `book` to the gas it names: `expected`, the charge of every swap of it where one
-    /// figure says it, and the addition to a gas limit every book carries.
-    fn assert_names_gas(book: &Book, expected: Option<u64>) {
+    /// figure says it, and `limit`, the addition to a gas limit every book carries.
+    fn assert_names_gas(book: &Book, expected: Option<u64>, limit: u64) {
         let number = |number: u64| Bytes::from(U256::from(number).to_be_bytes_trimmed_vec());
         let attributes = &book.component.static_attributes;
         assert_eq!(attributes.get(EXPECTED_GAS_ATTRIBUTE), expected.map(number).as_ref());
-        assert_eq!(attributes.get(GAS_LIMIT_ADDITION_ATTRIBUTE), Some(&number(3_500_000)));
+        assert_eq!(attributes.get(GAS_LIMIT_ADDITION_ATTRIBUTE), Some(&number(limit)));
     }
 
     /// A credit listing's bid on Base whose door reports nothing fillable, its pool holding none
@@ -3338,6 +3376,53 @@ mod tests {
                 charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
                 BigUint::from(420_000u64)
             );
+        }
+    }
+
+    /// A side whose maker shows more than its pool can fill through its lender is quoted, after a
+    /// few polls, to within 1/100 of the most its door fills, though the door names no such size,
+    /// and again once that has moved.
+    #[rstest]
+    #[tokio::test]
+    async fn the_end_of_a_side_that_borrows_is_found(
+        #[values(0, 30_000_000_000_000_000)] own: u64,
+    ) {
+        let own = U256::from(own);
+        let listing = |most: U256| {
+            let mut listing = FakeListing::weth_usdc(1);
+            listing.credit_mode = 2;
+            listing.bid = FakeSide {
+                credit_route: Some((own, U256::from(2_700_000_000u64))),
+                custody_most: Some(own),
+                max_in: most,
+                ..FakeSide::weth_bid()
+            };
+            listing
+        };
+        // Each a little under a size of the first asks, or of the steps past the last one filled.
+        let mosts = [310, 880, 230, 560]
+            .map(|milli| U256::from(milli) * U256::from(1_000_000_000_000_000u64));
+        let first = listing(mosts[0]);
+        let node = FakeNode::new(vec![first.clone()]);
+        let now = node.timestamp * 1000;
+        let node = Arc::new(Mutex::new(node));
+        let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+        let source = source(&server.url(), book_config(), now);
+
+        for most in mosts {
+            node.lock().unwrap().listings = vec![listing(most)];
+            for poll in 0..16 {
+                let books = source.fetch().await.unwrap().books;
+                let (top, _) = state_for(&books, &first)
+                    .side(SwapDirection::BaseToQuote)
+                    .last()
+                    .unwrap();
+                assert!(top <= most, "poll {poll}: {top} of {most}");
+                if poll >= 8 {
+                    let least = most - most / U256::from(100u8);
+                    assert!(top >= least, "poll {poll}: {top} of {most}");
+                }
+            }
         }
     }
 
@@ -3966,9 +4051,9 @@ mod tests {
     const LENDING: u8 = 0b101;
 
     /// A pool that may borrow from two lenders on one of its pairs picks one by the size, and may
-    /// refuse a size between those the two fill: its credit listing is quoted what the pool's
-    /// custody pays alone. A second lender to the pair the other way round, or one that does not
-    /// lend, leaves no such choice.
+    /// refuse a size between those the two fill. One that doesn't answer `swapSteps` names neither:
+    /// its credit listing is quoted what the pool's custody pays alone. A second lender to the pair
+    /// the other way round, or one that does not lend, leaves no such choice.
     #[rstest]
     #[case::on_one_pair(FakeLender { flags: LENDING, ..FakeLender::of(2) }, false)]
     #[case::on_the_pair_the_other_way_round(
@@ -4468,7 +4553,6 @@ mod tests {
         |node: &mut FakeNode| node.factory_front = Address::repeat_byte(0x99),
         "serves front"
     )]
-    #[case::a_reverting_door_view(|node: &mut FakeNode| node.door_view_reverts = true, "doorView")]
     #[case::a_clock_mode_a_base_front_does_not_run(
         |node: &mut FakeNode| node.clock.mode = 3,
         "clock mode 3"
@@ -4495,6 +4579,20 @@ mod tests {
 
         assert!(error.is_fatal(), "{error}");
         assert!(error.to_string().contains(reason), "{error}");
+    }
+
+    /// A `doorView` that does not answer fails the poll and not the feed: the next asks again.
+    #[tokio::test]
+    async fn a_reverting_door_view_does_not_end_the_feed() {
+        let mut node = FakeNode::new(vec![FakeListing::weth_usdc(1)]);
+        node.door_view_reverts = true;
+
+        let error = fetch(node, book_config())
+            .await
+            .unwrap_err();
+
+        assert!(!error.is_fatal(), "{error}");
+        assert!(error.to_string().contains("doorView"), "{error}");
     }
 
     /// A factory's address is known before it is deployed: until it is, polls fail and retry.
@@ -4985,9 +5083,9 @@ mod tests {
                 overrides::{MERGE_WINDOW, SLOT_SECS},
                 test_support::{
                     left_out_of_a_poll, price_contract, quote_word, spawn_shared_state_server,
-                    spawn_state_server, state_map, state_map_of, with_account, HashPins,
-                    LatestHeader, ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT, FENCE_NONE,
-                    HEAD_HASH, IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
+                    spawn_state_server, state_map, state_map_of, with_account, FakeSideSteps,
+                    HashPins, LatestHeader, ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT,
+                    FENCE_NONE, HEAD_HASH, IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
                 },
             },
             protocol::models::ProtocolComponent,
@@ -5832,12 +5930,16 @@ mod tests {
         /// A feed given no approved desk, nor a list of them, serves nothing, and says so once,
         /// when it is built.
         #[rstest]
-        #[case::none(|builder| builder, 1)]
-        #[case::a_desk(|builder: EfficientPropFeedBuilder| builder.with_approved_desks(cells([1])), 0)]
-        #[case::a_list(
-            |builder: EfficientPropFeedBuilder| builder.with_approved_desks_url("https://desks"),
+        #[case::none(EfficientPropFeedBuilder::without_approved_desks_url, 1)]
+        #[case::a_desk(
+            |builder: EfficientPropFeedBuilder| {
+                builder
+                    .without_approved_desks_url()
+                    .with_approved_desks(cells([1]))
+            },
             0
         )]
+        #[case::the_default_list(|builder| builder, 0)]
         fn a_feed_given_no_approved_desk_says_so_when_built(
             #[case] approve: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
             #[case] warnings: usize,
@@ -6260,13 +6362,12 @@ mod tests {
             assert_refused(builder, reason);
         }
 
-        /// Every listing is sent direct unless the builder is told otherwise, and one with a credit
-        /// mode whatever it is told: the router's quote of its door would run its route once more,
-        /// which no figure covers. Each book carries its path's protocol system, in its id too, and
-        /// each swap its path's figure: through the router the cheaper of its two branches, less
-        /// what the estimator adds. Beside it a book names what a fill at the door costs, which
-        /// through the router is more, and what its call adds to a gas limit; a credit listing's
-        /// fills cost one of three figures, so its book names none.
+        /// Every listing is sent direct unless the builder is told otherwise. Each book carries its
+        /// path's protocol system, in its id too, and names what its call adds to a gas limit:
+        /// twice as much on a credit listing sent through the router, whose quote of the door runs
+        /// the listing's route once more. Its swaps are charged the door's own figure on either
+        /// path, as the estimator adds the router's; a credit listing's fills cost one of several
+        /// figures, so its book names none.
         #[rstest]
         #[case::by_default(|builder| builder, false)]
         #[case::with_the_router(EfficientPropFeedBuilder::with_fallback_router, true)]
@@ -6289,13 +6390,13 @@ mod tests {
                 .books;
 
             assert_eq!(books.len(), 2);
-            let plain = if through_the_router {
-                (FALLBACK_PROTOCOL_SYSTEM, 35_181u64, Some(91_794))
+            let (system, credit_limit) = if through_the_router {
+                (FALLBACK_PROTOCOL_SYSTEM, 7_000_000)
             } else {
-                (PROTOCOL_SYSTEM, 91_000, Some(91_000))
+                (PROTOCOL_SYSTEM, 3_500_000)
             };
-            for (listing, (system, charge, expected)) in
-                [(1, plain), (2, (PROTOCOL_SYSTEM, 91_000, None))]
+            for (listing, expected, limit) in
+                [(1, Some(91_000), 3_500_000), (2, None, credit_limit)]
             {
                 let id = component_id(
                     system,
@@ -6312,10 +6413,53 @@ mod tests {
                     .as_any()
                     .downcast_ref::<EfficientPropState>()
                     .unwrap();
-                assert_eq!(state.through_fallback, system == FALLBACK_PROTOCOL_SYSTEM);
-                assert_eq!(least_charges(state), [charge; 2].map(BigUint::from), "{listing}");
-                assert_names_gas(book, expected);
+                assert_eq!(state.through_fallback, through_the_router);
+                assert_eq!(least_charges(state), [91_000u64; 2].map(BigUint::from), "{listing}");
+                assert_names_gas(book, expected, limit);
             }
+        }
+
+        /// A listing whose pool can take two lender steps at Venus names 4,500,000, and twice that
+        /// through the fallback router.
+        #[rstest]
+        #[case::sent_direct(|builder| builder, PROTOCOL_SYSTEM, 4_500_000)]
+        #[case::through_the_router(
+            EfficientPropFeedBuilder::with_fallback_router,
+            FALLBACK_PROTOCOL_SYSTEM,
+            9_000_000
+        )]
+        #[tokio::test]
+        async fn a_listing_that_can_take_two_steps_names_their_limit(
+            #[case] path: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
+            #[case] system: &str,
+            #[case] limit: u64,
+        ) {
+            let mut steps = FakeSideSteps::second_step_off(2);
+            steps.capability.two_way_cross = true;
+            let listing = FakeListing {
+                lenders: vec![
+                    FakeLender::of(2),
+                    FakeLender { tokens: (1, 0), pair: 1, ..FakeLender::of(2) },
+                ],
+                swap_steps: Some((steps.clone(), steps)),
+                ..FakeListing::ethereum_credit(1)
+            };
+            let node = FakeNode::ethereum(vec![listing])
+                .spawn()
+                .await;
+            let state = spawn_state_server(next_map(&[(1, false)])).await;
+            let builder = next_block_builder(ethereum_config(), &node.url(), [state.url()]);
+
+            let books = source_at(path(builder), NOW_MS)
+                .fetch()
+                .await
+                .unwrap()
+                .books;
+
+            assert_eq!(books.len(), 1);
+            let book = books.values().next().unwrap();
+            assert_eq!(book.component.protocol_system, system);
+            assert_names_gas(book, None, limit);
         }
 
         /// The least bid the credit listing's route fills: 0.1 WETH and over.
@@ -6733,7 +6877,7 @@ mod tests {
 
             assert_eq!(books.len(), 1);
             assert!(!routes(&books, &credit));
-            assert_names_gas(&books[&id(1).to_string()], None);
+            assert_names_gas(&books[&id(1).to_string()], None, 3_500_000);
             let state = state_for(&books, &credit);
             let bid = samples(state, SwapDirection::BaseToQuote);
             assert_eq!(bid, door_quotes(&credit, &bid, true, ETHEREUM_NEXT_TIME));
@@ -6892,38 +7036,6 @@ mod tests {
 
                 assert_eq!(logs.count("no listing served for a minute"), warnings);
                 assert_eq!(logs.count(&format!("maps_of=[{ETHEREUM_BLOCK}]")), warnings);
-            }
-        }
-
-        /// The fallback router's gas figures were measured on an earlier build of the front,
-        /// through an executor and a router config has since replaced. A feed through the router
-        /// builds only where its deployment names its front's implementations and the figures were
-        /// measured on each: one the proxy may be upgraded to is as much a build as the one it
-        /// runs.
-        #[rstest]
-        #[case::one_measured(vec![IMPLEMENTATION], true)]
-        #[case::none_named(Vec::new(), false)]
-        #[case::one_not_measured(vec![Address::repeat_byte(0x77)], false)]
-        #[case::one_of_two_not_measured(vec![IMPLEMENTATION, Address::repeat_byte(0x77)], false)]
-        fn an_ethereum_feed_through_the_router_needs_its_fronts_build_measured(
-            #[case] implementations: Vec<Address>,
-            #[case] builds: bool,
-        ) {
-            let state_url = "https://state".to_string();
-            let builder = next_block_builder(ethereum_config(), "http://node", [state_url])
-                .with_deployment(EfficientPropDeployment {
-                    implementations: implementations
-                        .into_iter()
-                        .map(bytes)
-                        .collect(),
-                    ..deployment()
-                })
-                .with_fallback_router();
-
-            if builds {
-                assert!(builder.build().is_ok());
-            } else {
-                assert_refused(builder, "fallback charge is unmeasured for this build");
             }
         }
 
@@ -7698,8 +7810,15 @@ mod tests {
         /// deadlines, whose monotonic moments are each poll's own.
         type Published = (ProtocolComponent, EfficientPropState, [Option<u64>; 2]);
 
-        /// What one poll of `source` publishes, by component id.
+        /// What one poll of `source` publishes, by component id. The gaps its last ladders left are
+        /// forgotten first, so that every poll asks the sizes a first one does.
         async fn published(source: &EfficientPropBookSource) -> BTreeMap<String, Published> {
+            source
+                .reader
+                .gaps
+                .lock()
+                .unwrap()
+                .clear();
             let snapshot = source.fetch().await.unwrap();
             snapshot
                 .books
@@ -8635,7 +8754,7 @@ mod tests {
         mod bnb {
             use super::*;
             use crate::pamm::protocols::efficient_prop::test_support::{
-                FakePrecompile, BNB_GAS_PRICE_WEI, BNB_HEAD_SUB_MS, PARENT_HASH,
+                FakePrecompile, BNB_HEAD_SUB_MS, PARENT_HASH,
             };
 
             /// The fake node's latest block's milliseconds.
@@ -8728,8 +8847,8 @@ mod tests {
             }
 
             /// The head's parent's header, which the chain's block time is checked against, is
-            /// asked in the request that reads the listings, beside the gas price: no request of
-            /// its own holds up a poll at a new head.
+            /// asked in the request that reads the listings: no request of its own holds up a poll
+            /// at a new head.
             #[tokio::test]
             async fn a_bnb_poll_reads_the_heads_parent_beside_the_listings() {
                 let node = FakeNode::bnb(vec![FakeListing::ethereum(1)]);
@@ -8757,7 +8876,7 @@ mod tests {
                     .unwrap()
                     .iter()
                     .filter(|body| body.contains("eth_getBlockByNumber"))
-                    .map(|body| body.contains("eth_gasPrice"))
+                    .map(|body| body.contains("eth_call"))
                     .collect();
                 assert_eq!(headers, [false, true], "the latest header, then its parent's");
             }
@@ -8823,14 +8942,14 @@ mod tests {
 
             /// A side's life is timed from the head's milliseconds by the chain's 450 ms blocks, so
             /// the read checks both against the chain: the head's header must name its
-            /// milliseconds, and its parent's, of the hash the head names, must be 450 ms before
-            /// them. A chain whose blocks come faster seals the next block before such a side
-            /// ends; one whose head came later than that (a missed turn) serves nothing for that
-            /// head alone.
+            /// milliseconds, and its parent's, of the hash the head names, must be at least 450 ms
+            /// before them. A chain whose blocks come faster seals the next block before such a
+            /// side ends; a head that came later than that (a missed turn) says nothing of the
+            /// next.
             #[rstest]
             #[case::on_its_cadence(Some(HEAD_MS), Some(450), PARENT_HASH, true)]
             #[case::faster_blocks(Some(HEAD_MS), Some(400), PARENT_HASH, false)]
-            #[case::a_later_head(Some(HEAD_MS), Some(900), PARENT_HASH, false)]
+            #[case::a_later_head(Some(HEAD_MS), Some(900), PARENT_HASH, true)]
             #[case::a_parent_naming_no_milliseconds(Some(HEAD_MS), None, PARENT_HASH, false)]
             #[case::another_parent(Some(HEAD_MS), Some(450), B256::repeat_byte(0xbb), false)]
             #[case::a_head_naming_no_milliseconds(None, Some(450), PARENT_HASH, false)]
@@ -8949,36 +9068,43 @@ mod tests {
 
             /// BNB Chain's base fee is zero, so a swap's whole gas price is its tip, and a listing
             /// capping the tip under the price a swap is sent at refuses every swap: a listing
-            /// whose cap is under the node's gas price is not served, nor one under the caller's
-            /// floor where that is higher. A listing with no cap is.
+            /// whose cap is under 0.1 gwei is not served unless the caller sets a lower floor,
+            /// whatever gas price the node names (it is not asked: the fake node answers none). The
+            /// operator hears of it once. A listing with no cap is served.
             #[rstest]
-            #[case::under_the_gas_price(1 | (7 << 12), BNB_GAS_PRICE_WEI, 0, false)]
-            #[case::at_the_gas_price(5 | (7 << 12), BNB_GAS_PRICE_WEI, 0, true)]
-            #[case::under_a_higher_gas_price(5 | (7 << 12), 60_000_000, 0, false)]
-            #[case::under_the_callers_floor(5 | (7 << 12), BNB_GAS_PRICE_WEI, 60_000_000, false)]
-            #[case::no_cap(0, 60_000_000, 0, true)]
+            #[case::under_the_default(5 | (7 << 12), None, false)]
+            #[case::at_the_default(1 | (8 << 12), None, true)]
+            #[case::under_the_callers_floor(1 | (8 << 12), Some(200_000_000), false)]
+            #[case::at_the_callers_lower_floor(5 | (7 << 12), Some(50_000_000), true)]
+            #[case::no_cap(0, None, true)]
             #[tokio::test]
-            async fn a_bnb_listing_capping_the_tip_under_the_gas_price_is_not_served(
+            async fn a_bnb_listing_capping_the_tip_under_the_floor_is_not_served(
                 #[case] tip_cap: u16,
-                #[case] gas_price_wei: u64,
-                #[case] min_tip_cap_wei: u64,
+                #[case] floor_wei: Option<u64>,
                 #[case] served: bool,
             ) {
                 let listing = FakeListing { tip_cap, ..FakeListing::ethereum(1) };
-                let mut node = FakeNode::bnb(vec![listing]);
-                node.gas_price_wei = gas_price_wei;
-                let node = node.spawn().await;
+                let node = FakeNode::bnb(vec![listing])
+                    .spawn()
+                    .await;
                 let state = spawn_state_server(bnb_map(&[(1, false)])).await;
-                let builder = next_block_builder(bnb_config(), &node.url(), [state.url()])
-                    .min_tip_cap_wei(U256::from(min_tip_cap_wei));
+                let mut builder = next_block_builder(bnb_config(), &node.url(), [state.url()]);
+                if let Some(floor) = floor_wei {
+                    builder = builder.min_tip_cap_wei(U256::from(floor));
+                }
+                let source = source_at(builder, NOW_MS);
+                let logs = Logs::default();
+                let _logging = logs.warnings();
 
-                let books = source_at(builder, NOW_MS)
-                    .fetch()
-                    .await
-                    .unwrap()
-                    .books;
+                for _ in 0..2 {
+                    let books = source.fetch().await.unwrap().books;
+                    assert_eq!(books.len(), usize::from(served));
+                }
 
-                assert_eq!(books.len(), usize::from(served));
+                assert_eq!(
+                    logs.count("caps the taker's tip under the feed's floor"),
+                    usize::from(!served)
+                );
             }
 
             /// A node's latest block may be a second (its next two blocks' reach) plus the lag
@@ -9074,9 +9200,9 @@ mod tests {
 
                 let plain = least_charges(state_for(&books, &plain));
                 assert_eq!(plain, [91_000u64; 2].map(BigUint::from));
-                assert_names_gas(&books[&id(1).to_string()], Some(91_000));
+                assert_names_gas(&books[&id(1).to_string()], Some(91_000), 3_500_000);
                 assert!(routes(&books, &credit));
-                assert_names_gas(&books[&id(2).to_string()], None);
+                assert_names_gas(&books[&id(2).to_string()], None, 3_500_000);
             }
 
             /// A front keeping its makers' updates in another chain's lane kind ends the feed, as
@@ -9229,24 +9355,12 @@ mod tests {
                 assert!(matches!(error, FeedError::Connection(_)), "{error}");
             }
 
-            /// BNB Chain needs a state URL, as Ethereum does, and is not served through the
-            /// fallback router.
-            #[rstest]
-            #[case::no_state_url(None, |builder| builder, "needs a state URL")]
-            #[case::the_fallback_router(
-                Some("https://state"),
-                EfficientPropFeedBuilder::with_fallback_router,
-                "Ethereum only"
-            )]
-            fn the_builder_refuses_what_bnb_cannot_run(
-                #[case] state_url: Option<&str>,
-                #[case] path: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
-                #[case] reason: &str,
-            ) {
-                let state_urls = state_url.map(ToString::to_string);
-                let builder = next_block_builder(bnb_config(), "http://node", state_urls);
+            /// BNB Chain needs a state URL, as Ethereum does.
+            #[test]
+            fn a_bnb_feed_without_a_state_url_is_refused() {
+                let builder = next_block_builder(bnb_config(), "http://node", None);
 
-                assert_refused(path(builder), reason);
+                assert_refused(builder, "needs a state URL");
             }
         }
     }
@@ -9590,7 +9704,6 @@ mod tests {
                     bid_walk: None,
                     ask_walk: None,
                     tip_cap_wei: None,
-                    runs_out_ms: now_ms + 30_000,
                     bid_holds,
                     ask_holds: true,
                     bid_until_ms: now_ms + 10_000,
@@ -9629,11 +9742,12 @@ mod tests {
             state::OWN_TOKENS_GAS,
             steps::{
                 CreditGas, StepCapability, StepDesc, StepKey, StepOp, VenueKind,
+                AAVE_ONE_STEP_BORROW_GAS, AAVE_ONE_STEP_REPAY_GAS, LISTA_ONE_STEP_BORROW_FIRST_GAS,
                 MORPHO_ONE_STEP_BORROW_FIRST_GAS, MORPHO_ONE_STEP_BORROW_OWING_GAS,
                 MORPHO_ONE_STEP_FREE_ZERO_DEBT_PLEDGE_GAS, MORPHO_ONE_STEP_REPAY_FULL_AND_FREE_GAS,
                 MORPHO_ONE_STEP_REPAY_PARTIAL_GAS, MORPHO_TWO_STEP_BORROW_GAS,
                 MORPHO_TWO_STEP_CROSS_GAS, MORPHO_TWO_STEP_GAS_LIMIT, MORPHO_TWO_STEP_REPAY_GAS,
-                UNMEASURED_STEP_GAS, UNMEASURED_STEP_GAS_LIMIT, VENUS_ONE_STEP_BORROW_FIRST_GAS,
+                UNMEASURED_STEP_GAS_LIMIT, VENUS_ONE_STEP_BORROW_FIRST_GAS,
                 VENUS_ONE_STEP_BORROW_OWING_GAS, VENUS_ONE_STEP_FREE_ZERO_DEBT_PLEDGE_GAS,
                 VENUS_ONE_STEP_REPAY_FULL_AND_FREE_GAS, VENUS_ONE_STEP_REPAY_PARTIAL_GAS,
                 VENUS_TWO_STEP_CROSS_GAS, VENUS_TWO_STEP_GAS_LIMIT,
@@ -9688,15 +9802,15 @@ mod tests {
             gas.two_step.insert(
                 (
                     StepKey { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue },
-                    StepKey { op: StepOp::BorrowFirst, kind: VenueKind::Unknown(1) },
+                    StepKey { op: StepOp::BorrowFirst, kind: VenueKind::AaveV3 },
                 ),
                 980_000,
             );
-            for k1 in [VenueKind::MorphoBlue, VenueKind::Unknown(1), VenueKind::VenusCore] {
-                for k2 in [VenueKind::MorphoBlue, VenueKind::Unknown(1), VenueKind::VenusCore] {
+            for k1 in [VenueKind::MorphoBlue, VenueKind::AaveV3, VenueKind::VenusCore] {
+                for k2 in [VenueKind::MorphoBlue, VenueKind::AaveV3, VenueKind::VenusCore] {
                     let limit = if k1 == VenueKind::VenusCore || k2 == VenueKind::VenusCore {
                         5_000_000
-                    } else if k1 == VenueKind::Unknown(1) || k2 == VenueKind::Unknown(1) {
+                    } else if k1 == VenueKind::AaveV3 || k2 == VenueKind::AaveV3 {
                         4_300_000
                     } else {
                         4_200_000
@@ -10026,12 +10140,13 @@ mod tests {
             assert_eq!(gas_at(U256::from(800_000_000_000_000_000u64)), BigUint::from(920_000u64));
         }
 
-        /// Using both lenders on a pair requires the multi-lender bit in that direction.
+        /// A loan split between a pair's two lenders requires the multi-lender bit in that
+        /// direction, one at either of them does not.
         #[rstest]
-        #[case::denied_without_cap(false)]
-        #[case::allowed_with_cap(true)]
+        #[case::without_the_bit(false)]
+        #[case::with_the_bit(true)]
         #[tokio::test]
-        async fn two_lender_same_pair_unlocked_strictly_by_cap_multi_lender_pair(
+        async fn a_loan_split_between_two_lenders_needs_the_multi_lender_bit(
             #[case] allow_multi: bool,
         ) {
             let custody_most = U256::from(100_000_000_000_000_000u64);
@@ -10068,7 +10183,7 @@ mod tests {
                     step1_bound_in: step1_bound,
                     step2: Some(StepDesc {
                         op: StepOp::BorrowFirst,
-                        kind: VenueKind::Unknown(1),
+                        kind: VenueKind::AaveV3,
                         venue_id: 1,
                     }),
                     step1_bound_from: None,
@@ -10103,7 +10218,10 @@ mod tests {
                     charged(state, SwapDirection::BaseToQuote, custody_most).unwrap(),
                     BigUint::from(OWN_TOKENS_GAS)
                 );
-                assert!(charged(state, SwapDirection::BaseToQuote, bound - delta).is_err());
+                assert_eq!(
+                    charged(state, SwapDirection::BaseToQuote, bound >> 1usize).unwrap(),
+                    BigUint::from(MORPHO_ONE_STEP_BORROW_FIRST_GAS)
+                );
                 assert!(charged(state, SwapDirection::BaseToQuote, bound + delta).is_err());
                 return;
             }
@@ -10132,11 +10250,10 @@ mod tests {
             );
         }
 
-        /// The upper fallback covers unmeasured pairs. Invalid operations and disallowed
-        /// lender combinations exclude the affected sizes.
+        /// An unmeasured pair of steps is charged its dearer step's figure. Invalid operations and
+        /// disallowed lender combinations exclude the affected sizes.
         #[tokio::test]
-        async fn unmeasured_lenders_and_two_step_use_dearest_fallback_while_invalid_steps_close_size(
-        ) {
+        async fn unmeasured_steps_are_quoted_while_invalid_steps_close_a_size() {
             let custody_most = U256::from(100_000_000_000_000_000u64);
             let step1_bound: u128 = 500_000_000_000_000_000;
             let bound = U256::from(step1_bound);
@@ -10163,8 +10280,9 @@ mod tests {
             };
 
             // 1. Unmeasured 2-step kind-1 + kind-1 crossing under production
-            //    `CreditGas::measured()`: does NOT close the pool; quotes 1-step kind 1 at 420,000
-            //    and 2-step kind 1 at 2,410,000 with gas_limit_addition = 4,000,000.
+            //    `CreditGas::measured()`: does NOT close the pool; quotes 1-step kind 1 at its
+            //    630,000 and 2-step kind 1 at its loan's 670,000 with gas_limit_addition =
+            //    4,500,000.
             let mut unmeasured_cross = credit_on(1, opposing_lenders(1));
             unmeasured_cross.swap_steps = Some((
                 FakeSideSteps {
@@ -10174,13 +10292,13 @@ mod tests {
                     own_lender_read_max: custody_most,
                     step1: Some(StepDesc {
                         op: StepOp::RepayFullAndFree,
-                        kind: VenueKind::Unknown(1),
+                        kind: VenueKind::AaveV3,
                         venue_id: 0,
                     }),
                     step1_bound_in: step1_bound,
                     step2: Some(StepDesc {
                         op: StepOp::BorrowFirst,
-                        kind: VenueKind::Unknown(1),
+                        kind: VenueKind::AaveV3,
                         venue_id: 1,
                     }),
                     step1_bound_from: None,
@@ -10197,11 +10315,11 @@ mod tests {
             let state = state_for(&published, &unmeasured_cross);
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, bound - delta).unwrap(),
-                BigUint::from(420_000u64)
+                BigUint::from(AAVE_ONE_STEP_REPAY_GAS)
             );
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, bound + delta).unwrap(),
-                BigUint::from(UNMEASURED_STEP_GAS)
+                BigUint::from(AAVE_ONE_STEP_BORROW_GAS)
             );
 
             // 2. Unmeasured 1-step lender kinds (codes 4, 5, 16) on a 1-step pool with capability
@@ -10257,17 +10375,17 @@ mod tests {
             bad_op.desk = 5;
             bad_op.pool = own_pool(5);
             if let Some((ref mut bid_steps, _)) = bad_op.swap_steps {
-                bid_steps.raw_above_bound = Some(bad_op6_word);
+                bid_steps.raw_above_bound = Some(vec![(U256::ZERO, bad_op6_word)]);
             }
             let published = books(FakeNode::new(vec![bad_op.clone()])).await;
             let state = state_for(&published, &bad_op);
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, bound - delta).unwrap(),
-                BigUint::from(420_000u64)
+                BigUint::from(AAVE_ONE_STEP_REPAY_GAS)
             );
             assert!(charged(state, SwapDirection::BaseToQuote, bound + delta).is_err());
 
-            // A partial repayment first uses the upper fallback only for two Morpho steps.
+            // A partial repayment first is quoted only for two Morpho steps.
             for (first, second, allow) in
                 [(0, 1, false), (0, 2, false), (2, 0, false), (2, 2, false), (0, 0, true)]
             {
@@ -10294,13 +10412,13 @@ mod tests {
                 );
                 let above = charged(state, SwapDirection::BaseToQuote, bound + delta);
                 if allow {
-                    assert_eq!(above.unwrap(), BigUint::from(UNMEASURED_STEP_GAS));
+                    assert_eq!(above.unwrap(), BigUint::from(MORPHO_ONE_STEP_BORROW_FIRST_GAS));
                 } else {
                     assert!(above.is_err());
                 }
             }
 
-            // 5. Lista Moolah (3) stays refused (custody-only).
+            // 5. Lista (3) is routed, at its own figure.
             let mut moolah = credit_on(7, vec![FakeLender::of(3)]);
             moolah.swap_steps = Some((
                 FakeSideSteps {
@@ -10325,9 +10443,289 @@ mod tests {
                 ask_custody,
             ));
             let published = books(FakeNode::new(vec![moolah.clone()])).await;
-            assert!(!state_for(&published, &moolah)
-                .side(SwapDirection::BaseToQuote)
-                .routes());
+            let state = state_for(&published, &moolah);
+            assert_eq!(
+                charged(state, SwapDirection::BaseToQuote, bound).unwrap(),
+                BigUint::from(LISTA_ONE_STEP_BORROW_FIRST_GAS)
+            );
+        }
+
+        /// What the pool of [`no_gap_stays_wide`] owes its lender, and a Venus lender beside it.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Owes {
+            Nothing,
+            ALoan,
+            ALoanAndIsStopped,
+            /// Behind a loan at Venus of half its size, which a swap pays back first.
+            ALoanBehindVenus,
+            /// Before a loan at Venus, which a swap pays back a part of with what is left.
+            ALoanBeforeVenus,
+        }
+
+        /// Whatever leaves two neighbouring sizes of a side without a price between them, the polls
+        /// narrow it to about 1/128 of the size, or to three times what the door itself refuses
+        /// there, and hold it: at every kind of lender, whatever the pool owes, and again once its
+        /// own tokens and its debt have changed. The sizes above are quoted to the side's end, and
+        /// those past the debt never go once a poll found them.
+        #[rstest]
+        #[tokio::test]
+        async fn no_gap_stays_wide(
+            #[values(0, 1, 2, 3, 16)] kind: u8,
+            #[values(Owes::Nothing, Owes::ALoan, Owes::ALoanAndIsStopped)] pool: Owes,
+            #[values(1, 2)] max_pool_steps: u8,
+        ) {
+            gaps_narrow(kind, pool, max_pool_steps).await;
+        }
+
+        /// The same where the pool owes a Venus lender of the pair too. The steps before and past
+        /// the debt then share Venus's charge.
+        #[rstest]
+        #[tokio::test]
+        async fn no_gap_stays_wide_beside_a_venus_lender(
+            #[values(0, 1, 3, 16)] kind: u8,
+            #[values(Owes::ALoanBehindVenus, Owes::ALoanBeforeVenus)] pool: Owes,
+        ) {
+            gaps_narrow(kind, pool, 2).await;
+        }
+
+        async fn gaps_narrow(kind: u8, pool: Owes, max_pool_steps: u8) {
+            use crate::pamm::protocols::efficient_prop::steps::{
+                encode_plan, PoolPath, StepStatus, SwapStepPlan,
+            };
+            let owes = pool != Owes::Nothing;
+            let behind = pool == Owes::ALoanBehindVenus;
+            let beside = behind || pool == Owes::ALoanBeforeVenus;
+            // A stopped pool fills what pays its loan back, and nothing from its own tokens.
+            let stopped = pool == Owes::ALoanAndIsStopped;
+            let two_steps = max_pool_steps > 1 && !stopped;
+            let lender = VenueKind::from_u8(kind).unwrap();
+            let lista = lender == VenueKind::ListaMoolah;
+            let step = |op| StepDesc { op, kind: lender, venue_id: 0 };
+            let venus = |op| StepDesc { op, kind: VenueKind::VenusCore, venue_id: 1 };
+            let capability = StepCapability {
+                multi_lender_pair: beside,
+                two_way_cross: !beside,
+                max_pool_steps,
+            };
+            // `lane` is what the pool's direct lane fills, `own` what it fills from its own tokens,
+            // `strip` the width of the sizes a lender with a least loan refuses.
+            let listing = |[lane, own, debt, strip]: [u128; 4]| {
+                let own_part = |lane, own| FakeSideSteps {
+                    capability,
+                    custody_max: lane,
+                    own_coins_max: own,
+                    own_lender_read_max: own,
+                    ..FakeSideSteps::second_step_off(max_pool_steps)
+                };
+                let mut bid = own_part(U256::from(lane), U256::from(own));
+                bid.step1 = Some(step(StepOp::BorrowFirst));
+                let mut refused = (own, own + strip);
+                if owes {
+                    let past = |from, first, second: Option<StepDesc>| {
+                        let plan = SwapStepPlan {
+                            capability,
+                            status: StepStatus::Fillable,
+                            pool_path: PoolPath::LenderSteps,
+                            step1: Some(first),
+                            step2: second,
+                            step1_bound_in: second
+                                .map_or(0, |_| if behind { debt / 2 } else { debt }),
+                        };
+                        (U256::from(from), encode_plan(plan))
+                    };
+                    let paid = step(StepOp::RepayFullAndFree);
+                    (bid.step1, bid.step1_bound_in) = (Some(step(StepOp::RepayPartial)), debt);
+                    bid.raw_above_bound = Some(if behind {
+                        let first = venus(StepOp::RepayFullAndFree);
+                        (bid.step1, bid.step1_bound_in) =
+                            (Some(venus(StepOp::RepayPartial)), debt / 2);
+                        vec![
+                            past(debt / 2, first, Some(step(StepOp::RepayPartial))),
+                            past(debt, first, Some(paid)),
+                        ]
+                    } else if beside {
+                        vec![past(debt, paid, Some(venus(StepOp::RepayPartial)))]
+                    } else {
+                        vec![past(debt, paid, two_steps.then(|| step(StepOp::BorrowFirst)))]
+                    });
+                    refused = (debt - strip, debt);
+                }
+                let mut listing = FakeListing {
+                    swap_steps: Some((bid, own_part(U256::MAX, U256::MAX))),
+                    ..credit_on(
+                        1,
+                        if beside {
+                            vec![FakeLender::of(kind), FakeLender::of(2)]
+                        } else {
+                            vec![FakeLender::of(kind)]
+                        },
+                    )
+                };
+                let lane = U256::from(lane);
+                listing.bid.custody_most = Some(lane);
+                listing.bid.credit_route = Some((lane, U256::from(2_980_000_000u64)));
+                listing.bid.refused = lista.then(|| (U256::from(refused.0), U256::from(refused.1)));
+                listing
+            };
+            let milli = 1_000_000_000_000_000u128;
+            let states =
+                [
+                    [120 * milli, 190 * milli, 550 * milli, 3 * milli],
+                    [90 * milli, 90 * milli, 390 * milli, 40 * milli],
+                ]
+                .map(|[lane, own, debt, strip]| {
+                    if stopped {
+                        [0, 0, debt, strip]
+                    } else {
+                        [lane, own, debt, strip]
+                    }
+                });
+            let first = listing(states[0]);
+            let node = FakeNode::new(vec![first.clone()]);
+            let now = node.timestamp * 1000;
+            let node = Arc::new(Mutex::new(node));
+            let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+            let source = source(&server.url(), book_config(), now);
+
+            for state in states {
+                let [lane, own, debt, strip] = state;
+                node.lock().unwrap().listings = vec![listing(state)];
+                let mut past_debt = false;
+                for poll in 0..20 {
+                    let books = source.fetch().await.unwrap().books;
+                    let side = state_for(&books, &first).side(SwapDirection::BaseToQuote);
+                    let (top, _) = side.last().unwrap();
+                    let was = past_debt;
+                    past_debt = top > U256::from(debt);
+                    assert!(past_debt || !was, "poll {poll}: the sizes past the debt are gone");
+                    if poll < 8 {
+                        continue;
+                    }
+                    let gaps = side.gaps();
+                    let mut ends = if stopped { vec![] } else { vec![lane, own] };
+                    if owes && (lista || (two_steps && !behind)) {
+                        ends.push(debt);
+                    }
+                    if behind {
+                        ends.push(debt / 2);
+                    }
+                    for end in ends {
+                        let end = U256::from(end);
+                        assert!(
+                            gaps.iter()
+                                .any(|&(low, high)| low <= end && end <= high),
+                            "poll {poll}: no gap at {end} in {gaps:?}"
+                        );
+                    }
+                    for (low, high) in gaps {
+                        let refuses = lista && {
+                            let from = if owes { debt - strip } else { own };
+                            low <= U256::from(from) && U256::from(from + strip) <= high
+                        };
+                        let most = high / U256::from(100u8) +
+                            U256::from(if refuses { 3 * strip } else { 0 });
+                        assert!(high - low <= most, "poll {poll}: no price from {low} to {high}");
+                    }
+                    assert!(top >= U256::from(900 * milli), "poll {poll}: the side ends at {top}");
+                }
+            }
+        }
+
+        /// Of a pool's two lenders of one pair the first can hold less room than its cash and caps
+        /// say. Then the pool splits a loan between the two, can refuse a larger one, and gives one
+        /// larger still from the second alone. With its second step off it gives each loan from one
+        /// of the two. The polls find those sizes, narrow what stays
+        /// without a price, and quote the side to its end.
+        #[rstest]
+        #[case::a_loan_split_then_the_second_alone([120, 300, 500, 500])]
+        #[case::a_refused_stretch_between([120, 300, 500, 620])]
+        #[case::all_of_it_between_two_first_asks([120, 300, 310, 330])]
+        #[case::one_lender_a_loan([120, 300, 300, 300])]
+        #[case::one_lender_a_loan_and_a_refused_stretch([120, 300, 300, 360])]
+        #[tokio::test]
+        async fn a_loan_the_second_lender_gives_alone_is_quoted(#[case] sizes: [u64; 4]) {
+            use crate::pamm::protocols::efficient_prop::steps::{
+                encode_plan, PoolPath, StepStatus, SwapStepPlan,
+            };
+            let milli = |size: u64| U256::from(size) * U256::from(1_000_000_000_000_000u64);
+            let [own, first, both, second] = sizes.map(milli);
+            let loan = |venue_id| StepDesc {
+                op: StepOp::BorrowOwing,
+                kind: VenueKind::MorphoBlue,
+                venue_id,
+            };
+            let splits = both > first;
+            let capability = StepCapability {
+                multi_lender_pair: splits,
+                two_way_cross: false,
+                max_pool_steps: 1 + u8::from(splits),
+            };
+            let plan = |step1, step2, step1_bound_in| {
+                encode_plan(SwapStepPlan {
+                    capability,
+                    status: StepStatus::Fillable,
+                    pool_path: PoolPath::LenderSteps,
+                    step1: Some(step1),
+                    step2,
+                    step1_bound_in,
+                })
+            };
+            let side = |own| FakeSideSteps {
+                capability,
+                custody_max: own,
+                own_coins_max: own,
+                own_lender_read_max: own,
+                ..FakeSideSteps::second_step_off(2)
+            };
+            let first_in = first.to::<u128>();
+            let bid = FakeSideSteps {
+                step1: Some(loan(0)),
+                step1_bound_in: first_in,
+                raw_above_bound: Some(
+                    splits
+                        .then(|| (first, plan(loan(0), Some(loan(1)), first_in)))
+                        .into_iter()
+                        .chain([(both, plan(loan(1), None, 0))])
+                        .collect(),
+                ),
+                ..side(own)
+            };
+            let lends = FakeLender { flags: 0b101, ..FakeLender::of(0) };
+            let mut listing = FakeListing {
+                swap_steps: Some((bid, side(U256::MAX))),
+                ..credit_on(1, vec![lends, lends])
+            };
+            listing.bid.custody_most = Some(own);
+            listing.bid.credit_route = Some((own, U256::from(2_980_000_000u64)));
+            listing.bid.refused = Some((both, second));
+            let node = FakeNode::new(vec![listing.clone()]);
+            let now = node.timestamp * 1000;
+            let server = FakeNode::spawn_shared(Arc::new(Mutex::new(node))).await;
+            let source = source(&server.url(), book_config(), now);
+
+            for poll in 0..12 {
+                let books = source.fetch().await.unwrap().books;
+                if poll < 8 {
+                    continue;
+                }
+                let side = state_for(&books, &listing).side(SwapDirection::BaseToQuote);
+                let gaps = side.gaps();
+                let edges = [(first, first), (both, second)];
+                for (from, to) in edges
+                    .into_iter()
+                    .skip(usize::from(!splits))
+                {
+                    let (low, high) = gaps
+                        .iter()
+                        .copied()
+                        .find(|&(low, high)| low <= from && to <= high)
+                        .unwrap_or_else(|| panic!("poll {poll}: no gap at {from} in {gaps:?}"));
+                    let most = high / U256::from(100u8) + U256::from(3u8) * (to - from);
+                    assert!(high - low <= most, "poll {poll}: no price from {low} to {high}");
+                }
+                let (top, _) = side.last().unwrap();
+                assert!(top >= milli(900), "poll {poll}: the side ends at {top}");
+            }
         }
 
         /// `gas_limit_addition` stays at the worst case the pool can reach (`maxPoolSteps == 2`
@@ -10708,7 +11106,7 @@ mod tests {
                     let side = steps_on(&mut listing, ask);
                     side.step1.as_mut().unwrap().kind = VenueKind::VenusCore;
                     side.raw_capability_override = Some(bad);
-                    check_two_sides(listing, ask, None, Some(535_000), 4_000_000).await;
+                    check_two_sides(listing, ask, None, Some(535_000), 4_500_000).await;
                 }
             }
 
@@ -10723,36 +11121,33 @@ mod tests {
                 steps_on(&mut listing, ask).raw_capability_override =
                     Some(RawCapabilityOverride::Bytes(reserved.to_be_bytes_vec()));
             }
-            check_two_sides(listing, false, None, None, 4_000_000).await;
+            check_two_sides(listing, false, None, None, 4_500_000).await;
         }
 
         #[tokio::test]
-        async fn duplicate_lending_pairs_require_the_bit_only_on_affected_loans() {
+        async fn a_loan_at_one_of_two_lenders_of_a_pair_needs_no_bit() {
             for ask in [false, true] {
                 let mut listing = two_sided_credit();
                 let lender = &mut listing.lenders[usize::from(ask)];
                 lender.flags = LENDING;
                 let duplicate = *lender;
                 listing.lenders.push(duplicate);
-                steps_on(&mut listing, !ask)
-                    .capability
-                    .multi_lender_pair = true;
-                check_two_sides(listing.clone(), ask, None, Some(535_000), 3_500_000).await;
-                steps_on(&mut listing, ask)
-                    .capability
-                    .multi_lender_pair = true;
-                check_two_sides(listing, ask, Some(535_000), Some(535_000), 3_500_000).await;
+                for bit in [false, true] {
+                    steps_on(&mut listing, ask)
+                        .capability
+                        .multi_lender_pair = bit;
+                    check_two_sides(listing.clone(), ask, Some(535_000), Some(535_000), 3_500_000)
+                        .await;
+                }
             }
         }
 
         #[tokio::test]
-        async fn a_route_without_access_to_a_lending_pair_needs_available_coins() {
+        async fn a_route_beside_an_unread_lender_needs_available_coins() {
             for ask in [false, true] {
                 let mut listing = two_sided_credit();
-                let mut duplicate = listing.lenders[usize::from(ask)];
-                duplicate.flags = LENDING;
-                listing.lenders[usize::from(ask)] = duplicate;
-                listing.lenders.push(duplicate);
+                listing.lenders.push(FakeLender::of(0));
+                listing.pool_answers = vec![(PoolView::Lender(2), None)];
                 let side = steps_on(&mut listing, ask);
                 side.own_coins_max = U256::MAX;
                 side.capability = StepCapability {
@@ -10760,7 +11155,7 @@ mod tests {
                     multi_lender_pair: false,
                     max_pool_steps: 2,
                 };
-                check_two_sides(listing, ask, None, Some(535_000), 4_000_000).await;
+                check_two_sides(listing, ask, None, Some(535_000), 4_500_000).await;
             }
         }
 
@@ -10893,9 +11288,9 @@ mod tests {
         }
 
         /// Production `CreditGas::measured()` (with zero test overrides) quotes Venus Core
-        /// two-step crossings at `2,410,000` gas with `gas_limit_addition = 4,000,000`, closes
-        /// invalid 2-step pairings (`BorrowFirst -> BorrowFirst` without bit 254), falls back to
-        /// `2,410,000` gas / `4,000,000` limit for valid unmeasured 2-step pairs
+        /// two-step crossings at `2,410,000` gas with `gas_limit_addition = 4,500,000`, closes
+        /// invalid 2-step pairings (`BorrowFirst -> BorrowFirst` without bit 254), takes the
+        /// dearer step's `1,680,000` gas / `4,500,000` limit for valid unmeasured 2-step pairs
         /// (`BorrowFirst -> BorrowFirst` with bit 254), keeps `3,500,000` when bits 253 and 254
         /// are both 0, and bills legacy reverting pools at `1,100,000` while bit-255-enabled
         /// pools bill per-op Venus 1-step rows.
@@ -10961,7 +11356,7 @@ mod tests {
             let published = books(FakeNode::new(vec![crossing.clone()])).await;
             let book = &published[&id(1).to_string()];
             assert_eq!(gas_limit_attr(book), VENUS_TWO_STEP_GAS_LIMIT);
-            assert_eq!(gas_limit_attr(book), 4_000_000);
+            assert_eq!(gas_limit_attr(book), 4_500_000);
             let state = state_for(&published, &crossing);
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, U256::from(50_000_000_000_000_000u64))
@@ -11003,7 +11398,7 @@ mod tests {
                 });
             }
             let partial = books(FakeNode::new(vec![missing_bit254.clone()])).await;
-            assert_eq!(gas_limit_attr(&partial[&id(1).to_string()]), 4_000_000);
+            assert_eq!(gas_limit_attr(&partial[&id(1).to_string()]), 4_500_000);
             let partial_state = state_for(&partial, &missing_bit254);
             assert_eq!(
                 charged(partial_state, SwapDirection::BaseToQuote, bound).unwrap(),
@@ -11012,15 +11407,15 @@ mod tests {
             assert!(charged(partial_state, SwapDirection::BaseToQuote, bound + delta).is_err());
 
             // 2b. Venus `BorrowFirst -> BorrowFirst` WITH bit 254 (`multi_lender_pair = 1`):
-            //     valid unmeasured 2-step pair does NOT close the pool; quotes 2,410,000 gas and
-            //     4,000,000 limit.
+            //     valid unmeasured 2-step pair does NOT close the pool; quotes 1,680,000 gas and
+            //     4,500,000 limit.
             let mut valid_unmeasured = missing_bit254.clone();
             if let Some((ref mut bid_steps, ref mut ask_steps)) = valid_unmeasured.swap_steps {
                 bid_steps.capability.multi_lender_pair = true;
                 ask_steps.capability.multi_lender_pair = true;
             }
             let fallback = books(FakeNode::new(vec![valid_unmeasured.clone()])).await;
-            assert_eq!(gas_limit_attr(&fallback[&id(1).to_string()]), 4_000_000);
+            assert_eq!(gas_limit_attr(&fallback[&id(1).to_string()]), 4_500_000);
             let fallback_state = state_for(&fallback, &valid_unmeasured);
             assert_eq!(
                 charged(fallback_state, SwapDirection::BaseToQuote, bound).unwrap(),
@@ -11028,7 +11423,7 @@ mod tests {
             );
             assert_eq!(
                 charged(fallback_state, SwapDirection::BaseToQuote, bound + delta).unwrap(),
-                BigUint::from(UNMEASURED_STEP_GAS)
+                BigUint::from(VENUS_ONE_STEP_BORROW_FIRST_GAS)
             );
 
             // 3. Bits 253 == 0 && 254 == 0 on Venus: stays 3,500,000, while legacy reverting pool
@@ -11226,13 +11621,13 @@ mod tests {
             }
 
             // 3. Same-gas 1-step op change (`RepayFullAndFree (2) -> FreeZeroDebtPledge (3)` on
-            //    unmeasured lender kind 1, both 420,000 gas, both valid before `BorrowFirst (4)`)
+            //    unmeasured lender kind 4, both 420,000 gas, both valid before `BorrowFirst (4)`)
             //    across the window does NOT drop the 1-step point and preserves the 2-step
             //    liquidity above it; likewise Venus 1-step `RepayPartial (1) -> FreeZeroDebtPledge
             //    (3)` (both 1,240,000 gas) stays stable across the window.
             let unmeasured_lenders = vec![
-                FakeLender::of(1),
-                FakeLender { tokens: (1, 0), pair: 1, ..FakeLender::of(1) },
+                FakeLender::of(4),
+                FakeLender { tokens: (1, 0), pair: 1, ..FakeLender::of(4) },
             ];
             let mut op_flip = credit_on(5, unmeasured_lenders);
             op_flip.swap_steps = Some((
@@ -11243,13 +11638,13 @@ mod tests {
                     own_lender_read_max: custody_most,
                     step1: Some(StepDesc {
                         op: StepOp::RepayFullAndFree,
-                        kind: VenueKind::Unknown(1),
+                        kind: VenueKind::Unknown(4),
                         venue_id: 0,
                     }),
                     step1_bound_in: grid_bound,
                     step2: Some(StepDesc {
                         op: StepOp::BorrowFirst,
-                        kind: VenueKind::Unknown(1),
+                        kind: VenueKind::Unknown(4),
                         venue_id: 1,
                     }),
                     step1_bound_from: None,
@@ -11257,7 +11652,7 @@ mod tests {
                         NODE_TIMESTAMP * 1000 + 3_000,
                         StepDesc {
                             op: StepOp::FreeZeroDebtPledge,
-                            kind: VenueKind::Unknown(1),
+                            kind: VenueKind::Unknown(4),
                             venue_id: 0,
                         },
                     )),
@@ -11280,7 +11675,7 @@ mod tests {
             );
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, g_bound + g_delta).unwrap(),
-                BigUint::from(UNMEASURED_STEP_GAS)
+                BigUint::from(ROUTE_GAS)
             );
 
             let mut venus_one_step_flip = credit_on(6, venus_lenders);
@@ -11632,6 +12027,8 @@ mod tests {
             }
         }
 
+        /// A side whose lenders are not known is served what its pool's own tokens pay, and the
+        /// other side its loans. Lista's lenders are known, and charged their own figure.
         #[tokio::test]
         async fn two_step_headers_keep_custody_without_known_lenders() {
             let mut base = two_sided_credit();
@@ -11645,12 +12042,12 @@ mod tests {
 
             let mut unknown_count = base.clone();
             unknown_count.pool_answers = vec![(PoolView::LenderCount, None)];
-            check_two_sides(unknown_count, false, None, None, 4_000_000).await;
+            check_two_sides(unknown_count, false, None, None, 4_500_000).await;
 
             for ask in [false, true] {
                 let mut unreadable = base.clone();
                 unreadable.pool_answers = vec![(PoolView::Lender(u8::from(ask)), None)];
-                check_two_sides(unreadable, ask, None, Some(535_000), 4_000_000).await;
+                check_two_sides(unreadable, ask, None, Some(535_000), 4_500_000).await;
 
                 let mut mixed = base.clone();
                 mixed.lenders[usize::from(ask)].kind = 3;
@@ -11659,22 +12056,22 @@ mod tests {
                     .as_mut()
                     .unwrap();
                 step.kind = VenueKind::ListaMoolah;
-                check_two_sides(mixed, ask, None, Some(535_000), 4_000_000).await;
+                check_two_sides(mixed, ask, Some(755_000), Some(535_000), 4_500_000).await;
             }
 
             let mut too_many = base.clone();
             too_many
                 .lenders
                 .extend((2u8..9).map(|pair| FakeLender { pair, ..FakeLender::of(0) }));
-            check_two_sides(too_many, false, None, None, 4_000_000).await;
+            check_two_sides(too_many, false, None, None, 4_500_000).await;
 
-            let mut refused = base;
-            refused.lenders = opposing_lenders(3);
+            let mut lista = base;
+            lista.lenders = opposing_lenders(3);
             for ask in [false, true] {
-                let side = steps_on(&mut refused, ask);
+                let side = steps_on(&mut lista, ask);
                 side.step1.as_mut().unwrap().kind = VenueKind::ListaMoolah;
             }
-            check_two_sides(refused, false, None, None, 4_000_000).await;
+            check_two_sides(lista, false, Some(755_000), Some(755_000), 4_500_000).await;
         }
 
         /// Each crossing is billed for the ordered pair of operations on that side.
@@ -11878,9 +12275,9 @@ mod tests {
                 (StepOp::BorrowOwing, StepOp::BorrowOwing, 890_000),
                 (StepOp::BorrowFirst, StepOp::BorrowOwing, 915_000),
                 (StepOp::BorrowOwing, StepOp::BorrowFirst, 870_000),
-                (StepOp::FreeZeroDebtPledge, StepOp::RepayPartial, UNMEASURED_STEP_GAS),
-                (StepOp::FreeZeroDebtPledge, StepOp::RepayFullAndFree, UNMEASURED_STEP_GAS),
-                (StepOp::RepayPartial, StepOp::RepayFullAndFree, UNMEASURED_STEP_GAS),
+                (StepOp::FreeZeroDebtPledge, StepOp::RepayPartial, 470_000),
+                (StepOp::FreeZeroDebtPledge, StepOp::RepayFullAndFree, 495_000),
+                (StepOp::RepayPartial, StepOp::RepayFullAndFree, 495_000),
             ] {
                 let listing = make_listing(3, op1, op2);
                 let published = books(FakeNode::new(vec![listing.clone()])).await;

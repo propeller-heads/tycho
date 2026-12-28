@@ -122,8 +122,9 @@ struct Cli {
     /// and Robinhood; LiquidFi runs on BSC and Base. All four read their books over --rpc-url.
     /// efficient-prop (the Efficient PropAMM listing doors) runs on Ethereum, Base, BSC, Arbitrum
     /// and Robinhood and reads its books over --rpc-url. EFFICIENT_PROP_APPROVED_DESKS names the
-    /// makers' desk contracts whose listings it serves, and on Ethereum and BSC
-    /// EFFICIENT_PROP_STATE_URLS the URLs of the next block's state map.
+    /// makers' desk contracts whose listings it serves, in place of the protocol's list, and on
+    /// Ethereum and BSC EFFICIENT_PROP_STATE_URLS the URLs of the next block's state map, in place
+    /// of the protocol's.
     /// A listed venue missing its credentials, or whose feed fails to build, fails the run; a
     /// default venue is skipped instead. A feed that builds but fails once it runs, for example on
     /// a chain its venue does not serve, ends with a warning like any other feed.

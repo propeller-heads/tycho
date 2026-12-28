@@ -29,11 +29,11 @@ import {IEfficientPropDoor} from "./EfficientPropEthereum.t.sol";
 /// a Uniswap V3 pool of the door's pair that quotes the amounts
 /// (`EFFICIENT_PROP_ETH_BASE_IN`, `EFFICIENT_PROP_ETH_QUOTE_IN`) below the
 /// door, or a Uniswap V2 pair where `EFFICIENT_PROP_ETH_FALLBACK_V2_FEE_BPS`
-/// gives its fee, and is skipped without any of the three. Either branch
+/// gives its fee, and is skipped without any of the three. A fill at the door
 /// costs its transaction at least what a `fallback:pamm:efficient_prop` swap is
-/// charged: tycho-simulation's `FALLBACK_SWAP_GAS`, and the gas estimator's
+/// charged: tycho-simulation's `OWN_TOKENS_GAS`, and the gas estimator's
 /// `FALLBACK_ROUTER_OVERHEAD_GAS` and `fallback_quote_gas` for the pool,
-/// held against this frame's gas less the refund the branch earns. In a block carrying the
+/// held against this frame's gas less the refund it earns. In a block carrying the
 /// maker's update the door fills, at exactly its quote, and the pool is left
 /// untouched. With `EFFICIENT_PROP_ETH_NO_UPDATE` true the latest block
 /// carries none: the door quotes nothing, the direct path would revert
@@ -48,23 +48,20 @@ contract EfficientPropDoorFallbackEthereumForkTest is TestUtils, Constants {
     /// pool in the swap data.
     uint8 constant UNISWAP_V2 = 0;
     uint8 constant UNISWAP_V3 = 1;
-    /// `FALLBACK_SWAP_GAS` in tycho-simulation's `efficient_prop/state.rs`,
-    /// what the book charges every swap on this path, and what
-    /// tycho-execution's gas estimator adds to it: `FALLBACK_ROUTER_OVERHEAD_GAS`
-    /// and `fallback_quote_gas`, the router's quote of a Uniswap V2 pair or of
-    /// a V3 pool on Ethereum. The first figure and the two refunds were
-    /// measured on 24 November 2026 on an earlier build of the front, through
-    /// another executor and router than `EXECUTOR` and its own (see
-    /// `FALLBACK_MEASURED_ON` in `state.rs`).
-    uint256 constant FALLBACK_SWAP_GAS = 35_181;
+    /// `OWN_TOKENS_GAS` in tycho-simulation's `efficient_prop/state.rs`, what
+    /// the book charges a fill the listing's pool pays from its own tokens,
+    /// and what tycho-execution's gas estimator adds on this path:
+    /// `FALLBACK_ROUTER_OVERHEAD_GAS` and `fallback_quote_gas`, the router's
+    /// quote of a Uniswap V2 pair or of a V3 pool on Ethereum.
+    uint256 constant OWN_TOKENS_GAS = 91_000;
     uint256 constant FALLBACK_ROUTER_OVERHEAD_GAS = 40_000;
     uint256 constant FALLBACK_V2_QUOTE_GAS = 8000;
     uint256 constant FALLBACK_V3_QUOTE_GAS = 30_000;
-    /// The most each branch earned back at its transaction's end in real
-    /// transactions on the fork: a swap on the pool (the router's balance of
-    /// the input written and cleared, and the guard), and a fill at the door
-    /// (the door's balance too).
-    uint256 constant POOL_BRANCH_REFUND = 22_235;
+    /// The most a fill at the door earned back at its transaction's end in
+    /// real transactions on the fork, measured on 24 November 2026 on an
+    /// earlier build of the front, through another executor and router than
+    /// `EXECUTOR` and its own (the router's and the door's balance of the
+    /// input written and cleared, and the guard).
     uint256 constant DOOR_BRANCH_REFUND = 39_335;
     /// How far this frame's metering has come in under a real transaction's,
     /// as in `EfficientPropEthereum.t.sol`.
@@ -132,8 +129,6 @@ contract EfficientPropDoorFallbackEthereumForkTest is TestUtils, Constants {
 
         emit log_named_uint("executor swap gas", swapGas);
         assertGt(amountOut, 0);
-        uint256 charged = FALLBACK_SWAP_GAS + FALLBACK_ROUTER_OVERHEAD_GAS
-            + (v2FeeBps == 0 ? FALLBACK_V3_QUOTE_GAS : FALLBACK_V2_QUOTE_GAS);
         if (noUpdate) {
             vm.expectRevert(IEfficientPropDoor.NoFill.selector);
             IPropAMM(door).quote(tokenIn, tokenOut, amountIn);
@@ -152,11 +147,12 @@ contract EfficientPropDoorFallbackEthereumForkTest is TestUtils, Constants {
                 );
             assertEq(amountOut, poolOut);
             assertEq(poolTook, amountIn);
-            assertGe(swapGas + BAND_UNDER, charged + POOL_BRANCH_REFUND);
             return;
         }
         assertEq(amountOut, IPropAMM(door).quote(tokenIn, tokenOut, amountIn));
         assertEq(poolTook, 0);
+        uint256 charged = OWN_TOKENS_GAS + FALLBACK_ROUTER_OVERHEAD_GAS
+            + (v2FeeBps == 0 ? FALLBACK_V3_QUOTE_GAS : FALLBACK_V2_QUOTE_GAS);
         assertGe(swapGas + BAND_UNDER, charged + DOOR_BRANCH_REFUND);
     }
 

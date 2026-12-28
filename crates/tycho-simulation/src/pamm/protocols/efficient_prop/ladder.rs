@@ -50,9 +50,9 @@ pub(super) struct Ladder {
     /// Per-point gas resolved from `swapSteps` when the pool answers `swapSteps` (`bit 255 == 1`);
     /// `None` on legacy pools without `swapSteps` and on non-credit listings.
     point_gas: Option<Vec<u64>>,
-    /// Indices where a gas-class transition or unstable boundary split the ladder into a fresh
-    /// run: no chord is interpolated across these boundaries, so every quotable span has one
-    /// exact gas figure.
+    /// Indices where another lender step, a size left out or an unstable boundary split the ladder
+    /// into a fresh run: no chord is interpolated across these boundaries. Within a run a span
+    /// between two samples of different charges takes the lower one.
     step_breaks: Vec<usize>,
     /// The front's walk of the side, which pays exactly every sample: what it quotes between them.
     walk: Option<SideWalk>,
@@ -168,17 +168,6 @@ impl Ladder {
             }
             prev_break = brk;
         }
-        if let Some(ref gases) = point_gas {
-            for i in 1..gases.len() {
-                if gases[i] != gases[i - 1] && route_from != Some(i) && !step_breaks.contains(&i) {
-                    return Err(format!(
-                        "missing step break at gas transition {i} ({} -> {})",
-                        gases[i - 1],
-                        gases[i]
-                    ));
-                }
-            }
-        }
         // Each run's first stretch quotes its chord, having none before it to be judged against;
         // stretches across run breaks are never quoted.
         let starts_run = |i: usize| i == 0 || route_from == Some(i) || step_breaks.contains(&i);
@@ -250,20 +239,45 @@ impl Ladder {
         Self::new(points, route_from).expect("the run kept is strictly increasing")
     }
 
+    /// The ladder of `samples`, by what `swapSteps` said of each where its pool answers it
+    /// (`rung_gas`).
+    pub(super) fn of(
+        samples: &[(U256, Option<U256>)],
+        route_from: Option<U256>,
+        rung_gas: Option<&BTreeMap<U256, RungGas>>,
+        holes: bool,
+    ) -> Self {
+        match rung_gas {
+            Some(rung_gas) => Self::from_stepped_samples(samples, route_from, rung_gas, holes),
+            None => Self::from_samples(samples, route_from),
+        }
+    }
+
     /// The ladder of `samples` with per-sample resolution ([`RungGas`]) from `swapSteps`.
     ///
     /// - Any [`RungGas::UnstableBoundary`] sample (filled across the window, but whose `(path,
     ///   step_count, gas)` flipped) is skipped with a `step_break` inserted across it instead of
     ///   truncating higher-size liquidity.
-    /// - Any gas change (`gas != last_gas`), whether or not output drops across the transition,
-    ///   starts a fresh run in `step_breaks` so no chord ever interpolates across a gas-class
-    ///   change and every quotable span carries one exact gas figure.
+    /// - A change in the number of lender steps starts a fresh run in `step_breaks`, so no chord
+    ///   spans one. Another lender operation at the same number does not: the front plans the
+    ///   output before its pool picks the operation, so the door pays along the same line, and a
+    ///   size between the two samples is charged the lower of their figures ([`Self::quote`]).
     /// - Samples whose output drops or stays flat across a gas-class transition are skipped until
     ///   the new class pays strictly more than the last kept output.
+    /// - A refused sample ends the run. Where `holes`, the pool may refuse a size between two that
+    ///   it fills. A lender of the pair that gives no loan under a least size (Lista's Moolah) has
+    ///   the door refuse the sizes just past the pool's own coins, and some just under the loan a
+    ///   swap pays back: of a small loan, where the pledge left over does not cover the least, or
+    ///   at a stopped pool. And of two lenders of one pair the first can hold less room than its
+    ///   cash and caps say. A refused sample then ends its class, and the run goes on where a
+    ///   sample takes another step, with no chord across, nor across any other change of a step.
+    ///   The steps are compared, not their charges: beside a dearer lender's step several of
+    ///   Lista's share one charge.
     pub(super) fn from_stepped_samples(
         samples: &[(U256, Option<U256>)],
         route_from: Option<U256>,
         rung_gas: &BTreeMap<U256, RungGas>,
+        holes: bool,
     ) -> Self {
         let routed = |input: U256| route_from.is_some_and(|least| input >= least);
         let mut points: Vec<(U256, U256)> = Vec::new();
@@ -271,6 +285,7 @@ impl Ladder {
         let mut point_classes: Vec<StepGasClass> = Vec::new();
         let mut step_breaks: Vec<usize> = Vec::new();
         let mut pending_break = false;
+        let mut refused = false;
 
         for &(input, output) in samples {
             if matches!(rung_gas.get(&input), Some(RungGas::UnstableBoundary)) {
@@ -280,9 +295,10 @@ impl Ladder {
                 continue;
             }
             let Some(output) = output else {
-                if !points.is_empty() {
+                if !points.is_empty() && !holes {
                     break;
                 }
+                refused = !points.is_empty();
                 continue;
             };
             if points.is_empty() && (input.is_zero() || output.is_zero()) {
@@ -314,6 +330,12 @@ impl Ladder {
                 .expect("point_classes matches points");
             let entering_route = routed(input) && !routed(last.0);
             let gas_changed = gas != last_gas;
+            let steps = class.step_count();
+            let other_step =
+                steps != last_class.step_count() || (holes && steps > 0 && class != last_class);
+            if refused && !other_step {
+                continue;
+            }
             if output <= last.1 {
                 if entering_route {
                     continue;
@@ -329,10 +351,11 @@ impl Ladder {
                 last.0 = input;
                 continue;
             }
-            if (pending_break || gas_changed) && !entering_route {
+            if (pending_break || other_step || refused) && !entering_route {
                 step_breaks.push(points.len());
             }
             pending_break = false;
+            refused = false;
             points.push((input, output));
             point_gas.push(gas);
             point_classes.push(class);
@@ -394,6 +417,14 @@ impl Ladder {
             ranges.push((start, self.points.len()));
         }
         ranges
+    }
+
+    /// The neighbouring samples nothing is quoted between, whatever the reason, in increasing size.
+    pub(super) fn gaps(&self) -> Vec<(U256, U256)> {
+        self.run_ranges()
+            .windows(2)
+            .map(|runs| (self.points[runs[0].1 - 1].0, self.points[runs[1].0].0))
+            .collect()
     }
 
     /// The most a solver is told the side takes ([`most_sent`]), the output quoted for it and the
@@ -494,6 +525,12 @@ impl Ladder {
                 .unwrap_or_else(|| (U256::ZERO, U256::ZERO, self.path(upper - 1)));
             return Err(Refusal::AcrossGasStep { prev_most, prev_out, prev_path, next_least: a1 });
         }
+        // Between two samples of different lender operations it is not known which a fill runs: it
+        // is charged the lower figure, which is never above its gas.
+        let path = match &self.point_gas {
+            Some(gases) => FillPath::StepGas(gases[upper - 1].min(gases[upper])),
+            None => path,
+        };
         // Between two samples a walk that pays every sample pays what the front's fill pays.
         if let Some((taken, output)) = self
             .walk
@@ -1072,18 +1109,20 @@ mod tests {
     }
 
     /// A ladder with per-rung gas quotes each rung's gas across custody, own-coins, 1-step and
-    /// 2-step classes, inserts step breaks at every gas-class transition (never interpolating a
-    /// chord across a gas change), and round-trips through serde with its invariants enforced.
+    /// 2-step classes, inserts step breaks where the number of lender steps changes (never
+    /// interpolating a chord across them), and round-trips through serde with its invariants
+    /// enforced.
     #[test]
     fn a_stepped_gas_ladder_quotes_per_rung_gas_and_round_trips() {
-        use crate::pamm::protocols::efficient_prop::steps::{StepKey, StepOp, VenueKind};
-        let s1 = StepGasClass::OneStep(StepKey {
+        use crate::pamm::protocols::efficient_prop::steps::{StepDesc, StepOp, VenueKind};
+        let s1 = StepGasClass::OneStep(StepDesc {
             op: StepOp::RepayFullAndFree,
             kind: VenueKind::MorphoBlue,
+            venue_id: 0,
         });
         let s2 = StepGasClass::TwoStep(
-            StepKey { op: StepOp::RepayFullAndFree, kind: VenueKind::MorphoBlue },
-            StepKey { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue },
+            StepDesc { op: StepOp::RepayFullAndFree, kind: VenueKind::MorphoBlue, venue_id: 0 },
+            StepDesc { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue, venue_id: 0 },
         );
         let stable = |gas, class| RungGas::Stable { gas, class };
         let samples = vec![
@@ -1107,7 +1146,7 @@ mod tests {
             (u(1_000), stable(920_000, s2)),
         ]);
 
-        let side = Ladder::from_stepped_samples(&samples, Some(u(200)), &rung_gas);
+        let side = Ladder::from_stepped_samples(&samples, Some(u(200)), &rung_gas, false);
 
         assert_eq!(side.quote(u(100)), Ok((u(299), FillPath::StepGas(91_000))));
         assert!(matches!(side.quote(u(150)), Err(Refusal::AcrossStep { .. })));
@@ -1140,8 +1179,7 @@ mod tests {
         let json = serde_json::to_string(&side).unwrap();
         assert_eq!(serde_json::from_str::<Ladder>(&json).unwrap(), side);
 
-        // Corrupt `point_gas` length, zero gas, or missing `step_breaks` across a gas change all
-        // fail deserialization.
+        // A `point_gas` of another length and a gas of zero both fail deserialization.
         let mut bad_len: serde_json::Value = serde_json::from_str(&json).unwrap();
         bad_len["point_gas"]
             .as_array_mut()
@@ -1151,9 +1189,224 @@ mod tests {
         let mut zero_gas: serde_json::Value = serde_json::from_str(&json).unwrap();
         zero_gas["point_gas"][0] = serde_json::json!(0);
         assert!(serde_json::from_value::<Ladder>(zero_gas).is_err());
-        let mut dropped_breaks: serde_json::Value = serde_json::from_str(&json).unwrap();
-        dropped_breaks["step_breaks"] = serde_json::json!([]);
-        assert!(serde_json::from_value::<Ladder>(dropped_breaks).is_err());
+    }
+
+    /// A side's samples, and each one's gas.
+    type Sampled = (Vec<(U256, Option<U256>)>, BTreeMap<U256, RungGas>);
+
+    /// The samples of a side whose swaps pay back a part of a loan up to 200, and from 800 on the
+    /// whole of it.
+    fn payback() -> Sampled {
+        use crate::pamm::protocols::efficient_prop::steps::{StepDesc, StepOp, VenueKind};
+        let one = |op, gas| RungGas::Stable {
+            gas,
+            class: StepGasClass::OneStep(StepDesc { op, kind: VenueKind::MorphoBlue, venue_id: 0 }),
+        };
+        let samples = [(100, 300), (200, 600), (800, 2_400), (900, 2_700)];
+        (
+            samples
+                .map(|(input, output)| (u(input), Some(u(output))))
+                .to_vec(),
+            BTreeMap::from([
+                (u(100), one(StepOp::RepayPartial, 470_000)),
+                (u(200), one(StepOp::RepayPartial, 470_000)),
+                (u(800), one(StepOp::RepayFullAndFree, 495_000)),
+                (u(900), one(StepOp::RepayFullAndFree, 495_000)),
+            ]),
+        )
+    }
+
+    /// The front plans the output before its pool picks the lender operation, so the door pays
+    /// along one line on both sides of a debt: the sizes between the last sample paying back a
+    /// part of it and the first paying back the whole are quoted along their chord, and charged
+    /// the lower figure of the two.
+    #[test]
+    fn sizes_around_a_debt_are_quoted_at_the_lower_figure() {
+        let (samples, rung_gas) = payback();
+
+        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas, false);
+
+        assert_eq!(side.quote(u(500)), Ok((u(1_452), FillPath::StepGas(470_000))));
+        assert_eq!(side.quote(u(800)), Ok((u(2_400), FillPath::StepGas(495_000))));
+        assert_eq!(side.quote(u(850)).unwrap().1, FillPath::StepGas(495_000));
+        assert_eq!(
+            side.quotable_spans(),
+            vec![(u(100), u(200)), (u(200), u(800)), (u(800), u(899))]
+        );
+        let json = serde_json::to_string(&side).unwrap();
+        assert_eq!(serde_json::from_str::<Ladder>(&json).unwrap(), side);
+
+        // The figure may fall as the size grows.
+        let (samples, mut rung_gas) = payback();
+        for gas in rung_gas.values_mut() {
+            if let RungGas::Stable { gas, .. } = gas {
+                *gas = 965_000 - *gas;
+            }
+        }
+        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas, false);
+        assert_eq!(side.quote(u(500)).unwrap().1, FillPath::StepGas(470_000));
+    }
+
+    /// Around a debt the sizes between two samples are not quoted where a sample between them was
+    /// left out, nor where a lender gives no loan under a least size: it may refuse a size that
+    /// leaves less than that owed. The sizes past such a refusal are quoted.
+    #[rstest]
+    #[case::a_sample_left_out(true, Some(RungGas::UnstableBoundary), false)]
+    #[case::a_least_loan(false, None, true)]
+    #[case::a_least_loan_and_a_refused_size(true, None, true)]
+    fn sizes_around_a_debt_the_door_may_refuse_are_not_quoted(
+        #[case] left_out: bool,
+        #[case] rung: Option<RungGas>,
+        #[case] least_loan: bool,
+    ) {
+        let (mut samples, mut rung_gas) = payback();
+        if left_out {
+            samples.insert(2, (u(500), None));
+        }
+        rung_gas.extend(rung.map(|rung| (u(500), rung)));
+
+        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas, least_loan);
+
+        assert!(matches!(
+            side.quote(u(500)),
+            Err(Refusal::AcrossGasStep {
+                prev_path: FillPath::StepGas(470_000),
+                next_least,
+                ..
+            }) if next_least == u(800)
+        ));
+        assert_eq!(side.quote(u(850)).unwrap().1, FillPath::StepGas(495_000));
+    }
+
+    /// Beside a Venus step the steps at Lista share Venus's charge. A size the door may refuse
+    /// between two of them is not quoted, whether a sample found it refused or not, and the sizes
+    /// past it are.
+    #[rstest]
+    fn steps_of_one_charge_around_a_least_loan_are_told_apart(
+        #[values(false, true)] venus_first: bool,
+        #[values(false, true)] sampled: bool,
+    ) {
+        use crate::pamm::protocols::efficient_prop::steps::{StepDesc, StepOp, VenueKind};
+        let venus =
+            StepDesc { op: StepOp::RepayFullAndFree, kind: VenueKind::VenusCore, venue_id: 0 };
+        let class = |op| {
+            let lista = StepDesc { op, kind: VenueKind::ListaMoolah, venue_id: 0 };
+            let (first, second) = if venus_first { (venus, lista) } else { (lista, venus) };
+            RungGas::Stable { gas: 1_300_000, class: StepGasClass::TwoStep(first, second) }
+        };
+        let mut samples = vec![
+            (u(100), Some(u(300))),
+            (u(200), Some(u(600))),
+            (u(400), Some(u(1_200))),
+            (u(800), Some(u(2_400))),
+        ];
+        if sampled {
+            samples.insert(2, (u(300), None));
+        }
+        let rung_gas = BTreeMap::from([
+            (u(100), class(StepOp::RepayPartial)),
+            (u(200), class(StepOp::RepayPartial)),
+            (u(400), class(StepOp::RepayFullAndFree)),
+            (u(800), class(StepOp::RepayFullAndFree)),
+        ]);
+
+        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas, true);
+
+        assert_eq!(side.gaps(), vec![(u(200), u(400))]);
+        assert_eq!(side.last(), Some((u(800), u(2_400))));
+        assert_eq!(side.quote(u(600)).unwrap().1, FillPath::StepGas(1_300_000));
+    }
+
+    /// A pool with two lenders of one pair can split a loan between them, refuse a larger one, and
+    /// give a larger one still from the second alone. The sizes of that last are quoted too.
+    #[rstest]
+    fn one_step_behind_two_is_quoted(#[values(false, true)] sampled: bool) {
+        use crate::pamm::protocols::efficient_prop::steps::{StepDesc, StepOp, VenueKind};
+        let loan = StepDesc { op: StepOp::BorrowOwing, kind: VenueKind::MorphoBlue, venue_id: 0 };
+        let one = RungGas::Stable { gas: 545_000, class: StepGasClass::OneStep(loan) };
+        let two = RungGas::Stable { gas: 890_000, class: StepGasClass::TwoStep(loan, loan) };
+        let mut samples = vec![
+            (u(100), Some(u(300))),
+            (u(200), Some(u(600))),
+            (u(400), Some(u(1_200))),
+            (u(800), Some(u(2_400))),
+        ];
+        if sampled {
+            samples.insert(2, (u(300), None));
+        }
+        let rung_gas = BTreeMap::from([(u(100), one), (u(200), two), (u(400), one), (u(800), one)]);
+
+        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas, true);
+
+        assert_eq!(side.gaps(), vec![(u(100), u(200)), (u(200), u(400))]);
+        assert_eq!(side.last(), Some((u(800), u(2_400))));
+        assert_eq!(side.quote(u(600)).unwrap().1, FillPath::StepGas(545_000));
+    }
+
+    /// Two lenders of one kind are told apart: between a loan at the first and one at the second,
+    /// at one charge, the pool may refuse a size or split it, so no price runs across.
+    #[test]
+    fn two_lenders_of_one_kind_are_told_apart() {
+        use crate::pamm::protocols::efficient_prop::steps::{StepDesc, StepOp, VenueKind};
+        let at = |venue_id| RungGas::Stable {
+            gas: 545_000,
+            class: StepGasClass::OneStep(StepDesc {
+                op: StepOp::BorrowOwing,
+                kind: VenueKind::MorphoBlue,
+                venue_id,
+            }),
+        };
+        let samples = [(100, 300), (200, 600), (800, 2_400), (900, 2_700)]
+            .map(|(input, output)| (u(input), Some(u(output))));
+        let rung_gas =
+            BTreeMap::from([(u(100), at(0)), (u(200), at(0)), (u(800), at(1)), (u(900), at(1))]);
+
+        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas, true);
+
+        assert_eq!(side.gaps(), vec![(u(200), u(800))]);
+        assert_eq!(side.quote(u(850)).unwrap().1, FillPath::StepGas(545_000));
+    }
+
+    /// A lender that gives no loan under a least size refuses the sizes just past the pool's own
+    /// tokens: the side is quoted on from the first size that borrows, and not between. Any other
+    /// refused size ends the side.
+    #[test]
+    fn a_least_loan_leaves_a_gap_past_the_pools_own_tokens() {
+        use crate::pamm::protocols::efficient_prop::steps::{StepDesc, StepOp, VenueKind};
+        let own = StepGasClass::OwnCoinsNoLenderRead;
+        let loan = StepGasClass::OneStep(StepDesc {
+            op: StepOp::BorrowFirst,
+            kind: VenueKind::ListaMoolah,
+            venue_id: 0,
+        });
+        let samples = vec![
+            (u(100), Some(u(300))),
+            (u(200), Some(u(600))),
+            (u(210), None),
+            (u(400), Some(u(1_200))),
+            (u(800), Some(u(2_400))),
+        ];
+        let rung_gas = BTreeMap::from([
+            (u(100), RungGas::Stable { gas: 210_000, class: own }),
+            (u(200), RungGas::Stable { gas: 210_000, class: own }),
+            (u(400), RungGas::Stable { gas: 755_000, class: loan }),
+            (u(800), RungGas::Stable { gas: 755_000, class: loan }),
+        ]);
+        let side = |least_loan| {
+            Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas, least_loan)
+        };
+
+        assert_eq!(side(true).quotable_spans(), vec![(u(100), u(199)), (u(400), u(799))]);
+        assert!(matches!(
+            side(true).quote(u(300)),
+            Err(Refusal::AcrossGasStep { next_least, .. }) if next_least == u(400)
+        ));
+        assert_eq!(side(false).last(), Some((u(200), u(600))));
+        // A size refused among the loans ends the side there.
+        let mut refused = samples.clone();
+        refused.insert(4, (u(600), None));
+        let side = Ladder::from_stepped_samples(&refused, Some(u(100)), &rung_gas, true);
+        assert_eq!(side.last(), Some((u(400), u(1_200))));
     }
 
     /// An unstable boundary point (`RungGas::UnstableBoundary`, where a grid size flipped gas
@@ -1161,14 +1414,15 @@ mod tests {
     /// preserving all 1-step rungs below and all 2-step rungs above rather than truncating.
     #[test]
     fn unstable_boundary_sample_inserts_step_break_without_amputating_two_step_run() {
-        use crate::pamm::protocols::efficient_prop::steps::{StepKey, StepOp, VenueKind};
-        let s1 = StepGasClass::OneStep(StepKey {
+        use crate::pamm::protocols::efficient_prop::steps::{StepDesc, StepOp, VenueKind};
+        let s1 = StepGasClass::OneStep(StepDesc {
             op: StepOp::RepayFullAndFree,
             kind: VenueKind::VenusCore,
+            venue_id: 0,
         });
         let s2 = StepGasClass::TwoStep(
-            StepKey { op: StepOp::RepayFullAndFree, kind: VenueKind::VenusCore },
-            StepKey { op: StepOp::BorrowFirst, kind: VenueKind::VenusCore },
+            StepDesc { op: StepOp::RepayFullAndFree, kind: VenueKind::VenusCore, venue_id: 0 },
+            StepDesc { op: StepOp::BorrowFirst, kind: VenueKind::VenusCore, venue_id: 0 },
         );
         let samples = vec![
             (u(100), Some(u(290))),
@@ -1186,7 +1440,7 @@ mod tests {
             (u(1_000), RungGas::Stable { gas: 2_550_000, class: s2 }),
         ]);
 
-        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas);
+        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas, false);
 
         assert_eq!(
             side.points(),
@@ -1212,12 +1466,15 @@ mod tests {
     /// `quotable_spans` skips the gap.
     #[test]
     fn output_drop_across_gas_class_transition_forbids_chord_interpolation() {
-        use crate::pamm::protocols::efficient_prop::steps::{StepKey, StepOp, VenueKind};
-        let s1 =
-            StepGasClass::OneStep(StepKey { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue });
+        use crate::pamm::protocols::efficient_prop::steps::{StepDesc, StepOp, VenueKind};
+        let s1 = StepGasClass::OneStep(StepDesc {
+            op: StepOp::BorrowFirst,
+            kind: VenueKind::MorphoBlue,
+            venue_id: 0,
+        });
         let s2 = StepGasClass::TwoStep(
-            StepKey { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue },
-            StepKey { op: StepOp::BorrowFirst, kind: VenueKind::Unknown(1) },
+            StepDesc { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue, venue_id: 0 },
+            StepDesc { op: StepOp::BorrowFirst, kind: VenueKind::AaveV3, venue_id: 0 },
         );
         let samples = vec![
             (u(100), Some(u(290))),
@@ -1235,7 +1492,7 @@ mod tests {
             (u(500), RungGas::Stable { gas: 900_000, class: s2 }),
         ]);
 
-        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas);
+        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas, false);
 
         assert_eq!(side.points(), &points(&[(100, 290), (200, 580), (250, 700), (500, 1_380)]));
         assert_eq!(side.quotable_spans(), vec![(u(100), u(199)), (u(250), u(499))]);
@@ -1253,22 +1510,28 @@ mod tests {
         assert_eq!(serde_json::from_str::<Ladder>(&json).unwrap(), side);
     }
 
-    /// A narrow middle gas band holding a single sampled point cannot emit a continuous chord
-    /// span, yet exact-point quotes keep its gas and `AcrossGasStep` above it falls back to the
-    /// highest quotable lower run rather than returning zero.
+    /// Where another step is a gap, as with a lender of a least loan, a narrow middle gas band
+    /// holding a single sampled point cannot emit a continuous chord span, yet exact-point quotes
+    /// keep its gas and `AcrossGasStep` above it falls back to the highest quotable lower run
+    /// rather than returning zero.
     #[test]
     fn single_point_middle_op_band_preserves_lower_run_fallback_on_across_gas_step() {
-        use crate::pamm::protocols::efficient_prop::steps::{StepKey, StepOp, VenueKind};
-        let low_op = StepGasClass::OneStep(StepKey {
+        use crate::pamm::protocols::efficient_prop::steps::{StepDesc, StepOp, VenueKind};
+        let low_op = StepGasClass::OneStep(StepDesc {
             op: StepOp::RepayPartial,
             kind: VenueKind::MorphoBlue,
+            venue_id: 0,
         });
-        let mid_op = StepGasClass::OneStep(StepKey {
+        let mid_op = StepGasClass::OneStep(StepDesc {
             op: StepOp::RepayFullAndFree,
             kind: VenueKind::MorphoBlue,
+            venue_id: 0,
         });
-        let high_op =
-            StepGasClass::OneStep(StepKey { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue });
+        let high_op = StepGasClass::OneStep(StepDesc {
+            op: StepOp::BorrowFirst,
+            kind: VenueKind::MorphoBlue,
+            venue_id: 0,
+        });
         let samples = vec![
             (u(100), Some(u(290))),
             (u(200), Some(u(580))),
@@ -1284,7 +1547,7 @@ mod tests {
             (u(800), RungGas::Stable { gas: 535_000, class: high_op }),
         ]);
 
-        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas);
+        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas, true);
 
         assert_eq!(side.quotable_spans(), vec![(u(100), u(199)), (u(400), u(799))]);
         assert_eq!(side.quote(u(300)), Ok((u(870), FillPath::StepGas(495_000))));

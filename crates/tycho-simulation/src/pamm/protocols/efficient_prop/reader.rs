@@ -79,7 +79,7 @@ use crate::{
         protocols::efficient_prop::{
             desks::ApprovedDesks,
             finder::ListingFinder,
-            ladder::{FillPath, LIMIT_MARGIN},
+            ladder::{FillPath, Ladder, LIMIT_MARGIN},
             overrides::{endpoint_text, Cadence, NextBlock, NextBlockReader, Wanted, SLOT_SECS},
             slots::{HeadWords, ListingSlots, SLOT_RULE},
             state::{PricedBlock, CTOKEN_ROUTE_GAS, GAS_LIMIT_ADDITION, ROUTE_GAS},
@@ -349,6 +349,9 @@ type CallsOutOfGas = BTreeSet<(Address, Option<u32>)>;
 /// Per-rung step resolution from `swapSteps` keyed by input size.
 pub(super) type RungGasMap = BTreeMap<U256, RungGas>;
 
+/// By door and side (the bid where `true`), the gaps of its last ladder ([`Ladder::gaps`]).
+type Gaps = BTreeMap<(Address, bool), Vec<(U256, U256)>>;
+
 /// A credit listing's read: the least size of each side its credit route fills, its charge,
 /// optional per-rung gas resolved from `swapSteps`, what its pool holds of the two tokens, and
 /// its pool-worst-case gas-limit addition.
@@ -374,6 +377,8 @@ pub(super) struct CreditRead {
     pub ask_rung_gas: Option<RungGasMap>,
     /// Pool-worst-case gas-limit addition (`GAS_LIMIT_ADDITION` on legacy v5 and 1-step pools).
     pub gas_limit_addition: u64,
+    /// Whether the pool may refuse a size between two that it fills ([`StepsLenderScan::holes`]).
+    pub holes: bool,
 }
 
 /// One door's answers.
@@ -396,13 +401,11 @@ pub(super) struct DoorRead {
     /// The same for the ask.
     pub ask_holds: bool,
     /// The end of the bid's own life on the front's clock, ms: the book's life's end, or sooner
-    /// where the bid reads a print that lapses within it, one past the last block it lives at.
+    /// where the listing's word, or the print the bid reads, runs out within it, one past the last
+    /// block it lives at.
     pub bid_until_ms: u64,
     /// The same for the ask.
     pub ask_until_ms: u64,
-    /// The first millisecond, on the front's clock, at which the listing's word has run out
-    /// ([`runs_out_ms`]).
-    pub runs_out_ms: u64,
     /// The listing's taker tip cap, wei per gas above the base fee; `None` where it has none.
     pub tip_cap_wei: Option<U256>,
     /// On a listing with a credit mode, which sizes its credit route fills; `None` on any other
@@ -434,9 +437,9 @@ pub(super) struct DoorsRead {
     pub block_lives: bool,
     /// How the read ended, as its poll is counted where it publishes.
     pub outcome: PollOutcome,
-    /// The milliseconds of the head the sides are timed from, where the chain names them and
-    /// the read timed its sides by them (BNB Chain): a wall clock reading earlier at the poll's
-    /// end is behind the chain's.
+    /// The milliseconds of the head the sides are timed from, on a chain whose builders land
+    /// makers' updates (its second's start on Ethereum): a wall clock reading earlier at the
+    /// poll's end is behind the chain's.
     pub head_ms: Option<u64>,
     /// On a chain whose builders land makers' updates, where doors were sampled, the block they
     /// were sampled for, at the first time it was sampled at, as its block override set it, and
@@ -1013,11 +1016,6 @@ enum Also {
     /// header by its number, for the time between the two, which the head's header names no more
     /// than the hash of the parent it is checked against.
     ImplementationAndParentOf(LatestHead),
-    /// The front's implementation slot and the node's gas price: on BNB Chain, whose base fee is
-    /// zero, the least tip a taker's swap pays. For a batch pinned to the hash of that head, its
-    /// parent's header too, as [`Self::ImplementationAndParentOf`] asks it, which then finds it
-    /// answered.
-    ImplementationAndGasPrice(Option<LatestHead>),
 }
 
 impl Also {
@@ -1036,16 +1034,11 @@ impl Also {
     fn parent_of(self) -> Option<LatestHead> {
         match self {
             Self::ImplementationAndParentOf(latest) => Some(latest),
-            Self::ImplementationAndGasPrice(latest) => latest,
             Self::Nothing |
             Self::Implementation |
             Self::ImplementationAndHead |
             Self::ImplementationAndHeads => None,
         }
-    }
-
-    fn gas_price(self) -> bool {
-        matches!(self, Self::ImplementationAndGasPrice(_))
     }
 }
 
@@ -1064,8 +1057,6 @@ struct BatchAnswers {
     head_spacing_ms: Option<u64>,
     /// The front's implementation at the batch's block, where it was asked.
     implementation: Option<Address>,
-    /// The node's gas price, wei, where it was asked.
-    gas_price: Option<U256>,
 }
 
 /// A block as `eth_getBlockByNumber` answers it: the fields read.
@@ -1449,6 +1440,9 @@ pub(super) struct DoorsReader {
     /// Each guarded source's lane's `HOLD_MS` once it was asked, [`MAX_HOLD_MS`] where it refused:
     /// an immutable of the lane's code, so it is asked once per lane.
     holds_ms: Arc<Mutex<BTreeMap<Address, u64>>>,
+    /// The gaps the last poll left on each credit side, which the next narrows (see
+    /// [`gap_sizes`]).
+    pub(super) gaps: Arc<Mutex<Gaps>>,
     /// On a chain whose builders land makers' updates in the block that fills them (Ethereum), the
     /// reader of the next block's state map, which every call runs under (see
     /// [`Self::read_next_block`]); `None` on Base, whose makers store their words.
@@ -1488,8 +1482,8 @@ pub(super) struct DoorsReader {
     /// Where in their order the next read of several pools begins: see [`Self::by_pool`].
     first_pool: Arc<AtomicUsize>,
     /// Credit step gas and pool-worst-case gas-limit table ([`CreditGas::measured`] in production,
-    /// keeping `ROUTE_GAS`/`GAS_LIMIT_ADDITION` for unmeasured 1-step lenders and falling back to
-    /// the dearest measured row for unmeasured 2-step pairs).
+    /// keeping `ROUTE_GAS`/`GAS_LIMIT_ADDITION` for unmeasured 1-step lenders, and the dearer
+    /// step's charge at the largest limit for unmeasured 2-step pairs).
     pub(super) credit_gas: CreditGas,
 }
 
@@ -1521,6 +1515,7 @@ impl DoorsReader {
             desks,
             finder: ListingFinder::new(front),
             holds_ms: Arc::default(),
+            gaps: Arc::default(),
             next_block,
             warned: Arc::default(),
             sampled: Arc::default(),
@@ -1669,21 +1664,21 @@ impl DoorsReader {
     ///
     /// The maps are read from every state URL while the first requests read the latest header and
     /// the listings at the block it names (see [`Self::read_head`]). Only a map for the block after
-    /// the node's latest, at the slot right after its (its time 12 s after the latest block's), is
-    /// used: a map at or behind it is for a block already made, one further ahead was made on state
-    /// the node has not seen, and one at a later slot would be sampled at a time the block does not
-    /// land at. Where no map is used, the read serves nothing, and its block is still the one after
-    /// the node's latest: neither a map far ahead nor a state URL ahead of the node fails or
-    /// holds back a later poll. A listing is served only where one answer writes its quote's stamp
-    /// slot with a stamp the next block fills, and each price contract it reads (see
-    /// [`Self::take_next_block`]). Each side is sampled at the next block and, where its listing
-    /// carries, at the one after under the same state, and lives through the last of those its
-    /// samples hold at (see [`Self::sample_next_block`]). A read whose map's block is more than
-    /// `hold.max_lag_secs` behind the poll's start fails, and so does one whose node's latest block
-    /// is more than two slots and `hold.max_lag_secs` behind it, map or none: that node has
-    /// stalled, since with one slot missed its latest block is at most two slots old, and a poll
-    /// that served nothing there would otherwise succeed in silence for as long as the node stays
-    /// stuck.
+    /// the node's latest, at the slot that block lands at, is used
+    /// ([`StateMaps::for_block_after_in`]): a map at or behind the latest is for a block already
+    /// made, one further ahead was made on state the node has not seen, and one at another slot
+    /// would be sampled at a time the block does not land at. Where no map is used, the read serves
+    /// nothing, and its block is still the one after the node's latest: neither a map far ahead nor
+    /// a state URL ahead of the node fails or holds back a later poll. A listing is served only
+    /// where one answer writes its quote's stamp slot with a stamp the next block fills, and each
+    /// price contract it reads (see [`Self::take_next_block`]). Each side is sampled at the next
+    /// block and, where its listing carries, at the one after under the same state, and lives
+    /// through the last of those its samples hold at (see [`Self::sample_next_block`]). A read
+    /// whose map's block is more than `hold.max_lag_secs` behind the poll's start fails, and so
+    /// does one whose node's latest block is more than two slots and `hold.max_lag_secs` behind it,
+    /// map or none: that node has stalled, since with one slot missed its latest block is at most
+    /// two slots old, and a poll that served nothing there would otherwise succeed in silence for
+    /// as long as the node stays stuck.
     ///
     /// The doors are asked only where something their answers are read from has changed since
     /// the last read that sampled them: a read finding the same head, the same next block, the
@@ -1741,7 +1736,8 @@ impl DoorsReader {
             priced: None,
         };
         let maps_of = maps.blocks();
-        let Some(next) = maps.for_block_after_in(head.number, head.timestamp, next_block.cadence)
+        let Some(next) =
+            maps.for_block_after_in(head.number, head.timestamp, started, next_block.cadence)
         else {
             debug!(
                 front = %self.front,
@@ -1831,7 +1827,7 @@ impl DoorsReader {
                 }
             }
         };
-        read.head_ms = head_ms;
+        read.head_ms = Some(head_ms.unwrap_or_else(|| head.timestamp.saturating_mul(1000)));
         // A front reading the millisecond precompile reads the next block's own milliseconds,
         // the head's and one block time, which its doors are opened and sampled at.
         let clock = if let (Cadence::Blocks { block_ms }, Some(head_ms), true) =
@@ -2457,7 +2453,6 @@ impl DoorsReader {
             head_ms,
             head_spacing_ms,
             implementation,
-            ..
         } = answers;
         let places = groups
             .into_iter()
@@ -2594,9 +2589,8 @@ impl DoorsReader {
 
     /// The first request: the block, the front's implementation and clock, and every listing known
     /// of an approved desk with its door's address, at `latest`, named by its hash, or at the
-    /// node's latest block; on BNB Chain also the node's gas price, under which no listing's tip
-    /// cap is served, and the parent's header of `latest`. With them the words that say which
-    /// listings the next read asks for (see [`ListingFinder`]) and, where given, the
+    /// node's latest block; on BNB Chain also the parent's header of `latest`. With them the words
+    /// that say which listings the next read asks for (see [`ListingFinder`]) and, where given, the
     /// calls and words of a next-block read's second request at that block (see
     /// [`NextRequest`]), whose answers are kept and not looked at here.
     async fn read_listings(
@@ -2637,13 +2631,11 @@ impl DoorsReader {
         }
         // One JSON-RPC batch with a read of the front's implementation slot, checked before any
         // answer is looked at: after an upgrade those answers may well fail in a way that hides
-        // the cause. On BNB Chain also the node's gas price: its base fee is zero, so a taker's
-        // tip is its whole gas price.
-        let also = if self.chain == Chain::Bsc {
-            Also::ImplementationAndGasPrice(latest)
-        } else {
-            Also::Implementation
-        };
+        // the cause. On BNB Chain also the parent's header, which the second request then finds
+        // answered.
+        let also = latest
+            .filter(|_| self.chain == Chain::Bsc)
+            .map_or(Also::Implementation, Also::ImplementationAndParentOf);
         let mut groups = vec![Group { calls, at: None, apart: Apart::No }];
         let prefetch = prefetch.unwrap_or_default();
         if !prefetch.calls.is_empty() {
@@ -2653,16 +2645,12 @@ impl DoorsReader {
             self.batch(block, groups, &prefetch.slots, also, None, None),
             self.desks.current()
         );
-        let BatchAnswers { groups, gas_price, .. } = answers?;
+        let BatchAnswers { groups, .. } = answers?;
         let answers = groups
             .into_iter()
             .next()
             .flatten()
             .unwrap_or_default();
-        // The lowest tip cap served: the caller's floor, and on BNB Chain the node's gas price,
-        // under which a listing's cap refuses every swap sent at it.
-        let tip_floor =
-            gas_price.map_or(self.min_tip_cap_wei, |price| price.max(self.min_tip_cap_wei));
         let (head, asked) = answers.split_at(head_calls.min(answers.len()));
         let (views, words) = asked.split_at(asks.listings.len().min(asked.len()));
         let [block_number, timestamp, chain_id, factory_front, door_codehash, clock, rest @ ..] =
@@ -2681,7 +2669,7 @@ impl DoorsReader {
         } else {
             (rest, None)
         };
-        let served = to_u64(setting::<getChainIdCall>(chain_id, "chain id")?, "chain id")?;
+        let served = to_u64(decode::<getChainIdCall>(chain_id, "chain id")?, "chain id")?;
         if served != self.chain.id() {
             return Err(FeedError::Fatal(format!(
                 "Efficient PropAMM: the RPC node serves chain {served}, not {}",
@@ -2694,7 +2682,7 @@ impl DoorsReader {
                 self.factory
             )));
         }
-        let found = setting::<FRONTCall>(factory_front, "factory's FRONT")?;
+        let found = decode::<FRONTCall>(factory_front, "factory's FRONT")?;
         if found != self.front {
             return Err(FeedError::Fatal(format!(
                 "Efficient PropAMM: the listing-door factory {} serves front {found}, not {}",
@@ -2703,11 +2691,11 @@ impl DoorsReader {
         }
         // The doors' creation code hash is the factory's own answer: every door's address moves
         // with its code.
-        let door_codehash = setting::<DOOR_CODEHASHCall>(door_codehash, "factory's DOOR_CODEHASH")?;
+        let door_codehash = decode::<DOOR_CODEHASHCall>(door_codehash, "factory's DOOR_CODEHASH")?;
         // The code hash each maker's desk contract is created under, by the front itself from code
         // no upgrade of it changes: where the contracts stand follows from it.
-        let cell_codehash = setting::<CELL_CODEHASHCall>(cell_codehash, "front's CELL_CODEHASH")?;
-        let lane_kind = setting::<LANE_KINDCall>(lane_kind, "front's LANE_KIND")?;
+        let cell_codehash = decode::<CELL_CODEHASHCall>(cell_codehash, "front's CELL_CODEHASH")?;
+        let lane_kind = decode::<LANE_KINDCall>(lane_kind, "front's LANE_KIND")?;
         let expected = if self.chain == Chain::Ethereum {
             0u8
         } else if self.chain == Chain::Bsc {
@@ -2722,7 +2710,7 @@ impl DoorsReader {
                 self.front, self.chain
             )));
         }
-        let timing = setting::<clockCall>(clock, "front's clock")?;
+        let timing = decode::<clockCall>(clock, "front's clock")?;
         // A front on Ethereum reads the block's second (mode 0); one on BNB Chain that or the
         // millisecond precompile (mode 3), whose sub-second a block override sets (see
         // [`SubSecond::Precompile`]).
@@ -2753,9 +2741,9 @@ impl DoorsReader {
             }
         }
         let block_number =
-            to_u64(setting::<getBlockNumberCall>(block_number, "block number")?, "block number")?;
+            to_u64(decode::<getBlockNumberCall>(block_number, "block number")?, "block number")?;
         let timestamp =
-            to_u64(setting::<getCurrentBlockTimestampCall>(timestamp, "timestamp")?, "timestamp")?;
+            to_u64(decode::<getCurrentBlockTimestampCall>(timestamp, "timestamp")?, "timestamp")?;
         // In mode 3 the front reads the precompile's answer where it falls in the block's second,
         // as on mainnet. Any other answer (nothing, a failed call, a short word, a time of
         // another second) is one a node gives that does not run the precompile, and what it
@@ -2816,13 +2804,19 @@ impl DoorsReader {
                 }
             };
             let tip_cap_wei = tip_cap_wei(view.tipCap);
-            if tip_cap_wei.is_some_and(|cap| cap < tip_floor) {
-                debug!(
-                    listing = id,
-                    tip_cap_wei = ?tip_cap_wei,
-                    %tip_floor,
-                    "skipping listing capping the tip under the floor"
-                );
+            if tip_cap_wei.is_some_and(|cap| cap < self.min_tip_cap_wei) {
+                if self
+                    .warned
+                    .due(Fault::TipCapUnderFloor(id))
+                {
+                    warn!(
+                        listing = id,
+                        tip_cap_wei = ?tip_cap_wei,
+                        min_tip_cap_wei = %self.min_tip_cap_wei,
+                        "serving no quote of a listing that caps the taker's tip under the feed's \
+                         floor"
+                    );
+                }
                 left_out(NotCovered::TipCapUnderFloor);
                 continue;
             }
@@ -3188,8 +3182,10 @@ impl DoorsReader {
     }
 
     /// The third request: every open door's quotes at each side's sampled sizes, at the read's
-    /// block, and again under block overrides at the last block of the book's life, before
-    /// `until_ms` on the front's clock (see [`FrontClock`]).
+    /// block, and again under block overrides at the last block of its life on the front's clock
+    /// (see [`FrontClock`]): the book's, before `until_ms`, or, where its word runs out sooner
+    /// ([`runs_out_ms`]), its word's. A listing reading a print is asked through the book's life,
+    /// as below, which finds where its word or its print ends.
     ///
     /// A listing's levels do not age: its word prices the same at every block of its life, and a
     /// maker's bucket only refills. So each size is sampled at the read and at the life's last
@@ -3260,6 +3256,18 @@ impl DoorsReader {
         }
         // The life ends before `until_ms`: its last block is the last before it.
         let until = clock.at_or_before(until_ms.saturating_sub(1));
+        // Each door's own life's end, and its last block.
+        let ends: Vec<(u64, At)> = doors
+            .iter()
+            .map(|door| {
+                if door.prints || door.runs_out_ms >= until_ms {
+                    (until_ms, until)
+                } else {
+                    let end_ms = door.runs_out_ms;
+                    (end_ms, clock.at_or_before(end_ms.saturating_sub(1)))
+                }
+            })
+            .collect();
         // A credit listing's route fills sizes its door's most-fillable read does not report:
         // each side that may route is first asked how far it reaches, at the read's block.
         let block = BlockId::number(clock.number);
@@ -3305,8 +3313,8 @@ impl DoorsReader {
                 sides.push((sizes, calls, edges));
             }
         }
-        // One group at the block, one at the life's end, and one per block of a guarded source's
-        // hold, asking only the sides it holds.
+        // One group at the block, one at each life's end, asking only the sides that live to it,
+        // and one per block of a guarded source's hold, asking only the sides it holds.
         let all: Vec<_> = sides
             .iter()
             .flat_map(|(_, calls, _)| calls.iter().cloned())
@@ -3315,8 +3323,7 @@ impl DoorsReader {
         // after them each door's pool its views.
         let quotes = all.len();
         let at_block_calls = all
-            .iter()
-            .cloned()
+            .into_iter()
             .chain(
                 lanes
                     .iter()
@@ -3324,10 +3331,30 @@ impl DoorsReader {
             )
             .chain(doors.iter().flat_map(pool_views))
             .collect();
-        let mut groups = vec![
-            Group { calls: at_block_calls, at: None, apart: Apart::OfAll },
-            Group { calls: all, at: Some(until), apart: Apart::OfAll },
-        ];
+        let mut groups = vec![Group { calls: at_block_calls, at: None, apart: Apart::OfAll }];
+        // Per side, its place in the group of its life's end: the group and its first call there.
+        let mut end_places = Vec::with_capacity(sides.len());
+        let mut end_groups: BTreeMap<At, (usize, Vec<Call3>)> = BTreeMap::new();
+        for (s, (_, calls, _)) in sides.iter().enumerate() {
+            let next = end_groups.len();
+            let (group, asked) = end_groups
+                .entry(ends[s / 2].1)
+                .or_insert_with(|| (next, Vec::new()));
+            end_places.push((*group, asked.len()));
+            asked.extend(calls.iter().cloned());
+        }
+        let end_count = end_groups.len();
+        let mut end_groups: Vec<_> = end_groups
+            .into_iter()
+            .map(|(at, (group, calls))| (group, Group { calls, at: Some(at), apart: Apart::OfAll }))
+            .collect();
+        end_groups.sort_by_key(|(group, _)| *group);
+        groups.extend(
+            end_groups
+                .into_iter()
+                .map(|(_, group)| group),
+        );
+        let edges_from = groups.len();
         let mut edges: BTreeMap<At, (usize, Vec<usize>)> = BTreeMap::new();
         for (i, (_, _, side_edges)) in sides.iter().enumerate() {
             for edge in side_edges {
@@ -3394,18 +3421,32 @@ impl DoorsReader {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(*lane, hold_ms);
         }
-        let at_end = answers.next().flatten();
+        let at_ends: Vec<_> = answers
+            .by_ref()
+            .take(end_count)
+            .collect();
+        // A side's answers at its life's end, its quotes and then on a credit listing its plans;
+        // `None` where unknown.
+        let at_end = |s: usize| {
+            let (group, first) = end_places[s];
+            at_ends
+                .get(group)?
+                .as_deref()?
+                .get(first..first + sides[s].1.len())
+        };
         let at_edges: Vec<_> = answers
             .by_ref()
             .take(edges.len())
             .collect();
         let at_seconds: Vec<_> = answers.collect();
-        if at_end.is_none() {
+        if at_ends.iter().any(Option::is_none) {
             debug!(
                 "the node refused, ignored or failed a call under a block override, or ran it at \
                  another moment on the front's clock; samples hold only on listings that cannot age"
             );
-            if doors.iter().any(|door| door.prints) && self.warned.due(Fault::NoLaterQuote) {
+            let print_unknown =
+                (0..sides.len()).any(|s| doors[s / 2].prints && at_end(s).is_none());
+            if print_unknown && self.warned.due(Fault::NoLaterQuote) {
                 warn!(
                     front = %self.front,
                     block = clock.number,
@@ -3435,7 +3476,7 @@ impl DoorsReader {
         for (at, (group, members)) in &edges {
             let mut offset = 0;
             for &i in members {
-                edge_offsets[i].push((*group - 2, offset, *at));
+                edge_offsets[i].push((*group - edges_from, offset, *at));
                 offset += sides[i].1.len();
             }
         }
@@ -3445,8 +3486,7 @@ impl DoorsReader {
             .map(|s| {
                 let size_count = sides[s].0.len();
                 probed[s].map_or_else(Vec::new, |(small, large)| {
-                    let end = at_end.as_deref().map(|answers| {
-                        let side = &answers[offsets[s]..offsets[s] + size_count];
+                    let end = at_end(s).map(|side| {
                         (quoted(&side[0]).is_some(), quoted(&side[size_count - 1]).is_some())
                     });
                     at_seconds
@@ -3601,11 +3641,7 @@ impl DoorsReader {
                 // the life's end where the side lives to it, each hold block within its life, and
                 // the blocks its print lived through found in the fourth request.
                 let later: Vec<Option<&[Call3Result]>> = {
-                    let end = lives_to.is_none().then(|| {
-                        at_end
-                            .as_deref()
-                            .map(|answers| &answers[offsets[s]..offsets[s] + call_count])
-                    });
+                    let end = lives_to.is_none().then(|| at_end(s));
                     let edges = edge_offsets[s]
                         .iter()
                         .filter(|(_, _, at)| within(at))
@@ -3685,7 +3721,7 @@ impl DoorsReader {
                 // a listing reading no print prices the same over the life: its read's samples
                 // hold. A stock's module may begin to refuse within it, and such a fill reverts
                 let holds = !door.prints || (known && print_holds);
-                let side_until_ms = lives_to.map_or(until_ms, |at| at.ms.saturating_add(1));
+                let side_until_ms = lives_to.map_or(ends[s / 2].0, |at| at.ms.saturating_add(1));
                 (chosen, holds, side_until_ms)
             };
             let [bid_held, ask_held] = held(views);
@@ -3707,7 +3743,6 @@ impl DoorsReader {
                 ask_holds,
                 bid_until_ms,
                 ask_until_ms,
-                runs_out_ms: door.runs_out_ms,
                 tip_cap_wei: door.tip_cap_wei,
                 credit: door.credit.then_some(CreditRead {
                     bid_route_from,
@@ -3718,12 +3753,41 @@ impl DoorsReader {
                     bid_rung_gas,
                     ask_rung_gas,
                     gas_limit_addition: pool_plan.gas_limit_addition,
+                    holes: pool_plan.lenders.holes(),
                 }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
             });
         }
+        self.keep_gaps(&reads);
         Ok(reads)
+    }
+
+    /// Keeps each credit side's gaps for the next poll. A side that quoted nothing keeps its last.
+    /// A side that routes ends in one more, from its largest size quoted to the next one refused:
+    /// the door names no exact most for a route, so the polls narrow that too. It is the last, so
+    /// it takes no other gap's place.
+    fn keep_gaps(&self, reads: &[DoorRead]) {
+        let mut gaps = self
+            .gaps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for read in reads {
+            let Some(credit) = &read.credit else { continue };
+            for (bid, samples, from, rungs) in [
+                (true, &read.bid, credit.bid_route_from, &credit.bid_rung_gas),
+                (false, &read.ask, credit.ask_route_from, &credit.ask_rung_gas),
+            ] {
+                let ladder = Ladder::of(samples, from, rungs.as_ref(), credit.holes);
+                let Some((top, _)) = ladder.last() else { continue };
+                let past = samples
+                    .iter()
+                    .find(|(size, output)| from.is_some() && *size > top && output.is_none())
+                    .map(|&(size, _)| (top, size));
+                let sides_gaps = ladder.gaps().into_iter().chain(past);
+                gaps.insert((read.door, bid), sides_gaps.collect());
+            }
+        }
     }
 
     /// The fourth request on a chain whose builders land makers' updates: every open door's quotes
@@ -3969,9 +4033,6 @@ impl DoorsReader {
                 ask_holds: true,
                 bid_until_ms,
                 ask_until_ms,
-                // The samples are the door's answers at each block of the side's life, so a word
-                // that runs out within it shows there as a refusal.
-                runs_out_ms: u64::MAX,
                 tip_cap_wei: door.tip_cap_wei,
                 credit: door.credit.then_some(CreditRead {
                     bid_route_from,
@@ -3982,11 +4043,13 @@ impl DoorsReader {
                     bid_rung_gas,
                     ask_rung_gas,
                     gas_limit_addition: pool_plan.gas_limit_addition,
+                    holes: pool_plan.lenders.holes(),
                 }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
             });
         }
+        self.keep_gaps(&reads);
         Ok((reads, answered))
     }
 
@@ -4006,7 +4069,7 @@ impl DoorsReader {
                 (StepsLenderScan { route_gas, ..Default::default() }, GAS_LIMIT_ADDITION)
             }
             SwapStepsMode::Enabled { bid, ask } => {
-                let scan = routable_with_steps(views, door.indices, &self.credit_gas);
+                let scan = routable_with_steps(views, door.indices);
                 let limit = |cap| scan.limit(cap, &self.credit_gas);
                 let gas_limit_addition = limit(bid).max(limit(ask));
                 (scan, gas_limit_addition)
@@ -4107,14 +4170,17 @@ impl DoorsReader {
         // the input to the bound's worth at the first level's price, and the door fills more whole
         // where the deeper levels' prices take more input. A size it refuses ends the side's run
         // there, every size below kept. A print listing's largest size is the one its print's life
-        // is asked by (see [`Self::sample`]), so it stays one the door reports filling. Not on a
-        // credit listing, whose route may take over past its pool's custody at any size.
-        if !door.credit && !side.fillable.is_zero() {
+        // is asked by (see [`Self::sample`]), so it stays one the door reports filling, and a
+        // credit listing's are those its fills reach.
+        let most_filled = side.fillable.max(reach.size);
+        if !most_filled.is_zero() {
             if let Some(walk) = side.walk {
                 all.extend(
                     walk.level_ends()
                         .into_iter()
-                        .filter(|end| *end >= floor && (!door.prints || *end < side.fillable)),
+                        .filter(|end| {
+                            *end >= floor && (!(door.prints || door.credit) || *end < most_filled)
+                        }),
                 );
             }
             all.sort_unstable();
@@ -4135,16 +4201,27 @@ impl DoorsReader {
                 .checked_sub(reach.size)
                 .filter(|_| !reach.refused.is_zero())
             {
-                all.extend((1..REACH_STEPS).map(|step| reach.size + reach_step(gap, step)));
+                all.extend((1..=REACH_STEPS).map(|step| reach.size + reach_step(gap, step)));
             }
             all.sort_unstable();
             all.dedup();
         }
+        let mut near = Vec::new();
         if door
             .side_cap(bid)
-            .is_some_and(|cap| cap.max_pool_steps > 1) &&
-            !reach.step1_bound_in.is_zero()
+            .is_some_and(|cap| cap.max_pool_steps > 1)
         {
+            near.extend(step1_bound_sizes(reach.step1_bound_in));
+        }
+        if let Some(gaps) = self
+            .gaps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(door.door, bid))
+        {
+            near.extend(gap_sizes(gaps));
+        }
+        if !near.is_empty() {
             let upper_cap = if reach.size > side.fillable {
                 if !reach.refused.is_zero() {
                     reach.refused
@@ -4155,8 +4232,7 @@ impl DoorsReader {
                 side.fillable
             };
             all.extend(
-                step1_bound_sizes(reach.step1_bound_in)
-                    .into_iter()
+                near.into_iter()
                     .filter(|size| !size.is_zero() && *size >= floor && *size <= upper_cap),
             );
             all.sort_unstable();
@@ -4366,7 +4442,6 @@ impl DoorsReader {
                 head_ms: None,
                 head_spacing_ms: None,
                 implementation: None,
-                gas_price: None,
             });
         }
         // A request naming its block by hash that the node refuses the form of, which the read's
@@ -4463,16 +4538,6 @@ impl DoorsReader {
         let implementation_slot = U256::from_be_bytes(IMPLEMENTATION_SLOT.0);
         let implementation = if also.implementation() {
             Some(word(self.front, implementation_slot, "implementation slot")?)
-        } else {
-            None
-        };
-        let gas_price = if also.gas_price() {
-            Some(
-                batch
-                    .for_one_more()
-                    .add_call::<_, U256>("eth_gasPrice", &[(); 0])
-                    .map_err(|e| self.connection_error("gas price", e))?,
-            )
         } else {
             None
         };
@@ -4668,14 +4733,6 @@ impl DoorsReader {
             }
             read.push(word);
         }
-        let gas_price = match gas_price {
-            Some(price) => Some(
-                price
-                    .await
-                    .map_err(|e| self.connection_error("gas price", e))?,
-            ),
-            None => None,
-        };
         Ok(BatchAnswers {
             groups: answers,
             words: read,
@@ -4683,7 +4740,6 @@ impl DoorsReader {
             head_ms,
             head_spacing_ms,
             implementation,
-            gas_price,
         })
     }
 
@@ -4868,11 +4924,11 @@ impl DoorsReader {
     }
 
     /// The head's milliseconds on a chain of `block_ms` blocks, where the head's header names
-    /// them and its parent's are `block_ms` before them; else `None`, which is warned of. A chain
-    /// whose blocks come faster than `block_ms` (a fork that shortens them) seals the next block
-    /// before a side timed by `block_ms` ends, and a route priced from it then lands in a later
-    /// block than it quoted; a head later than its parent's time and `block_ms` (a validator that
-    /// missed its turn) serves nothing for that head alone.
+    /// them and its parent's are `block_ms` before them or more; else `None`, which is warned of. A
+    /// chain whose blocks come faster than `block_ms` (a fork that shortens them) seals the next
+    /// block before a side timed by `block_ms` ends, and a route priced from it then lands in a
+    /// later block than it quoted. A head that came late (a validator that missed its turn) serves:
+    /// a word fills in the block it is stamped for, whenever that block comes.
     fn on_cadence(
         &self,
         number: u64,
@@ -4880,7 +4936,7 @@ impl DoorsReader {
         spacing_ms: Option<u64>,
         block_ms: u64,
     ) -> Option<u64> {
-        let on = head_ms.filter(|_| spacing_ms == Some(block_ms));
+        let on = head_ms.filter(|_| spacing_ms.is_some_and(|spacing| spacing >= block_ms));
         if on.is_none() && self.warned.due(Fault::OffCadence) {
             warn!(
                 front = %self.front,
@@ -4889,7 +4945,7 @@ impl DoorsReader {
                 ?spacing_ms,
                 "serving no listing until the chain's blocks are {block_ms} ms apart: the head's \
                  header names no milliseconds, its parent is not read, or the time between them \
-                 is another, and a side's life is timed by {block_ms} ms"
+                 is shorter, and a side's life is timed by {block_ms} ms"
             );
         }
         on
@@ -5092,8 +5148,8 @@ const LENDER_IN_BAD_DEBT: u8 = 1 << 6;
 /// The bit of a lender's flags that says the pool may borrow from it.
 const LENDER_LENDS: u8 = 1 << 2;
 
-/// The kind of a Moolah lender (Lista), which gives no loan under a least size: a route that would
-/// borrow less reverts after a good quote.
+/// The kind of a Moolah lender (Lista), which gives no loan under a least size. A pool that does
+/// not answer `swapSteps` may quote such a loan and then revert.
 const LENDER_MOOLAH: u8 = 3;
 
 /// The kind of a cToken market, such as Venus's, whose routes cost more: see [`CTOKEN_ROUTE_GAS`].
@@ -5121,7 +5177,8 @@ fn held(views: &[Call3Result]) -> [U256; 2] {
 /// ([`pool_views`]): the least figure of the lenders a route of the listing's pair may draw on,
 /// those that take either of the tokens at `indices` and lend the other, since the fill picks
 /// between them. `None`, and those sizes are not quoted, where the pool has no such lender, where
-/// one of them is Moolah's, where two of them lend to one of the pool's credit pairs (it then
+/// one of them is Moolah's (this pool answers no `swapSteps`, which would refuse a loan under that
+/// lender's least), where two of them lend to one of the pool's credit pairs (it then
 /// borrows from one of the two by the size, and the door may refuse a size between two it fills),
 /// and where they are not known: the pool has more than [`MAX_LENDERS`], or its count or a lender
 /// it counts did not answer whole. An id past the count reverts, so its answer is not read.
@@ -5209,31 +5266,32 @@ struct StepsLenderScan {
     route_gas: Option<u64>,
     reachable_kinds: Vec<VenueKind>,
     // Keep the original venue ids even when a lender cannot be used.
-    venues: Vec<Option<(VenueKind, u8)>>,
-    multi_pairs: BTreeSet<u8>,
+    venues: Vec<Option<VenueKind>>,
+    // Two lenders of one pair lend.
+    two_lend: bool,
     incomplete: bool,
 }
 
 impl StepsLenderScan {
-    fn accepts(&self, step: StepDesc, cap: StepCapability) -> bool {
-        let Some(&Some((kind, pair))) = self
-            .venues
-            .get(usize::from(step.venue_id))
-        else {
-            return false;
-        };
-        step.kind == kind && (cap.multi_lender_pair || !self.multi_pairs.contains(&pair))
+    fn accepts(&self, step: StepDesc) -> bool {
+        self.venues
+            .get(usize::from(step.venue_id)) ==
+            Some(&Some(step.kind))
     }
 
-    fn incomplete_for(&self, cap: Option<StepCapability>) -> bool {
-        self.incomplete ||
-            (!self.multi_pairs.is_empty() && cap.is_none_or(|c| !c.multi_lender_pair))
+    /// Whether the pool may refuse a size between two that it fills: where a lender gives no loan
+    /// under a least size (Lista's Moolah), or where two of one pair lend, as the first can hold
+    /// less room than its cash and caps say.
+    fn holes(&self) -> bool {
+        self.two_lend ||
+            self.reachable_kinds
+                .contains(&VenueKind::ListaMoolah)
     }
 
     fn limit(&self, cap: Option<StepCapability>, gas: &CreditGas) -> u64 {
         let steps = cap.map_or(2, |c| c.max_pool_steps);
         // An unread slot can conceal a more expensive kind. A complete empty list cannot.
-        if steps == 2 && self.incomplete_for(cap) {
+        if steps == 2 && self.incomplete {
             return gas.unmeasured_step_gas_limit;
         }
         let ceiling = if steps == 2 && self.reachable_kinds.is_empty() { 1 } else { steps };
@@ -5244,11 +5302,7 @@ impl StepsLenderScan {
 
 /// Loans and repayments use only live, unfenced lenders without bad debt.
 /// A refused or unreadable slot cannot back either step of a size.
-fn routable_with_steps(
-    views: &[Call3Result],
-    (base, quote): (u8, u8),
-    credit_gas: &CreditGas,
-) -> StepsLenderScan {
+fn routable_with_steps(views: &[Call3Result], (base, quote): (u8, u8)) -> StepsLenderScan {
     let mut scan = StepsLenderScan { incomplete: true, ..Default::default() };
     let Some([_, _, count, lenders @ ..]) = views.get(POOL_VIEWS..) else {
         return scan;
@@ -5277,22 +5331,21 @@ fn routable_with_steps(
         {
             continue;
         }
-        let Some(kind) = VenueKind::from_u8(lender.kind).filter(|&k| credit_gas.supports_kind(k))
-        else {
+        let Some(kind) = VenueKind::from_u8(lender.kind) else {
             scan.incomplete = true;
             continue;
         };
-        if lender.flags & LENDER_LENDS != 0 && !pairs.insert(lender.pairId) {
-            scan.multi_pairs.insert(lender.pairId);
-        }
-        *slot = Some((kind, lender.pairId));
+        scan.two_lend |= lender.flags & LENDER_LENDS != 0 && !pairs.insert(lender.pairId);
+        *slot = Some(kind);
         if !scan.reachable_kinds.contains(&kind) {
             scan.reachable_kinds.push(kind);
         }
         let gas = match kind {
             VenueKind::VenusCore => CTOKEN_ROUTE_GAS,
-            VenueKind::MorphoBlue | VenueKind::Unknown(_) => ROUTE_GAS,
-            VenueKind::ListaMoolah => credit_gas.unmeasured_step_gas,
+            VenueKind::MorphoBlue |
+            VenueKind::AaveV3 |
+            VenueKind::ListaMoolah |
+            VenueKind::Unknown(_) => ROUTE_GAS,
         };
         scan.route_gas = Some(
             scan.route_gas
@@ -5372,11 +5425,11 @@ fn classify(
                                 .step1
                                 .into_iter()
                                 .chain(plan.step2)
-                                .all(|step| lenders.accepts(step, cap))
+                                .all(|step| lenders.accepts(step))
                             {
                                 return None;
                             }
-                        } else if (lenders.route_gas.is_none() || lenders.incomplete_for(side_cap)) &&
+                        } else if (lenders.route_gas.is_none() || lenders.incomplete) &&
                             output > pool.held[usize::from(!bid)]
                         {
                             return None;
@@ -5453,8 +5506,8 @@ fn over_both(
 
 /// Resolves classified samples for one side into `(samples, route_from, optional per-rung gas)`.
 /// On legacy pools this runs [`stepped`] and [`custody_run`] identically to before; when
-/// `swapSteps` is active, each sample's gas is looked up in `credit_gas`, any refused step class
-/// (such as Lista Moolah) closes that size as `None`, and any window-unstable
+/// `swapSteps` is active, each sample's gas is looked up in `credit_gas`, a step class without a
+/// charge closes that size as `None`, and any window-unstable
 /// boundary point is recorded as [`RungGas::UnstableBoundary`] so the ladder skips it with a step
 /// break instead of amputating higher-size liquidity.
 fn finalize_side_samples(
@@ -5602,21 +5655,15 @@ fn written_quote(state: &serde_json::Value, account: Address, slot: U256) -> Opt
     Some(Quote::of_desk_word(B256::from(word)))
 }
 
-/// The front's `doorView` answer: exactly [`VIEW_WORDS`] words, the last the listing's step base.
-/// An answer of another length is a front of another build than this integration reads, which ends
-/// the feed: its words would be read in a layout they are not in.
+/// The front's `doorView` answer: its first [`VIEW_WORDS`] words, the last the listing's step
+/// base. Words a later build of the front adds after them are passed over.
 fn door_view(answer: &Call3Result) -> Result<DoorView, FeedError> {
-    // The length first: decoding a shorter answer fails as a retryable parse error, which must
-    // not stand for the layout change it is. A reverted answer has its own refusal in `setting`.
-    let length = answer.returnData.len();
-    if answer.success && length != VIEW_WORDS * 32 {
-        return Err(FeedError::Fatal(format!(
-            "Efficient PropAMM: the front's doorView answered {length} bytes, not the {} its \
-             build's",
-            VIEW_WORDS * 32
-        )));
-    }
-    setting::<doorViewCall>(answer, "front's doorView")
+    let mut words = answer.clone();
+    words
+        .returnData
+        .0
+        .truncate(VIEW_WORDS * 32);
+    decode::<doorViewCall>(&words, "front's doorView")
 }
 
 /// A listing's taker tip cap as the front stores it (`doorView`'s `tipCap`: a 12-bit mantissa
@@ -5683,10 +5730,10 @@ const REACH_PROBES: usize = 17;
 
 /// The even steps a credit listing's side is refined in, up to the most it reports fillable, and
 /// from its reach up to the first size its door refused: see [`DoorsReader::side_sizes`]. The
-/// reach is a size the door answered and the true most lies under the next size refused, so a side
-/// is quoted at most 3/11 less than that most: the door names no exact most for a route. A side
-/// whose door fills the largest first ask is quoted to that ask, and one whose door refuses them
-/// all is quoted no route.
+/// reach is a size the door answered and the true most lies under the next size refused, so a
+/// side's first poll quotes it at most 3/11 less than that most: the door names no exact most for a
+/// route. The next polls narrow that as they do a gap ([`gap_sizes`]). A side whose door fills the
+/// largest first ask is quoted to that ask, and one whose door refuses them all is quoted no route.
 const REACH_STEPS: u64 = 8;
 
 /// `step` of [`REACH_STEPS`] even steps across `gap`: `gap * step / REACH_STEPS`, rounded down,
@@ -5723,6 +5770,32 @@ pub(super) fn step1_bound_sizes(bound: U256) -> [U256; 2] {
     }
     let delta = (bound >> 8usize).max(U256::from(1u8));
     [bound.saturating_sub(delta), bound.saturating_add(delta)]
+}
+
+/// The most sizes one poll adds to a side to narrow its gaps.
+const MAX_GAP_SIZES: usize = 12;
+
+/// The sizes that narrow a side's `gaps`, the neighbouring sizes nothing is quoted between,
+/// whatever left them, and its end ([`DoorsReader::keep_gaps`]). A gap is asked about at its two
+/// ends and at two sizes a third apart between them, so the next is a third as wide, or at most
+/// three times what the door refuses in it. At 1/128 of its middle it is narrow, and asked about
+/// 1/256 to either side of that, which holds both ends. A poll adds [`MAX_GAP_SIZES`] at most,
+/// whole gaps from the smallest on.
+fn gap_sizes(gaps: &[(U256, U256)]) -> Vec<U256> {
+    let mut sizes = Vec::new();
+    for &(low, high) in gaps {
+        let width = high.saturating_sub(low);
+        let middle = low + (width >> 1usize);
+        let part = middle >> 8usize;
+        let third = width.div_ceil(U256::from(3u8));
+        let wide = [low, low + third, high.saturating_sub(third), high];
+        let narrow = [middle - part, middle + part];
+        let about = if width > part << 1usize { &wide[..] } else { &narrow[..] };
+        if sizes.len() + about.len() <= MAX_GAP_SIZES {
+            sizes.extend_from_slice(about);
+        }
+    }
+    sizes
 }
 
 /// The pool's `swapSteps` call at each of `sizes` on one side of `door`, the bid where `bid`.
@@ -5788,18 +5861,6 @@ fn amount24(stored: u64) -> U256 {
 
 pub(super) fn call(target: Address, data: Vec<u8>) -> Call3 {
     Call3 { target, allowFailure: true, callData: AlloyBytes::from(data) }
-}
-
-/// One answer of the front or the factory, decoded; fails fatally when it reverted, which their
-/// views only do once the deployment no longer answers the way this integration was built for.
-fn setting<C: SolCall>(answer: &Call3Result, what: &str) -> Result<C::Return, FeedError> {
-    if !answer.success {
-        return Err(FeedError::Fatal(format!(
-            "Efficient PropAMM: the {what} view reverted; the deployment changed and the \
-             integration needs updating"
-        )));
-    }
-    decode::<C>(answer, what)
 }
 
 fn decode<C: SolCall>(answer: &Call3Result, what: &str) -> Result<C::Return, FeedError> {
@@ -6377,23 +6438,19 @@ mod tests {
         }
     }
 
-    /// The front's view is its 25 words, the last the listing's step base. An answer of any other
-    /// length, the 24 words of the front deployed before among them, ends the feed: its words
-    /// would be read in a layout they are not in.
+    /// The front's view is its 25 words, the last the listing's step base. Words a later front adds
+    /// after them are passed over. An answer without all 25 is not read, and does not end the feed.
     #[test]
-    fn a_view_is_read_only_at_its_25_words() {
+    fn a_view_is_read_by_its_first_25_words() {
         let view = view_of(0x16_e800_0d40);
         let data = view.abi_encode();
         let answer = |data: &[u8]| Call3Result { success: true, returnData: data.to_vec().into() };
 
-        let read = door_view(&answer(&data)).unwrap();
-
-        assert_eq!((read.depth, read.word, read.stepPpm), (view.depth, view.word, 10));
-        assert!(matches!(door_view(&answer(&data[..24 * 32])), Err(FeedError::Fatal(_))));
-        assert!(matches!(
-            door_view(&answer(&[data.as_slice(), &[0u8; 32]].concat())),
-            Err(FeedError::Fatal(_))
-        ));
+        for data in [data.clone(), [data.as_slice(), &[0xff; 64]].concat()] {
+            let read = door_view(&answer(&data)).unwrap();
+            assert_eq!((read.depth, read.word, read.stepPpm), (view.depth, view.word, 10));
+        }
+        assert!(matches!(door_view(&answer(&data[..24 * 32])), Err(FeedError::Parsing(_))));
     }
 
     /// A side is sampled at each level end of its walk, read from the view: the tier and eight
@@ -6488,6 +6545,54 @@ mod tests {
 
         assert_eq!(samples, [(size(1), Some(output)), (size(2), Some(output)), (size(3), None)]);
         assert_eq!(route_from, Some(size(2)));
+    }
+
+    /// A narrow gap is asked about its middle alone, a wide one at its ends and its thirds, and a
+    /// poll takes whole gaps up to its most.
+    #[test]
+    fn a_gap_is_asked_at_its_thirds_until_it_is_narrow() {
+        let gap = |low: u64, high: u64| (U256::from(low), U256::from(high));
+        let sizes = |sizes: &[u64]| -> Vec<U256> {
+            sizes
+                .iter()
+                .copied()
+                .map(U256::from)
+                .collect()
+        };
+
+        assert_eq!(gap_sizes(&[]), sizes(&[]));
+        assert_eq!(gap_sizes(&[gap(255_000, 257_000)]), sizes(&[255_000, 257_000]));
+        assert_eq!(
+            gap_sizes(&[gap(255_000, 257_000), gap(257_000, 557_000)]),
+            sizes(&[255_000, 257_000, 257_000, 357_000, 457_000, 557_000])
+        );
+        assert_eq!(gap_sizes(&[gap(1_000, 2_000); 12]).len(), MAX_GAP_SIZES);
+        let mixed = [gap(255_000, 257_000), gap(1, 9), gap(1, 9), gap(1, 9)];
+        assert_eq!(gap_sizes(&mixed).len(), MAX_GAP_SIZES - 2);
+        // A narrow gap still finds room behind a wide one that did not.
+        let mixed = [gap(255_000, 257_000), gap(1, 9), gap(1, 9), gap(1, 9), gap(255_000, 257_000)];
+        assert_eq!(gap_sizes(&mixed).len(), MAX_GAP_SIZES);
+
+        // The sizes asked hold both ends to the unit, and a wide gap is asked inside.
+        for (low, high) in [
+            (50, 51),
+            (50, 52),
+            (50, 53),
+            (200, 201),
+            (99_609, 100_391),
+            (99_610, 100_391),
+            (99_610, 100_390),
+        ] {
+            let asked = gap_sizes(&[gap(low, high)]);
+            let (low, high) = gap(low, high);
+            assert!(asked.iter().any(|size| *size <= low), "{low} to {high}: {asked:?}");
+            assert!(asked.iter().any(|size| *size >= high), "{low} to {high}: {asked:?}");
+            let inside = asked
+                .iter()
+                .any(|size| *size > low && *size < high);
+            let wide = asked.len() == 4 && high - low > U256::from(1u8);
+            assert_eq!(inside, wide, "{low} to {high}: {asked:?}");
+        }
     }
 
     /// Tiny residual custody dust (`0 < fillable < 64`) must not collapse credit-route probes to
@@ -6784,10 +6889,10 @@ mod tests {
         assert_eq!(step1_bound_sizes(U256::from(100u8)), [U256::from(99u8), U256::from(101u8)]);
     }
 
-    /// `routable_with_steps` allows two lending lenders on one `pairId` strictly when
-    /// `CAP_MULTI_LENDER_PAIR` is set for that lender's direction.
+    /// Two lenders that lend on one pair are both taken, each by its own id and kind, whether or
+    /// not one swap may use both.
     #[test]
-    fn routable_with_steps_gates_multi_lender_pair_strictly_by_capability() {
+    fn routable_with_steps_takes_every_open_lender_by_its_id() {
         use crate::pamm::protocols::efficient_prop::test_support::FakeLender;
         let views_of_lenders = |lenders: &[FakeLender]| {
             let answer = |success, data: Vec<u8>| Call3Result {
@@ -6815,19 +6920,21 @@ mod tests {
         let multi =
             StepCapability { multi_lender_pair: true, two_way_cross: false, max_pool_steps: 2 };
 
-        let scan = routable_with_steps(&views, (0, 1), &gas);
+        let scan = routable_with_steps(&views, (0, 1));
         let step = StepDesc {
             op: crate::pamm::protocols::efficient_prop::steps::StepOp::BorrowFirst,
             venue_id: 0,
             kind: VenueKind::MorphoBlue,
         };
-        assert!(!scan.accepts(step, no_multi));
-        assert!(scan.accepts(step, multi));
-        assert!(scan.incomplete_for(Some(no_multi)));
-        assert!(!scan.incomplete_for(Some(multi)));
+        assert!(scan.accepts(step));
+        assert!(scan.accepts(StepDesc { venue_id: 1, kind: VenueKind::AaveV3, ..step }));
+        assert!(!scan.accepts(StepDesc { venue_id: 1, ..step }));
+        assert!(!scan.accepts(StepDesc { venue_id: 2, ..step }));
+        assert!(scan.holes());
+        assert_eq!(scan.limit(Some(no_multi), &gas), 4_500_000);
         assert_eq!(scan.route_gas, Some(ROUTE_GAS));
         assert!(!scan.incomplete);
-        assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue, VenueKind::Unknown(1)]);
+        assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue, VenueKind::AaveV3]);
 
         for kind_code in [1u8, 4, 5, 6, 16] {
             let unmeasured = [FakeLender {
@@ -6836,7 +6943,7 @@ mod tests {
                 tokens: (0, 1),
                 kind: kind_code,
             }];
-            let scan = routable_with_steps(&views_of_lenders(&unmeasured), (0, 1), &gas);
+            let scan = routable_with_steps(&views_of_lenders(&unmeasured), (0, 1));
             assert_eq!(scan.route_gas, Some(ROUTE_GAS));
             assert!(!scan.incomplete);
             assert_eq!(scan.reachable_kinds, vec![VenueKind::from_u8(kind_code).unwrap()]);
@@ -6846,11 +6953,8 @@ mod tests {
             for kind in [0, 2, 3] {
                 let shut =
                     FakeLender { flags: excluded | LENDER_LENDS, pair: 0, tokens: (0, 1), kind };
-                let sole = routable_with_steps(
-                    &views_of_lenders(std::slice::from_ref(&shut)),
-                    (0, 1),
-                    &gas,
-                );
+                let sole =
+                    routable_with_steps(&views_of_lenders(std::slice::from_ref(&shut)), (0, 1));
                 assert_eq!(sole.route_gas, None);
                 assert!(!sole.incomplete);
                 assert!(sole.reachable_kinds.is_empty());
@@ -6865,11 +6969,12 @@ mod tests {
                         kind: 0,
                     },
                 ];
-                let scan = routable_with_steps(&views_of_lenders(&mixed), (0, 1), &gas);
+                let scan = routable_with_steps(&views_of_lenders(&mixed), (0, 1));
                 assert_eq!(scan.route_gas, Some(ROUTE_GAS));
                 assert!(!scan.incomplete);
-                assert!(scan.accepts(StepDesc { venue_id: 1, ..step }, no_multi));
-                assert_eq!(scan.venues, vec![None, Some((VenueKind::MorphoBlue, 0))]);
+                assert!(scan.accepts(StepDesc { venue_id: 1, ..step }));
+                assert!(!scan.holes());
+                assert_eq!(scan.venues, vec![None, Some(VenueKind::MorphoBlue)]);
                 assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue]);
                 assert_eq!(scan.limit(Some(multi), &gas), 3_500_000);
             }
@@ -6881,11 +6986,12 @@ mod tests {
         let mut views = views_of_lenders(&mixed);
         for success in [true, false] {
             views[POOL_VIEWS + 3].success = success;
-            let scan = routable_with_steps(&views, (0, 1), &gas);
-            assert_eq!(scan.venues, vec![None, Some((VenueKind::MorphoBlue, 1))]);
-            assert!(scan.incomplete);
-            assert_eq!(scan.limit(Some(no_multi), &gas), 4_000_000);
-            assert_eq!(scan.limit(None, &gas), 4_000_000);
+            let scan = routable_with_steps(&views, (0, 1));
+            let lista = success.then_some(VenueKind::ListaMoolah);
+            assert_eq!(scan.venues, vec![lista, Some(VenueKind::MorphoBlue)]);
+            assert_eq!(scan.incomplete, !success);
+            assert_eq!(scan.limit(Some(no_multi), &gas), 4_500_000);
+            assert_eq!(scan.limit(None, &gas), 4_500_000);
         }
     }
 }

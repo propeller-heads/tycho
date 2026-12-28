@@ -71,9 +71,10 @@ pub enum PammVenue {
     /// Base only. Reads its books from the chain over `--rpc-url`, so it needs no credentials.
     Baibai,
     /// Efficient PropAMM listing doors, on Ethereum, Base, BSC, Arbitrum and Robinhood. Reads
-    /// every door's quotes over `--rpc-url`. `EFFICIENT_PROP_APPROVED_DESKS` names the makers'
-    /// desk contracts whose listings are served, and on Ethereum and BSC
-    /// `EFFICIENT_PROP_STATE_URLS` the URLs of the next block's state map, both comma-separated.
+    /// every door's quotes over `--rpc-url` and needs no credentials.
+    /// `EFFICIENT_PROP_APPROVED_DESKS` names the makers' desk contracts whose listings are served,
+    /// in place of the protocol's list, and on Ethereum and BSC `EFFICIENT_PROP_STATE_URLS` the
+    /// URLs of the next block's state map, in place of the protocol's. Both are comma-separated.
     EfficientProp,
     /// Base, BSC and Robinhood. Reads its books from the chain over `--rpc-url`, so it needs no
     /// credentials.
@@ -664,8 +665,12 @@ fn add_pamm_feeds(
                 // feed read, in the priced block's context, under the map's state override
                 // (`priced_block` in main.rs).
                 let mut builder =
-                    EfficientPropFeedBuilder::new(book_config.clone(), rpc_url.to_string())
-                        .with_approved_desks(desks);
+                    EfficientPropFeedBuilder::new(book_config.clone(), rpc_url.to_string());
+                if let Some(desks) = desks {
+                    builder = builder
+                        .with_approved_desks(desks)
+                        .without_approved_desks_url();
+                }
                 if let Some(state_urls) = efficient_prop_state_urls(&secret) {
                     builder = builder.state_urls(state_urls);
                 }
@@ -701,12 +706,14 @@ fn add_pamm_feeds(
 }
 
 /// The desk contracts whose listings are served, from `EFFICIENT_PROP_APPROVED_DESKS`
-/// (comma-separated addresses). `secret` looks up an environment variable.
+/// (comma-separated addresses): `None`, for the protocol's list of the chain, where it is unset or
+/// names none. `secret` looks up an environment variable.
 fn efficient_prop_approved_desks(
     secret: impl Fn(&str) -> Option<String>,
-) -> Result<Vec<Bytes>, Unavailable> {
-    let name = "EFFICIENT_PROP_APPROVED_DESKS";
-    let list = secret(name).ok_or(Unavailable::MissingSecret(name))?;
+) -> Result<Option<Vec<Bytes>>, Unavailable> {
+    let Some(list) = secret("EFFICIENT_PROP_APPROVED_DESKS") else {
+        return Ok(None);
+    };
     let desks = list
         .split(',')
         .map(str::trim)
@@ -722,15 +729,12 @@ fn efficient_prop_approved_desks(
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if desks.is_empty() {
-        return Err(Unavailable::MissingSecret(name));
-    }
-    Ok(desks)
+    Ok(Some(desks).filter(|desks| !desks.is_empty()))
 }
 
 /// The URLs the listing doors read the next block's state map from on Ethereum and BSC, from
-/// `EFFICIENT_PROP_STATE_URLS` (comma-separated): none when it is unset, which the feed refuses
-/// on Ethereum and BSC, and a URL set on Base, Arbitrum or Robinhood fails the feed's build.
+/// `EFFICIENT_PROP_STATE_URLS` (comma-separated): `None`, for the protocol's URL, where it is
+/// unset. One set on Base, Arbitrum or Robinhood fails the feed's build.
 fn efficient_prop_state_urls(secret: impl Fn(&str) -> Option<String>) -> Option<Vec<String>> {
     secret("EFFICIENT_PROP_STATE_URLS").map(|list| {
         list.split(',')
@@ -935,7 +939,7 @@ mod tests {
         }
     }
 
-    /// The listing doors' one variable on every chain: an approved desk.
+    /// An environment that names one approved desk.
     fn efficient_prop_env(name: &str) -> Option<String> {
         (name == "EFFICIENT_PROP_APPROVED_DESKS")
             .then(|| "0x00000000000000000000000000000000000000d1".into())
@@ -958,30 +962,15 @@ mod tests {
             .collect())
     }
 
-    /// Where makers' updates stand in storage the listing doors build from an approved desk alone.
+    /// The listing doors build on every chain they are served on from an empty environment, and
+    /// from one that names an approved desk.
     #[rstest::rstest]
-    #[case::base(Chain::Base)]
-    #[case::arbitrum(Chain::Arbitrum)]
-    #[case::robinhood(Chain::Robinhood)]
     #[tokio::test]
-    async fn the_listing_doors_need_an_approved_desk_alone(#[case] chain: Chain) {
-        let added = efficient_prop_added_on(chain, efficient_prop_env);
-
-        assert_eq!(added.unwrap(), [efficient_prop::PROTOCOL_SYSTEM]);
-    }
-
-    #[rstest::rstest]
-    #[case::none(None, "EFFICIENT_PROP_APPROVED_DESKS is not set")]
-    #[case::a_blank_list(Some(""), "EFFICIENT_PROP_APPROVED_DESKS is not set")]
-    #[case::commas_alone(Some(" , "), "EFFICIENT_PROP_APPROVED_DESKS is not set")]
-    #[case::one_that_is_no_address(
-        Some("0xabababababababababababababababababababab, desk"),
-        "holds desk, not an address"
-    )]
-    #[tokio::test]
-    async fn the_listing_doors_without_approved_desks_fail_the_run(
-        #[case] desks: Option<&str>,
-        #[case] reason: &str,
+    async fn the_listing_doors_need_no_variable(
+        #[values(Chain::Ethereum, Chain::Bsc, Chain::Base, Chain::Arbitrum, Chain::Robinhood)]
+        chain: Chain,
+        #[values(None, Some(""), Some(" , "), Some("0xabababababababababababababababababababab"))]
+        desks: Option<&str>,
     ) {
         let env = |name: &str| {
             desks
@@ -989,26 +978,36 @@ mod tests {
                 .map(str::to_string)
         };
 
+        let added = efficient_prop_added_on(chain, env);
+
+        assert_eq!(added.unwrap(), [efficient_prop::PROTOCOL_SYSTEM]);
+    }
+
+    #[tokio::test]
+    async fn a_listing_door_desk_that_is_no_address_fails_the_run() {
+        let env = |name: &str| {
+            (name == "EFFICIENT_PROP_APPROVED_DESKS")
+                .then(|| "0xabababababababababababababababababababab, desk".to_string())
+        };
+
         let message = efficient_prop_added_on(Chain::Base, env)
             .unwrap_err()
             .to_string();
 
         assert!(message.contains("--pamm"), "{message}");
-        assert!(message.contains(reason), "{message}");
+        assert!(message.contains("holds desk, not an address"), "{message}");
     }
 
     /// On Ethereum and BSC the listing doors read the next block's state map from the URLs
-    /// `EFFICIENT_PROP_STATE_URLS` names, and fail the run without them; on Base, Arbitrum and
-    /// Robinhood a state URL fails it.
+    /// `EFFICIENT_PROP_STATE_URLS` names; on Base, Arbitrum and Robinhood a state URL fails the
+    /// run.
     #[rstest::rstest]
     #[case::ethereum_with_state_urls(
         Chain::Ethereum,
         Some("http://127.0.0.1:29222/v1/1/state, http://127.0.0.1:29223/v1/1/state"),
         None
     )]
-    #[case::ethereum_without(Chain::Ethereum, None, Some("state URL"))]
     #[case::bsc_with_one(Chain::Bsc, Some("http://127.0.0.1:29222/v1/56/state"), None)]
-    #[case::bsc_without(Chain::Bsc, None, Some("state URL"))]
     #[case::base_with_one(
         Chain::Base,
         Some("http://127.0.0.1:29222/v1/1/state"),

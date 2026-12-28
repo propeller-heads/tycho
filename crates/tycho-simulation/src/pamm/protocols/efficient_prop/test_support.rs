@@ -145,9 +145,6 @@ pub(super) const ETHEREUM_BLOCK: u64 = 24_000_000;
 /// The hash a fake node names its latest block by, unless a test sets another.
 pub(super) const HEAD_HASH: B256 = B256::repeat_byte(0xb1);
 
-/// BNB Chain's gas price on the blocks read for the tests, 0.05 gwei: its base fee is zero.
-pub(super) const BNB_GAS_PRICE_WEI: u64 = 50_000_000;
-
 /// The hash the fake node's latest block names as its parent's.
 pub(super) const PARENT_HASH: B256 = B256::repeat_byte(0xb2);
 
@@ -351,6 +348,9 @@ pub(super) struct FakeSide {
     /// pool's preview does not fill the maker's whole depth. A probe it fills whole is answered
     /// whole.
     pub custody_most: Option<U256>,
+    /// Where set, the bounds of the sizes past the first and up to the second that the door
+    /// refuses, as a loan under its lender's least.
+    pub refused: Option<(U256, U256)>,
     /// Where set, the front's walk of the side, which the door pays in place of the price, less
     /// so many base units at every size.
     pub walk: Option<(SideWalk, u64)>,
@@ -368,6 +368,7 @@ impl FakeSide {
             credit_route: None,
             step2_route: None,
             custody_most: None,
+            refused: None,
             walk: None,
         }
     }
@@ -383,6 +384,7 @@ impl FakeSide {
             credit_route: None,
             step2_route: None,
             custody_most: None,
+            refused: None,
             walk: None,
         }
     }
@@ -397,6 +399,7 @@ impl FakeSide {
             credit_route: None,
             step2_route: None,
             custody_most: None,
+            refused: None,
             walk: None,
         }
     }
@@ -432,6 +435,12 @@ impl FakeSide {
     /// cuts an aged listing's levels: once, before the output is rounded down.
     pub(super) fn quote_discounted(&self, amount_in: U256, discount: u64) -> Option<U256> {
         if self.max_in.is_zero() || amount_in < self.min_in || amount_in > self.max_in {
+            return None;
+        }
+        if self
+            .refused
+            .is_some_and(|(from, to)| from < amount_in && amount_in <= to)
+        {
             return None;
         }
         if let Some((walk, under)) = &self.walk {
@@ -473,7 +482,8 @@ impl FakeSide {
     /// The output the front's plan gives `amount_in` on the credit route, which reads no
     /// preview: the ladder's own price, as if custody held the output.
     fn planned(&self, amount_in: U256) -> Option<U256> {
-        Self { credit_route: None, step2_route: None, ..self.clone() }.quote(amount_in)
+        Self { credit_route: None, step2_route: None, refused: None, ..self.clone() }
+            .quote(amount_in)
     }
 
     /// What the pool pays on the side out of its own balance: the ladder's output for the largest
@@ -648,9 +658,10 @@ pub(super) struct FakeSideSteps {
     pub step1_bound_in_large: Option<(U256, u128)>,
     /// Optional raw return override for `amountIn == 0`.
     pub raw_capability_override: Option<RawCapabilityOverride>,
-    /// Optional raw 256-bit word returned for `amountIn > step1_bound_in` (for testing invalid
-    /// step codes or malformed sized plans).
-    pub raw_above_bound: Option<U256>,
+    /// Optional raw 256-bit words returned for `amountIn > step1_bound_in` (for testing invalid
+    /// step codes, malformed sized plans or other steps further up): of those whose size is under
+    /// `amountIn`, the last one's.
+    pub raw_above_bound: Option<Vec<(U256, U256)>>,
     /// Optional override for one exact `amountIn`: `Some((size, None))` reverts `swapSteps` at
     /// `size`; `Some((size, Some(word)))` returns `word` verbatim at `size`.
     pub raw_on_size: Option<(U256, Option<U256>)>,
@@ -756,8 +767,11 @@ impl FakeSideSteps {
                 },
             }
         } else {
-            if let Some(raw_word) = self.raw_above_bound {
-                return Some(swapStepsCall::abi_encode_returns(&raw_word));
+            if let Some(words) = &self.raw_above_bound {
+                let (_, word) = words
+                    .iter()
+                    .rfind(|(from, _)| *from < amount_in)?;
+                return Some(swapStepsCall::abi_encode_returns(word));
             }
             // A 2-step swap always finishes step 1 in full (`self.step1`), whereas `step1_from`
             // models a 1-step size transitioning from full to partial repay as interest accrues.
@@ -1460,8 +1474,6 @@ pub(super) struct FakeNode {
     pub swap_steps_calls: Arc<AtomicUsize>,
     /// How many `swapSteps` calls with `amountIn > 0` the node has answered on pools.
     pub swap_steps_sized_calls: Arc<AtomicUsize>,
-    /// What the node answers for `eth_gasPrice`, wei: BNB Chain's minimum by default.
-    pub gas_price_wei: u64,
     /// The most requests the node takes in one JSON-RPC batch; `None` for no limit.
     pub batch_limit: Option<usize>,
     /// Whether this node's chain deploys `BaseTime` (true on Base; false on Ethereum, BNB,
@@ -1761,7 +1773,6 @@ impl FakeNode {
             pool_views: Arc::default(),
             swap_steps_calls: Arc::default(),
             swap_steps_sized_calls: Arc::default(),
-            gas_price_wei: BNB_GAS_PRICE_WEI,
             batch_limit: None,
             base_time_deployed: true,
             parent_block: None,
@@ -2038,18 +2049,6 @@ impl FakeNode {
                     Some(header)
                 };
                 serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": header })
-            }
-            Some("eth_gasPrice") => {
-                assert_eq!(
-                    self.chain_id,
-                    Chain::Bsc.id(),
-                    "the gas price is read on BNB Chain alone"
-                );
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": request["id"],
-                    "result": format!("{:#x}", self.gas_price_wei),
-                })
             }
             method => panic!("the fake node does not serve {method:?}"),
         }

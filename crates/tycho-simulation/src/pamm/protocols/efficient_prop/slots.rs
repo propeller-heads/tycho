@@ -8,7 +8,7 @@
 //!   operations write them;
 //! - slot `0x100 + i`, pair `i`'s quote word: [0-31] the stamp, the block that wrote it, [32-62]
 //!   the desk epoch it was written under, [63] carry, [64-191] the quote, [192-206] its version,
-//!   [252] firm state;
+//!   [208-249] the maker time in milliseconds, [252] firm state;
 //! - slot `0x200 + i`, pair `i`'s firm word, which counts only where the quote word's firm bit is
 //!   set.
 //!
@@ -29,7 +29,7 @@ use alloy::{
     sol_types::SolCall,
 };
 
-use crate::pamm::protocols::efficient_prop::reader::{call, deskCellOfCall};
+use crate::pamm::protocols::efficient_prop::reader::{call, deskCellOfCall, field};
 
 /// The rule the reader resolves every listing's desk contract and slots by.
 pub(super) const SLOT_RULE: SlotRule = SlotRule::Desk;
@@ -42,6 +42,9 @@ const QUOTE_BASE: u64 = 0x100;
 const FIRM_BASE: u64 = 0x200;
 /// The quote word's carry bit: the word may fill in the block after its landing.
 const CARRY_BIT: usize = 63;
+/// The first bit of the quote word's version, 15 bits, and of its maker time, 42 bits.
+const VERSION_BIT: usize = 192;
+const MAKER_TIME_BIT: usize = 208;
 /// The quote word's firm state bit: the firm word counts.
 const FIRM_BIT: usize = 252;
 /// The desk word's stopped bit.
@@ -215,6 +218,16 @@ pub(super) fn fills_at(word: &B256, number: u64, carries: bool) -> bool {
 /// The block stamp of a quote word, a block number's low 32 bits.
 fn stamp(word: &B256) -> u32 {
     u32::from_be_bytes([word[28], word[29], word[30], word[31]])
+}
+
+/// How the desk contract orders two quote words of one listing that block `number` fills: one
+/// stamped that block before one carried from the block before, then the higher version, then the
+/// later maker time. Of the records one block lands, the word of the largest version and maker time
+/// stands, whatever order they came in.
+pub(super) fn word_order(word: &B256, number: u64) -> (bool, u64, u64) {
+    let word_bits = U256::from_be_bytes(word.0);
+    let landed = u64::from(stamp(word)) == number & u64::from(u32::MAX);
+    (landed, field(word_bits, VERSION_BIT, 15), field(word_bits, MAKER_TIME_BIT, 42))
 }
 
 /// Whether `slot` is a pair's quote or firm word, `0x100 + i` or `0x200 + i` for some `i` of 0 to

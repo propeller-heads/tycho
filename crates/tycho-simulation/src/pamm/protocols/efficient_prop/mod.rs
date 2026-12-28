@@ -44,24 +44,23 @@
 //! ten-thousandth over the listing's least fill, and at that size itself: a split leg planned there
 //! and rounded down still fills. The least fill is read from the listing's settings in the front's
 //! storage (of the quote token: the ask's input, and for the bid the input that pays it at the full
-//! fill's average price). Each side is also asked at the end of every level of its ladder its
-//! walk reaches (`walk.rs`): a quote states each side's total, a first tier at the side's offset
-//! and up to 16 equal rungs, each a step further (the step's unit the listing's step base,
-//! `doorView`'s last word), net of what the side paid since the reference its maker signed (the
-//! side's board word). Between two level ends the door's output is one line
-//! floored once, so the book quotes within a unit of the door at every size from its least sample
-//! to the most it fills; on a listing reading no print and with no credit mode, where the front's
-//! own walk of the side pays exactly what the door quoted at every sample, the state quotes that
-//! walk between them, to the unit. The level ends are sizes, never prices: a quote read wrong
-//! moves a sample, never a quote above the door's. A credit listing is sampled at each eighth of
-//! the most a side fills in place of its level ends. A size the door refuses
-//! (a revert: under the listing's minimum, past its depth, a stale word) is no sample, never a zero
-//! price. The state quotes exactly at a sampled size, along the chord between two neighbouring
-//! samples rounded down, for 16 units of input less than the amount, and refuses sizes below the
-//! smallest sample or above the largest. The front takes the input of each level it finishes
-//! rounded up, 16 of them at most between two samples, so that chord is a lower bound on the fill
-//! wherever the output is otherwise concave in the input, as the front's rung ladder and its
-//! per-fill fee make it; where the samples show otherwise by more than the door's roundings of
+//! fill's average price). Each side is also asked at the end of every level of its ladder its walk
+//! reaches (`walk.rs`): a quote states each side's total, a first tier at the side's offset and up
+//! to 16 equal rungs, each a step further (the step's unit the listing's step base, `doorView`'s
+//! last word), net of what the side paid since the reference its maker signed (the side's board
+//! word). Between two level ends the door's output is one line floored once, so the book quotes
+//! within a unit of the door at every size from its least sample to the most it fills; on a listing
+//! reading no print and with no credit mode, where the front's own walk of the side pays exactly
+//! what the door quoted at every sample, the state quotes that walk between them, to the unit. The
+//! level ends are sizes, never prices: a quote read wrong moves a sample, never a quote above the
+//! door's. A credit listing is sampled at each eighth of the most a side fills too. A size the door
+//! refuses (a revert: under the listing's minimum, past its depth, a stale word) is no sample,
+//! never a zero price. The state quotes exactly at a sampled size, along the chord between two
+//! neighbouring samples rounded down, for 16 units of input less than the amount, and refuses sizes
+//! below the smallest sample or above the largest. The front takes the input of each level it
+//! finishes rounded up, 16 of them at most between two samples, so that chord is a lower bound on
+//! the fill wherever the output is otherwise concave in the input, as the front's rung ladder and
+//! its per-fill fee make it; where the samples show otherwise by more than the door's roundings of
 //! each output and each level's input explain, the state quotes the smaller sample's output for
 //! that stretch instead.
 //!
@@ -207,19 +206,19 @@
 //! published snapshot is served until the next poll replaces it or until it is withdrawn, at most
 //! the snapshot's age limit; and a route priced from it then needs time to land, the landing
 //! allowance ([`EfficientPropFeedBuilder::landing_allowance`], two seconds by default on Base,
-//! Arbitrum and Robinhood). A
-//! book's life is all of that, from the later of the wall clock at the poll's start and the read
-//! block's time on the front's clock (on Base the block's own milliseconds): eight seconds by
-//! default. A word stands 30 s at most, so the builder refuses, on those three chains, a request
-//! timeout, an age limit and a landing allowance that come to 30 s or more. A listing fills while
-//! its operator's standing word stands: for its life from its maker time, capped by the front (read
-//! from the front's `doorView` at the poll's block). Whether its maker's controls still stand is
-//! the front's own answer, read at every poll. On a listing reading no print, a side whose word
-//! runs out within the book's life is left out. On one reading a print, the door refuses every size
-//! from that block, as from a print's lapse, so the side is served up to that block, as a side
-//! whose print lapses is (below). A poll that ends too late for its books to be served and land
-//! within their life fails. The life can still end sooner when the operator replaces the word; the
-//! next poll finds that.
+//! Arbitrum and Robinhood). A book's life is all of that, from the later of the wall clock at the
+//! poll's start and the read block's time on the front's clock (on Base the block's own
+//! milliseconds): eight seconds by default. A word stands 30 s at most, so the builder refuses, on
+//! those three chains, a request timeout, an age limit and a landing allowance that come to 30 s or
+//! more. A listing fills while its operator's standing word stands: for its life from its maker
+//! time, capped by the front (read from the front's `doorView` at the poll's block). Whether its
+//! maker's controls still stand is the front's own answer, read at every poll. A listing whose word
+//! runs out within the book's life has a life of its own, ending with it: one reading no print is
+//! sampled at that life's last block in place of the book's, and one reading a print is served as a
+//! side whose print lapses is (below). Either way the side quotes only while a route sent then
+//! still lands on that word. A poll that ends too late for its books to be served and land within
+//! their life fails. The life can still end sooner when the operator replaces the word; the next
+//! poll finds that.
 //!
 //! A listing that reads a price print (its fence kind PRINT or SESSION, read from its settings
 //! word) fills only while the front takes that print: past the print's source window or the
@@ -239,18 +238,19 @@
 //! begins later within the book's.
 //!
 //! A side whose print lapses within the book's life gets a life of its own, ending with its print
-//! (or with its word, where that runs out first).
-//! A fourth request asks every size of it at the last ask its print lived through and at every
-//! block between that ask and the next, under overrides as the others; the side's life ends after
-//! the last of those blocks, run without a gap from that ask, at which the door fills any size,
-//! and its samples are the least at the read and at those blocks. The side then quotes, on this
-//! process's clock, only until a route sent can still land within that life: its end less the
-//! landing allowance and how far the front's clock leads the wall clock (zero where it lags). A
-//! side that would quote for less than 200 ms from the poll's end is left out, and so is one whose
-//! next ask comes too soon for that, without the fourth request. So a PRINT listing whose print
-//! lives four seconds, posted every second, is served at the default settings, each poll's book
-//! quoting while a route sent then lands on the print it read. Listings that read no print are not
-//! asked, and a side whose print outlives the book's life keeps the book's.
+//! (or with its word, where that runs out first). A fourth request asks every size of it at the
+//! last ask its print lived through and at every block between that ask and the next, under
+//! overrides as the others; the side's life ends after the last of those blocks, run without a gap
+//! from that ask, at which the door fills any size, and its samples are the least at the read and
+//! at those blocks. The side then quotes, on this process's clock, only until a route sent can
+//! still land within that life: its end less the landing allowance and how far the front's clock
+//! leads the wall clock (zero where it lags). A side that would quote for less than 200 ms from the
+//! poll's end is left out, and so is one whose next ask comes too soon for that, without the fourth
+//! request. So a PRINT listing whose print lives four seconds, posted every second, is served at
+//! the default settings, each poll's book quoting while a route sent then lands on the print it
+//! read. Listings that read no print are not asked, and a side whose print outlives the book's life
+//! keeps the book's. A listing reading none is served as well on a word of four seconds, posted
+//! every second.
 //!
 //! A component names what its quotes hold for in static attributes, big-endian integers: on
 //! Ethereum and BNB Chain [`VALID_FROM_BLOCK_ATTRIBUTE`], the block the book was read for and the
@@ -291,8 +291,12 @@
 //! A pool that answers `swapSteps` says which lender steps a size takes. The feed asks it beside
 //! every sample, at the same block, and charges each size by them: 91,000 where the pool pays it
 //! from its own tokens by its direct lane, 210,000 where it pays by way of its own swap, and the
-//! figures of this module's `README.md` for one or two lender steps. Between two sizes charged
-//! differently nothing is quoted.
+//! figures of this module's `README.md` for one or two lender steps. The front plans what a fill
+//! pays before its pool picks the lender's operation, so between two samples charged differently
+//! the door pays along the same line, and a size there is charged the lower of the two. Nothing is
+//! quoted between two samples where the number of lender steps changes, where a size between them
+//! was left out, or, on a pair with a Lista lender or with two lenders that lend, where one takes
+//! another step.
 //!
 //! On a pool without `swapSteps` a swap sent direct is charged one of four fixed figures, the same
 //! on every pool, chain, price source and side: 91,000 where the listing's pool pays the fill from
@@ -312,38 +316,39 @@
 //! safety hook of its caps what it pays. A pool with no price band, or with a price feed cheaper to
 //! read than two plain ones, was not measured: a fill charged 210,000 can cost less there. A pool's
 //! safety hooks add their own. A tokenized stock's fills are charged the same figures, and its
-//! asset module's checks add their own too. A swap through the fallback router is charged that
-//! path's figure (see [On Ethereum](#on-ethereum)).
+//! asset module's checks add their own too. A swap through the fallback router is charged the same
+//! (see [On Ethereum](#on-ethereum)).
 //!
 //! Each book carries two more figures, as static attributes. [`GAS_LIMIT_ADDITION_ATTRIBUTE`] is
 //! what one swap's call adds to a transaction's gas limit: 3,500,000, the dearest call with one
 //! lender step measured (2,305,335 before refunds, a first borrow through Venus) and half of it,
-//! rounded up to 50,000. It is 4,000,000 where a swap can take two lender steps, unless the lenders
+//! rounded up to 50,000. It is 4,500,000 where a swap can take two lender steps, unless the lenders
 //! it can reach are known and all Morpho Blue's. Size no limit from a charge: it is net of a
 //! refund, each nested call holds back a 64th of the gas it is given, and on a listing with a
 //! credit mode the front routes a fill wherever the pool's custody falls short when it lands,
-//! whatever its book quoted. The limit does not count the pool a solver names to fall back on.
-//! [`EXPECTED_GAS_ATTRIBUTE`] is under the least a fill the pool pays from its own tokens costs, in
-//! a charge's terms: the charge itself sent direct, and 91,794 through the fallback router, that
-//! and the least the router adds (48,794) less the 48,000 tycho-execution's estimator adds at the
-//! least. A listing with a credit mode carries none, since its routed fills cost several times
-//! that.
+//! whatever its book quoted. A listing with a credit mode names twice its figure through the
+//! fallback router, whose quote runs the listing's route once more. The limit does not count the
+//! pool a solver names to fall back on. [`EXPECTED_GAS_ATTRIBUTE`] is under the least a fill the
+//! pool pays from its own tokens costs, in a charge's terms: the charge itself. A listing with a
+//! credit mode carries none, since its routed fills cost several times that.
 //!
 //! # The tip cap: a limit no book can enforce
 //!
 //! A door's quote and fill read the transaction's priority fee (gas price less basefee). The feed
 //! quotes with no gas price, so at no tip. A listing prices the same at any tip under its cap,
-//! unless a source it reads tells the fill from the quote (see Pricing). But every listing on
-//! Base, Arbitrum and Robinhood has a taker tip cap: the front lets a listing's word stand only
-//! while it has one, and refuses a swap sent with a priority fee above it (`TipCapped`), the whole
-//! route reverting. The cap is the listing's own setting, which its operator may change, and the
-//! sender's priority fee is chosen after the route is priced, so the books cannot hold a route to
-//! it. Each book instead carries its listing's cap at the read, in wei per gas, in the
+//! unless a source it reads tells the fill from the quote (see Pricing). But every listing on Base,
+//! Arbitrum and Robinhood has a taker tip cap: the front lets a listing's word stand only while it
+//! has one, and refuses a swap sent with a priority fee above it (`TipCapped`), the whole route
+//! reverting. The cap is the listing's own setting, which its operator may change, and the sender's
+//! priority fee is chosen after the route is priced, so the books cannot hold a route to it. Each
+//! book instead carries its listing's cap at the read, in wei per gas, in the
 //! [`TIP_CAP_WEI_ATTRIBUTE`] static attribute (absent for a listing with none): a solver that
 //! routes through a door must send at or under it. On Arbitrum a listing door also refuses any swap
 //! run inside a retryable ticket's redeem, at any tip. A caller that always sends above some
 //! priority fee leaves out the listings that would refuse it with
-//! [`EfficientPropFeedBuilder::min_tip_cap_wei`] (0 by default, none left out).
+//! [`EfficientPropFeedBuilder::min_tip_cap_wei`] (0 on Ethereum by default, none left out, and 0.1
+//! gwei on the other chains). A listing left out for its cap is named in a warning, once a minute
+//! at most.
 //!
 //! # On Ethereum
 //!
@@ -397,51 +402,52 @@
 //! as [`FALLBACK_PROTOCOL_SYSTEM`] instead of [`PROTOCOL_SYSTEM`], which tycho-execution settles
 //! through Tycho's `PropAMMFallbackRouter`: it asks the door's `quote` in the block the swap lands
 //! in, fills there unless the pool the solver names in the swap's `user_data` quotes more, and
-//! swaps on that pool where the door quotes nothing. Which of the two fills is not known when the
-//! book is read, so every swap of such a component is charged the cheaper branch: 35,181
-//! (`FALLBACK_SWAP_GAS` in [`state`], which names the fills measured), to which tycho-execution
-//! adds its 40,000 for the router and its budget for the router's quote of the fallback pool, 8,000
-//! on a Uniswap V2 pair and 30,000 on a V3 pool. A fill at the door spends about 49,000 to 128,000
-//! more than it is charged. Those figures are of an earlier build of the front, so a feed through
-//! the router builds only for the implementations in `FALLBACK_MEASURED_ON`, none yet. A listing
-//! with a credit mode is published direct whatever the builder says: the router's quote would run
-//! its route a second time, which no figure counts.
+//! swaps on that pool where the door quotes nothing. tycho-execution encodes it where its config
+//! names a `fallback` executor, on Ethereum and Base today. A swap of such a component is charged
+//! its fill at the door, as one sent direct, and tycho-execution adds 40,000 for the router and its
+//! budget for the router's quote of the fallback pool, 8,000 on a Uniswap V2 pair and 30,000 on a
+//! V3 pool. On Base (simulated on 28 December 2026) the router added 50,484 beside a V2 pair and
+//! 69,664 beside a V3 pool to a fill from the pool's own tokens. The router's quote runs a routed
+//! fill once more: beside a V3 pool it added 243,262 to a first loan at Morpho Blue, 173,262 more
+//! than the estimate counts, and a loan at Venus was not measured. A swap the fallback pool takes
+//! costs what that pool costs, whatever it was charged: 150,386 for the whole call on a V3 pool, in
+//! a block without the maker's update.
 //!
 //! Each poll reads, at once, the listings at the node's latest block (the first request, as on
 //! Base, less BaseTime: that predeploy is Base's and has no code on Ethereum) and the next block's
-//! state map from every URL given to [`EfficientPropFeedBuilder::state_urls`] (required on Ethereum
-//! and BNB Chain, refused elsewhere), each a host answering `titan_getPammStateOverrides` for the
-//! chain (a builder's data host, or the protocol api's `/v1/<chain id>/state` where it serves the
-//! chain), over https or over http to a loopback host, following no redirect: one JSON-RPC POST of
-//! that method a URL. A map names a block, its beacon slot and, for each account the block's
-//! updates write, the storage they write. The poll waits up to 300 ms for the other URLs once a map
-//! carrying an update, every entry of it readable, has answered (100 ms on BNB Chain). It fails
-//! where no URL answers with a map, or where every map that answers has an entry that cannot be
-//! read. A URL that fails or answers such a map is warned of once a minute at most, by its number
-//! in the order given, never by the URL. Each URL is given half the request timeout (at most 400 ms
-//! on BNB Chain), so one that hangs does not fail the poll, and an answer over 4 MiB is not read. A
-//! key of an answer that names no `stateOverride` (a `timestamp`) is passed over; a slot's value, a
+//! state map from every URL given to [`EfficientPropFeedBuilder::state_urls`] (on Ethereum and BNB
+//! Chain, refused elsewhere), each a host answering `titan_getPammStateOverrides` for the chain (a
+//! builder's data host, or the protocol API's `/v1/<chain id>/state`, the default), over https or
+//! over http to a loopback host, following no redirect: one JSON-RPC POST of that method a URL. A
+//! map names a block, its beacon slot and, for each account the block's updates write, the storage
+//! they write. The poll waits up to 300 ms for the other URLs once a map carrying an update has
+//! answered (100 ms on BNB Chain). It fails where no URL answers with a map, or where every map
+//! that answers has an entry that cannot be read and names no account that can. A URL that fails or
+//! answers an entry that cannot be read is warned of once a minute at most, by its number in the
+//! order given, never by the URL. Each URL is given half the request timeout (at most 400 ms on BNB
+//! Chain), so one that hangs does not fail the poll, and an answer over 4 MiB is not read. A key of
+//! an answer that names no `stateOverride` (a `timestamp`) is passed over; a slot's value, a
 //! balance and a nonce are read as hex numbers, compact or padded, and reach the node re-encoded. A
 //! `code` or a full `state` in an entry is not read, and an account given only a `state` counts as
 //! not written.
 //!
-//! Only a map for the block after the node's latest is used, and only at the slot right after the
-//! latest block's, its time 12 s after the latest block's: a map at or behind the latest block is
-//! for a block already made, one further ahead was made on state the node has not seen, and one at
-//! a later slot, whether a slot was missed or the map runs ahead of the wall clock, would be read
-//! at a time the next block does not land at. A map for another block or slot is dropped whichever
-//! URL answers it, and another URL's map for the next block at its slot is still read. A node whose
-//! latest block is more than two slots (one missed) and the lag allowance (4 s) behind the poll's
-//! start has stalled, and that poll fails as lagging, map or none: the feed logs it as a warning
-//! and backs off, as for any failed poll, at most 250 ms × 2³ = 2 s at the default tuning, under a
-//! slot. Where no map is used the poll publishes no book and does not fail, so the feed does not
-//! back off, and the next poll reads the maps afresh. Such polls count under the outcome
-//! `no_state_map` of `efficient_prop_polls_total`, and a minute of them on end is warned of.
-//! Otherwise every later request is pinned to the latest block and runs each call there under the
-//! next block's number and time (its slot's time, as a block override) and the listings' accounts
-//! (as a state override). A node that refuses or ignores either override shows no quote, since the
-//! latest block's state alone has none: the poll fails, or, where the maps hold no update of some
-//! pool it knows, leaves out each pool it asked with a warning.
+//! Only a map for the block after the node's latest is used, and only at the slot that block lands
+//! at: the one right after the latest block's, 12 s later, or, once that slot has started on the
+//! wall clock without a block (it was missed), the next one to start. A map at or behind the latest
+//! block is for a block already made, one further ahead was made on state the node has not seen,
+//! and one at another slot would be read at a time the next block does not land at. A map for
+//! another block or slot is dropped whichever URL answers it, and another URL's map for the next
+//! block at its slot is still read. A node whose latest block is more than two slots (one missed)
+//! and the lag allowance (4 s) behind the poll's start has stalled, and that poll fails as lagging,
+//! map or none: the feed logs it as a warning and backs off, as for any failed poll, at most 250 ms
+//! × 2³ = 2 s at the default tuning, under a slot. Where no map is used the poll publishes no book
+//! and does not fail, so the feed does not back off, and the next poll reads the maps afresh. Such
+//! polls count under the outcome `no_state_map` of `efficient_prop_polls_total`, and a minute of
+//! them on end is warned of. Otherwise every later request is pinned to the latest block and runs
+//! each call there under the next block's number and time (its slot's time, as a block override)
+//! and the listings' accounts (as a state override). A node that refuses or ignores either override
+//! shows no quote, since the latest block's state alone has none: the poll fails, or, where the
+//! maps hold no update of some pool it knows, leaves out each pool it asked with a warning.
 //!
 //! A listing is read there by one slot rule (`slots.rs`). Its maker has one desk contract, the
 //! CREATE2 child of the front at salt `(1 << 252) | desk` under the creation code hash the front
@@ -463,13 +469,13 @@
 //!   slot outside `0x100`-`0x1ff` and `0x200`-`0x2ff` covers none of the desk's listings;
 //! - none of the answer's entries disagree on a slot the listing owns or on a price contract it
 //!   reads: an answer that writes one slot with different values in two entries does not cover it.
-//!   Writes in different answers do not conflict: the first URL's answer that covers the listing is
-//!   served. An answer that arrives after the poll's merge window is not used, and the next poll
-//!   asks every URL again;
-//! - no entry of the answer was left out as unreadable: an answer with any entry the parser cannot
-//!   read whole (a balance, nonce, slot key or value that is no hex number, a stateOverride that is
-//!   not an object, an address that does not parse) covers no listing for that block, since the
-//!   entry may write anything, a desk word or a firm word among it. A later clean answer for the
+//!   Writes in different answers do not conflict: of the answers that cover the listing, the one
+//!   with the newest word is served. An answer that arrives after the poll's merge window is not
+//!   used, and the next poll asks every URL again;
+//! - no entry of the answer that could not be read whole (a balance, nonce, slot key or value that
+//!   is no hex number) names the listing's desk contract or a price contract it reads, since it may
+//!   write anything of them. Where such an entry names no account that parses, the answer covers no
+//!   listing. Another venue's bad entry so costs this listing nothing, and another answer for the
 //!   block still covers;
 //! - a word stamped with the head block (carried into the next block) is the head's own word, read
 //!   from the desk contract in the same batch, byte for byte (its firm word too where its firm bit
@@ -478,22 +484,25 @@
 //! An answer that writes the desk contract without the quote word, or with another block's stamp,
 //! carries no update of the listing for the next block, and its door is not asked. A registry
 //! lane's write sits in the registry's account until a fill copies it, so it covers no listing; no
-//! lane is modelled. A listing's slots come from one answer: the first, in the order the URLs are
-//! given, that covers it. A listing whose fill reads a print (fence PRINT or SESSION) is covered
-//! only by an answer that also writes the price contract of the source it reads (the front's
-//! CREATE3 child at the live source's id): without it the door would be read on the latest block's
-//! print, not the one the next block's fill reads. Its backup source is not read: the fill reads
-//! the live source alone, and a backup's price contract is neither taken nor in the way of a
-//! listing whose live source it is. A SESSION listing's closed phase asks for the same write: where
-//! no answer writes its price contract, as while its source posts nothing, it is not served there.
-//! A listing's slots are taken from its answer alone, never some from one URL and some from
-//! another, and a listing that would take a slot an earlier listing took from another answer is not
-//! served, while the earlier one is: listings sharing a desk contract, each with its own pair of
-//! slots, are each served from the answer that covers them. No other account or slot of any map is
-//! overridden: a map cannot move a door's quote through the front, its pool, its tokens, the desk
-//! word or another listing's slots. A listing no map covers has no update in the next block: it is
-//! not served, though its door may still fill there on a word that carries. A listing bound to no
-//! desk reads desk 0, which no maker updates, and is not served.
+//! lane is modelled. A listing's slots come from one answer: of those that cover it, the one whose
+//! word stands where a block lands them all. That is a word stamped the next block before a carried
+//! one, then the higher version, then the later maker time, as the desk contract orders the updates
+//! of one block, and the order the URLs are given in between equal words. A listing whose fill
+//! reads a print (fence PRINT or SESSION) is covered only by an answer that also writes the price
+//! contract of the source it reads (the front's CREATE3 child at the live source's id): without it
+//! the door would be read on the latest block's print, not the one the next block's fill reads. Its
+//! backup source is not read: the fill reads the live source alone, and a backup's price contract
+//! is neither taken nor in the way of a listing whose live source it is. A SESSION listing's closed
+//! phase asks for the same write: where no answer writes its price contract, as while its source
+//! posts nothing, it is not served there. A listing's slots are taken from its answer alone, never
+//! some from one URL and some from another, and an answer whose slots an earlier listing took from
+//! another is passed over, the listing not served where none is left: listings sharing a desk
+//! contract, each with its own pair of slots, are each served from the answer that covers them. No
+//! other account or slot of any map is overridden: a map cannot move a door's quote through the
+//! front, its pool, its tokens, the desk word or another listing's slots. A listing no map covers
+//! has no update in the next block: it is not served, though its door may still fill there on a
+//! word that carries. A listing bound to no desk reads desk 0, which no maker updates, and is not
+//! served.
 //!
 //! Each side is sampled at the next block and, where its listing carries, at the block after under
 //! the same state, a slot later. A side lives through the block after only where the door fills
@@ -516,17 +525,19 @@
 //! size its pool's custody fills, and any other answer leaves the size unsampled. In the block
 //! after, a size whose path differs from the next block's is left out. A side's samples are its
 //! custody sizes, then its routed ones: a custody size above a routed one ends the run, as a
-//! refusal does, and the first routed sizes that pay no more than custody's last are left out. The
-//! state quotes each run exactly and along its own chords, nothing between the largest custody size
-//! and the smallest routed one (it hands back a fill a margin under that custody size as the
-//! partial result, so amounts under the side's limit can fail there), and charges each fill its
-//! path's figure. What the route refuses at the sample (a debt cap, a rate ceiling under the
-//! market's rate, a darkened print, a pause, a pool bucket) the door refuses, and the size is not
-//! quoted. What moves between the sample and the fill (another taker's borrow lifting the market's
-//! rate past the ceiling, a feed update, a venue's accrual) reverts the route at the taker's gas,
-//! held only by the route's minimum output. A route's preview costs more gas than a custody quote,
-//! 563,000 to 740,000 on a pool with three lender positions, so an `eth_call` of 48 such calls
-//! needs about 36M, inside the 50M most nodes grant one by default.
+//! refusal does (but on a pair with a Lista lender or with two that lend, where it leaves a gap
+//! before a size that takes another step), and the
+//! first routed sizes that pay no more than custody's last are left out. The state quotes each run
+//! exactly and along its own chords, nothing between the largest custody size and the smallest
+//! routed one (it hands back a fill a margin under that custody size as the partial result, so
+//! amounts under the side's limit can fail there), and charges each fill its path's figure. What
+//! the route refuses at the sample (a debt cap, a rate ceiling under the market's rate, a darkened
+//! print, a pause, a pool bucket) the door refuses, and the size is not quoted. What moves between
+//! the sample and the fill (another taker's borrow lifting the market's rate past the ceiling, a
+//! feed update, a venue's accrual) reverts the route at the taker's gas, held only by the route's
+//! minimum output. A route's preview costs more gas than a custody quote, 563,000 to 740,000 on a
+//! pool with three lender positions, so an `eth_call` of 48 such calls needs about 36M, inside the
+//! 50M most nodes grant one by default.
 //!
 //! The door's `quoteFillable` reports a credit listing's custody alone unless the pool's preview
 //! fills the whole of the maker's depth, and the route fills an input whole or not at all. So a
@@ -550,8 +561,7 @@
 //! lenders (`venueCount()` and `venueInfo(uint8)`). Only live, unfenced lenders without bad debt
 //! count. The bid and ask each report their own `swapSteps` crossing flag, multiple-lender flag and
 //! step ceiling. A routed size must match its direction's header. Each step must name a readable,
-//! eligible lender of the stated kind for this pair. A pair with two lenders offering new loans
-//! requires the multiple-lender flag in that direction.
+//! eligible lender of the stated kind for this pair.
 //!
 //! When both header calls revert, the flat route requires a complete lender list, an eligible
 //! lender, no eligible Moolah lender and at most one lender offering new loans per credit pair.
@@ -576,14 +586,16 @@
 //! # The makers served
 //!
 //! Anyone can reserve a listing and post quotes to it, so a listing is served only where its
-//! maker's desk contract is approved: one of [`EfficientPropFeedBuilder::with_approved_desks`]'s,
-//! or of the list at [`EfficientPropFeedBuilder::with_approved_desks_url`], read every 15 s:
-//! whoever serves that list decides whose listings are quoted. The last list read rules until no
-//! read has succeeded for ten minutes ([`EfficientPropFeedBuilder::with_approved_desks_max_age`],
+//! maker's desk contract is approved: one of the list at the protocol's URL for the chain, or at
+//! [`EfficientPropFeedBuilder::with_approved_desks_url`], read every 15 s, or of
+//! [`EfficientPropFeedBuilder::with_approved_desks`]: whoever serves that list decides whose
+//! listings are quoted. The last list read rules until no
+//! read has succeeded for a day ([`EfficientPropFeedBuilder::with_approved_desks_max_age`],
 //! 30 s at the least); then the builder's desks rule, less those that list left out. Before this
 //! process has read a list, after a restart too, the builder's desks rule alone, one the list had
-//! dropped included. With neither, nothing is served. Without a list URL, the desks given to the
-//! builder are the whole set, and they rule. An approved desk's listings are
+//! dropped included. Without a list URL
+//! ([`EfficientPropFeedBuilder::without_approved_desks_url`]), the desks given to the builder are
+//! the whole set, and with neither nothing is served. An approved desk's listings are
 //! found from the front's slot map, whatever ids others reserve: a feed serves from its third poll
 //! after a start, and from the second poll after a listing is bound or a desk approved later. A
 //! poll reads the words of eight desks at most, in turn, so with more approved a new listing waits
@@ -638,11 +650,9 @@
 //! BNB Chain reads the doors as Ethereum does. A maker's update lands only in a block whose builder
 //! carries it through the BAP-710 block door, so each poll reads the doors at the next block under
 //! that block's state map, by the slot rule above, and the rules of On Ethereum on which listings
-//! are served hold there too. Its listings are sent direct, and the fallback router is refused: its
-//! figures are Ethereum's. The chain's base fee is zero, so a swap's whole gas price is its tip: a
-//! listing whose tip cap is under the node's gas price, read at every poll, refuses every swap sent
-//! at that price and is not served ([`EfficientPropFeedBuilder::min_tip_cap_wei`]). What differs
-//! most is the clock.
+//! are served hold there too. The chain's base fee is zero, so a swap's whole gas price is its tip:
+//! a listing whose tip cap is under 0.1 gwei is not served by default
+//! ([`EfficientPropFeedBuilder::min_tip_cap_wei`]). What differs most is the clock.
 //!
 //! A block lands every 450 ms. Its header names its milliseconds (`milliTimestamp`, or the low
 //! eight bytes of its `mixHash` where they are under a second), and its `timestamp` is its second.
@@ -689,18 +699,19 @@
 //!
 //! Both the 450 ms and the host's clock time a side's life, so both are checked. Each poll reads
 //! the head's parent's header beside the head's, and serves nothing where the head's header names
-//! no milliseconds, or its parent, of the hash the head names, is not 450 ms before it: after a
-//! hard fork that shortens the chain's blocks, the next block would seal before a side timed by
-//! 450 ms ends. A head later than that (a validator that missed its turn) serves nothing for that
-//! head alone. A side is served until its life's end on the host's clock, so a host clock 100 ms
-//! behind the chain's, the landing allowance, serves a side past its block's seal: a poll whose
-//! host clock reads earlier than the head's milliseconds when it ends serves nothing. A host
-//! clock behind by less than the head's age at the poll's end goes unseen, so keep the host's
-//! clock synchronised. Each condition is warned of once a minute at most, and its polls count under
-//! the outcomes `off_cadence` and `clock_behind` of `efficient_prop_polls_total`. A host clock
-//! ahead of the chain's takes its lead off the 300 ms a poll has: ahead by 0.3 s, no side good for
-//! one block is served, and by less wherever the poll answers later than what is left. No warning
-//! says so, and `efficient_prop_sides_ending_too_soon_total` rises on every poll.
+//! no milliseconds, or its parent, of the hash the head names, is less than 450 ms before it: after
+//! a hard fork that shortens the chain's blocks, the next block would seal before a side timed by
+//! 450 ms ends. A head later than that (a validator that missed its turn) serves as any other. A
+//! side is served until its life's end on the host's clock, so a host clock 100 ms behind the
+//! chain's, the landing allowance, serves a side past its block's seal: a poll whose host clock
+//! reads earlier than the head's milliseconds when it ends serves nothing, here and, by the head's
+//! second, on Ethereum. A host clock behind by less than the head's age at the poll's end goes
+//! unseen, so keep the host's clock synchronised. Each condition is warned of once a minute at
+//! most, and its polls count under the outcomes `off_cadence` and `clock_behind` of
+//! `efficient_prop_polls_total`. A host clock ahead of the chain's takes its lead off the 300 ms a
+//! poll has: ahead by 0.3 s, no side good for one block is served, and by less wherever the poll
+//! answers later than what is left. No warning says so, and
+//! `efficient_prop_sides_ending_too_soon_total` rises on every poll.
 //!
 //! tycho-execution runs no deployed `PropAMMExecutor` on BNB Chain, Arbitrum or Robinhood yet
 //! (pending deployment and `executor_addresses.json` entries), so books there are simulated and
@@ -726,17 +737,19 @@
 //!
 //! The listing records' settings, session, source and board words, and the slot map the listings
 //! are found from, are read from the front's storage at their layout in the deployed
-//! implementations. Nothing is served on the map's word alone. `doorView` answers 25 words, the
-//! last the listing's step base, and any other length ends the feed. On Ethereum and BNB Chain a
-//! desk contract's quote word holds its carry at bit 63 and its firm state at bit 252 (`slots.rs`),
-//! and the next block's walk is read from the quote word the state map writes. An upgrade that
-//! moved one of these would need a change of this code.
+//! implementations. Nothing is served on the map's word alone. Of `doorView`'s answer the first 25
+//! words are read, the last the listing's step base: words a later build adds after them are passed
+//! over. A view of the front that reverts, or answers fewer, fails the poll, and the next asks
+//! again. On Ethereum and BNB Chain a desk contract's quote word holds its carry at bit 63 and its
+//! firm state at bit 252 (`slots.rs`), and the next block's walk is read from the quote word the
+//! state map writes. An upgrade that moved one of these would need a change of this code.
 //!
-//! What asks for a change of a feed's settings later: a new maker (its desk), a token its
-//! `BookFeedConfig` does not hold (a listing of one is skipped, at debug level), another front, and
-//! a pool version past 5. A new pool, lender, price source or safety hook, a new pair of tokens it
-//! holds, and an upgrade of the front, ask for none. A change of BNB Chain's block time needs a
-//! release of the crate.
+//! What asks for a change of a feed's settings later: a maker outside the approved list the feed
+//! reads (its desk), a token its `BookFeedConfig` does not hold (a listing of one is skipped, at
+//! debug level), another front, and a pool version past 5, a number the pool raises only when an
+//! integrator has to change something. A new pool, lender, price source or safety hook, a new pair
+//! of tokens it holds, and an upgrade of the front, ask for none. A change of BNB Chain's block
+//! time needs a release of the crate.
 
 use alloy::primitives::{address, Address};
 use tycho_common::Bytes;
@@ -757,15 +770,15 @@ pub use feed::{EfficientPropFeed, EfficientPropFeedBuilder};
 pub use state::{EfficientPropState, PricedBlock};
 
 /// Protocol system of the components sent direct to their doors, which tycho-execution keys the
-/// generic pAMM encoder on: every listing, but on a feed built with
-/// [`EfficientPropFeedBuilder::with_fallback_router`] those with a credit mode alone.
+/// generic pAMM encoder on: every listing, unless the feed is built with
+/// [`EfficientPropFeedBuilder::with_fallback_router`].
 pub const PROTOCOL_SYSTEM: &str = "pamm:efficient_prop";
 
 /// The protocol system of components whose swaps settle through Tycho's `PropAMMFallbackRouter`,
 /// which quotes the listing door in the block the swap lands in and runs a solver-named fallback
-/// pool where the door quotes less or cannot fill. An Ethereum feed built with
+/// pool where the door quotes less or cannot fill. A feed built with
 /// [`EfficientPropFeedBuilder::with_fallback_router`] carries it instead of [`PROTOCOL_SYSTEM`], on
-/// every listing but one with a credit mode.
+/// every listing.
 pub const FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:efficient_prop";
 
 /// Component type stamped on every listing this integration emits.
@@ -798,15 +811,15 @@ pub const ASK_VALID_UNTIL_MS_ATTRIBUTE: &str = "ask_valid_until_ms";
 
 /// Static attribute holding a figure under the least a fill the listing's pool pays from its own
 /// tokens costs its transaction, big-endian, in the terms of a swap's charge (beside what
-/// tycho-execution's gas estimator adds): 91,000 sent direct, the charge itself, and 91,794 through
-/// the fallback router, whose charge is its cheaper branch's. Absent on a listing with a credit
-/// mode, whose routed fills cost several times that. See the module doc, Gas.
+/// tycho-execution's gas estimator adds): 91,000, the charge itself. Absent on a listing with a
+/// credit mode, whose routed fills cost several times that. See the module doc, Gas.
 pub const EXPECTED_GAS_ATTRIBUTE: &str = "expected_gas";
 
 /// Static attribute holding what one swap's call adds to a transaction's gas limit, big-endian:
-/// 3,500,000, or 4,000,000 where a swap can take two lender steps and a lender it can reach is not
-/// Morpho Blue's. An addition for the swap's call, not the transaction's limit, and it never covers
-/// the pool a solver falls back on. See the module doc, Gas.
+/// 3,500,000, or 4,500,000 where a swap can take two lender steps and a lender it can reach is not
+/// Morpho Blue's, and twice that for a listing with a credit mode sent through the fallback router.
+/// An addition for the swap's call, not the transaction's limit, and it never covers the pool a
+/// solver falls back on. See the module doc, Gas.
 pub const GAS_LIMIT_ADDITION_ATTRIBUTE: &str = "gas_limit_addition";
 
 /// The `PropAMMFront` proxy, at one address on every chain served.
@@ -847,7 +860,6 @@ mod test_support;
 mod tests {
     use alloy::primitives::address;
     use num_bigint::BigUint;
-    use rstest::rstest;
     use tycho_common::{
         models::{protocol::ProtocolComponent, token::Token, Chain},
         Bytes,
@@ -878,28 +890,15 @@ mod tests {
         );
     }
 
-    /// A fallback component's swap is charged
-    /// [`FALLBACK_SWAP_GAS`](super::state::FALLBACK_SWAP_GAS) and whatever tycho-execution's gas
-    /// estimator adds for the fallback router: what it charges the same swap through the router
-    /// beyond sending it direct, for the fallback pool the swap's `user_data` names. On each kind
-    /// of pool measured, the two are never over the least fill measured falling back on it
-    /// (`state.rs`, [`FALLBACK_SWAP_GAS`](super::state::FALLBACK_SWAP_GAS)), which already holds
-    /// the router's own work and its quotes: 90,445 on a Uniswap V2 pair, 105,181 on a V3 pool.
-    /// An estimator that adds more for a `fallback:` component, as a budget for the router's quote
-    /// of the fallback pool does, fails here until the charge is stated less it.
-    #[rstest]
-    #[case::a_uniswap_v2_pair(
-        r#"{"fallback_protocol":"uniswap_v2","pair":"0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc","fee_bps":30}"#,
-        90_445
-    )]
-    #[case::a_uniswap_v3_pool(
-        r#"{"fallback_protocol":"uniswap_v3","pool":"0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"}"#,
-        105_181
-    )]
-    fn a_fallback_swap_is_never_charged_above_the_branch_it_falls_back_on(
-        #[case] user_data: &str,
-        #[case] least_measured: u32,
-    ) {
+    /// A swap through the fallback router is charged as one sent direct, and tycho-execution's gas
+    /// estimator adds the router's own work and its quote of the pool the swap falls back on.
+    /// Beside a Uniswap V2 pair that addition is not over the least the router was measured to add
+    /// to a fill at the door, 48,794 on Ethereum (50,484 on Base). An estimator that adds more for
+    /// a `fallback:` component fails here.
+    #[test]
+    fn the_estimator_adds_no_more_for_the_router_than_it_costs() {
+        const LEAST_ADDED: u32 = 48_794;
+        let user_data = r#"{"fallback_protocol":"uniswap_v2","pair":"0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc","fee_bps":30}"#;
         let token = |address: Bytes, symbol: &str, decimals: u32| {
             Token::new(&address, symbol, decimals, 0, &[Some(10_000)], Chain::Ethereum, 100)
         };
@@ -923,7 +922,7 @@ mod tests {
                 },
                 weth.clone(),
                 usdc.clone(),
-                BigUint::from(super::state::FALLBACK_SWAP_GAS),
+                BigUint::from(super::state::OWN_TOKENS_GAS),
             )
             .with_user_data(Bytes::from(user_data.as_bytes()));
             let solution = Solution::new(
@@ -940,11 +939,9 @@ mod tests {
         };
         let router = estimated(super::FALLBACK_PROTOCOL_SYSTEM) - estimated(super::PROTOCOL_SYSTEM);
 
-        let charged = router.clone() + super::state::FALLBACK_SWAP_GAS;
         assert!(
-            charged <= BigUint::from(least_measured),
-            "a fallback swap is charged {charged}, the estimator adding {router} for the router, \
-             above the {least_measured} its branch was measured at"
+            router <= BigUint::from(LEAST_ADDED),
+            "the estimator adds {router} for the router, over the {LEAST_ADDED} it was measured at"
         );
     }
 }

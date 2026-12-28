@@ -1,7 +1,7 @@
 use std::{any::Any, collections::HashMap, sync::Arc, time::Instant};
 
 use alloy::{
-    primitives::{Address, B256, U256},
+    primitives::{B256, U256},
     rpc::types::state::StateOverride,
 };
 use num_bigint::BigUint;
@@ -75,81 +75,9 @@ pub(super) const CTOKEN_ROUTE_GAS: u64 = 1_100_000;
 /// What one swap's call adds to a transaction's gas limit, named by every book
 /// (`gas_limit_addition`): the dearest call measured on any route, 2,305,335 before refunds for a
 /// first borrow through Venus on BNB Chain, and half of it, rounded up to 50,000. The half covers
-/// what each nested call holds back of the gas it is given, a pool's safety hooks, and the fallback
-/// router's quotes.
+/// what each nested call holds back of the gas it is given and a pool's safety hooks, and on a
+/// listing with no credit mode the fallback router's quotes.
 pub(super) const GAS_LIMIT_ADDITION: u64 = 3_500_000;
-
-/// What a swap of a component settling through Tycho's fallback router is charged, whichever its
-/// listing: the least a transaction pays on either of the router's two branches, less what
-/// tycho-execution's gas estimator adds for every `fallback:` component on the pool it falls back
-/// on (40,000 for the router, [`FALLBACK_ROUTER_OVERHEAD_GAS`], and its quote of that pool,
-/// [`FALLBACK_V2_QUOTE_GAS`] or [`FALLBACK_V3_QUOTE_GAS`]), so that the sum is never over what the
-/// swap costs on either kind of pool measured.
-///
-/// Measured on 24 Nov with real transactions on a fork of Ethereum holding the earlier build,
-/// which this integration no longer reads (see [`FALLBACK_MEASURED_ON`]),
-/// through the `PropAMMFallbackExecutor` (`0x355d…84c9`) and the router (`0xA4bC…f633`) deployed
-/// there, beside the same fill through `PropAMMExecutor`, and stated as that fill's charge plus
-/// the difference between the two receipts:
-/// - where the door quotes nothing (a block without the maker's update) the router swaps on the
-///   solver's pool, and the transaction pays for the door's refused quote (about 40,000) and that
-///   pool's swap: with a Uniswap V2 pair, 90,445 and 90,531 on wstETH/WETH and 99,354 and 102,984
-///   on USDT/USDC; with a Uniswap V3 pool, 105,181 to 109,541 over the listings measured;
-/// - where the door fills, the router first quotes the door and the pool, and the transaction pays
-///   48,794 to 74,415 more than the direct fill (154,693 at the least).
-///
-/// Less the estimator's additions, the least is 90,445 - 48,000 = 42,445 on a V2 pair and
-/// 105,181 - 70,000 = 35,181 on a V3 pool, so the charge is 35,181: 83,181 in all on a V2 pair
-/// and 105,181 on a V3 pool. Which branch a swap takes is known only in the block it lands in,
-/// and the pool is the solver's: a swap that fills at the door costs about 49,000 to 128,000 more
-/// than it is charged, one that falls back to a dearer pool what that pool costs. The router's
-/// other fallback protocols, and a door refusing sooner than for a missing update (a stopped
-/// desk), were not measured.
-pub(super) const FALLBACK_SWAP_GAS: u64 =
-    105_181 - FALLBACK_ROUTER_OVERHEAD_GAS - FALLBACK_V3_QUOTE_GAS;
-
-/// What tycho-execution's gas estimator adds for every `fallback:` component, the router's own
-/// work: [`FALLBACK_SWAP_GAS`] and [`EfficientPropState::expected_gas`] are stated less it.
-pub(super) const FALLBACK_ROUTER_OVERHEAD_GAS: u64 = 40_000;
-
-/// What tycho-execution's gas estimator adds beside [`FALLBACK_ROUTER_OVERHEAD_GAS`] for the
-/// router's quote of a Uniswap V2 pair to fall back on (`fallback_quote_gas`), the least of the
-/// fallback protocols measured: [`EfficientPropState::expected_gas`] is stated less it.
-pub(super) const FALLBACK_V2_QUOTE_GAS: u64 = 8_000;
-
-/// The same for a Uniswap V3 pool on Ethereum, which the router quotes through its static quoter.
-pub(super) const FALLBACK_V3_QUOTE_GAS: u64 = 30_000;
-
-/// What a fill at the door spends more through the fallback router than sent direct, the least
-/// measured (the most is 74,415): the router's quotes of the door and of the pool, and its own
-/// work (see [`FALLBACK_SWAP_GAS`]).
-pub(super) const FALLBACK_DOOR_FILL_EXTRA_GAS: u64 = 48_794;
-
-/// The front implementations [`FALLBACK_SWAP_GAS`] and [`FALLBACK_DOOR_FILL_EXTRA_GAS`] were
-/// measured on, through the fallback executor and router tycho-execution's config names now.
-/// Empty: those figures are of the earlier build, through an executor and a router config has
-/// replaced, and none was measured on the front this integration reads. A feed through the
-/// fallback router builds only for a deployment that names its implementations, all of them listed
-/// here, so add one with figures measured on that build through the configured executor and router,
-/// not before.
-pub(super) const FALLBACK_MEASURED_ON: &[Address] = &[];
-
-/// Whether the fallback router's gas figures were measured on `implementation`
-/// ([`FALLBACK_MEASURED_ON`]). The tests' fake front stands in for a measured one, so that the
-/// tests of the path can run.
-pub(super) fn fallback_measured_on(implementation: &Address) -> bool {
-    FALLBACK_MEASURED_ON.contains(implementation) || is_the_fake_front(implementation)
-}
-
-#[cfg(test)]
-fn is_the_fake_front(implementation: &Address) -> bool {
-    *implementation == super::test_support::IMPLEMENTATION
-}
-
-#[cfg(not(test))]
-fn is_the_fake_front(_implementation: &Address) -> bool {
-    false
-}
 
 /// The moment a side stops quoting: on this process's monotonic clock, and the wall clock's Unix
 /// milliseconds it was set from. Two deadlines are equal where they name the same millisecond:
@@ -266,8 +194,8 @@ pub struct EfficientPropState {
     /// Selling quote for base.
     #[debug("{{ most: {:?} }}", ask.last())]
     pub(super) ask: Ladder,
-    /// Whether the state's component settles through Tycho's fallback router, and so every swap
-    /// is charged [`FALLBACK_SWAP_GAS`]. Absent from the serialized state where it does not.
+    /// Whether the state's component settles through Tycho's fallback router. Absent from the
+    /// serialized state where it does not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) through_fallback: bool,
     /// What a fill through the pool's credit route is charged where the pool's own tokens do not
@@ -336,7 +264,7 @@ impl EfficientPropState {
         self.priced_block.as_deref()
     }
 
-    /// This state, charged as a component settling through Tycho's fallback router where
+    /// This state, of a component settling through Tycho's fallback router where
     /// `through_fallback`.
     pub(super) fn with_fallback_router(mut self, through_fallback: bool) -> Self {
         self.through_fallback = through_fallback;
@@ -417,16 +345,16 @@ impl EfficientPropState {
         bid + ask
     }
 
-    /// The gas charged for a swap in `direction` whose fill pays `output` by `path`: through the
-    /// fallback router [`FALLBACK_SWAP_GAS`], else [`OWN_TOKENS_GAS`], and through the credit route
-    /// [`OWN_TOKENS_ROUTE_GAS`] where the pool's own tokens cover it, else [`Self::route_gas`].
+    /// The gas charged for a swap in `direction` whose fill pays `output` by `path`:
+    /// [`OWN_TOKENS_GAS`], and through the credit route [`OWN_TOKENS_ROUTE_GAS`] where the pool's
+    /// own tokens cover it, else [`Self::route_gas`]. The same through Tycho's fallback router,
+    /// whose own work tycho-execution's estimator adds.
     fn gas(&self, direction: SwapDirection, output: U256, path: FillPath) -> BigUint {
         let held = match direction {
             SwapDirection::BaseToQuote => self.bid_held,
             SwapDirection::QuoteToBase => self.ask_held,
         };
         BigUint::from(match path {
-            _ if self.through_fallback => FALLBACK_SWAP_GAS,
             FillPath::Custody => OWN_TOKENS_GAS,
             FillPath::Route if output <= held => OWN_TOKENS_ROUTE_GAS,
             FillPath::Route => self.route_gas,
@@ -435,19 +363,12 @@ impl EfficientPropState {
     }
 
     /// Under the least a fill the pool pays from its own tokens costs its transaction, beside what
-    /// tycho-execution's estimator adds, published with the book (`expected_gas`). Through the
-    /// fallback router it is that fill at the door and the least of the router's additions, over
-    /// the charge, which is the cheaper branch's. `None` on a listing with a credit mode, where
-    /// `credit_mode`: its routed fills cost several times the others, whichever sizes the book
-    /// serves, since the front sends any size through the route where another fill took the pool's
-    /// balance first.
-    pub(super) fn expected_gas(&self, credit_mode: bool) -> Option<u64> {
-        let router = if self.through_fallback {
-            FALLBACK_DOOR_FILL_EXTRA_GAS - FALLBACK_ROUTER_OVERHEAD_GAS - FALLBACK_V2_QUOTE_GAS
-        } else {
-            0
-        };
-        (!credit_mode).then_some(OWN_TOKENS_GAS + router)
+    /// tycho-execution's estimator adds, published with the book (`expected_gas`). `None` on a
+    /// listing with a credit mode, where `credit_mode`: its routed fills cost several times the
+    /// others, whichever sizes the book serves, since the front sends any size through the route
+    /// where another fill took the pool's balance first.
+    pub(super) fn expected_gas(credit_mode: bool) -> Option<u64> {
+        (!credit_mode).then_some(OWN_TOKENS_GAS)
     }
 
     /// The fill in `direction` handed back beside a refusal, `output` at the gas of its `path`:
@@ -698,7 +619,7 @@ impl ProtocolSim for EfficientPropState {
     }
 
     /// The most a solver may size a swap to, and its output: a margin under the largest size the
-    /// door quoted at the read ([`Ladder::limit`]). Zero both ways where it fills nothing.
+    /// door quoted at the read (`Ladder::limit`). Zero both ways where it fills nothing.
     fn get_limits(
         &self,
         sell_token: Bytes,
@@ -925,7 +846,7 @@ mod tests {
     }
 
     /// The dearest call measured of each class, before refunds: the one gas limit covers each and
-    /// the most the fallback router adds to one, 74,415.
+    /// the most the fallback router adds to a fill from the pool's own tokens, 74,415.
     #[rstest]
     fn the_gas_limit_covers_every_fill_measured(
         #[values(
@@ -937,34 +858,26 @@ mod tests {
         assert!(GAS_LIMIT_ADDITION >= dearest + 74_415);
     }
 
-    /// Through the fallback router every swap is charged the one figure of that path: the least
-    /// measured on a V3 pool, 105,181, less the 40,000 and the 30,000 the gas estimator adds.
+    /// A swap through the fallback router is charged its fill's own figure, as one sent direct.
     #[test]
-    fn a_swap_through_the_fallback_router_is_charged_that_paths_figure() {
-        let state = weth_usdc_state().with_fallback_router(true);
+    fn a_swap_through_the_fallback_router_is_charged_as_one_sent_direct() {
+        let charged = |state: EfficientPropState| {
+            state
+                .get_amount_out(amount(500_000_000_000_000_000), &weth(), &usdc())
+                .unwrap()
+                .gas
+        };
 
-        let swap = state
-            .get_amount_out(amount(500_000_000_000_000_000), &weth(), &usdc())
-            .unwrap();
-
-        assert_eq!(swap.gas, amount(35_181));
+        assert_eq!(charged(weth_usdc_state()), amount(91_000));
+        assert_eq!(charged(weth_usdc_state().with_fallback_router(true)), amount(91_000));
     }
 
     /// A book names a figure under the least a swap costs where one says it: a listing with no
-    /// credit mode, sent direct, or through the fallback router (91,000 + 48,794 at its door, less
-    /// the 40,000 and the 8,000 the gas estimator adds at the least).
-    #[rstest]
-    #[case::sent_direct(false, false, Some(91_000))]
-    #[case::through_the_fallback_router(true, false, Some(91_794))]
-    #[case::of_a_credit_mode(false, true, None)]
-    fn a_book_names_an_expected_gas_where_one_figure_says_it(
-        #[case] through_fallback: bool,
-        #[case] credit_mode: bool,
-        #[case] expected: Option<u64>,
-    ) {
-        let state = weth_usdc_state().with_fallback_router(through_fallback);
-
-        assert_eq!(state.expected_gas(credit_mode), expected);
+    /// credit mode.
+    #[test]
+    fn a_book_names_an_expected_gas_where_one_figure_says_it() {
+        assert_eq!(EfficientPropState::expected_gas(false), Some(91_000));
+        assert_eq!(EfficientPropState::expected_gas(true), None);
     }
 
     /// A stamp past the clock's range holds a day ahead and does not panic, its Unix time exact.
@@ -1865,16 +1778,17 @@ mod tests {
         use std::collections::BTreeMap;
 
         use crate::pamm::protocols::efficient_prop::steps::{
-            RungGas, StepGasClass, StepKey, StepOp, VenueKind,
+            RungGas, StepDesc, StepGasClass, StepOp, VenueKind,
         };
 
-        let s1 = StepGasClass::OneStep(StepKey {
+        let s1 = StepGasClass::OneStep(StepDesc {
             op: StepOp::RepayFullAndFree,
             kind: VenueKind::MorphoBlue,
+            venue_id: 0,
         });
         let s2 = StepGasClass::TwoStep(
-            StepKey { op: StepOp::RepayFullAndFree, kind: VenueKind::MorphoBlue },
-            StepKey { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue },
+            StepDesc { op: StepOp::RepayFullAndFree, kind: VenueKind::MorphoBlue, venue_id: 0 },
+            StepDesc { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue, venue_id: 0 },
         );
         let samples = vec![
             (U256::from(100_000_000_000_000_000u64), Some(U256::from(299_000_000u64))),
@@ -1900,6 +1814,7 @@ mod tests {
             &samples,
             Some(U256::from(200_000_000_000_000_000u64)),
             &rung_gas,
+            false,
         );
         let state = EfficientPropState { bid, ..weth_usdc_state() };
 

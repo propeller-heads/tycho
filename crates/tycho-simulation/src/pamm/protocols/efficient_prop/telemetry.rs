@@ -77,17 +77,17 @@ pub(super) enum PollOutcome {
     Reused,
     /// No state URL answered a map for the block after the node's latest: nothing was served.
     NoStateMap,
-    /// On BNB Chain, the head's header named no milliseconds, or its parent's were not one block
-    /// time, 450 ms, before them: a side's life is timed by that block time, and nothing was
+    /// On BNB Chain, the head's header named no milliseconds, or its parent's were less than one
+    /// block time, 450 ms, before them: a side's life is timed by that block time, and nothing was
     /// served.
     OffCadence,
     /// On BNB Chain, the front reads the millisecond precompile, which read the head at other
     /// milliseconds than its header names: the next block's clock cannot be told, and nothing
     /// was served.
     ClockUnknown,
-    /// On BNB Chain, the wall clock at the poll's end read earlier than the head's milliseconds:
-    /// it runs behind the chain's, a side's life would be served past its end, and nothing was
-    /// served.
+    /// On BNB Chain and Ethereum, the wall clock at the poll's end read earlier than the head's
+    /// time: it runs behind the chain's, a side's life would be served past its end, and nothing
+    /// was served.
     ClockBehind,
     /// On Base, the front's block count is off BaseTime by less than a second, so its clock may
     /// read earlier at a later block than at the read: no sample bounds what its doors quote over
@@ -127,8 +127,7 @@ pub(super) enum NotCovered {
     /// Its credit mode is 3, which sends every size through the pool's credit route, or one past
     /// the three the front knows.
     CreditMode,
-    /// It caps the taker's tip under the feed's floor: the caller's, or on BNB Chain the node's
-    /// gas price where that is higher.
+    /// It caps the taker's tip under the feed's floor.
     TipCapUnderFloor,
     /// The feed was not given one of its tokens.
     UnknownToken,
@@ -242,6 +241,8 @@ pub(super) enum Fault {
     StateUrl(usize),
     /// See [`PollOutcome::NoStateMap`].
     NoStateMap,
+    /// This listing is left out for [`NotCovered::TipCapUnderFloor`].
+    TipCapUnderFloor(u32),
 }
 
 /// The least time between two warnings of one fault.

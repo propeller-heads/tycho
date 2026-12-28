@@ -2,9 +2,9 @@
 //!
 //! Anyone can open a listing on the front and post quotes to it, so a listing is served only
 //! where its maker's desk contract is approved: the set given to
-//! [`EfficientPropFeedBuilder::with_approved_desks`], or the list read from
-//! [`EfficientPropFeedBuilder::with_approved_desks_url`] while that list is fresh. The setter's doc
-//! says what the URL answers, when it is read and what rules while it is not.
+//! [`EfficientPropFeedBuilder::with_approved_desks`], or the list read from the protocol's URL, or
+//! from [`EfficientPropFeedBuilder::with_approved_desks_url`], while that list is fresh. The
+//! setter's doc says what the URL answers, when it is read and what rules while it is not.
 //!
 //! [`EfficientPropFeedBuilder::with_approved_desks`]:
 //! crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::with_approved_desks
@@ -27,8 +27,8 @@ use crate::{
     snapshot_feed::errors::FeedError,
 };
 
-/// How old the read of a list may be while the list rules, by default.
-pub(super) const DEFAULT_MAX_AGE: Duration = Duration::from_secs(600);
+/// How old the read of a list may be while the list rules, by default: a day.
+pub(super) const DEFAULT_MAX_AGE: Duration = Duration::from_secs(86_400);
 
 /// The largest answer read, and the most desks one may name.
 pub(super) const MAX_BODY: usize = 64 * 1024;
@@ -41,6 +41,10 @@ const MAX_AHEAD_SECS: u64 = 60;
 /// the URL fails, up to the list's largest age, or for as long as it fails where the builder names
 /// the desk too.
 pub(super) const READ_EVERY: Duration = Duration::from_secs(15);
+
+/// How often it is read while no list was taken yet: until then a feed whose builder names no desk
+/// serves nothing.
+const RETRY_EVERY: Duration = Duration::from_secs(3);
 
 /// How long one read of the list may take. It runs beside the polls, so it need not end within one.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -166,9 +170,10 @@ impl ApprovedDesks {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let first = held.asked_at.is_none();
+            let every = if held.list.is_some() { READ_EVERY } else { RETRY_EVERY };
             let due = held
                 .asked_at
-                .is_none_or(|asked| now.abs_diff(asked) >= READ_EVERY.as_secs());
+                .is_none_or(|asked| now.abs_diff(asked) >= every.as_secs());
             if due {
                 held.asked_at = Some(now);
             }
@@ -328,6 +333,8 @@ mod tests {
     const A: Address = Address::repeat_byte(0xa);
     const B: Address = Address::repeat_byte(0xb);
     const NOW: u64 = 1_800_000_000;
+    /// The largest age the lists here are read under.
+    const TEN_MINUTES: Duration = Duration::from_secs(600);
 
     fn list(chain: u64, updated_at: u64, desks: &[Address]) -> String {
         serde_json::json!({ "chainId": chain, "updatedAt": updated_at, "desks": desks }).to_string()
@@ -345,7 +352,7 @@ mod tests {
             BTreeSet::from([A]),
             Some(Url::parse(url).unwrap()),
             1,
-            DEFAULT_MAX_AGE,
+            TEN_MINUTES,
             first_wait,
         )
         .unwrap();
@@ -423,6 +430,34 @@ mod tests {
         assert_eq!(server.request_count(), 1);
     }
 
+    /// Until a first list was taken the URL is asked again after 3 seconds, so a restart while its
+    /// host is down is over soon after the host is back; from then on every 15.
+    #[tokio::test]
+    async fn a_url_that_gave_no_list_yet_is_asked_again_sooner() {
+        let up = Arc::new(AtomicU64::new(0));
+        let served = Arc::clone(&up);
+        let server = spawn_http_server(move |_| {
+            (served.load(Ordering::Relaxed) == 1).then(|| ("200 OK", list(1, NOW, &[B])))
+        })
+        .await;
+        let now = Arc::new(AtomicU64::new(NOW));
+        let desks = approved(&server.url(), &now);
+        let at = |secs: u64| {
+            now.store(NOW + secs, Ordering::Relaxed);
+            settled(&desks)
+        };
+
+        assert_eq!(at(0).await, BTreeSet::from([A]));
+        up.store(1, Ordering::Relaxed);
+        assert_eq!(at(2).await, BTreeSet::from([A]));
+        assert_eq!(at(3).await, BTreeSet::from([B]));
+        let asked = server.request_count();
+        at(17).await;
+        assert_eq!(server.request_count(), asked);
+        at(18).await;
+        assert_eq!(server.request_count(), asked + 1);
+    }
+
     /// A read beside a later poll warns inside the span of the feed that asked for it, which names
     /// whose list was not read, and tells how old the list held is.
     #[tokio::test]
@@ -491,8 +526,7 @@ mod tests {
     #[tokio::test]
     async fn without_a_url_the_builders_own_set_rules() {
         let desks =
-            ApprovedDesks::new(BTreeSet::from([A]), None, 1, DEFAULT_MAX_AGE, Duration::ZERO)
-                .unwrap();
+            ApprovedDesks::new(BTreeSet::from([A]), None, 1, TEN_MINUTES, Duration::ZERO).unwrap();
 
         assert_eq!(*desks.current().await, BTreeSet::from([A]));
     }

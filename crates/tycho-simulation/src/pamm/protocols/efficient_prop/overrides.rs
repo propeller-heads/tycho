@@ -28,7 +28,7 @@ use tracing::{debug, warn, Instrument};
 
 use crate::{
     pamm::protocols::efficient_prop::{
-        slots::{fills_at, is_pair_slot, ListingSlots},
+        slots::{fills_at, is_pair_slot, word_order, ListingSlots},
         telemetry::{Fault, Warned},
     },
     snapshot_feed::errors::FeedError,
@@ -286,9 +286,47 @@ pub(super) struct Map {
     /// Unix seconds: the slot's start; zero on [`Cadence::Blocks`], whose map names no time.
     time: u64,
     accounts: Accounts,
-    /// The first entry of the answer that could not be read whole, and why: with one it covers no
-    /// listing.
+    /// The first entry of the answer that could not be read whole, and why.
     malformed: Option<String>,
+    /// What such entries may write.
+    unread: Unread,
+}
+
+/// What the entries of one answer that could not be read whole may write: a listing that reads any
+/// of it is not covered by that answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unread {
+    /// These accounts, which the entries name; none where every entry was read.
+    Accounts(BTreeSet<Address>),
+    /// Any account: an entry names one that is no address, or none.
+    Any,
+}
+
+impl Unread {
+    fn may_write(&self, account: &Address) -> bool {
+        match self {
+            Self::Accounts(accounts) => accounts.contains(account),
+            Self::Any => true,
+        }
+    }
+
+    /// Adds the accounts `entry` names, an entry that could not be read whole.
+    fn add(&mut self, entry: &Value) {
+        let named = entry
+            .get("stateOverride")
+            .and_then(Value::as_object)
+            .and_then(|accounts| {
+                accounts
+                    .keys()
+                    .map(|account| account.parse::<Address>().ok())
+                    .collect::<Option<Vec<_>>>()
+            });
+        match (&mut *self, named) {
+            (Self::Accounts(accounts), Some(named)) => accounts.extend(named),
+            (_, None) => *self = Self::Any,
+            (Self::Any, _) => {}
+        }
+    }
 }
 
 /// The maps of one poll, in the configured order of the URLs that answered them.
@@ -305,15 +343,16 @@ impl StateMaps {
     }
 
     /// The next block's state, from the maps for the block after the node's latest, `head`, made
-    /// at `head_time`, Unix seconds, at the slot right after the head's: `head_time` + 12 s.
-    /// `None` where no map names both. A map for any other block is never used: one at or behind
-    /// the head is for a block already made, and one further ahead was made on state the node has
-    /// not seen. Nor is a map for that block at a later slot, whether a slot was missed or the map
-    /// runs ahead of the wall clock: its doors would be sampled at a time the block does not land
-    /// at. That poll serves nothing, and the next is read as usual.
+    /// at `head_time`, Unix seconds, at the slot that block lands at: the next one to start on the
+    /// wall clock, `now`, where a map names it (the slot after the head's may have been missed),
+    /// else the one right after the head's. `None` where no map names both. A map for any other
+    /// block is never used: one at or behind the head is for a block already made, and one further
+    /// ahead was made on state the node has not seen. Nor is a map for that block at another slot:
+    /// its doors would be sampled at a time the block does not land at. That poll serves nothing,
+    /// and the next is read as usual.
     #[cfg(test)]
     pub(super) fn for_block_after(self, head: u64, head_time: u64) -> Option<NextBlock> {
-        self.for_block_after_in(head, head_time, Cadence::Slots)
+        self.for_block_after_in(head, head_time, head_time, Cadence::Slots)
     }
 
     /// The same at `cadence`. On [`Cadence::Blocks`] a map names no time: the maps for the block
@@ -323,20 +362,30 @@ impl StateMaps {
         self,
         head: u64,
         head_time: u64,
+        now: u64,
         cadence: Cadence,
     ) -> Option<NextBlock> {
         let number = head.checked_add(1)?;
+        let mut maps = self.0;
+        maps.retain(|map| map.number == number);
         let time = match cadence {
-            Cadence::Slots => head_time.checked_add(SLOT_SECS)?,
+            Cadence::Slots => {
+                let after = head_time.checked_add(SLOT_SECS)?;
+                let missed = now
+                    .saturating_sub(after)
+                    .div_ceil(SLOT_SECS);
+                let next = after.checked_add(missed.checked_mul(SLOT_SECS)?)?;
+                let time = if maps.iter().any(|map| map.time == next) { next } else { after };
+                maps.retain(|map| map.time == time);
+                time
+            }
             Cadence::Blocks { .. } => head_time,
         };
-        let (answers, malformed): (Vec<Accounts>, Vec<bool>) = self
-            .0
+        let (answers, unread): (Vec<Accounts>, Vec<Unread>) = maps
             .into_iter()
-            .filter(|map| map.number == number && (cadence != Cadence::Slots || map.time == time))
-            .map(|map| (map.accounts, map.malformed.is_some()))
+            .map(|map| (map.accounts, map.unread))
             .unzip();
-        (!answers.is_empty()).then_some(NextBlock { number, time, answers, malformed })
+        (!answers.is_empty()).then_some(NextBlock { number, time, answers, unread })
     }
 }
 
@@ -349,8 +398,8 @@ pub(super) struct NextBlock {
     /// the block may fall in.
     pub(super) time: u64,
     answers: Vec<Accounts>,
-    /// Per answer, whether it has an entry that could not be read whole: it covers no listing.
-    malformed: Vec<bool>,
+    /// Per answer, what its entries that could not be read whole may write.
+    unread: Vec<Unread>,
 }
 
 /// What one listing's update writes: its own slots of its desk contract, by the slot rule
@@ -392,8 +441,8 @@ pub(super) enum NotTaken {
     /// An answer's entries write a slot the listing owns, or a price contract it needs, with
     /// different values, which does not cover it, and no answer covered it.
     Conflict,
-    /// Every answer with its maker's update has an entry that could not be read whole, which
-    /// covers no listing.
+    /// Every answer with its maker's update has an entry that could not be read whole and may
+    /// write what the listing reads.
     Malformed,
     /// An answer with its maker's update does not write this account, a price contract the
     /// listing reads, and no answer covered it.
@@ -438,40 +487,39 @@ pub(super) struct Taken {
 impl NextBlock {
     /// The state override the doors of `wanted` are asked under, and which of them it serves.
     ///
-    /// Each listing's slots come from one answer: the first, in the configured order of the URLs,
-    /// that covers it as [`Self::covering`] says. It takes from that answer its own slots of its
+    /// Each listing's slots come from one answer: of those that cover it, as [`Self::covering`]
+    /// says, the one with the newest quote word. It takes from that answer its own slots of its
     /// desk contract (its quote word, and its firm word where the quote word's firm bit is set) and
-    /// each price contract it needs whole, so none of its slots mixes two answers. A listing
-    /// that would take a slot an earlier listing took from another answer is not taken, and the
-    /// earlier keeps its slots: listings sharing a desk contract have disjoint slots and are each
-    /// taken from the answer that covers them, and ones sharing a price contract only from the
-    /// same answer. No other account or slot of any answer is in the override: an answer cannot
-    /// move a door's quote through the front, its pool, its tokens, the desk word or another
+    /// each price contract it needs whole, so none of its slots mixes two answers. An
+    /// answer whose slots an earlier listing took from another answer is passed over, and a
+    /// listing left with none is not taken: listings sharing a desk contract have disjoint slots
+    /// and are each taken from the answer that covers them, and ones sharing a price contract only
+    /// from the same answer. No other account or slot of any answer is in the override: an answer
+    /// cannot move a door's quote through the front, its pool, its tokens, the desk word or another
     /// listing's slots.
     pub(super) fn take<'a>(&self, wanted: impl IntoIterator<Item = &'a Wanted>) -> Taken {
         let mut held: BTreeMap<Address, Held> = BTreeMap::new();
         let listings = wanted
             .into_iter()
             .map(|wanted| {
-                let (answer, word) = self.covering(wanted)?;
                 let quote = &wanted.quote;
-                let own: Option<BTreeSet<B256>> = Some(quote.claims(&word));
-                let takes: Vec<(Address, Option<&BTreeSet<B256>>)> =
-                    std::iter::once((quote.account, own.as_ref()))
-                        .chain(
-                            wanted
-                                .needs
-                                .iter()
-                                .map(|account| (*account, None)),
-                        )
-                        .collect();
-                if let Some((clash, _)) = takes.iter().find(|(account, slots)| {
-                    held.get(account)
-                        .is_some_and(|other| other.clashes(*slots, answer))
-                }) {
-                    return Err(NotTaken::OtherAnswer(*clash));
-                }
-                for (account, slots) in takes {
+                let mut clash = None;
+                let Some((answer, own)) = self
+                    .covering(wanted)?
+                    .into_iter()
+                    .map(|(answer, word)| (answer, quote.claims(&word)))
+                    .find(|(answer, own)| {
+                        let clashing = takes_of(wanted, own).find(|(account, slots)| {
+                            held.get(account)
+                                .is_some_and(|other| other.clashes(*slots, *answer))
+                        });
+                        clash = clash.or_else(|| clashing.map(|(account, _)| account));
+                        clashing.is_none()
+                    })
+                else {
+                    return Err(NotTaken::OtherAnswer(clash.unwrap_or(quote.account)));
+                };
+                for (account, slots) in takes_of(wanted, &own) {
                     match (held.get_mut(&account), slots) {
                         (Some(Held::Whole(_)), _) => {}
                         (Some(Held::Slots(taken)), Some(slots)) => {
@@ -525,16 +573,19 @@ impl NextBlock {
         Taken { state, listings }
     }
 
-    /// The answer covering `wanted`, with its quote word: the first that, for the desk contract,
-    /// writes no slot that is the front's alone, writes the listing's quote word with a stamp the
-    /// next block fills ([`fills_at`]), under the head's desk epoch, and (where the stamp is the
-    /// head block's, a word carried into the next block) equal to the head's own word, writes
-    /// every price contract the listing needs, and writes no slot of these with two values. Each
-    /// answer is judged alone: what is wrong with one rules out that one. An answer after the
-    /// poll's merge window, [`Cadence::merge_window`], is not used, by this poll or the next. None
-    /// covers a listing of a desk the head has stopped. The head's desk word is
+    /// The answers covering `wanted`, each with its quote word, the newest word first and the
+    /// configured order of the URLs between equals: a word stamped the next block before one
+    /// carried from the head's, then the higher version, then the later maker time, which is how
+    /// the desk contract orders two updates of one block ([`word_order`]). An answer covers it
+    /// that, for the desk contract, writes no slot that is the front's alone, writes the listing's
+    /// quote word with a stamp the next block fills ([`fills_at`]), under the head's desk epoch,
+    /// and (where the stamp is the head block's, a word carried into the next block) equal to the
+    /// head's own word, writes every price contract the listing needs, and writes no slot of these
+    /// with two values. Each answer is judged alone: what is wrong with one rules out that one. An
+    /// answer after the poll's merge window, [`Cadence::merge_window`], is not used, by this poll
+    /// or the next. None covers a listing of a desk the head has stopped. The head's desk word is
     /// the reader's, read from the chain; a word's own bits never stand for it.
-    fn covering(&self, wanted: &Wanted) -> Result<(usize, B256), NotTaken> {
+    fn covering(&self, wanted: &Wanted) -> Result<Vec<(usize, B256)>, NotTaken> {
         let quote = &wanted.quote;
         if quote.head.stopped {
             return Err(NotTaken::Stopped);
@@ -542,10 +593,14 @@ impl NextBlock {
         let (mut foreign, mut other_epoch, mut not_held, mut stale, mut malformed) =
             (false, false, false, false, false);
         let (mut missing, mut conflict) = (None, false);
+        let mut covering = Vec::new();
         for (answer, accounts) in self.answers.iter().enumerate() {
-            // An answer with an entry that could not be read whole may write anything the parser
-            // lost (a desk word, a firm word, a slot of another listing): it covers none.
-            if self.malformed[answer] {
+            // An entry that could not be read whole may write anything of the accounts it names
+            // (a desk word, a firm word, a price).
+            if std::iter::once(&quote.account)
+                .chain(&wanted.needs)
+                .any(|account| self.unread[answer].may_write(account))
+            {
                 malformed = true;
                 continue;
             }
@@ -594,8 +649,12 @@ impl NextBlock {
             {
                 conflict = true;
             } else {
-                return Ok((answer, *word));
+                covering.push((answer, *word));
             }
+        }
+        if !covering.is_empty() {
+            covering.sort_by_key(|(_, word)| std::cmp::Reverse(word_order(word, self.number)));
+            return Ok(covering);
         }
         Err(if conflict {
             NotTaken::Conflict
@@ -615,6 +674,19 @@ impl NextBlock {
             NotTaken::NoEntry
         })
     }
+}
+
+/// What `wanted` takes of the answer that covers it: its own slots `own` of its desk contract, and
+/// each price contract it needs whole (`None`).
+fn takes_of<'a>(
+    wanted: &'a Wanted,
+    own: &'a BTreeSet<B256>,
+) -> impl Iterator<Item = (Address, Option<&'a BTreeSet<B256>>)> {
+    let prices = wanted
+        .needs
+        .iter()
+        .map(|account| (*account, None));
+    std::iter::once((wanted.quote.account, Some(own))).chain(prices)
 }
 
 /// A JSON-RPC answer.
@@ -664,13 +736,13 @@ impl NextBlockReader {
     }
 
     /// Asks every URL for its map at once, and keeps each map in the configured order of its URL.
-    /// Once one URL has answered with a map carrying an entry, every entry of it readable, the
-    /// others have the cadence's merge window ([`Cadence::merge_window`]) more to answer: a map
-    /// with no entry, or with one that cannot be read, does not start the window, so it does not
-    /// cut off a slower one carrying the updates, which has until its request times out. What
-    /// answers after the window is not used. An answer that is not a map
-    /// with a block number and a slot on the beacon grid is left out; the read fails where no URL
-    /// answers with a map, and where every map that answers is malformed.
+    /// Once one URL has answered with a map carrying an entry, the others have the cadence's merge
+    /// window ([`Cadence::merge_window`]) more to answer: a map with no entry it read, or with one
+    /// that may write any account ([`Unread::Any`]), does not start the window, so it does not cut
+    /// off a slower one carrying the updates, which has until its request times out. What answers
+    /// after the window is not used. An answer that is not a map with a block number and a slot on
+    /// the beacon grid is left out; the read fails where no URL answers with a map, and where every
+    /// map that answers may write any account.
     pub(super) async fn read(&self) -> Result<StateMaps, FeedError> {
         // Each request runs in a task of its own: one the window cuts off still ends, so that its
         // connection is kept for the next read's.
@@ -702,7 +774,7 @@ impl NextBlockReader {
             let answer = answer.unwrap_or_else(|e| {
                 Err(FeedError::Connection(format!("Efficient PropAMM state map: {e}")))
             });
-            if matches!(&answer, Ok(map) if map.malformed.is_none() && !map.accounts.is_empty()) {
+            if matches!(&answer, Ok(map) if map.unread != Unread::Any && !map.accounts.is_empty()) {
                 window.get_or_insert_with(|| {
                     tokio::time::Instant::now() + self.cadence.merge_window()
                 });
@@ -723,7 +795,7 @@ impl NextBlockReader {
         }
         if maps
             .iter()
-            .any(|map| map.malformed.is_none())
+            .any(|map| map.unread != Unread::Any)
         {
             return Ok(StateMaps(maps));
         }
@@ -815,9 +887,10 @@ impl NextBlockReader {
 /// order is kept and the slot is marked in conflict, which drops the listing that owns it.
 /// Addresses and slot keys are normalised before they are compared; two spellings of one key stay
 /// apart in the JSON and are compared, while byte-identical duplicate JSON keys collapse in the
-/// JSON parse itself, the later value kept. An entry that cannot be read whole is left out, and the
-/// answer is marked malformed with the first one and its reason: it covers no listing for its block
-/// (a later clean answer still can), whatever the entry was meant to write.
+/// JSON parse itself, the later value kept. An entry that cannot be read whole is left out, with
+/// the first one's reason, and the answer covers no listing that reads an account such an entry
+/// names, or none at all where one names no account that reads ([`Unread`]); another answer still
+/// can. So what one venue writes amiss costs the listings of no other.
 #[cfg(test)]
 fn parse_map(result: BTreeMap<String, Value>) -> Result<Map, FeedError> {
     parse_map_in(result, Cadence::Slots)
@@ -850,19 +923,21 @@ fn parse_map_in(mut result: BTreeMap<String, Value>, cadence: Cadence) -> Result
     };
     let mut accounts = Accounts::new();
     let mut malformed = None;
+    let mut unread = Unread::Accounts(BTreeSet::new());
     for (key, entry) in result {
         // Only an object naming a `stateOverride` is an entry: any other key of the answer (a
         // `timestamp`, say) writes nothing and is passed over.
         if entry.get("stateOverride").is_none() {
             continue;
         }
-        let read = serde_json::from_value::<Entry>(entry)
+        let read = Entry::deserialize(&entry)
             .map_err(|e| e.to_string())
             .and_then(|parsed| Ok((numbers(&parsed)?, parsed)));
         let (numbers, parsed) = match read {
             Ok(read) => read,
             Err(reason) => {
                 malformed.get_or_insert_with(|| format!("{key}: {reason}"));
+                unread.add(&entry);
                 continue;
             }
         };
@@ -898,7 +973,7 @@ fn parse_map_in(mut result: BTreeMap<String, Value>, cadence: Cadence) -> Result
             account.nonce = account.nonce.or(nonce);
         }
     }
-    Ok(Map { number: number.to(), time, accounts, malformed })
+    Ok(Map { number: number.to(), time, accounts, malformed, unread })
 }
 
 /// An account's balance and nonce, where an entry gives them.
@@ -1334,7 +1409,8 @@ mod tests {
         assert_eq!(state["nonce"], "0x1");
     }
 
-    /// A number with no `0x`, one over its width and one that is not hex leave their entry out.
+    /// A number with no `0x`, one over its width and one that is not hex leave their entry out,
+    /// which costs the listings reading an account it names and no other.
     #[rstest::rstest]
     #[case::a_decimal_balance("balance", "1000")]
     #[case::a_nonce_over_64_bits("nonce", "0x10000000000000000")]
@@ -1347,9 +1423,11 @@ mod tests {
         let mut value = map(HEAD + 1, &[("desk", cell, 1), ("price", price, 1)]);
         value["price"]["stateOverride"][price.to_string()][field] = Value::from(text);
 
-        let taken = next_block(vec![value]).take(&[quote_contract(cell)]);
+        let reads_no_price = quote_contract(cell);
+        let reads_it = Wanted { needs: vec![price], ..reads_no_price.clone() };
+        let taken = next_block(vec![value]).take(&[reads_no_price, reads_it]);
 
-        assert_eq!(taken.listings, [Err(NotTaken::Malformed)]);
+        assert_eq!(taken.listings, [Ok(()), Err(NotTaken::Malformed)]);
     }
 
     /// An answer over the cap is not read, and a URL that hangs past the reader's timeout costs
@@ -1446,10 +1524,10 @@ mod tests {
     }
 
     /// A map for the block after the head that writes a listing's word, and has an entry beside it
-    /// that cannot be read.
+    /// that cannot be read, nor what accounts it writes.
     fn malformed_map() -> Value {
         let mut map = map(NEXT, &[("desk", DESK, 1)]);
-        map["other"] = malformed_entries().remove(0);
+        map["other"] = malformed_entries().remove(4);
         map
     }
 
@@ -1494,7 +1572,7 @@ mod tests {
 
         assert!(
             matches!(&error, FeedError::Parsing(message) if message.contains("other")
-                && message.contains("0xnot-hex")),
+                && message.contains("not an object")),
             "{error}"
         );
     }
@@ -2210,19 +2288,18 @@ mod tests {
 
     /// Two answers disagree on pair A's word: A is taken from the first, and pair B on the same
     /// desk, stamped only by the second, from the second, so the override holds each pair's slots
-    /// from one answer. A third listing bound to A's slot that only the second answer covers (A
-    /// carries, the third does not) clashes with A there, and is the one not taken.
+    /// from one answer. A third listing bound to A's slot that only the second answer covers (it
+    /// reads a price contract, A does not) clashes with A there, and is the one not taken.
     #[test]
     fn a_conflict_on_one_listings_slots_on_a_desk_leaves_the_other_served() {
-        let carried = quote_word(HEAD, 0, true, false);
-        let first = writes(&[("a", DESK, &[(quote_of(A), carried)])]);
-        let second = writes(&[(
-            "desk",
-            DESK,
-            &[(quote_of(A), word(2, NEXT)), (quote_of(B), word(2, NEXT))],
-        )]);
-        let a = Wanted { carries: true, ..pair_holding(DESK, A, 0, false, (carried, B256::ZERO)) };
-        let shares_a = pair(DESK, A, 0, false);
+        let price = Address::repeat_byte(0x5);
+        let first = writes(&[("a", DESK, &[(quote_of(A), word(1, NEXT))])]);
+        let second = writes(&[
+            ("desk", DESK, &[(quote_of(A), word(2, NEXT)), (quote_of(B), word(2, NEXT))]),
+            ("price", price, &[(0, word(2, NEXT))]),
+        ]);
+        let a = pair(DESK, A, 0, false);
+        let shares_a = Wanted { needs: vec![price], ..a.clone() };
         let b = pair(DESK, B, 0, false);
 
         let taken = next_block(vec![first, second]).take(&[a, shares_a, b]);
@@ -2230,8 +2307,92 @@ mod tests {
         assert_eq!(taken.listings, [Ok(()), Err(NotTaken::OtherAnswer(DESK)), Ok(())]);
         assert_eq!(
             diff_of(&taken, DESK),
-            BTreeMap::from([(quote_of(A), carried), (quote_of(B), word(2, NEXT))])
+            BTreeMap::from([(quote_of(A), word(1, NEXT)), (quote_of(B), word(2, NEXT))])
         );
+    }
+
+    /// A quote word stamped `number` of the desk's `version`, its maker's time `maker_ms`, which
+    /// may carry.
+    fn versioned(number: u64, version: u64, maker_ms: u64) -> B256 {
+        B256::from(
+            U256::from_be_bytes(quote_word(number, 0, true, false).0) |
+                (U256::from(version) << 192usize) |
+                (U256::from(maker_ms) << 208usize),
+        )
+    }
+
+    /// Of two answers covering a listing the one with the newest word is taken, whichever URL it
+    /// came from, by the desk contract's own rule for two updates of one block: the higher
+    /// version, plainly compared, then the later maker time. A word stamped the next block replaces
+    /// one carried from the head's whatever their versions.
+    #[rstest::rstest]
+    #[case::the_higher_version(versioned(NEXT, 3, 50), versioned(NEXT, 2, 60))]
+    #[case::versions_do_not_wrap(versioned(NEXT, 32_000, 50), versioned(NEXT, 2, 60))]
+    #[case::then_the_later_maker_time(versioned(NEXT, 3, 60), versioned(NEXT, 3, 50))]
+    #[case::the_next_blocks_before_the_heads(versioned(NEXT, 3, 50), versioned(HEAD, 120, 60))]
+    fn the_newest_word_of_two_answers_is_taken(#[case] newest: B256, #[case] other: B256) {
+        let listing =
+            Wanted { carries: true, ..pair_holding(DESK, A, 0, false, (other, B256::ZERO)) };
+        for words in [[newest, other], [other, newest]] {
+            let answers = words.map(|word| writes(&[("a", DESK, &[(quote_of(A), word)])]));
+
+            let taken = next_block(answers.to_vec()).take(std::slice::from_ref(&listing));
+
+            assert_eq!(taken.listings, [Ok(())]);
+            assert_eq!(diff_of(&taken, DESK), BTreeMap::from([(quote_of(A), newest)]));
+        }
+    }
+
+    /// Two listings reading one price contract, the newest word of each in another answer: the
+    /// second is taken from the answer the first was, whose word covers it too, as the price
+    /// contract comes from one answer.
+    #[test]
+    fn a_listing_whose_newest_answer_clashes_is_taken_from_the_next() {
+        let price = Address::repeat_byte(0x5);
+        let answer = |a: u64, b: u64, print: u8| {
+            writes(&[
+                (
+                    "desk",
+                    DESK,
+                    &[(quote_of(A), versioned(NEXT, a, 1)), (quote_of(B), versioned(NEXT, b, 1))],
+                ),
+                ("price", price, &[(0, B256::repeat_byte(print))]),
+            ])
+        };
+        let listings = [A, B].map(|i| Wanted { needs: vec![price], ..pair(DESK, i, 0, false) });
+
+        let taken = next_block(vec![answer(5, 4, 1), answer(4, 5, 2)]).take(&listings);
+
+        assert_eq!(taken.listings, [Ok(()), Ok(())]);
+        assert_eq!(
+            diff_of(&taken, DESK),
+            BTreeMap::from([
+                (quote_of(A), versioned(NEXT, 5, 1)),
+                (quote_of(B), versioned(NEXT, 4, 1))
+            ])
+        );
+        assert_eq!(diff_of(&taken, price), BTreeMap::from([(0, B256::repeat_byte(1))]));
+    }
+
+    /// Where the slot after the head's was missed, the block after it lands at the next slot to
+    /// start on the wall clock, and a map naming that one is taken; until the missed slot starts it
+    /// is ahead of the clock. The map for the slot right after the head's is still the one where no
+    /// other is.
+    #[test]
+    fn a_map_for_the_slot_after_a_missed_one_is_taken_once_that_slot_has_started() {
+        let time_at = |head_time: u64, now: u64| {
+            StateMaps(vec![parsed(map(NEXT, &[("desk", DESK, 1)]))])
+                .for_block_after_in(HEAD, head_time, now, Cadence::Slots)
+                .map(|next| next.time)
+        };
+        let named = HEAD_TIME + SLOT_SECS;
+        let missed = HEAD_TIME - SLOT_SECS;
+
+        assert_eq!(time_at(missed, HEAD_TIME), None);
+        assert_eq!(time_at(missed, HEAD_TIME + 1), Some(named));
+        assert_eq!(time_at(missed, named), Some(named));
+        assert_eq!(time_at(missed, named + 1), None);
+        assert_eq!(time_at(HEAD_TIME, named + 1), Some(named));
     }
 
     /// Two entries of one answer posting different prints to one price contract (the normal shape
@@ -2321,9 +2482,10 @@ mod tests {
         ]
     }
 
-    /// An answer with any entry the parser cannot read whole covers no listing for its block,
-    /// whatever that entry was meant to write: a desk word (slot 1) under a numeric nonce or a
-    /// compact slot key, a firm word under bit 252, another listing's slot. It fails closed.
+    /// An answer with an entry the parser cannot read whole covers no listing of a desk contract
+    /// that entry names, whatever it was meant to write there: a desk word (slot 1) under a numeric
+    /// nonce or a compact slot key, a firm word under bit 252, another listing's slot. An entry
+    /// that names no account that reads may write any, so its answer covers none. It fails closed.
     #[rstest::rstest]
     #[case::a_balance_not_hex(0)]
     #[case::a_numeric_nonce(1)]
@@ -2331,7 +2493,7 @@ mod tests {
     #[case::a_value_that_is_not_a_word(3)]
     #[case::a_state_override_that_is_no_object(4)]
     #[case::an_address_that_does_not_parse(5)]
-    fn an_answer_with_an_entry_left_out_covers_no_listing(#[case] which: usize) {
+    fn an_answer_with_an_entry_left_out_covers_no_listing_it_may_write(#[case] which: usize) {
         let mut map = writes(&[("a-1", DESK, &[(quote_of(A), word(1, NEXT))])]);
         map["a-2"] = malformed_entries().remove(which);
 
