@@ -7,19 +7,19 @@ code:
     skeleton: "0x1bcacc8e11afbf0ce76e1326b4fa40b7ad941917b652defe7bda194f95518e8f"
     entrypoints: ["0x1a019e37", "0x2e1a7d4d"]
     decisions:
-      - item: branch:300/fallthrough
+      - item: branch:0x12c/fallthrough
         tracked: storage
       - item: read:slot(0x1)[0:19]
         constant: true
-      - item: call:600
+      - item: call:0x258
         target: pool
-      - item: env:CALLER@140
+      - item: env:CALLER@0x8c
         accepted: the caller is the router, which holds the input tokens
-      - item: branch:400/taken
+      - item: branch:0x190/taken
         accepted: reached only by a withdrawal
-      - item: branch:999/taken
+      - item: branch:0x3e7/taken
         accepted: an edge of an earlier build
-      - item: env:CALLER@140
+      - item: env:CALLER@0x8c
         accepted: decided a second time
 excluded:
   - { chain: base, address: "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", reason: traded token }

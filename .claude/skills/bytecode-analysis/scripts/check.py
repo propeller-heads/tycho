@@ -66,6 +66,7 @@ SELECTOR = re.compile(r"0x[0-9a-f]{8}")
 # The key of an executed frame: the first bytes of its input, at most four.
 FRAME_KEY = re.compile(r"0x(?:[0-9a-f]{2}){1,4}")
 WORD = re.compile(r"0x[0-9a-f]{1,64}")
+PC = re.compile(r"0x(0|[1-9a-f][0-9a-f]*)")
 EMPTY_KEY = "empty"
 # The writer key of a call whose selector the code compares against nothing.
 OTHER_KEY = "other"
@@ -187,6 +188,9 @@ class View:
         if self.value in (EMPTY_KEY, OTHER_KEY):
             return self.value
         return self._hex(SELECTOR, f"a writer key (`{EMPTY_KEY}`, `{OTHER_KEY}` or a 4-byte selector)")
+
+    def pc(self) -> int:
+        return int(self._hex(PC, "a pc"), 16)
 
     def word(self) -> int:
         return int(self._hex(WORD, "a value of at most 32 bytes"), 16)
@@ -398,7 +402,7 @@ def load_list(path: Path) -> ListFile:
         reason = b.find("reason")
         panic = b.find("panic")
         branches.append(Branch(
-            pc=b.at("pc").integer(),
+            pc=b.at("pc").pc(),
             kind=kind,
             reverts_on=b.at("reverts_on").edge() if is_guard else None,
             panic=[code.text() for code in panic.each()] if is_guard and panic else [],
@@ -411,7 +415,7 @@ def load_list(path: Path) -> ListFile:
         read_id = r.at("id").text()
         if not read_id.startswith("read:"):
             r.at("id").fail(f"expected an id starting with `read:`, found `{read_id}`")
-        sites = [Site(s.at("pc").integer(), [k.entry_key() for k in s.at("entrypoints").each()])
+        sites = [Site(s.at("pc").pc(), [k.entry_key() for k in s.at("entrypoints").each()])
                  for s in r.at("sites").each()]
         writers = []
         for w in r.at("writers").each():
@@ -427,7 +431,7 @@ def load_list(path: Path) -> ListFile:
         keys = [k.entry_key() for k in c.at("entrypoints").each()]
         selector, signature = c.find("selector"), c.find("signature")
         calls.append(Call(
-            c.at("id").text(), c.at("pc").integer(), c.at("op").text(), keys,
+            c.at("id").text(), c.at("pc").pc(), c.at("op").text(), keys,
             targets=[UNKNOWN_TARGET if t.value == UNKNOWN_TARGET else t.address() for t in c.at("targets").each()],
             selector=selector.selector() if selector else None,
             signature=signature.text() if signature else None,
@@ -436,12 +440,12 @@ def load_list(path: Path) -> ListFile:
     env = []
     for e in root.at("env").each():
         flows_to = e.find("flows_to")
-        env.append(Env(e.at("id").text(), e.at("pc").integer(), e.at("op").text(),
+        env.append(Env(e.at("id").text(), e.at("pc").pc(), e.at("op").text(),
                        [f.text() for f in flows_to.each()] if flows_to else []))
 
     for pc, count in collections.Counter(b.pc for b in branches).items():
         if count > 1:
-            root.at("branches").fail(f"the pc {pc} occurs {count} times")
+            root.at("branches").fail(f"the pc {pc:#x} occurs {count} times")
     for kind, ids in (("reads", [r.id for r in reads]), ("calls", [c.id for c in calls]), ("env", [e.id for e in env])):
         for item_id, count in collections.Counter(ids).items():
             if count > 1:
@@ -452,10 +456,10 @@ def load_list(path: Path) -> ListFile:
         address=contract.at("address").address(),
         code_hash=contract.at("code_hash").hash(),
         skeleton=contract.at("skeleton").hash(),
-        constants={int(pc): value.word() for pc, value in contract.at("constants").pairs()},
+        constants={int(pc, 16): value.word() for pc, value in contract.at("constants").pairs()},
         partial=[reason.text() for reason in contract.at("partial").each()],
         diagnostics=[d.text() for d in contract.at("diagnostics").each()],
-        unreferenced_unreachable_blocks=[pc.integer() for pc in contract.at("unreferenced_unreachable_blocks").each()],
+        unreferenced_unreachable_blocks=[pc.pc() for pc in contract.at("unreferenced_unreachable_blocks").each()],
         entrypoints=entrypoints,
         branches=branches,
         reads=reads,
@@ -605,11 +609,11 @@ def load_coverage(path: Path) -> Coverage:
         code=codes,
         skeletons={address: skeleton(code) for address, code in codes.items()},
         frames=[(code_of(f), f.at("key").frame_key(), f.at("count").integer()) for f in root.at("frames").each()],
-        edges=[(code_of(e), e.at("key").frame_key(), e.at("pc").integer(), e.at("edge").edge())
+        edges=[(code_of(e), e.at("key").frame_key(), e.at("pc").pc(), e.at("edge").edge())
                for e in root.at("edges").each()],
-        reads=[(code_of(r), r.at("key").frame_key(), r.at("pc").integer(), r.at("op").text(),
+        reads=[(code_of(r), r.at("key").frame_key(), r.at("pc").pc(), r.at("op").text(),
                 r.at("storage").address(), r.at("slot").word()) for r in root.at("reads").each()],
-        calls=[(code_of(c), c.at("key").frame_key(), c.at("pc").integer(), c.at("op").text(),
+        calls=[(code_of(c), c.at("key").frame_key(), c.at("pc").pc(), c.at("op").text(),
                 c.at("target").address()) for c in root.at("calls").each()],
         mapping_slots=mapping_slots,
         attributes={a.text() for a in root.at("attributes").each()},
@@ -774,7 +778,7 @@ def trace_alarms(declaration: Declaration, lists: dict[str, list[ListFile]],
         if not is_entrypoint(address, key, 1, 1):
             continue
         branch = branch_at[version_at[address]].get(pc)
-        where = f"`{entry.name}` at `{address}`, key `{key}`, pc {pc}"
+        where = f"`{entry.name}` at `{address}`, key `{key}`, pc {pc:#x}"
         if branch is None:
             alarms.append((2, address, key, pc, f"{where}: executed edge `{edge}` of a JUMPI that is not a listed branch"))
         elif edge not in branch.feasible.get(key, []):
@@ -789,7 +793,7 @@ def trace_alarms(declaration: Declaration, lists: dict[str, list[ListFile]],
         if not is_entrypoint(address, key, 2, 1):
             continue
         if key not in site_keys[version_at[address]].get(pc, ()):
-            alarms.append((3, address, key, pc, f"`{entry.name}` at `{address}`, key `{key}`, pc {pc}: "
+            alarms.append((3, address, key, pc, f"`{entry.name}` at `{address}`, key `{key}`, pc {pc:#x}: "
                            f"executed {op} is not a site of any listed read for this key"))
 
     for address, key, pc, op, target in coverage.calls:
@@ -800,7 +804,7 @@ def trace_alarms(declaration: Declaration, lists: dict[str, list[ListFile]],
         if not is_entrypoint(address, key, 3, 1):
             continue
         if key not in call_keys[version_at[address]].get(pc, ()):
-            alarms.append((4, address, key, pc, f"`{entry.name}` at `{address}`, key `{key}`, pc {pc}: "
+            alarms.append((4, address, key, pc, f"`{entry.name}` at `{address}`, key `{key}`, pc {pc:#x}: "
                            f"executed {op} is not a listed call site for this key"))
 
     for (address, key), (frames, edges, reads, calls) in foreign.items():
@@ -864,7 +868,7 @@ def entry_items(entry: CodeEntry, found: ListFile, traced: Traced | None) -> lis
         for edge in EDGES:
             if edge not in feasible:
                 continue
-            item = Item(f"branch:{branch.pc}/{edge}", "branch", about, branch)
+            item = Item(f"branch:{branch.pc:#x}/{edge}", "branch", about, branch)
             if traced is not None and (branch.pc, edge) in traced.edges:
                 item.closed = "executed"
             elif branch.exempt() and edge == branch.reverts_on:
@@ -873,21 +877,21 @@ def entry_items(entry: CodeEntry, found: ListFile, traced: Traced | None) -> lis
 
     reads = sorted(found.reads, key=lambda r: r.id)
     for read in reads:
-        pcs = ", ".join(str(pc) for pc in sorted({s.pc for s in read.sites}))
+        pcs = ", ".join(hex(pc) for pc in sorted({s.pc for s in read.sites}))
         writers = ticks(sorted({w.selector for w in read.writers}))
         keyed = " keyed by " + " then ".join(key or "unknown" for key in read.keys) if read.keys else ""
         items.append(Item(read.id, "read", f"{read.kind}{keyed}, read at pc {pcs}, " +
                           (f"written by {writers}" if read.writers else "no writers"), read))
 
     for call in sorted(found.calls, key=lambda c: (c.pc, c.id)):
-        about = ", ".join(filter(None, [f"{call.op} at pc {call.pc}", call.describe()]))
+        about = ", ".join(filter(None, [f"{call.op} at pc {call.pc:#x}", call.describe()]))
         if traced is not None:
             reached = sorted(traced.call_targets.get(call.pc, ()))
             about += f", traced to {ticks(reached)}" if reached else ", not traced"
         items.append(Item(call.id, "call", about, call))
 
     for env in sorted(found.env, key=lambda e: (e.pc, e.id)):
-        about = f"{env.op} at pc {env.pc}"
+        about = f"{env.op} at pc {env.pc:#x}"
         if env.flows_to:
             about += ", flows to " + ", ".join(env.flows_to)
         items.append(Item(env.id, "env", about, env))
@@ -994,7 +998,7 @@ def tracked_failure(read: Read, value, coverage: Coverage, traced: Traced) -> st
         pcs = sorted({site.pc for site in read.sites})
         accounts = set().union(*(traced.read_accounts.get(pc, set()) for pc in pcs))
         if not accounts:
-            return "no traced call executed the read at pc " + ", ".join(str(pc) for pc in pcs)
+            return "no traced call executed the read at pc " + ", ".join(hex(pc) for pc in pcs)
         missing = sorted(accounts - coverage.indexed_contracts)
         if missing:
             return f"the read used the storage of {ticks(missing)}, which the run's `indexed_contracts` lacks"
@@ -1101,7 +1105,7 @@ def render_constants(entry: CodeEntry, lists: Lists) -> list[str]:
         for found, value in zip(versions.values(), values[pcs[0]]):
             at[value].append(f"{found.chain} `{found.address}`")
         shown = "; ".join(f"`{value:#x}` at {', '.join(where)}" for value, where in at.items())
-        lines.append(f"- `{entry.name}`, pc {', '.join(map(str, pcs))}: {shown}")
+        lines.append(f"- `{entry.name}`, pc {', '.join(map(hex, pcs))}: {shown}")
     return lines
 
 

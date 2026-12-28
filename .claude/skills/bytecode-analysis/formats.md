@@ -7,7 +7,7 @@ together with the committed declaration file.
 Conventions shared by all three:
 
 - Addresses, selectors, slots and hashes are lowercase hex with `0x`.
-- A `pc` is the decimal byte offset of an opcode in the runtime bytecode.
+- A `pc` is the byte offset of an opcode in the runtime bytecode, in hex with `0x`.
 - An **entry key** names how a call enters a contract: the 4-byte selector of the call's input,
   or `empty` for a call with no input.
 - An **edge** of a JUMPI is `taken` or `fallthrough`.
@@ -28,7 +28,7 @@ what the given entry keys can reach in one contract.
     "block": 12345678,
     "code_hash": "0x…",
     "skeleton": "0x…",
-    "constants": { "134": "0x…" },
+    "constants": { "0x86": "0x…" },
     "gigahorse": { "commit": "e5a3a26a13bb6684bf66dad68a78546bbd623473",
                    "mode": "default", "context_depth": 20 },
     "partial": [],
@@ -39,26 +39,26 @@ what the given entry keys can reach in one contract.
   "entrypoints": { "0x1a019e37": "swapExactIn(address,address,uint256,uint256,address,uint256)",
                    "empty": null },
   "branches": [
-    { "pc": 2329, "kind": "guard", "reverts_on": "fallthrough",
+    { "pc": "0x919", "kind": "guard", "reverts_on": "fallthrough",
       "reason": "PSM3/invalid-amountIn",
       "feasible": { "0x1a019e37": ["taken", "fallthrough"] } },
-    { "pc": 5709, "kind": "fork",
+    { "pc": "0x164d", "kind": "fork",
       "feasible": { "0x1a019e37": ["taken", "fallthrough"] } }
   ],
   "reads": [
     { "id": "read:slot(0x1)[0:19]", "kind": "slot",
-      "sites": [ { "pc": 5713, "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
+      "sites": [ { "pc": "0x1651", "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
       "writers": [ { "selector": "0x03fa0d0b" } ] }
   ],
   "calls": [
-    { "id": "call:6610", "pc": 6610, "op": "STATICCALL", "entrypoints": ["0x1a019e37"],
+    { "id": "call:0x19d2", "pc": "0x19d2", "op": "STATICCALL", "entrypoints": ["0x1a019e37"],
       "targets": ["0x…"], "selector": "0xf36089ec", "signature": "getConversionRate()" },
-    { "id": "call:7547", "pc": 7547, "op": "CALL", "entrypoints": ["0x1a019e37"],
+    { "id": "call:0x1d7b", "pc": "0x1d7b", "op": "CALL", "entrypoints": ["0x1a019e37"],
       "targets": ["0x…", "unknown"], "selector": null, "signature": null }
   ],
   "env": [
-    { "id": "env:ADDRESS@5723", "pc": 5723, "op": "ADDRESS", "entrypoints": ["0x1a019e37"],
-      "flows_to": ["branch:5731 condition"] }
+    { "id": "env:ADDRESS@0x165b", "pc": "0x165b", "op": "ADDRESS", "entrypoints": ["0x1a019e37"],
+      "flows_to": ["branch:0x1663 condition"] }
   ]
 }
 ```
@@ -184,10 +184,10 @@ It records what the traced execution checks of that run executed.
   "harness_contracts": { "0x…": "router", "0x…": "executor" },
   "code": { "0x…": "0x6080…" },
   "frames": [ { "code": "0x…", "key": "0x1a019e37", "count": 34 } ],
-  "edges": [ { "code": "0x…", "key": "0x1a019e37", "pc": 5709, "edge": "taken", "count": 34 } ],
-  "reads": [ { "code": "0x…", "storage": "0x…", "key": "0x1a019e37", "pc": 5713,
+  "edges": [ { "code": "0x…", "key": "0x1a019e37", "pc": "0x164d", "edge": "taken", "count": 34 } ],
+  "reads": [ { "code": "0x…", "storage": "0x…", "key": "0x1a019e37", "pc": "0x1651",
                "op": "SLOAD", "slot": "0x…", "count": 34 } ],
-  "calls": [ { "code": "0x…", "key": "0x1a019e37", "pc": 7547, "op": "CALL",
+  "calls": [ { "code": "0x…", "key": "0x1a019e37", "pc": "0x1d7b", "op": "CALL",
                "target": "0x…", "selector": "0xa9059cbb", "count": 34 } ],
   "hashes": [ { "hash": "0x…", "input": "0x…" } ],
   "attributes": ["…"],
@@ -246,17 +246,17 @@ code:
     skeleton: "0x…"
     entrypoints: ["0x1a019e37"]
     decisions:
-      - item: branch:7777/taken
+      - item: branch:0x1e61/taken
         accepted: the executor encodes the call with abi.encodeCall
-      - item: branch:4947/taken
+      - item: branch:0x1353/taken
         accepted: the executor encodes only the PSM's own three tokens
       - item: read:slot(0x1)[0:19]
         tracked: attribute:pocket
       - item: read:slot(0x7)
         constant: true
-      - item: call:6610
+      - item: call:0x19d2
         target: rate-provider
-      - item: env:CALLER@5619
+      - item: env:CALLER@0x15f3
         accepted: the caller is the router, which holds the input tokens
       - item: writer:slot(0x1)[0:19]/0x03fa0d0b
         accepted: indexed from the PocketSet event, tested at block 12345678
@@ -276,8 +276,8 @@ can have, not all of them:
 
 ```yaml
 examples:
-  - { chain: base, code: "0x…", call: 1234, target: "0x…", key: "0x022c0d9f" }
-  - { chain: base, code: "0x…", call: 5678, target: none }
+  - { chain: base, code: "0x…", call: 0x4d2, target: "0x…", key: "0x022c0d9f" }
+  - { chain: base, code: "0x…", call: 0x162e, target: none }
 ```
 
 `analyse.py --examples` reads `examples` and `excluded` only, so a file with these two serves an

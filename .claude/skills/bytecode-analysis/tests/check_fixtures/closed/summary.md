@@ -15,9 +15,9 @@
 
 ### Accepted
 
-- `read:transient.array(0x5, 4)` (array keyed by unknown, read at pc 30, written by `0x01020304`): scratch values that the executor writes before it reads them
-- `read:unmodelled@20` (unmodelled, read at pc 20, no writers): transient flag that the router sets and clears within one call
-- `call:60` (CALL at pc 60, not traced): callback path that the encoder never selects
+- `read:transient.array(0x5, 4)` (array keyed by unknown, read at pc 0x1e, written by `0x01020304`): scratch values that the executor writes before it reads them
+- `read:unmodelled@0x14` (unmodelled, read at pc 0x14, no writers): transient flag that the router sets and clears within one call
+- `call:0x3c` (CALL at pc 0x3c, not traced): callback path that the encoder never selects
 - `writer:transient.array(0x5, 4)/0x01020304` (in the contract's own code): written and read within the same swap
 
 ## pool on base
@@ -32,10 +32,10 @@
 
 ### Accepted
 
-- `branch:100/fallthrough` (guard, reverts on fallthrough with `Pool/zero-amount`): the simulation rejects a zero amount before a swap is encoded
-- `branch:300/fallthrough` (guard, reverts on fallthrough with `Pool/amount-too-low`): the executor passes a minimum of zero
-- `read:mapping(mapping(0x3))+1` (mapping keyed by address then unknown, read at pc 180, written by `empty`, `other`): an allowance that only a withdrawal spends
-- `env:CALLER@140` (CALLER at pc 140, flows to call:600 target): the caller is the router, which holds the input tokens
+- `branch:0x64/fallthrough` (guard, reverts on fallthrough with `Pool/zero-amount`): the simulation rejects a zero amount before a swap is encoded
+- `branch:0x12c/fallthrough` (guard, reverts on fallthrough with `Pool/amount-too-low`): the executor passes a minimum of zero
+- `read:mapping(mapping(0x3))+1` (mapping keyed by address then unknown, read at pc 0xb4, written by `empty`, `other`): an allowance that only a withdrawal spends
+- `env:CALLER@0x8c` (CALLER at pc 0x8c, flows to call:0x258 target): the caller is the router, which holds the input tokens
 - `writer:mapping(0x2)/0x1a019e37` (in the contract's own code): the swap writes the balances, which the indexer tracks as storage
 - `writer:mapping(mapping(0x3))+1/empty` (in the contract's own code): only the router sends a call without input
 - `writer:mapping(mapping(0x3))+1/other` (in the contract's own code): reached by no selector that the indexer has to follow
@@ -43,7 +43,7 @@
 
 ### Exempt panics, for information
 
-- `branch:200/taken` (guard, reverts on taken with `Panic(0x41)` (memory allocation))
+- `branch:0xc8/taken` (guard, reverts on taken with `Panic(0x41)` (memory allocation))
 
 ## Excluded contracts on base
 
@@ -58,4 +58,4 @@
 
 ## Constants that differ between contracts with one skeleton
 
-- `pool`, pc 0: `0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` at base `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`; `0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc` at base `0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2`
+- `pool`, pc 0x0: `0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` at base `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`; `0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc` at base `0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2`

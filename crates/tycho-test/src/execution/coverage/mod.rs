@@ -65,6 +65,7 @@ enum Direction {
 struct Edge {
     code: Account,
     key: String,
+    #[serde(serialize_with = "alloy::serde::quantity::serialize")]
     pc: u64,
     edge: Direction,
 }
@@ -82,6 +83,7 @@ struct Read {
     code: Account,
     storage: Account,
     key: String,
+    #[serde(serialize_with = "alloy::serde::quantity::serialize")]
     pc: u64,
     op: ReadOp,
     slot: B256,
@@ -113,6 +115,7 @@ impl CallOp {
 struct Call {
     code: Account,
     key: String,
+    #[serde(serialize_with = "alloy::serde::quantity::serialize")]
     pc: u64,
     op: CallOp,
     target: Account,
@@ -483,10 +486,10 @@ mod tests {
         let proxy = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
         let implementation = "0x43506849d7c04f9138d1a2050bbf3a0c054402dd";
         let key = "0x70a08231";
-        let edge = |code: &str, pc: u64, edge: &str| json!({ "code": code, "key": key, "pc": pc, "edge": edge, "count": 2 });
+        let edge = |code: &str, pc: u64, edge: &str| json!({ "code": code, "key": key, "pc": format!("{pc:#x}"), "edge": edge, "count": 2 });
         let read = |code: &str, pc: u64, slot: &str| {
             json!({
-                "code": code, "storage": proxy, "key": key, "pc": pc, "op": "SLOAD",
+                "code": code, "storage": proxy, "key": key, "pc": format!("{pc:#x}"), "op": "SLOAD",
                 "slot": slot, "count": 2
             })
         };
@@ -540,7 +543,7 @@ mod tests {
                     ),
                 ],
                 "calls": [{
-                    "code": proxy, "key": key, "pc": 1680, "op": "DELEGATECALL",
+                    "code": proxy, "key": key, "pc": "0x690", "op": "DELEGATECALL",
                     "target": implementation, "selector": key, "count": 2
                 }],
                 "hashes": [{
@@ -602,8 +605,8 @@ mod tests {
                     { "code": a, "key": "empty", "count": 2 },
                 ],
                 "edges": [
-                    { "code": a, "key": "empty", "pc": 5, "edge": "taken", "count": 4 },
-                    { "code": a, "key": "empty", "pc": 5, "edge": "fallthrough", "count": 2 },
+                    { "code": a, "key": "empty", "pc": "0x5", "edge": "taken", "count": 4 },
+                    { "code": a, "key": "empty", "pc": "0x5", "edge": "fallthrough", "count": 2 },
                 ],
                 "reads": [],
                 "calls": [],

@@ -14,15 +14,15 @@
 
 ### Accepted
 
-- `read:transient.array(0x5, 4)` (array keyed by unknown, read at pc 30, written by `0x01020304`): scratch values that the executor writes before it reads them
-- `call:50` (CALL at pc 50, `swap(uint256)`): the encoder only ever passes a pool of the component
-- `call:60` (CALL at pc 60): callback path that the encoder never selects
+- `read:transient.array(0x5, 4)` (array keyed by unknown, read at pc 0x1e, written by `0x01020304`): scratch values that the executor writes before it reads them
+- `call:0x32` (CALL at pc 0x32, `swap(uint256)`): the encoder only ever passes a pool of the component
+- `call:0x3c` (CALL at pc 0x3c): callback path that the encoder never selects
 - `writer:transient.array(0x5, 4)/0x01020304` (in the contract's own code): written and read within the same swap
 
 ### Not measured, for information
 
-- `branch:10/taken` (fork)
-- `branch:10/fallthrough` (fork)
+- `branch:0xa/taken` (fork)
+- `branch:0xa/fallthrough` (fork)
 
 ## pool on base
 
@@ -35,14 +35,14 @@
 
 ### Accepted
 
-- `branch:100/fallthrough` (guard, reverts on fallthrough with `Pool/zero-amount`): the simulation rejects a zero amount before a swap is encoded
-- `branch:300/fallthrough` (guard, reverts on fallthrough with `Pool/amount-too-low`): the executor passes a minimum of zero
-- `read:mapping(0x2)` (mapping keyed by address, read at pc 160, written by `0x1a019e37`): the balances are indexed as storage
-- `read:mapping(mapping(0x3))+1` (mapping keyed by address then unknown, read at pc 180, written by `empty`, `other`): an allowance that only a withdrawal spends
-- `read:slot(0x1)[0:19]` (slot, read at pc 150, written by `0x03fa0d0b`): indexed as the attribute pocket
-- `call:500` (STATICCALL at pc 500, constant target `0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1`, `getConversionRate()`): the oracle returns a fixed rate
-- `call:600` (CALL at pc 600, constant target `0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2` or an unknown one, `transfer(address,uint256)`): transfers of the traded tokens
-- `env:CALLER@140` (CALLER at pc 140, flows to call:600 target): the caller is the router, which holds the input tokens
+- `branch:0x64/fallthrough` (guard, reverts on fallthrough with `Pool/zero-amount`): the simulation rejects a zero amount before a swap is encoded
+- `branch:0x12c/fallthrough` (guard, reverts on fallthrough with `Pool/amount-too-low`): the executor passes a minimum of zero
+- `read:mapping(0x2)` (mapping keyed by address, read at pc 0xa0, written by `0x1a019e37`): the balances are indexed as storage
+- `read:mapping(mapping(0x3))+1` (mapping keyed by address then unknown, read at pc 0xb4, written by `empty`, `other`): an allowance that only a withdrawal spends
+- `read:slot(0x1)[0:19]` (slot, read at pc 0x96, written by `0x03fa0d0b`): indexed as the attribute pocket
+- `call:0x1f4` (STATICCALL at pc 0x1f4, constant target `0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1`, `getConversionRate()`): the oracle returns a fixed rate
+- `call:0x258` (CALL at pc 0x258, constant target `0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2` or an unknown one, `transfer(address,uint256)`): transfers of the traded tokens
+- `env:CALLER@0x8c` (CALLER at pc 0x8c, flows to call:0x258 target): the caller is the router, which holds the input tokens
 - `writer:mapping(0x2)/0x1a019e37` (in the contract's own code): the swap writes the balances, which the indexer tracks as storage
 - `writer:mapping(mapping(0x3))+1/empty` (in the contract's own code): only the router sends a call without input
 - `writer:mapping(mapping(0x3))+1/other` (in the contract's own code): reached by no selector that the indexer has to follow
@@ -50,15 +50,15 @@
 
 ### Exempt panics, for information
 
-- `branch:200/taken` (guard, reverts on taken with `Panic(0x41)` (memory allocation))
+- `branch:0xc8/taken` (guard, reverts on taken with `Panic(0x41)` (memory allocation))
 
 ### Not measured, for information
 
-- `branch:100/taken` (guard, reverts on fallthrough with `Pool/zero-amount`)
-- `branch:200/fallthrough` (guard, reverts on taken with `Panic(0x41)` (memory allocation))
-- `branch:300/taken` (guard, reverts on fallthrough with `Pool/amount-too-low`)
-- `branch:400/taken` (fork)
-- `branch:400/fallthrough` (fork)
+- `branch:0x64/taken` (guard, reverts on fallthrough with `Pool/zero-amount`)
+- `branch:0xc8/fallthrough` (guard, reverts on taken with `Panic(0x41)` (memory allocation))
+- `branch:0x12c/taken` (guard, reverts on fallthrough with `Pool/amount-too-low`)
+- `branch:0x190/taken` (fork)
+- `branch:0x190/fallthrough` (fork)
 
 ## Excluded contracts on base
 
@@ -66,4 +66,4 @@
 
 ## Constants that differ between contracts with one skeleton
 
-- `pool`, pc 0: `0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` at base `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`; `0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc` at base `0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2`
+- `pool`, pc 0x0: `0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` at base `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`; `0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc` at base `0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2`

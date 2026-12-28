@@ -342,24 +342,24 @@ def error_string(words: dict[int, set[str]]) -> str | None:
 def branches(relations: Relations) -> list[dict]:
     feasible: dict[int, dict[str, set[str]]] = collections.defaultdict(lambda: collections.defaultdict(set))
     for pc, key, edge in relations.rows("List_BranchEdge"):
-        feasible[int(pc)][key].add(edge)
-    reverts_on = {int(pc): edge for pc, edge in relations.rows("List_Guard")}
+        feasible[int(pc, 16)][key].add(edge)
+    reverts_on = {int(pc, 16): edge for pc, edge in relations.rows("List_Guard")}
     panics = collections.defaultdict(set)
     for pc, code in relations.rows("List_PanicGuard"):
-        panics[int(pc)].add(code)
+        panics[int(pc, 16)].add(code)
 
     # A guard has one reverting edge per copy the decompiler made of it. The reason is given when
     # all of them revert with the same string.
     targets = collections.defaultdict(set)
     for pc, target in relations.rows("List_GuardRevertTarget"):
-        targets[int(pc)].add(target)
+        targets[int(pc, 16)].add(target)
     words: dict[tuple[int, str], dict[int, set[str]]] = collections.defaultdict(lambda: collections.defaultdict(set))
     for pc, target, offset, value in relations.rows("List_GuardReasonWord"):
-        words[int(pc), target][int(offset)].add(value)
+        words[int(pc, 16), target][int(offset)].add(value)
 
     records = []
     for pc in sorted(feasible):
-        record: dict = {"pc": pc}
+        record: dict = {"pc": hex(pc)}
         if pc in reverts_on:
             record |= {"kind": "guard", "reverts_on": reverts_on[pc]}
             if pc in panics:
@@ -411,7 +411,7 @@ def reads(relations: Relations) -> list[dict]:
     sites: dict[str, dict[tuple[int, str], set[str]]] = collections.defaultdict(lambda: collections.defaultdict(set))
     for read, kind, pc, op, key in relations.rows("List_ReadSite"):
         kinds[read] = kind
-        sites[read][int(pc), op].add(key)
+        sites[read][int(pc, 16), op].add(key)
     key_kinds: dict[str, dict[int, set[str]]] = collections.defaultdict(lambda: collections.defaultdict(set))
     for read, level, kind in relations.rows("List_ReadKeyKind"):
         key_kinds[read][int(level)].add(kind)
@@ -424,7 +424,7 @@ def reads(relations: Relations) -> list[dict]:
             # Per nesting level, outermost first; null where the accesses do not agree on a kind.
             record["keys"] = [kinds_.pop() if kinds_ == {"address"} else None
                               for _, kinds_ in sorted(key_kinds[read].items())]
-        record["sites"] = [{"pc": pc, "op": op, "entrypoints": sorted(keys, key=key_order)}
+        record["sites"] = [{"pc": hex(pc), "op": op, "entrypoints": sorted(keys, key=key_order)}
                            for (pc, op), keys in sorted(sites[read].items())]
         record["writers"] = writers(record, own_writes)
         records.append(record)
@@ -437,15 +437,15 @@ def calls(relations: Relations, sites: str = "List_Call") -> list[dict]:
     ops = {}
     keys = collections.defaultdict(set)
     for pc, op, key in relations.rows(sites):
-        ops[int(pc)] = op
-        keys[int(pc)].add(key)
+        ops[int(pc, 16)] = op
+        keys[int(pc, 16)].add(key)
     targets, sources = collections.defaultdict(set), collections.defaultdict(set)
     for pc, target in relations.rows("List_CallTarget"):
-        targets[int(pc)].add(target)
+        targets[int(pc, 16)].add(target)
     for pc, source in relations.rows("List_CallTargetSource"):
-        sources[int(pc)].add(source)
-    selectors = {int(pc): selector for pc, selector in relations.rows("List_CallSelector")}
-    forwards = {int(pc) for pc, in relations.rows("List_CallForwardsInput")}
+        sources[int(pc, 16)].add(source)
+    selectors = {int(pc, 16): selector for pc, selector in relations.rows("List_CallSelector")}
+    forwards = {int(pc, 16) for pc, in relations.rows("List_CallForwardsInput")}
     signatures = collections.defaultdict(set)
     for selector, signature in relations.rows("List_SelectorSignature"):
         signatures[selector].add(signature)
@@ -455,7 +455,7 @@ def calls(relations: Relations, sites: str = "List_Call") -> list[dict]:
         selector = selectors.get(pc)
         names = signatures[selector] if selector else set()
         records.append({
-            "id": f"call:{pc}", "pc": pc, "op": ops[pc], "entrypoints": sorted(keys[pc], key=key_order),
+            "id": f"call:{pc:#x}", "pc": hex(pc), "op": ops[pc], "entrypoints": sorted(keys[pc], key=key_order),
             "targets": sorted(targets[pc]), "unknown_from": sorted(sources[pc]), "selector": selector,
             # A selector with several known signatures has none that can be named.
             "signature": next(iter(names)) if len(names) == 1 else None,
@@ -464,19 +464,19 @@ def calls(relations: Relations, sites: str = "List_Call") -> list[dict]:
 
 
 def flow_order(flow: str) -> tuple[str, int, str]:
-    """Orders `call:7547 target` by kind, pc and operand."""
-    kind, pc, operand = re.fullmatch(r"(\w+):(\d+) (\w+)", flow).groups()
-    return kind, int(pc), operand
+    """Orders `call:0x1d7b target` by kind, pc and operand."""
+    kind, pc, operand = re.fullmatch(r"(\w+):(0x[0-9a-f]+) (\w+)", flow).groups()
+    return kind, int(pc, 16), operand
 
 
 def env(relations: Relations) -> list[dict]:
     keys = collections.defaultdict(set)
     for pc, op, key in relations.rows("List_Env"):
-        keys[int(pc), op].add(key)
+        keys[int(pc, 16), op].add(key)
     flows = collections.defaultdict(set)
     for pc, op, flow in relations.rows("List_EnvFlow"):
-        flows[int(pc), op].add(flow)
-    return [{"id": f"env:{op}@{pc}", "pc": pc, "op": op, "entrypoints": sorted(keys[pc, op], key=key_order),
+        flows[int(pc, 16), op].add(flow)
+    return [{"id": f"env:{op}@{pc:#x}", "pc": hex(pc), "op": op, "entrypoints": sorted(keys[pc, op], key=key_order),
              "flows_to": sorted(flows[pc, op], key=flow_order)}
             for pc, op in sorted(keys)]
 
@@ -495,18 +495,18 @@ def list_file(relations: Relations, contract: dict) -> dict:
 
     if relations.rows("Partial_NoPublicFunctions"):
         contract["partial"].append("no public functions")
-    contract["partial"] += [f"referenced unreachable block {pc}" for pc in
-                            sorted(int(pc) for pc, in relations.rows("Partial_ReferencedUnreachableBlock"))]
+    contract["partial"] += [f"referenced unreachable block {pc:#x}" for pc in
+                            sorted(int(pc, 16) for pc, in relations.rows("Partial_ReferencedUnreachableBlock"))]
     # A lost edge is named by the pc of its jump, or by `block <id>`; pcs first, in order.
     lost = sorted((where for where, in relations.rows("Partial_LostEdge")),
-                  key=lambda where: (not where.isdigit(), int(where) if where.isdigit() else 0, where))
+                  key=lambda where: (0, int(where, 16), "") if where.startswith("0x") else (1, 0, where))
     contract["partial"] += [f"lost edge at {where}" for where in lost]
     contract["partial"] += [f"{op} at {pc} reached under no entry key" for op, pc in
-                            sorted(relations.rows("Partial_UnreachedWrite"), key=lambda row: int(row[1]))]
+                            sorted(relations.rows("Partial_UnreachedWrite"), key=lambda row: int(row[1], 16))]
     contract["ruled_out"] = {key: int(edges) for key, edges in
                              sorted(relations.rows("List_RuledOut"), key=lambda row: key_order(row[0]))}
     contract["unreferenced_unreachable_blocks"] = sorted(
-        int(pc) for pc, in relations.rows("List_UnreferencedUnreachableBlock"))
+        (pc for pc, in relations.rows("List_UnreferencedUnreachableBlock")), key=lambda pc: int(pc, 16))
     contract["diagnostics"] = sorted({f"{name} {detail}".strip() for name, detail in relations.rows("List_Diagnostic")})
 
     return {
@@ -538,7 +538,7 @@ def analyse(chain: str, address: str, block: int | None, code: bytes, keys: tupl
         relations_dir, gigahorse, partial = decompile(run_dir)
         contract = {"chain": chain, "address": address, "block": block, "code_hash": code_hash(code),
                     "skeleton": skeleton(code),
-                    "constants": {pc: "0x" + value.hex() for pc, value in constants(code).items()},
+                    "constants": {hex(pc): "0x" + value.hex() for pc, value in constants(code).items()},
                     "gigahorse": gigahorse, "partial": partial}
         relations = Relations(relations_dir)
         return Analysis(list_file(relations, contract), writes(relations), calls(relations, "List_Delegate"))
@@ -569,7 +569,7 @@ class Contract:
     storages: set[str] = field(default_factory=set)  # the accounts whose storage it runs on
 
 
-def load_examples(path: Path, chain: str) -> tuple[dict[tuple[str, int], set[Example]], set[str]]:
+def load_examples(path: Path, chain: str) -> tuple[dict[tuple[str, str], set[Example]], set[str]]:
     """The examples of the chain by code address and pc, and the excluded addresses."""
     import yaml
     try:
@@ -584,7 +584,7 @@ def load_examples(path: Path, chain: str) -> tuple[dict[tuple[str, int], set[Exa
                 if not isinstance(value, str) or not pattern.fullmatch(value.lower()):
                     raise ValueError(f"expected an address or an entry key in quotes, found {value!r} in an example")
             if entry["chain"] == chain:
-                examples[entry["code"].lower(), int(entry["call"])].add(
+                examples[entry["code"].lower(), hex(int(str(entry["call"]), 0))].add(
                     Example(entry["target"].lower(), key and key.lower(), "example"))
         excluded = {entry["address"].lower() for entry in root.get("excluded") or [] if entry["chain"] == chain}
     except (OSError, yaml.YAMLError, KeyError, ValueError, AttributeError, TypeError) as e:
@@ -592,7 +592,7 @@ def load_examples(path: Path, chain: str) -> tuple[dict[tuple[str, int], set[Exa
     return examples, excluded
 
 
-def traced_calls(chain: str, transaction: str) -> dict[tuple[str, int], set[Example]]:
+def traced_calls(chain: str, transaction: str) -> dict[tuple[str, str], set[Example]]:
     """Every call the transaction made, by the address of the code that made it and the pc."""
     url = rpc_url(chain)
     root = rpc(url, "debug_traceTransaction", [transaction, {"tracer": "callTracer"}])
@@ -613,10 +613,10 @@ def traced_calls(chain: str, transaction: str) -> dict[tuple[str, int], set[Exam
             if entered is None:
                 continue
             if int(entered["to"], 16) != int(step["stack"][-2], 16) % 2**160:
-                fail(f"the two traces of {transaction} do not fit together at pc {step['pc']}")
+                fail(f"the two traces of {transaction} do not fit together at pc {step['pc']:#x}")
             call_input = entered.get("input", "0x")
             key = call_input[:10] if len(call_input) >= 10 else "empty"
-            found[frames[-1]["to"].lower(), step["pc"]].add(Example(entered["to"].lower(), key, "transaction"))
+            found[frames[-1]["to"].lower(), hex(step["pc"])].add(Example(entered["to"].lower(), key, "transaction"))
     return found
 
 
@@ -631,7 +631,7 @@ def slot_address(source: str, chain: str, storage: str, block: int) -> str | Non
 
 class CallTree:
     def __init__(self, chain: str, block: int, root: str, root_code: bytes, root_keys: list[str],
-                 examples: dict[tuple[str, int], set[Example]], excluded: set[str]):
+                 examples: dict[tuple[str, str], set[Example]], excluded: set[str]):
         self.chain, self.block, self.root, self.root_code = chain, block, root, root_code
         self.examples, self.excluded = examples, excluded
         self.contracts = collections.defaultdict(Contract)
@@ -642,7 +642,7 @@ class CallTree:
         self.failed: dict[str, str] = {}
         self.lines: dict[str, set[str]] = {}
         self.missing: set[str] = set()
-        self.incomplete: dict[str, dict[int, dict]] = {}  # by code address and pc: the delegates not followed
+        self.incomplete: dict[str, dict[str, dict]] = {}  # by code address and pc: the delegates not followed
 
     def code(self, address: str) -> bytes:
         return self.root_code if address == self.root else fetch_code(self.chain, address, self.block)

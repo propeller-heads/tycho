@@ -85,7 +85,7 @@ class ExecutedEdgesAreFeasible(unittest.TestCase):
         recorded = executed(name)
         listed = analysed(name, tuple(recorded["executed"]))
         self.assertEqual(listed["contract"]["partial"], list(partial))
-        feasible = {branch["pc"]: branch["feasible"] for branch in listed["branches"]}
+        feasible = {int(branch["pc"], 16): branch["feasible"] for branch in listed["branches"]}
         missing = [(key, pc, edge) for key, edges in recorded["executed"].items() for pc, edge in edges
                    if edge not in feasible.get(pc, {}).get(key, [])]
         self.assertEqual(missing, [])
@@ -98,7 +98,7 @@ class ExecutedEdgesAreFeasible(unittest.TestCase):
 
     def test_balv3vault(self):
         # The vault's fallback runs the code of the VaultExtension.
-        self.check("balv3vault", ("writers behind DELEGATECALL at 5225 not listed",))
+        self.check("balv3vault", ("writers behind DELEGATECALL at 0x1469 not listed",))
 
     def test_ekubo_v3_core(self):
         self.check("ekubo_v3_core")
@@ -125,7 +125,7 @@ class UnknownSelector(unittest.TestCase):
         self.assertNotIn("other", writers)
 
     def test_write_behind_a_range_of_selectors(self):
-        # if (selector > 0x80000000) slot 5 = 1. The SSTORE is the byte at 20.
+        # if (selector > 0x80000000) slot 5 = 1. The SSTORE is the byte at 0x14.
         code = "5f3560e01c" "6380000000" "10" "600f57" "00" "5b" "60016005" "55" "00"
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "code.hex"
@@ -135,7 +135,7 @@ class UnknownSelector(unittest.TestCase):
                             address, "--code", str(path), "--entry", "0x07a2d13a", "--out", directory],
                            capture_output=True, check=True)
             listed = json.loads((Path(directory) / f"base-{address}.json").read_text())
-        self.assertIn("SSTORE at 20 reached under no entry key", listed["contract"]["partial"])
+        self.assertIn("SSTORE at 0x14 reached under no entry key", listed["contract"]["partial"])
 
 
 @needs_image
@@ -173,7 +173,7 @@ class Psm3Swap(unittest.TestCase):
         # 11 of the recorded transactions are successful calls of swapExactIn. Each passed the
         # amountIn check, and each took the taken edge at pc 2329, so the check reverts on the
         # other edge.
-        branch = {b["pc"]: b for b in self.listed["branches"]}[2329]
+        branch = {b["pc"]: b for b in self.listed["branches"]}["0x919"]
         self.assertEqual(branch["reason"], "PSM3/invalid-amountIn")
         self.assertEqual(branch["reverts_on"], "fallthrough")
 
@@ -181,7 +181,7 @@ class Psm3Swap(unittest.TestCase):
         # In the bytecode, pc 8044 falls through to a jump to 0x1f08 and pc 8059 to pc 8060. Both
         # places store 0x4e487b71 shifted to the top of word 0 and then a constant at 4, which is
         # `60 11` (overflow) at 0x1f08 and `60 12` (division by zero) at pc 8071.
-        panics = {b["pc"]: (b["reverts_on"], b["panic"]) for b in self.listed["branches"] if "panic" in b}
+        panics = {int(b["pc"], 16): (b["reverts_on"], b["panic"]) for b in self.listed["branches"] if "panic" in b}
         self.assertEqual(panics, {8044: ("fallthrough", ["0x11"]), 8059: ("fallthrough", ["0x12"])})
 
     def test_dispatcher_edges_are_decided_by_the_selector(self):
@@ -189,7 +189,7 @@ class Psm3Swap(unittest.TestCase):
         # selector took the same edge at each of its JUMPIs, and no other edge is feasible. Read
         # off the bytecode: 25 is `calldatasize < 4`, 42 / 206 / 287 split the sorted selectors,
         # 298, 309 and 320 compare with 0x01e1d114, 0x03fa0d0b and 0x051f86b5, 331 with 0x1a019e37.
-        feasible = {b["pc"]: b["feasible"][SWAP_EXACT_IN] for b in self.listed["branches"]}
+        feasible = {int(b["pc"], 16): b["feasible"][SWAP_EXACT_IN] for b in self.listed["branches"]}
         self.assertEqual({pc: edges for pc, edges in feasible.items() if 11 < pc < 400}, {
             25: ["fallthrough"], 42: ["taken"], 206: ["taken"], 287: ["fallthrough"], 298: ["fallthrough"],
             309: ["fallthrough"], 320: ["fallthrough"], 331: ["taken"]})
@@ -208,7 +208,7 @@ class Psm3Swap(unittest.TestCase):
         # The bytecode has 105 JUMPI opcodes (linear sweep). The recorded calls with this selector
         # executed 41 of them; the list has those and the two jumps to the invalid-asset revert no
         # recorded call reached (4690 and 4947, among the four counted above).
-        pcs = [b["pc"] for b in self.listed["branches"]]
+        pcs = [int(b["pc"], 16) for b in self.listed["branches"]]
         recorded = {pc for pc, _ in executed("psm3")["executed"][SWAP_EXACT_IN]}
         self.assertEqual(len(recorded), 41)
         self.assertEqual(sorted(set(pcs) - recorded), [4690, 4947])
@@ -293,7 +293,7 @@ class Psm3Calls(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.calls = {call["pc"]: call for call in analysed("psm3", (SWAP_EXACT_IN,))["calls"]}
+        cls.calls = {int(call["pc"], 16): call for call in analysed("psm3", (SWAP_EXACT_IN,))["calls"]}
 
     def test_fixture_holds_what_the_expectations_name(self):
         code = fixture_code("psm3")
@@ -310,7 +310,7 @@ class Psm3Calls(unittest.TestCase):
     def test_rate_provider_calls(self):
         for pc in self.STATICCALLS:
             self.assertEqual(self.calls[pc], {
-                "id": f"call:{pc}", "pc": pc, "op": "STATICCALL", "entrypoints": [SWAP_EXACT_IN],
+                "id": f"call:{pc:#x}", "pc": hex(pc), "op": "STATICCALL", "entrypoints": [SWAP_EXACT_IN],
                 "targets": [self.RATE_PROVIDER], "unknown_from": [], "selector": self.GET_CONVERSION_RATE,
                 "signature": "getConversionRate()", "forwards_input": False})
 
@@ -318,7 +318,7 @@ class Psm3Calls(unittest.TestCase):
         # The token is the immutable when the pocket pays, and otherwise the asset the caller
         # names. The input is a transfer or a transferFrom, so no one selector is fixed.
         self.assertEqual(self.calls[self.CALL], {
-            "id": "call:7547", "pc": 7547, "op": "CALL", "entrypoints": [SWAP_EXACT_IN],
+            "id": "call:0x1d7b", "pc": "0x1d7b", "op": "CALL", "entrypoints": [SWAP_EXACT_IN],
             "targets": [self.USDC, "unknown"], "unknown_from": ["CALLDATALOAD"],
             "selector": None, "signature": None, "forwards_input": False})
 
@@ -391,14 +391,14 @@ class Psm3Env(unittest.TestCase):
         self.assertEqual([code[pc] for pc in self.FORWARDED_GAS], [0x5a] * 3)
 
     def test_caller_is_read_for_the_pull(self):
-        item = self.env["env:CALLER@5619"]
-        self.assertEqual((item["pc"], item["op"], item["entrypoints"]), (5619, "CALLER", [SWAP_EXACT_IN]))
+        item = self.env["env:CALLER@0x15f3"]
+        self.assertEqual((item["pc"], item["op"], item["entrypoints"]), ("0x15f3", "CALLER", [SWAP_EXACT_IN]))
 
     def test_own_address_is_compared_with_the_pocket(self):
-        self.assertEqual(self.env["env:ADDRESS@5723"]["flows_to"], ["branch:5731 condition"])
+        self.assertEqual(self.env["env:ADDRESS@0x165b"]["flows_to"], ["branch:0x1663 condition"])
 
     def test_own_address_is_read_for_the_custodian(self):
-        self.assertIn("env:ADDRESS@6410", self.env)
+        self.assertIn("env:ADDRESS@0x190a", self.env)
 
     def test_gas_forwarded_to_a_call_is_left_out(self):
         self.assertEqual([item for item in self.env.values() if item["op"] == "GAS"], [])
@@ -451,20 +451,20 @@ class Univ2Flows(unittest.TestCase):
         self.assertEqual(code[7865:7870], bytes.fromhex("6370a08231"))
 
     def test_timestamp_reaches_the_three_stores_of_update(self):
-        item = self.env["env:TIMESTAMP@9088"]
+        item = self.env["env:TIMESTAMP@0x2380"]
         self.assertEqual(item["entrypoints"], [self.SYNC])
         self.assertEqual([flow for flow in item["flows_to"] if flow.startswith("write:")],
-                         ["write:9297 value", "write:9361 value", "write:9554 value"])
+                         ["write:0x2451 value", "write:0x2491 value", "write:0x2552 value"])
 
     def test_caller_is_the_key_of_the_balance_written(self):
-        item = self.env["env:CALLER@6353"]
-        self.assertEqual((item["entrypoints"], item["flows_to"]), ([self.TRANSFER], ["write:9836 key"]))
+        item = self.env["env:CALLER@0x18d1"]
+        self.assertEqual((item["entrypoints"], item["flows_to"]), ([self.TRANSFER], ["write:0x266c key"]))
 
     def test_balance_query(self):
-        call, = (call for call in self.listed["calls"] if call["pc"] == self.BALANCE_OF_CALL)
+        call, = (call for call in self.listed["calls"] if int(call["pc"], 16) == self.BALANCE_OF_CALL)
         # The token is a storage variable, so the code fixes the selector and not the target.
         self.assertEqual(call, {
-            "id": "call:7904", "pc": 7904, "op": "STATICCALL", "entrypoints": [self.SYNC],
+            "id": "call:0x1ee0", "pc": "0x1ee0", "op": "STATICCALL", "entrypoints": [self.SYNC],
             # token0, the seventh storage variable of the pair (UniswapV2ERC20 has five, then factory).
             "targets": ["unknown"], "unknown_from": ["read:slot(0x6)[0:19]"], "selector": "0x70a08231",
             "signature": "balanceOf(address)", "forwards_input": False})
@@ -482,9 +482,9 @@ class JumpWithConstantTarget(unittest.TestCase):
 
     def test_unmatched_selector_reaches_the_fallback(self):
         listed = analysed("jump_to_fallback", ("0xdeadbeef",))
-        self.assertIn("edge missing in the decompiler's graph 110 -> 483", listed["contract"]["diagnostics"])
+        self.assertIn("edge missing in the decompiler's graph 0x6e -> 0x1e3", listed["contract"]["diagnostics"])
         self.assertEqual([p for p in listed["contract"]["partial"] if p.startswith("lost edge")], [])
-        self.assertIn(540, [b["pc"] for b in listed["branches"]])
+        self.assertIn("0x21c", [b["pc"] for b in listed["branches"]])
 
 
 class ErrorString(unittest.TestCase):
@@ -522,45 +522,46 @@ class Join(unittest.TestCase):
         "Fatal": "",
         "List_Key": "0xaaaaaaaa\nempty\n",
         "List_KeySignature": "0xaaaaaaaa\tfoo(uint256)\n",
-        "List_BranchEdge": "30\t0xaaaaaaaa\ttaken\n30\t0xaaaaaaaa\tfallthrough\n30\tempty\ttaken\n"
-                           "10\t0xaaaaaaaa\tfallthrough\n20\tempty\ttaken\n",
-        "List_Guard": "30\ttaken\n20\tfallthrough\n",
-        "List_PanicGuard": "20\t0x11\n20\t0x12\n",
+        "List_BranchEdge": "0x1e\t0xaaaaaaaa\ttaken\n0x1e\t0xaaaaaaaa\tfallthrough\n0x1e\tempty\ttaken\n"
+                           "0xa\t0xaaaaaaaa\tfallthrough\n0x14\tempty\ttaken\n",
+        "List_Guard": "0x1e\ttaken\n0x14\tfallthrough\n",
+        "List_PanicGuard": "0x14\t0x11\n0x14\t0x12\n",
         # Guard 30 has two copies. Both revert with "no" (0x6e 0x6f).
-        "List_GuardRevertTarget": "30\t0x1f\n30\t0x1fB0x9\n20\t0x15\n",
-        "List_GuardReasonWord": "30\t0x1f\t36\t0x2\n30\t0x1f\t68\t0x6e6f" + "00" * 30 + "\n"
-                                "30\t0x1fB0x9\t36\t0x2\n30\t0x1fB0x9\t68\t0x6e6f" + "00" * 30 + "\n",
+        "List_GuardRevertTarget": "0x1e\t0x1f\n0x1e\t0x1fB0x9\n0x14\t0x15\n",
+        "List_GuardReasonWord": "0x1e\t0x1f\t36\t0x2\n0x1e\t0x1f\t68\t0x6e6f" + "00" * 30 + "\n"
+                                "0x1e\t0x1fB0x9\t36\t0x2\n0x1e\t0x1fB0x9\t68\t0x6e6f" + "00" * 30 + "\n",
         "Partial_NoPublicFunctions": "",
-        "Partial_ReferencedUnreachableBlock": "700\n",
-        "Partial_LostEdge": "block 0x2144b8\n1200\n34\n",
-        "Partial_UnreachedWrite": "SSTORE\t1300\nDELEGATECALL\t950\n",
+        "Partial_ReferencedUnreachableBlock": "0x2bc\n",
+        "Partial_LostEdge": "block 0x2144b8\n0x4b0\n0x22\n",
+        "Partial_UnreachedWrite": "SSTORE\t0x514\nDELEGATECALL\t0x3b6\n",
         "List_RuledOut": "empty\t1\n0xaaaaaaaa\t1\n",
         # slot(0x1) is read at two pcs. 0xbbbbbbbb writes it and 0xcccccccc bytes of it.
         # `other` writes slot 9, which only the unmodelled read can be a read of.
-        "List_ReadSite": "read:slot(0x1)\tslot\t60\tSLOAD\t0xaaaaaaaa\n"
-                         "read:slot(0x1)\tslot\t60\tSLOAD\tempty\n"
-                         "read:slot(0x1)\tslot\t61\tSLOAD\t0xaaaaaaaa\n"
-                         "read:mapping(mapping(0x2))\tmapping\t62\tSLOAD\tempty\n"
-                         "read:unmodelled@63\tunmodelled\t63\tTLOAD\tempty\n",
+        "List_ReadSite": "read:slot(0x1)\tslot\t0x3c\tSLOAD\t0xaaaaaaaa\n"
+                         "read:slot(0x1)\tslot\t0x3c\tSLOAD\tempty\n"
+                         "read:slot(0x1)\tslot\t0x3d\tSLOAD\t0xaaaaaaaa\n"
+                         "read:mapping(mapping(0x2))\tmapping\t0x3e\tSLOAD\tempty\n"
+                         "read:unmodelled@0x3f\tunmodelled\t0x3f\tTLOAD\tempty\n",
         "List_ReadKeyKind": "read:mapping(mapping(0x2))\t0\taddress\n"
                             "read:mapping(mapping(0x2))\t1\taddress\n"
                             "read:mapping(mapping(0x2))\t1\tunknown\n",
         "List_Write": "slot(0x1)\t0xbbbbbbbb\nslot(0x1)[0:19]\t0xcccccccc\nslot(0x9)\tother\n",
         # Call 80 has one target. Call 81 has two and others the code does not fix.
-        "List_Call": "80\tSTATICCALL\t0xaaaaaaaa\n80\tSTATICCALL\tempty\n81\tCALL\t0xaaaaaaaa\n",
-        "List_CallTarget": "80\t0x" + "11" * 20 + "\n81\tunknown\n81\t0x" + "33" * 20 + "\n81\t0x" + "22" * 20 + "\n",
-        "List_CallTargetSource": "81\tread:slot(0x1)\n81\tCALLDATALOAD\n",
+        "List_Call": "0x50\tSTATICCALL\t0xaaaaaaaa\n0x50\tSTATICCALL\tempty\n0x51\tCALL\t0xaaaaaaaa\n",
+        "List_CallTarget": "0x50\t0x" + "11" * 20 + "\n0x51\tunknown\n"
+                           "0x51\t0x" + "33" * 20 + "\n0x51\t0x" + "22" * 20 + "\n",
+        "List_CallTargetSource": "0x51\tread:slot(0x1)\n0x51\tCALLDATALOAD\n",
         "List_CallForwardsInput": "",
-        "List_CallSelector": "80\t0x70a08231\n81\t0xa9059cbb\n",
+        "List_CallSelector": "0x50\t0x70a08231\n0x51\t0xa9059cbb\n",
         "List_SelectorSignature": "0x70a08231\tbalanceOf(address)\n"
                                   "0xa9059cbb\ttransfer(address,uint256)\n"
                                   "0xa9059cbb\tmany_msg_babbage(bytes1)\n",
-        "List_Env": "85\tCALLER\t0xaaaaaaaa\n85\tCALLER\tempty\n86\tTIMESTAMP\tempty\n",
-        "List_EnvFlow": "85\tCALLER\twrite:70 key\n85\tCALLER\tcall:101 target\n"
-                        "85\tCALLER\tcall:81 value\n85\tCALLER\tbranch:30 condition\n"
-                        "85\tCALLER\tcall:81 target\n85\tCALLER\tbranch:100 condition\n",
-        "List_UnreferencedUnreachableBlock": "900\n800\n",
-        "List_Diagnostic": "dynamic internal call\t55\nno selector variable\t\n",
+        "List_Env": "0x55\tCALLER\t0xaaaaaaaa\n0x55\tCALLER\tempty\n0x56\tTIMESTAMP\tempty\n",
+        "List_EnvFlow": "0x55\tCALLER\twrite:0x46 key\n0x55\tCALLER\tcall:0x65 target\n"
+                        "0x55\tCALLER\tcall:0x51 value\n0x55\tCALLER\tbranch:0x1e condition\n"
+                        "0x55\tCALLER\tcall:0x51 target\n0x55\tCALLER\tbranch:0x64 condition\n",
+        "List_UnreferencedUnreachableBlock": "0x384\n0x320\n",
+        "List_Diagnostic": "dynamic internal call\t0x37\nno selector variable\t\n",
     }
 
     def join(self, **changed: str) -> dict:
@@ -572,55 +573,55 @@ class Join(unittest.TestCase):
     def test_list_file(self):
         self.assertEqual(self.join(), {
             "contract": {
-                "partial": ["fallback mode", "referenced unreachable block 700", "lost edge at 34",
-                            "lost edge at 1200", "lost edge at block 0x2144b8",
-                            "DELEGATECALL at 950 reached under no entry key",
-                            "SSTORE at 1300 reached under no entry key"],
+                "partial": ["fallback mode", "referenced unreachable block 0x2bc", "lost edge at 0x22",
+                            "lost edge at 0x4b0", "lost edge at block 0x2144b8",
+                            "DELEGATECALL at 0x3b6 reached under no entry key",
+                            "SSTORE at 0x514 reached under no entry key"],
                 "ruled_out": {"0xaaaaaaaa": 1, "empty": 1},
-                "unreferenced_unreachable_blocks": [800, 900],
-                "diagnostics": ["dynamic internal call 55", "no selector variable"],
+                "unreferenced_unreachable_blocks": ["0x320", "0x384"],
+                "diagnostics": ["dynamic internal call 0x37", "no selector variable"],
             },
             "entrypoints": {"0xaaaaaaaa": "foo(uint256)", "empty": None},
             "branches": [
-                {"pc": 10, "kind": "fork", "feasible": {"0xaaaaaaaa": ["fallthrough"]}},
-                {"pc": 20, "kind": "guard", "reverts_on": "fallthrough", "panic": ["0x11", "0x12"],
+                {"pc": "0xa", "kind": "fork", "feasible": {"0xaaaaaaaa": ["fallthrough"]}},
+                {"pc": "0x14", "kind": "guard", "reverts_on": "fallthrough", "panic": ["0x11", "0x12"],
                  "feasible": {"empty": ["taken"]}},
-                {"pc": 30, "kind": "guard", "reverts_on": "taken", "reason": "no",
+                {"pc": "0x1e", "kind": "guard", "reverts_on": "taken", "reason": "no",
                  "feasible": {"0xaaaaaaaa": ["taken", "fallthrough"], "empty": ["taken"]}},
             ],
             "reads": [
                 {"id": "read:mapping(mapping(0x2))", "kind": "mapping", "keys": ["address", None],
-                 "sites": [{"pc": 62, "op": "SLOAD", "entrypoints": ["empty"]}], "writers": []},
+                 "sites": [{"pc": "0x3e", "op": "SLOAD", "entrypoints": ["empty"]}], "writers": []},
                 {"id": "read:slot(0x1)", "kind": "slot",
-                 "sites": [{"pc": 60, "op": "SLOAD", "entrypoints": ["0xaaaaaaaa", "empty"]},
-                           {"pc": 61, "op": "SLOAD", "entrypoints": ["0xaaaaaaaa"]}],
+                 "sites": [{"pc": "0x3c", "op": "SLOAD", "entrypoints": ["0xaaaaaaaa", "empty"]},
+                           {"pc": "0x3d", "op": "SLOAD", "entrypoints": ["0xaaaaaaaa"]}],
                  "writers": [{"selector": "0xbbbbbbbb"},
                              {"selector": "0xcccccccc"}]},
-                {"id": "read:unmodelled@63", "kind": "unmodelled",
-                 "sites": [{"pc": 63, "op": "TLOAD", "entrypoints": ["empty"]}],
+                {"id": "read:unmodelled@0x3f", "kind": "unmodelled",
+                 "sites": [{"pc": "0x3f", "op": "TLOAD", "entrypoints": ["empty"]}],
                  "writers": [{"selector": "0xbbbbbbbb"},
                              {"selector": "0xcccccccc"}, {"selector": "other"}]},
             ],
             "calls": [
-                {"id": "call:80", "pc": 80, "op": "STATICCALL", "entrypoints": ["0xaaaaaaaa", "empty"],
+                {"id": "call:0x50", "pc": "0x50", "op": "STATICCALL", "entrypoints": ["0xaaaaaaaa", "empty"],
                  "targets": ["0x" + "11" * 20], "unknown_from": [], "selector": "0x70a08231",
                  "signature": "balanceOf(address)", "forwards_input": False},
-                {"id": "call:81", "pc": 81, "op": "CALL", "entrypoints": ["0xaaaaaaaa"],
+                {"id": "call:0x51", "pc": "0x51", "op": "CALL", "entrypoints": ["0xaaaaaaaa"],
                  "targets": ["0x" + "22" * 20, "0x" + "33" * 20, "unknown"],
                  "unknown_from": ["CALLDATALOAD", "read:slot(0x1)"],
                  "selector": "0xa9059cbb", "signature": None, "forwards_input": False},
             ],
             "env": [
-                {"id": "env:CALLER@85", "pc": 85, "op": "CALLER", "entrypoints": ["0xaaaaaaaa", "empty"],
-                 "flows_to": ["branch:30 condition", "branch:100 condition", "call:81 target",
-                              "call:81 value", "call:101 target", "write:70 key"]},
-                {"id": "env:TIMESTAMP@86", "pc": 86, "op": "TIMESTAMP", "entrypoints": ["empty"],
+                {"id": "env:CALLER@0x55", "pc": "0x55", "op": "CALLER", "entrypoints": ["0xaaaaaaaa", "empty"],
+                 "flows_to": ["branch:0x1e condition", "branch:0x64 condition", "call:0x51 target",
+                              "call:0x51 value", "call:0x65 target", "write:0x46 key"]},
+                {"id": "env:TIMESTAMP@0x56", "pc": "0x56", "op": "TIMESTAMP", "entrypoints": ["empty"],
                  "flows_to": []},
             ],
         })
 
     def test_reason_needs_every_copy_of_the_guard(self):
-        one_copy = "30\t0x1f\t36\t0x2\n30\t0x1f\t68\t0x6e6f" + "00" * 30 + "\n"
+        one_copy = "0x1e\t0x1f\t36\t0x2\n0x1e\t0x1f\t68\t0x6e6f" + "00" * 30 + "\n"
         branches = self.join(List_GuardReasonWord=one_copy)["branches"]
         self.assertNotIn("reason", branches[2])
 
@@ -683,8 +684,9 @@ class FollowedCalls(unittest.TestCase):
 
     def call(self, pc: int, op: str, sources: list[str], constant: list[str] = [], selector: str | None = None,
              forwards: bool = False, keys: list[str] | None = None) -> dict:
-        return {"pc": pc, "op": op, "entrypoints": keys or [self.SWAP], "unknown_from": sources, "selector": selector,
-                "targets": constant + (["unknown"] if sources else []), "forwards_input": forwards}
+        return {"pc": hex(pc), "op": op, "entrypoints": keys or [self.SWAP], "unknown_from": sources,
+                "selector": selector, "forwards_input": forwards,
+                "targets": constant + (["unknown"] if sources else [])}
 
     def analyse(self, chain, address, block, code, keys) -> analyse.Analysis:
         if address in self.unusable:
@@ -696,7 +698,7 @@ class FollowedCalls(unittest.TestCase):
 
     def tree(self, *examples: analyse.Example) -> analyse.CallTree:
         tree = analyse.CallTree("ethereum", 1, self.ROOT, b"\x01", [self.SWAP],
-                                {(self.ROOT, 10): set(examples)} if examples else {}, self.excluded)
+                                {(self.ROOT, "0xa"): set(examples)} if examples else {}, self.excluded)
         tree.build()
         return tree
 
@@ -706,7 +708,7 @@ class FollowedCalls(unittest.TestCase):
     def test_target_from_the_input_needs_an_example(self):
         tree = self.tree()
         self.assertEqual(list(tree.contracts), [self.ROOT])
-        self.assertEqual(tree.missing, {f"{self.ROOT} call 10: CALL with a target from CALLDATALOAD"})
+        self.assertEqual(tree.missing, {f"{self.ROOT} call 0xa: CALL with a target from CALLDATALOAD"})
 
     def test_example_and_storage_slot_are_followed(self):
         tree = self.tree(self.pool())
@@ -732,15 +734,15 @@ class FollowedCalls(unittest.TestCase):
         self.excluded = {self.ADMIN}
         tree = self.tree(self.pool())
         self.assertEqual(tree.list_of(self.IMPLEMENTATION)["contract"]["partial"],
-                         ["writers behind DELEGATECALL at 30 not listed"])
+                         ["writers behind DELEGATECALL at 0x1e not listed"])
         self.assertEqual(tree.list_of(self.POOL)["contract"]["partial"],
-                         [f"writers behind DELEGATECALL at 30 of {self.IMPLEMENTATION} not listed"])
+                         [f"writers behind DELEGATECALL at 0x1e of {self.IMPLEMENTATION} not listed"])
         self.assertEqual(tree.list_of(self.ROOT)["contract"]["partial"], [])
 
     def test_empty_slot_needs_an_example(self):
         self.slots = {}
         self.assertEqual(self.tree(self.pool()).missing,
-                         {f"{self.POOL} call 20: DELEGATECALL with a target from read:slot(0x5)[0:19]"})
+                         {f"{self.POOL} call 0x14: DELEGATECALL with a target from read:slot(0x5)[0:19]"})
 
     def test_call_that_is_not_made(self):
         tree = self.tree(analyse.Example("none", None, "example"))
@@ -749,7 +751,7 @@ class FollowedCalls(unittest.TestCase):
     def test_unknown_selector_needs_an_example(self):
         self.calls[self.ROOT][0]["selector"] = None
         self.assertEqual(self.tree(self.pool()).missing,
-                         {f"{self.ROOT} call 10: CALL with an unknown selector to {self.POOL}"})
+                         {f"{self.ROOT} call 0xa: CALL with an unknown selector to {self.POOL}"})
         self.assertEqual(self.tree(analyse.Example(self.POOL, self.SWAP, "transaction")).missing, set())
 
     def test_failed_analysis_is_kept_apart(self):
@@ -772,12 +774,12 @@ class Examples(unittest.TestCase):
     def test_only_the_chain_is_read(self):
         examples, excluded = self.load(
             f'examples:\n'
-            f'  - {{ chain: base, code: "{self.A}", call: 12, target: "{self.B}", key: "0x022c0d9f" }}\n'
-            f'  - {{ chain: base, code: "{self.A}", call: 13, target: none }}\n'
+            f'  - {{ chain: base, code: "{self.A}", call: 0x211, target: "{self.B}", key: "0x022c0d9f" }}\n'
+            f'  - {{ chain: base, code: "{self.A}", call: 0x212, target: none }}\n'
             f'  - {{ chain: ethereum, code: "{self.A}", call: 14, target: "{self.B}" }}\n'
             f'excluded:\n  - {{ chain: base, address: "{self.B}", reason: token }}\n')
-        self.assertEqual(examples, {(self.A, 12): {analyse.Example(self.B, "0x022c0d9f", "example")},
-                                    (self.A, 13): {analyse.Example("none", None, "example")}})
+        self.assertEqual(examples, {(self.A, "0x211"): {analyse.Example(self.B, "0x022c0d9f", "example")},
+                                    (self.A, "0x212"): {analyse.Example("none", None, "example")}})
         self.assertEqual(excluded, {self.B})
 
     def test_malformed_example_is_an_error(self):
@@ -799,9 +801,9 @@ class Examples(unittest.TestCase):
         with mock.patch.object(analyse, "rpc_url", lambda chain: "unused"), \
                 mock.patch.object(analyse, "rpc", side_effect=[root, {"structLogs": steps}]):
             found = analyse.traced_calls("base", "0x01")
-        self.assertEqual(found, {(self.A, 5): {analyse.Example(self.B, "0x022c0d9f", "transaction")},
-                                 (self.B, 6): {analyse.Example(c, "0x11111111", "transaction")},
-                                 (self.A, 8): {analyse.Example(self.B, "empty", "transaction")}})
+        self.assertEqual(found, {(self.A, "0x5"): {analyse.Example(self.B, "0x022c0d9f", "transaction")},
+                                 (self.B, "0x6"): {analyse.Example(c, "0x11111111", "transaction")},
+                                 (self.A, "0x8"): {analyse.Example(self.B, "empty", "transaction")}})
 
 
 class CompiledClient(unittest.TestCase):

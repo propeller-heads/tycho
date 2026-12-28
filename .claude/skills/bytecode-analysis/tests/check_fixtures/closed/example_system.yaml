@@ -3,11 +3,11 @@ code:
     skeleton: "0xa53324f05bb72c36c43c6c3af7951c703ce0a576df8a073b7ad431edabd659da"
     entrypoints: ["0x01020304"]
     decisions:
-      - item: read:unmodelled@20
+      - item: read:unmodelled@0x14
         accepted: transient flag that the router sets and clears within one call
-      - item: call:50
+      - item: call:0x32
         target: pool
-      - item: call:60
+      - item: call:0x3c
         accepted: callback path that the encoder never selects
       - item: read:transient.array(0x5, 4)
         accepted: scratch values that the executor writes before it reads them
@@ -17,9 +17,9 @@ code:
     skeleton: "0x1bcacc8e11afbf0ce76e1326b4fa40b7ad941917b652defe7bda194f95518e8f"
     entrypoints: ["0x1a019e37", "0x2e1a7d4d"]
     decisions:
-      - item: branch:100/fallthrough
+      - item: branch:0x64/fallthrough
         accepted: the simulation rejects a zero amount before a swap is encoded
-      - item: branch:300/fallthrough
+      - item: branch:0x12c/fallthrough
         accepted: the executor passes a minimum of zero
       - item: read:slot(0x1)[0:19]
         tracked: attribute:pocket
@@ -27,9 +27,9 @@ code:
         tracked: storage
       - item: read:slot(0x7)
         constant: true
-      - item: call:500
+      - item: call:0x1f4
         target: excluded
-      - item: call:600
+      - item: call:0x258
         target: excluded
       - item: read:mapping(mapping(0x3))+1
         accepted: an allowance that only a withdrawal spends
@@ -37,7 +37,7 @@ code:
         accepted: only the router sends a call without input
       - item: writer:mapping(mapping(0x3))+1/other
         accepted: reached by no selector that the indexer has to follow
-      - item: env:CALLER@140
+      - item: env:CALLER@0x8c
         accepted: the caller is the router, which holds the input tokens
       - item: writer:slot(0x1)[0:19]/0x03fa0d0b
         accepted: indexed from the event the setter emits
@@ -50,4 +50,4 @@ excluded:
   - { chain: base, address: "0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", reason: rate oracle with a fixed rate }
   - { chain: ethereum, address: "0xc4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4", reason: traded token }
 examples:
-  - { chain: base, code: "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", call: 1234, target: none }
+  - { chain: base, code: "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", call: 0x4d2, target: none }

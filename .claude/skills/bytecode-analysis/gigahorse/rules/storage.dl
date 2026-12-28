@@ -119,7 +119,7 @@ ListedStatement(s, k) :- Listed(k), Reach(k, b), Statement_Block(s, b).
 .decl StatementRead(s: Statement, id: symbol, kind: symbol)
 StatementRead(s, cat("read:", name), kind) :-
   StorageRead(s, _), AccessConstruct(s, loc, cons), ConstructName(loc, cons, name, kind).
-StatementRead(s, cat("read:unmodelled@", to_string(@hex_to_number(pc))), "unmodelled") :-
+StatementRead(s, cat("read:unmodelled@", pc), "unmodelled") :-
   StorageRead(s, _), StmtPc(s, pc), (UnmodelledAccess(s) ; UnnamedAccess(s)).
 
 // A read item: a construct read under a listed key, or one unmodelled read.

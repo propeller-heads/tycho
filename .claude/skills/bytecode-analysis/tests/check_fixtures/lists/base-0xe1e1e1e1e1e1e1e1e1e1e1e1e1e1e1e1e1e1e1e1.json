@@ -14,21 +14,21 @@
   },
   "entrypoints": { "0x01020304": "swap(uint256,bytes)" },
   "branches": [
-    { "pc": 10, "kind": "fork",
+    { "pc": "0xa", "kind": "fork",
       "feasible": { "0x01020304": ["taken", "fallthrough"] } }
   ],
   "reads": [
     { "id": "read:transient.array(0x5, 4)", "kind": "array", "keys": [null],
-      "sites": [ { "pc": 30, "op": "TLOAD", "entrypoints": ["0x01020304"] } ],
+      "sites": [ { "pc": "0x1e", "op": "TLOAD", "entrypoints": ["0x01020304"] } ],
       "writers": [ { "selector": "0x01020304" } ] },
-    { "id": "read:unmodelled@20", "kind": "unmodelled",
-      "sites": [ { "pc": 20, "op": "TLOAD", "entrypoints": ["0x01020304"] } ],
+    { "id": "read:unmodelled@0x14", "kind": "unmodelled",
+      "sites": [ { "pc": "0x14", "op": "TLOAD", "entrypoints": ["0x01020304"] } ],
       "writers": [] }
   ],
   "calls": [
-    { "id": "call:50", "pc": 50, "op": "CALL", "entrypoints": ["0x01020304"],
+    { "id": "call:0x32", "pc": "0x32", "op": "CALL", "entrypoints": ["0x01020304"],
       "targets": ["unknown"], "selector": "0x1a019e37", "signature": "swap(uint256)" },
-    { "id": "call:60", "pc": 60, "op": "CALL", "entrypoints": ["0x01020304"],
+    { "id": "call:0x3c", "pc": "0x3c", "op": "CALL", "entrypoints": ["0x01020304"],
       "targets": ["unknown"], "selector": null, "signature": null }
   ],
   "env": []

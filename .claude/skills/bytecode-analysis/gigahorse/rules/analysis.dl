@@ -3,8 +3,6 @@
 // list file. Relations named List_* hold what the list file says, Partial_*
 // the reasons it may be incomplete, and Fatal one row per finding that makes
 // the result unusable: analyse.py refuses to write a list when Fatal has rows.
-//
-// Program counters leave this client as decimal numbers.
 
 #include "../clientlib/decompiler_imports.dl"
 #include "reach.dl"
@@ -12,8 +10,6 @@
 #include "storage.dl"
 #include "calls.dl"
 #include "env.dl"
-
-#define PC_NUMBER(pc) @hex_to_number(pc)
 
 // ------------------------------------------------------------- entry keys
 
@@ -29,9 +25,9 @@ List_KeySignature(key, signature) :-
 
 // ---------------------------------------------------------------- branches
 
-.decl List_BranchEdge(pc: number, key: symbol, edge: symbol)
+.decl List_BranchEdge(pc: symbol, key: symbol, edge: symbol)
 .output List_BranchEdge
-List_BranchEdge(PC_NUMBER(pc), key, edge) :- BranchEdge(pc, key, edge).
+List_BranchEdge(pc, key, edge) :- BranchEdge(pc, key, edge).
 
 // The edges of the JUMPIs reached under a key whose condition is a constant under that key.
 .decl RuledOut(key: symbol, pc: symbol, edge: symbol)
@@ -42,28 +38,28 @@ RuledOut(key, pc, edge) :-
 .output List_RuledOut
 List_RuledOut(key, edges) :- Listed(key), edges = count : { RuledOut(key, _, _) }.
 
-.decl List_Guard(pc: number, revertsOn: symbol)
+.decl List_Guard(pc: symbol, revertsOn: symbol)
 .output List_Guard
-List_Guard(PC_NUMBER(pc), revertsOn) :- ListedBranch(pc), Guard(pc, revertsOn).
+List_Guard(pc, revertsOn) :- ListedBranch(pc), Guard(pc, revertsOn).
 
-.decl List_PanicGuard(pc: number, code: symbol)
+.decl List_PanicGuard(pc: symbol, code: symbol)
 .output List_PanicGuard
-List_PanicGuard(PC_NUMBER(pc), code) :- ListedBranch(pc), PanicGuardCode(pc, code).
+List_PanicGuard(pc, code) :- ListedBranch(pc), PanicGuardCode(pc, code).
 
-.decl List_GuardRevertTarget(pc: number, target: Block)
+.decl List_GuardRevertTarget(pc: symbol, target: Block)
 .output List_GuardRevertTarget
-List_GuardRevertTarget(PC_NUMBER(pc), target) :- ListedBranch(pc), RevertTarget(pc, target).
+List_GuardRevertTarget(pc, target) :- ListedBranch(pc), RevertTarget(pc, target).
 
-.decl List_GuardReasonWord(pc: number, target: Block, offset: number, val: symbol)
+.decl List_GuardReasonWord(pc: symbol, target: Block, offset: number, val: symbol)
 .output List_GuardReasonWord
-List_GuardReasonWord(PC_NUMBER(pc), target, offset, val) :-
+List_GuardReasonWord(pc, target, offset, val) :-
   ListedBranch(pc), GuardReasonWord(pc, target, offset, val).
 
 // ---------------------------------------------------------- storage reads
 
-.decl List_ReadSite(id: symbol, kind: symbol, pc: number, op: symbol, key: symbol)
+.decl List_ReadSite(id: symbol, kind: symbol, pc: symbol, op: symbol, key: symbol)
 .output List_ReadSite
-List_ReadSite(id, kind, PC_NUMBER(pc), op, key) :- ReadSite(id, kind, pc, op, key).
+List_ReadSite(id, kind, pc, op, key) :- ReadSite(id, kind, pc, op, key).
 
 .decl List_ReadKeyKind(id: symbol, level: number, kind: symbol)
 .output List_ReadKeyKind
@@ -75,32 +71,32 @@ List_Write(name, key) :- Write(name, key).
 
 // ------------------------------------------------------------------ calls
 
-.decl List_Call(pc: number, op: symbol, key: symbol)
+.decl List_Call(pc: symbol, op: symbol, key: symbol)
 .output List_Call
-List_Call(PC_NUMBER(pc), op, key) :-
+List_Call(pc, op, key) :-
   ExternalCall(s, op, _, _, _), ListedStatement(s, key), StmtPc(s, pc).
 
 // The calls that run other code on this contract's storage, under every key.
-.decl List_Delegate(pc: number, op: symbol, key: symbol)
+.decl List_Delegate(pc: symbol, op: symbol, key: symbol)
 .output List_Delegate
-List_Delegate(PC_NUMBER(pc), op, key) :-
+List_Delegate(pc, op, key) :-
   ExternalCall(s, op, _, _, _), SharesStorage(op), CallKey(s, key), StmtPc(s, pc).
 
-.decl List_CallTarget(pc: number, target: symbol)
+.decl List_CallTarget(pc: symbol, target: symbol)
 .output List_CallTarget
-List_CallTarget(PC_NUMBER(pc), target) :- CallTarget(pc, target).
+List_CallTarget(pc, target) :- CallTarget(pc, target).
 
-.decl List_CallTargetSource(pc: number, source: symbol)
+.decl List_CallTargetSource(pc: symbol, source: symbol)
 .output List_CallTargetSource
-List_CallTargetSource(PC_NUMBER(pc), source) :- TargetSource(pc, source).
+List_CallTargetSource(pc, source) :- TargetSource(pc, source).
 
-.decl List_CallForwardsInput(pc: number)
+.decl List_CallForwardsInput(pc: symbol)
 .output List_CallForwardsInput
-List_CallForwardsInput(PC_NUMBER(pc)) :- ForwardsInput(pc).
+List_CallForwardsInput(pc) :- ForwardsInput(pc).
 
-.decl List_CallSelector(pc: number, selector: symbol)
+.decl List_CallSelector(pc: symbol, selector: symbol)
 .output List_CallSelector
-List_CallSelector(PC_NUMBER(pc), selector) :- CallSelector(pc, selector).
+List_CallSelector(pc, selector) :- CallSelector(pc, selector).
 
 .decl List_SelectorSignature(selector: symbol, signature: symbol)
 .output List_SelectorSignature
@@ -108,13 +104,13 @@ List_SelectorSignature(selector, signature) :- SelectorSignature(selector, signa
 
 // ------------------------------------------------------- environment reads
 
-.decl List_Env(pc: number, op: symbol, key: symbol)
+.decl List_Env(pc: symbol, op: symbol, key: symbol)
 .output List_Env
-List_Env(PC_NUMBER(pc), op, key) :- EnvKey(pc, op, key).
+List_Env(pc, op, key) :- EnvKey(pc, op, key).
 
-.decl List_EnvFlow(pc: number, op: symbol, to: symbol)
+.decl List_EnvFlow(pc: symbol, op: symbol, to: symbol)
 .output List_EnvFlow
-List_EnvFlow(PC_NUMBER(pc), op, to) :- EnvFlow(pc, op, to).
+List_EnvFlow(pc, op, to) :- EnvFlow(pc, op, to).
 
 // ------------------------------------------------- reasons for a partial list
 
@@ -148,13 +144,13 @@ ReferencedUnreachable(address) :-
   UnreachableAddress(address), RawPushValue(push, address), OriginalStatement_Block(push, b),
   Listed(k), Reach(k, b).
 
-.decl Partial_ReferencedUnreachableBlock(pc: number)
+.decl Partial_ReferencedUnreachableBlock(pc: symbol)
 .output Partial_ReferencedUnreachableBlock
-Partial_ReferencedUnreachableBlock(PC_NUMBER(address)) :- ReferencedUnreachable(address).
+Partial_ReferencedUnreachableBlock(address) :- ReferencedUnreachable(address).
 
-.decl List_UnreferencedUnreachableBlock(pc: number)
+.decl List_UnreferencedUnreachableBlock(pc: symbol)
 .output List_UnreferencedUnreachableBlock
-List_UnreferencedUnreachableBlock(PC_NUMBER(address)) :-
+List_UnreferencedUnreachableBlock(address) :-
   UnreachableAddress(address), !ReferencedUnreachable(address).
 
 // The blocks the decompiler reports as lacking a successor, by the block ids
@@ -174,15 +170,15 @@ OutputBlockOf(block, b) :-
 // a block the decompiler inserted has no pc and is named by its id.
 .decl Partial_LostEdge(where: symbol)
 .output Partial_LostEdge
-Partial_LostEdge(to_string(PC_NUMBER(pc))) :- LostEdge(_, s), StmtPc(s, pc).
+Partial_LostEdge(pc) :- LostEdge(_, s), StmtPc(s, pc).
 Partial_LostEdge(cat("block ", b)) :- LostEdge(b, s), !StmtPc(s, _).
 Partial_LostEdge(cat("block ", block)) :- DecompilerMissingEdge(block), !OutputBlockOf(block, _).
 
 // A statement that writes storage, or a call whose code can, that no entry key
 // reaches: the function it belongs to is missing from the writers.
-.decl Partial_UnreachedWrite(op: symbol, pc: number)
+.decl Partial_UnreachedWrite(op: symbol, pc: symbol)
 .output Partial_UnreachedWrite
-Partial_UnreachedWrite(op, PC_NUMBER(pc)) :-
+Partial_UnreachedWrite(op, pc) :-
   (StorageWrite(s) ; ExternalCall(s, call, _, _, _), SharesStorage(call)),
   Statement_Opcode(s, op), Statement_Block(s, b), !Reach(_, b), StmtPc(s, pc).
 
@@ -193,18 +189,18 @@ Partial_UnreachedWrite(op, PC_NUMBER(pc)) :-
 .decl List_Diagnostic(name: symbol, detail: symbol)
 .output List_Diagnostic
 List_Diagnostic("no selector variable", "") :- DiagNoSelVar(_).
-List_Diagnostic("selector comparison unresolved", to_string(PC_NUMBER(pc))) :-
+List_Diagnostic("selector comparison unresolved", pc) :-
   DiagSelUnresolved(_, s), Statement_OriginalStatement(s, pc).
-List_Diagnostic("dynamic internal call", to_string(PC_NUMBER(pc))) :-
+List_Diagnostic("dynamic internal call", pc) :-
   DiagDynCall(_, s), Statement_OriginalStatement(s, pc).
-List_Diagnostic("value lost by the decompiler", to_string(PC_NUMBER(pc))) :-
+List_Diagnostic("value lost by the decompiler", pc) :-
   DiagUndominatedUse(_, s), Statement_OriginalStatement(s, pc).
-List_Diagnostic("unmodelled storage write", to_string(PC_NUMBER(pc))) :-
+List_Diagnostic("unmodelled storage write", pc) :-
   UnmodelledWrite(s), ReachedWrite(s, _), StmtPc(s, pc).
 List_Diagnostic("edge missing in the decompiler's graph",
-                cat(to_string(PC_NUMBER(pc)), cat(" -> ", to_string(PC_NUMBER(address))))) :-
+                cat(pc, cat(" -> ", address))) :-
   DiagConstantTargetEdge(_, s, address), StmtPc(s, pc).
-List_Diagnostic("arguments unknown at jump into a function", to_string(PC_NUMBER(pc))) :-
+List_Diagnostic("arguments unknown at jump into a function", pc) :-
   DiagJumpIntoFunctionWithArguments(_, s), StmtPc(s, pc).
 List_Diagnostic("public function not entered from the dispatcher", key) :-
   DiagPublicNotEntered(key), !Listed(key).
