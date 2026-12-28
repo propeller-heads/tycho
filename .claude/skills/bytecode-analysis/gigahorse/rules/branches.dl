@@ -6,6 +6,7 @@
 // statements unless it says otherwise.
 
 #pragma once
+#include "code.dl"
 #include "reach.dl"
 
 .decl BranchStmt(s: Statement, b: Block, pc: symbol)
@@ -154,6 +155,3 @@ RegionRevertsOnce(n0) :-
 GuardReasonWord(pc, n0, offset, val) :-
   RevertTarget(pc, n0), RegionRevertsOnce(n0), RevertRegion(n0, b), ErrorStringBase(b, base),
   ErrorStringWord(base, offset, val).
-
-.decl ListedBranch(pc: symbol)
-ListedBranch(pc) :- BranchEdge(pc, _, _).

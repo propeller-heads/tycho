@@ -6,6 +6,8 @@
 
 #pragma once
 #include "../clientlib/guards.dl"
+#include "code.dl"
+#include "reach.dl"
 #include "storage.dl"
 
 .decl ExternalCall(s: Statement, op: symbol, target: Variable, start: Variable, length: Variable)
@@ -28,6 +30,14 @@ SharesStorage("DELEGATECALL"). SharesStorage("CALLCODE").
 CallKey(s, k) :- ExternalCall(s, _, _, _, _), ListedStatement(s, k).
 CallKey(s, k) :-
   ExternalCall(s, op, _, _, _), SharesStorage(op), Statement_Block(s, b), Reach(k, b).
+
+.decl CallSite(pc: symbol, op: symbol, key: symbol)
+CallSite(pc, op, k) :- ExternalCall(s, op, _, _, _), ListedStatement(s, k), StmtPc(s, pc).
+
+// The calls that run other code on this contract's storage, under every key.
+.decl DelegateSite(pc: symbol, op: symbol, key: symbol)
+DelegateSite(pc, op, k) :-
+  ExternalCall(s, op, _, _, _), SharesStorage(op), CallKey(s, k), StmtPc(s, pc).
 
 #define HEX_DIGITS(val) (strlen(val) - 2)
 

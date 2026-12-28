@@ -320,7 +320,7 @@ class Relations:
 
 def decompiled_code(relations: Relations, tac: str) -> str:
     """The decompiler's text with the pc behind each statement: the decompiler renumbers what it copies or moves."""
-    pcs = dict(relations.rows("List_StatementPc"))
+    pcs = dict(relations.rows("StmtPc"))
     lines = []
     for line in tac.splitlines():
         pc = pcs.get(line.strip().partition(": ")[0])
@@ -353,20 +353,20 @@ def error_string(words: dict[int, set[str]]) -> str | None:
 
 def branches(relations: Relations) -> list[dict]:
     feasible: dict[int, dict[str, set[str]]] = collections.defaultdict(lambda: collections.defaultdict(set))
-    for pc, key, edge in relations.rows("List_BranchEdge"):
+    for pc, key, edge in relations.rows("BranchEdge"):
         feasible[int(pc, 16)][key].add(edge)
-    reverts_on = {int(pc, 16): edge for pc, edge in relations.rows("List_Guard")}
+    reverts_on = {int(pc, 16): edge for pc, edge in relations.rows("Guard")}
     panics = collections.defaultdict(set)
-    for pc, code in relations.rows("List_PanicGuard"):
+    for pc, code in relations.rows("PanicGuardCode"):
         panics[int(pc, 16)].add(code)
 
     # A guard has one reverting edge per copy the decompiler made of it. The reason is given when
     # all of them revert with the same string.
     targets = collections.defaultdict(set)
-    for pc, target in relations.rows("List_GuardRevertTarget"):
+    for pc, target in relations.rows("RevertTarget"):
         targets[int(pc, 16)].add(target)
     words: dict[tuple[int, str], dict[int, set[str]]] = collections.defaultdict(lambda: collections.defaultdict(set))
-    for pc, target, offset, value in relations.rows("List_GuardReasonWord"):
+    for pc, target, offset, value in relations.rows("GuardReasonWord"):
         words[int(pc, 16), target][int(offset)].add(value)
 
     records = []
@@ -395,7 +395,7 @@ class Write:
 
 
 def writes(relations: Relations) -> list[Write]:
-    return [Write(construct, key) for construct, key in relations.rows("List_Write")]
+    return [Write(construct, key) for construct, key in relations.rows("Write")]
 
 
 def slot_bytes(construct: str) -> tuple[str, int, int]:
@@ -421,11 +421,11 @@ def writers(read: dict, candidates: list[Write]) -> list[dict]:
 def reads(relations: Relations) -> list[dict]:
     kinds = {}
     sites: dict[str, dict[tuple[int, str], set[str]]] = collections.defaultdict(lambda: collections.defaultdict(set))
-    for read, kind, pc, op, key in relations.rows("List_ReadSite"):
+    for read, kind, pc, op, key in relations.rows("ReadSite"):
         kinds[read] = kind
         sites[read][int(pc, 16), op].add(key)
     key_kinds: dict[str, dict[int, set[str]]] = collections.defaultdict(lambda: collections.defaultdict(set))
-    for read, level, kind in relations.rows("List_ReadKeyKind"):
+    for read, level, kind in relations.rows("ReadKeyKind"):
         key_kinds[read][int(level)].add(kind)
 
     own_writes = writes(relations)
@@ -443,8 +443,8 @@ def reads(relations: Relations) -> list[dict]:
     return records
 
 
-def calls(relations: Relations, sites: str = "List_Call") -> list[dict]:
-    """The records of the calls in `sites`: the calls of the listed keys, or with `List_Delegate` those that
+def calls(relations: Relations, sites: str = "CallSite") -> list[dict]:
+    """The records of the calls in `sites`: the calls of the listed keys, or with `DelegateSite` those that
     run other code on the contract's storage, under every key."""
     ops = {}
     keys = collections.defaultdict(set)
@@ -452,14 +452,14 @@ def calls(relations: Relations, sites: str = "List_Call") -> list[dict]:
         ops[int(pc, 16)] = op
         keys[int(pc, 16)].add(key)
     targets, sources = collections.defaultdict(set), collections.defaultdict(set)
-    for pc, target in relations.rows("List_CallTarget"):
+    for pc, target in relations.rows("CallTarget"):
         targets[int(pc, 16)].add(target)
-    for pc, source in relations.rows("List_CallTargetSource"):
+    for pc, source in relations.rows("TargetSource"):
         sources[int(pc, 16)].add(source)
-    selectors = {int(pc, 16): selector for pc, selector in relations.rows("List_CallSelector")}
-    forwards = {int(pc, 16) for pc, in relations.rows("List_CallForwardsInput")}
+    selectors = {int(pc, 16): selector for pc, selector in relations.rows("CallSelector")}
+    forwards = {int(pc, 16) for pc, in relations.rows("ForwardsInput")}
     signatures = collections.defaultdict(set)
-    for selector, signature in relations.rows("List_SelectorSignature"):
+    for selector, signature in relations.rows("SelectorSignature"):
         signatures[selector].add(signature)
 
     records = []
@@ -483,10 +483,10 @@ def flow_order(flow: str) -> tuple[str, int, str]:
 
 def env(relations: Relations) -> list[dict]:
     keys = collections.defaultdict(set)
-    for pc, op, key in relations.rows("List_Env"):
+    for pc, op, key in relations.rows("EnvKey"):
         keys[int(pc, 16), op].add(key)
     flows = collections.defaultdict(set)
-    for pc, op, flow in relations.rows("List_EnvFlow"):
+    for pc, op, flow in relations.rows("EnvFlow"):
         flows[int(pc, 16), op].add(flow)
     return [{"id": f"env:{op}@{pc:#x}", "pc": hex(pc), "op": op, "entrypoints": sorted(keys[pc, op], key=key_order),
              "flows_to": sorted(flows[pc, op], key=flow_order)}
@@ -500,9 +500,9 @@ def list_file(relations: Relations, contract: dict) -> dict:
         raise Unusable("the analysis is unusable for this contract:\n"
                        + "\n".join(f"  {what}: {detail}" for what, detail in fatal))
 
-    keys = sorted((key for key, in relations.rows("List_Key")), key=key_order)
+    keys = sorted((key for key, in relations.rows("Listed")), key=key_order)
     signatures = collections.defaultdict(set)
-    for key, signature in relations.rows("List_KeySignature"):
+    for key, signature in relations.rows("KeySignature"):
         signatures[key].add(signature)
 
     if relations.rows("Partial_NoPublicFunctions"):
@@ -516,10 +516,10 @@ def list_file(relations: Relations, contract: dict) -> dict:
     contract["partial"] += [f"{op} at {pc} reached under no entry key" for op, pc in
                             sorted(relations.rows("Partial_UnreachedWrite"), key=lambda row: int(row[1], 16))]
     contract["ruled_out"] = {key: int(edges) for key, edges in
-                             sorted(relations.rows("List_RuledOut"), key=lambda row: key_order(row[0]))}
+                             sorted(relations.rows("RuledOutEdges"), key=lambda row: key_order(row[0]))}
     contract["unreferenced_unreachable_blocks"] = sorted(
-        (pc for pc, in relations.rows("List_UnreferencedUnreachableBlock")), key=lambda pc: int(pc, 16))
-    contract["diagnostics"] = sorted({f"{name} {detail}".strip() for name, detail in relations.rows("List_Diagnostic")})
+        (pc for pc, in relations.rows("UnreferencedUnreachableBlock")), key=lambda pc: int(pc, 16))
+    contract["diagnostics"] = sorted({f"{name} {detail}".strip() for name, detail in relations.rows("Diagnostic")})
 
     return {
         "contract": contract,
@@ -555,7 +555,7 @@ def analyse(chain: str, address: str, block: int | None, code: bytes, keys: tupl
                     "constants": {hex(pc): "0x" + value.hex() for pc, value in constants(code).items()},
                     "gigahorse": gigahorse, "partial": partial}
         relations = Relations(relations_dir)
-        return Analysis(list_file(relations, contract), writes(relations), calls(relations, "List_Delegate"),
+        return Analysis(list_file(relations, contract), writes(relations), calls(relations, "DelegateSite"),
                         code, decompiled_code(relations, (relations_dir / "contract.tac").read_text()))
 
 

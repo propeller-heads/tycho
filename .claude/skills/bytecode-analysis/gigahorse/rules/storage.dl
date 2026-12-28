@@ -8,7 +8,8 @@
 
 #pragma once
 #include "../clientlib/guards.dl"
-#include "branches.dl"
+#include "code.dl"
+#include "reach.dl"
 
 // ---------------------------------------------------------- construct names
 // slot(0x1)             the variable that fills slot 1
@@ -110,9 +111,6 @@ AccessConstruct(s, loc, cons) :-
 UnmodelledAccess(s) :- (StorageRead(s, _) ; StorageWrite(s)), !AccessConstruct(s, _, _).
 
 // -------------------------------------------------------------------- reads
-
-.decl ListedStatement(s: Statement, key: symbol)
-ListedStatement(s, k) :- Listed(k), Reach(k, b), Statement_Block(s, b).
 
 // The read item a reading statement belongs to: the construct it reads, or
 // the statement's own item when the model has no name for what it reads.

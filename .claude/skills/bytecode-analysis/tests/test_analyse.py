@@ -564,48 +564,48 @@ class Join(unittest.TestCase):
 
     RELATIONS = {
         "Fatal": "",
-        "List_Key": "0xaaaaaaaa\nempty\n",
-        "List_KeySignature": "0xaaaaaaaa\tfoo(uint256)\n",
-        "List_BranchEdge": "0x1e\t0xaaaaaaaa\ttaken\n0x1e\t0xaaaaaaaa\tfallthrough\n0x1e\tempty\ttaken\n"
+        "Listed": "0xaaaaaaaa\nempty\n",
+        "KeySignature": "0xaaaaaaaa\tfoo(uint256)\n",
+        "BranchEdge": "0x1e\t0xaaaaaaaa\ttaken\n0x1e\t0xaaaaaaaa\tfallthrough\n0x1e\tempty\ttaken\n"
                            "0xa\t0xaaaaaaaa\tfallthrough\n0x14\tempty\ttaken\n",
-        "List_Guard": "0x1e\ttaken\n0x14\tfallthrough\n",
-        "List_PanicGuard": "0x14\t0x11\n0x14\t0x12\n",
+        "Guard": "0x1e\ttaken\n0x14\tfallthrough\n",
+        "PanicGuardCode": "0x14\t0x11\n0x14\t0x12\n",
         # Guard 30 has two copies. Both revert with "no" (0x6e 0x6f).
-        "List_GuardRevertTarget": "0x1e\t0x1f\n0x1e\t0x1fB0x9\n0x14\t0x15\n",
-        "List_GuardReasonWord": "0x1e\t0x1f\t36\t0x2\n0x1e\t0x1f\t68\t0x6e6f" + "00" * 30 + "\n"
+        "RevertTarget": "0x1e\t0x1f\n0x1e\t0x1fB0x9\n0x14\t0x15\n",
+        "GuardReasonWord": "0x1e\t0x1f\t36\t0x2\n0x1e\t0x1f\t68\t0x6e6f" + "00" * 30 + "\n"
                                 "0x1e\t0x1fB0x9\t36\t0x2\n0x1e\t0x1fB0x9\t68\t0x6e6f" + "00" * 30 + "\n",
         "Partial_NoPublicFunctions": "",
         "Partial_ReferencedUnreachableBlock": "0x2bc\n",
         "Partial_LostEdge": "block 0x2144b8\n0x4b0\n0x22\n",
         "Partial_UnreachedWrite": "SSTORE\t0x514\nDELEGATECALL\t0x3b6\n",
-        "List_RuledOut": "empty\t1\n0xaaaaaaaa\t1\n",
+        "RuledOutEdges": "empty\t1\n0xaaaaaaaa\t1\n",
         # slot(0x1) is read at two pcs. 0xbbbbbbbb writes it and 0xcccccccc bytes of it.
         # `other` writes slot 9, which only the unmodelled read can be a read of.
-        "List_ReadSite": "read:slot(0x1)\tslot\t0x3c\tSLOAD\t0xaaaaaaaa\n"
+        "ReadSite": "read:slot(0x1)\tslot\t0x3c\tSLOAD\t0xaaaaaaaa\n"
                          "read:slot(0x1)\tslot\t0x3c\tSLOAD\tempty\n"
                          "read:slot(0x1)\tslot\t0x3d\tSLOAD\t0xaaaaaaaa\n"
                          "read:mapping(mapping(0x2))\tmapping\t0x3e\tSLOAD\tempty\n"
                          "read:unmodelled@0x3f\tunmodelled\t0x3f\tTLOAD\tempty\n",
-        "List_ReadKeyKind": "read:mapping(mapping(0x2))\t0\taddress\n"
+        "ReadKeyKind": "read:mapping(mapping(0x2))\t0\taddress\n"
                             "read:mapping(mapping(0x2))\t1\taddress\n"
                             "read:mapping(mapping(0x2))\t1\tunknown\n",
-        "List_Write": "slot(0x1)\t0xbbbbbbbb\nslot(0x1)[0:19]\t0xcccccccc\nslot(0x9)\tother\n",
+        "Write": "slot(0x1)\t0xbbbbbbbb\nslot(0x1)[0:19]\t0xcccccccc\nslot(0x9)\tother\n",
         # Call 80 has one target. Call 81 has two and others the code does not fix.
-        "List_Call": "0x50\tSTATICCALL\t0xaaaaaaaa\n0x50\tSTATICCALL\tempty\n0x51\tCALL\t0xaaaaaaaa\n",
-        "List_CallTarget": "0x50\t0x" + "11" * 20 + "\n0x51\tunknown\n"
+        "CallSite": "0x50\tSTATICCALL\t0xaaaaaaaa\n0x50\tSTATICCALL\tempty\n0x51\tCALL\t0xaaaaaaaa\n",
+        "CallTarget": "0x50\t0x" + "11" * 20 + "\n0x51\tunknown\n"
                            "0x51\t0x" + "33" * 20 + "\n0x51\t0x" + "22" * 20 + "\n",
-        "List_CallTargetSource": "0x51\tread:slot(0x1)\n0x51\tCALLDATALOAD\n",
-        "List_CallForwardsInput": "",
-        "List_CallSelector": "0x50\t0x70a08231\n0x51\t0xa9059cbb\n",
-        "List_SelectorSignature": "0x70a08231\tbalanceOf(address)\n"
+        "TargetSource": "0x51\tread:slot(0x1)\n0x51\tCALLDATALOAD\n",
+        "ForwardsInput": "",
+        "CallSelector": "0x50\t0x70a08231\n0x51\t0xa9059cbb\n",
+        "SelectorSignature": "0x70a08231\tbalanceOf(address)\n"
                                   "0xa9059cbb\ttransfer(address,uint256)\n"
                                   "0xa9059cbb\tmany_msg_babbage(bytes1)\n",
-        "List_Env": "0x55\tCALLER\t0xaaaaaaaa\n0x55\tCALLER\tempty\n0x56\tTIMESTAMP\tempty\n",
-        "List_EnvFlow": "0x55\tCALLER\twrite:0x46 key\n0x55\tCALLER\tcall:0x65 target\n"
+        "EnvKey": "0x55\tCALLER\t0xaaaaaaaa\n0x55\tCALLER\tempty\n0x56\tTIMESTAMP\tempty\n",
+        "EnvFlow": "0x55\tCALLER\twrite:0x46 key\n0x55\tCALLER\tcall:0x65 target\n"
                         "0x55\tCALLER\tcall:0x51 value\n0x55\tCALLER\tbranch:0x1e condition\n"
                         "0x55\tCALLER\tcall:0x51 target\n0x55\tCALLER\tbranch:0x64 condition\n",
-        "List_UnreferencedUnreachableBlock": "0x384\n0x320\n",
-        "List_Diagnostic": "dynamic internal call\t0x37\nno selector variable\t\n",
+        "UnreferencedUnreachableBlock": "0x384\n0x320\n",
+        "Diagnostic": "dynamic internal call\t0x37\nno selector variable\t\n",
     }
 
     def join(self, **changed: str) -> dict:
@@ -666,18 +666,18 @@ class Join(unittest.TestCase):
 
     def test_reason_needs_every_copy_of_the_guard(self):
         one_copy = "0x1e\t0x1f\t36\t0x2\n0x1e\t0x1f\t68\t0x6e6f" + "00" * 30 + "\n"
-        branches = self.join(List_GuardReasonWord=one_copy)["branches"]
+        branches = self.join(GuardReasonWord=one_copy)["branches"]
         self.assertNotIn("reason", branches[2])
 
     def test_reason_needs_the_copies_to_agree(self):
-        differing = (self.RELATIONS["List_GuardReasonWord"]
+        differing = (self.RELATIONS["GuardReasonWord"]
                      .replace("0x1fB0x9\t68\t0x6e6f", "0x1fB0x9\t68\t0x6e6e"))
-        branches = self.join(List_GuardReasonWord=differing)["branches"]
+        branches = self.join(GuardReasonWord=differing)["branches"]
         self.assertNotIn("reason", branches[2])
 
     def test_ambiguous_signature_is_not_named(self):
         both = "0xaaaaaaaa\tfoo(uint256)\n0xaaaaaaaa\tbar(address)\n"
-        self.assertIsNone(self.join(List_KeySignature=both)["entrypoints"]["0xaaaaaaaa"])
+        self.assertIsNone(self.join(KeySignature=both)["entrypoints"]["0xaaaaaaaa"])
 
     def test_no_public_functions_is_partial(self):
         self.assertIn("no public functions", self.join(Partial_NoPublicFunctions="()\n")["contract"]["partial"])
