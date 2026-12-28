@@ -75,6 +75,12 @@ what the given entry keys can reach in one contract.
     that passes the call data on by DELEGATECALL;
   - `referenced unreachable block <pc>`: the decompiler found no path to the block at `pc`, and a
     block reached under a listed entry key pushes that address;
+  - `<op> at <pc> reached under no entry key`: a storage write, or a call that runs other code on
+    this storage, that neither the known selectors, `empty` nor `other` lead to. `other` is
+    analysed with one selector the code does not know, so code that tells such selectors apart
+    ends up here;
+  - `<reason> in <address>`: the reason holds for code that runs on this storage by DELEGATECALL
+    and has no list of its own;
   - `lost edge at <pc>`: the jump at `pc` lacks a successor in the decompiler's output, and its
     target is not a constant that names a block. A JUMP among them is taken for a return of its
     function. `block <id>` stands in for the pc of a jump in a

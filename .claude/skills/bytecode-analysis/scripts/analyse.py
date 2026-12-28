@@ -501,6 +501,8 @@ def list_file(relations: Relations, contract: dict) -> dict:
     lost = sorted((where for where, in relations.rows("Partial_LostEdge")),
                   key=lambda where: (not where.isdigit(), int(where) if where.isdigit() else 0, where))
     contract["partial"] += [f"lost edge at {where}" for where in lost]
+    contract["partial"] += [f"{op} at {pc} reached under no entry key" for op, pc in
+                            sorted(relations.rows("Partial_UnreachedWrite"), key=lambda row: int(row[1]))]
     contract["ruled_out"] = {key: int(edges) for key, edges in
                              sorted(relations.rows("List_RuledOut"), key=lambda row: key_order(row[0]))}
     contract["unreferenced_unreachable_blocks"] = sorted(
@@ -762,6 +764,9 @@ class CallTree:
             for site in self.incomplete.get(guest, {}).values():
                 result["contract"]["partial"].append(not_followed(site, other))
             if other:
+                if guest not in self.contracts:  # it has no list of its own that says so
+                    result["contract"]["partial"] += [
+                        f"{reason} in {guest}" for reason in self.analysis(guest).result["contract"]["partial"]]
                 entered = [w for w in self.analysis(guest).writes if keys is ALL_KEYS or w.key in keys | {"other"}]
                 for read in result["reads"]:
                     read["writers"] += [writer | {"code": guest} for writer in writers(read, entered)]

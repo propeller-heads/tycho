@@ -178,6 +178,14 @@ Partial_LostEdge(to_string(PC_NUMBER(pc))) :- LostEdge(_, s), StmtPc(s, pc).
 Partial_LostEdge(cat("block ", b)) :- LostEdge(b, s), !StmtPc(s, _).
 Partial_LostEdge(cat("block ", block)) :- DecompilerMissingEdge(block), !OutputBlockOf(block, _).
 
+// A statement that writes storage, or a call whose code can, that no entry key
+// reaches: the function it belongs to is missing from the writers.
+.decl Partial_UnreachedWrite(op: symbol, pc: number)
+.output Partial_UnreachedWrite
+Partial_UnreachedWrite(op, PC_NUMBER(pc)) :-
+  (StorageWrite(s) ; ExternalCall(s, call, _, _, _), SharesStorage(call)),
+  Statement_Opcode(s, op), Statement_Block(s, b), !Reach(_, b), StmtPc(s, pc).
+
 // -------------------------------------------------------------- diagnostics
 // Over-approximations the reader should know about. Each row becomes one
 // entry of `contract.diagnostics`.
@@ -208,6 +216,8 @@ List_Diagnostic("public function not entered from the dispatcher", key) :-
 Fatal("variable used without a value", cat(cat(k, " "), cat(s, cat(" ", v)))) :-
   DiagUseNoValue(k, s, v).
 Fatal("reached JUMPI with no feasible edge", cat(cat(k, " "), s)) :- DiagDeadJumpi(k, s).
+Fatal("the stand-in for unknown selectors is a selector of the contract", UNKNOWN_SELECTOR) :-
+  ContractSelector(UNKNOWN_SELECTOR).
 Fatal("non-canonical value", val) :- DiagNonCanonicalValue(val).
 Fatal("reached JUMPI without a pc", s) :- DiagUnmappedJumpi(s).
 Fatal("reached call without a pc", s) :- CallKey(s, _), !StmtPc(s, _).

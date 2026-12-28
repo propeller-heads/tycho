@@ -3,7 +3,7 @@
 //
 // An entry key is a 4-byte selector (calldata of at least 4 bytes that starts
 // with it), "empty" (calldata of size 0) or "other" (calldata of at least 4
-// bytes whose selector equals no constant the code compares it with). The
+// bytes whose selector the code does not know, see UNKNOWN_SELECTOR). The
 // selector dispatcher is ordinary code: the selector variable is a constant of
 // the key, so constant pruning picks the path through it.
 //
@@ -11,8 +11,7 @@
 // possible value). A variable's value set holds canonical hex values and the
 // tokens
 //   TOP    anything,
-//   GE4    the value of CALLDATASIZE under a selector key: some size >= 4,
-//   OTHER  the selector under the key "other".
+//   GE4    the value of CALLDATASIZE under a key with a selector: some size >= 4.
 // An edge is followed when the value set of the condition allows it, so
 // pruning never negates a relation of the fixpoint: a missing "may be
 // non-zero" fact is what prunes. Every variable used in a reached block gets
@@ -25,7 +24,12 @@
 // flows.dl is the entry point of the library that holds the dominator relations.
 #include "../clientlib/flows.dl"
 
-#define IS_CONCRETE(x) x != "TOP", x != "GE4", x != "OTHER"
+#define IS_CONCRETE(x) x != "TOP", x != "GE4"
+// The selector of the key "other", which stands for all the selectors the code
+// does not know. Code that tells such selectors apart, for example by their
+// range, is followed one way; a storage write the other ways lead to makes the
+// list partial (Partial_UnreachedWrite).
+#define UNKNOWN_SELECTOR "0x13371337"
 // "0x1a019e37" for the value "0x1a019e37", "0x00d8088a" for "0xd8088a".
 #define PAD_SELECTOR(val) cat("0x", cat(substr("00000000", 0, 10 - strlen(val)), substr(val, 2, 8)))
 
@@ -260,11 +264,11 @@ ContractSelector(val) :-
 SelKey(PAD_SELECTOR(val), val) :- ContractSelector(val).
 SelKey(key, val) :-
   EntryRequest(key), key != "empty", key != "all-public", val = @hex_normalized(key).
+SelKey("other", UNKNOWN_SELECTOR).
 
 // Keys with at least 4 bytes of calldata.
 .decl DataKey(key: symbol)
 DataKey(key) :- SelKey(key, _).
-DataKey("other").
 
 .decl Key(key: symbol)
 Key(key) :- DataKey(key).
@@ -346,7 +350,6 @@ FnMayReturn(e, fn) :-
 CondMayBeNonZero(e, b) :- Reach(e, b), JumpiBlock(b, _, c), May(e, c, v), v != "0x0".
 CondMayBeZero(e, b) :- Reach(e, b), JumpiBlock(b, _, c), May(e, c, "0x0").
 CondMayBeZero(e, b) :- Reach(e, b), JumpiBlock(b, _, c), May(e, c, "TOP").
-CondMayBeZero(e, b) :- Reach(e, b), JumpiBlock(b, _, c), May(e, c, "OTHER").
 
 // A call through a function pointer: every private function may be the
 // callee, with unknown arguments, and the call may return.
@@ -363,10 +366,10 @@ May(e, v, "TOP") :-
   Reach(e, b), InFunction(b, fn), EnteredMidway(fn), Statement_Block(s, b), Statement_Uses(s, v, _).
 May(e, r, val) :- Reach(e, b), PhiDef(b, r, a), May(e, a, val).
 
-May(e, r, "TOP") :- Reach(e, b), UnDef(b, _, r, a), (May(e, a, "TOP") ; May(e, a, "OTHER")).
+May(e, r, "TOP") :- Reach(e, b), UnDef(b, _, r, a), May(e, a, "TOP").
 May(e, r, "0x1") :- Reach(e, b), UnDef(b, "ISZERO", r, a), May(e, a, "0x0").
 May(e, r, "0x0") :-
-  Reach(e, b), UnDef(b, "ISZERO", r, a), May(e, a, x), x != "0x0", x != "TOP", x != "OTHER".
+  Reach(e, b), UnDef(b, "ISZERO", r, a), May(e, a, x), x != "0x0", x != "TOP".
 
 May(e, r, "TOP") :- Reach(e, b), BinDef(b, _, r, a, _), May(e, a, "TOP").
 May(e, r, "TOP") :- Reach(e, b), BinDef(b, _, r, _, c), May(e, c, "TOP").
@@ -381,27 +384,16 @@ May(e, r, val) :- BinVals(e, r, "OR", x, y), val = @or_256(x, y).
 
 // Key-dependent values.
 May(k, v, val) :- SelKey(k, val), Reach(k, b), Def(b, _, v, _), SelVar(v).
-May("other", v, "OTHER") :- Reach("other", b), Def(b, _, v, _), SelVar(v).
 May(k, v, "GE4") :- DataKey(k), Reach(k, b), Def(b, _, v, "CALLDATASIZE").
 May(k, v, "TOP") :- DataKey(k), Reach(k, b), Def(b, _, v, "CALLDATALOAD").
 May("empty", v, "0x0") :- Reach("empty", b), Def(b, _, v, _), SelVar(v).
 May("empty", v, "0x0") :- Reach("empty", b), Def(b, _, v, "CALLDATASIZE").
 May("empty", v, "0x0") :- Reach("empty", b), Def(b, _, v, "CALLDATALOAD").
 
-// OTHER differs from every constant, so an equality test against one fails.
-// Every other operation on it is unknown.
-.decl OtherVals(e: symbol, r: Variable, op: Opcode, y: symbol)
-OtherVals(e, r, op, y) :-
-  Reach(e, b), BinDef(b, op, r, a, c),
-  (May(e, a, "OTHER"), May(e, c, y) ; May(e, c, "OTHER"), May(e, a, y)).
-May(e, r, "0x0") :- OtherVals(e, r, "EQ", y), IS_CONCRETE(y).
-May(e, r, "TOP") :- OtherVals(e, r, "EQ", y), (y = "OTHER" ; y = "GE4").
-May(e, r, "TOP") :- OtherVals(e, r, op, _), op != "EQ".
-
 May(e, r, "TOP") :-
-  Reach(e, b), SelBinDef(b, _, r, a, _), May(e, a, x), (x = "TOP" ; x = "GE4" ; x = "OTHER").
+  Reach(e, b), SelBinDef(b, _, r, a, _), May(e, a, x), (x = "TOP" ; x = "GE4").
 May(e, r, "TOP") :-
-  Reach(e, b), SelBinDef(b, _, r, _, c), May(e, c, x), (x = "TOP" ; x = "GE4" ; x = "OTHER").
+  Reach(e, b), SelBinDef(b, _, r, _, c), May(e, c, x), (x = "TOP" ; x = "GE4").
 .decl SelBinVals(e: symbol, r: Variable, op: Opcode, x: symbol, y: symbol)
 SelBinVals(e, r, op, x, y) :-
   Reach(e, b), SelBinDef(b, op, r, a, c), May(e, a, x), May(e, c, y),

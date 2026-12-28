@@ -114,6 +114,31 @@ class ZeroSelector(unittest.TestCase):
 
 
 @needs_image
+class UnknownSelector(unittest.TestCase):
+    """What a call reaches whose selector the contract does not know."""
+
+    def test_last_comparison_of_the_dispatcher_is_a_subtraction(self):
+        # The Ekubo V3 core compares the selector of startPayments() with SUB. It has a receive function
+        # and no fallback, so a call with an unknown selector reverts and writes nothing.
+        writers = {w["selector"] for r in analysed("ekubo_v3_core", ())["reads"] for w in r["writers"]}
+        self.assertIn("0xf9b6a796", writers)
+        self.assertNotIn("other", writers)
+
+    def test_write_behind_a_range_of_selectors(self):
+        # if (selector > 0x80000000) slot 5 = 1. The SSTORE is the byte at 20.
+        code = "5f3560e01c" "6380000000" "10" "600f57" "00" "5b" "60016005" "55" "00"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "code.hex"
+            path.write_text(code)
+            address = "0x" + "22" * 20
+            subprocess.run([sys.executable, "-I", str(SKILL / "scripts" / "analyse.py"), "--chain", "base", "--address",
+                            address, "--code", str(path), "--entry", "0x07a2d13a", "--out", directory],
+                           capture_output=True, check=True)
+            listed = json.loads((Path(directory) / f"base-{address}.json").read_text())
+        self.assertIn("SSTORE at 20 reached under no entry key", listed["contract"]["partial"])
+
+
+@needs_image
 class Psm3Swap(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -508,8 +533,10 @@ class Join(unittest.TestCase):
         "Partial_NoPublicFunctions": "",
         "Partial_ReferencedUnreachableBlock": "700\n",
         "Partial_LostEdge": "block 0x2144b8\n1200\n34\n",
+        "Partial_UnreachedWrite": "SSTORE\t1300\nDELEGATECALL\t950\n",
         "List_RuledOut": "empty\t1\n0xaaaaaaaa\t1\n",
-        # slot(0x1) is read at two pcs. 0xbbbbbbbb writes it and 0xcccccccc bytes of it. `other` writes slot 9, which only the unmodelled read can be a read of.
+        # slot(0x1) is read at two pcs. 0xbbbbbbbb writes it and 0xcccccccc bytes of it.
+        # `other` writes slot 9, which only the unmodelled read can be a read of.
         "List_ReadSite": "read:slot(0x1)\tslot\t60\tSLOAD\t0xaaaaaaaa\n"
                          "read:slot(0x1)\tslot\t60\tSLOAD\tempty\n"
                          "read:slot(0x1)\tslot\t61\tSLOAD\t0xaaaaaaaa\n"
@@ -546,7 +573,9 @@ class Join(unittest.TestCase):
         self.assertEqual(self.join(), {
             "contract": {
                 "partial": ["fallback mode", "referenced unreachable block 700", "lost edge at 34",
-                            "lost edge at 1200", "lost edge at block 0x2144b8"],
+                            "lost edge at 1200", "lost edge at block 0x2144b8",
+                            "DELEGATECALL at 950 reached under no entry key",
+                            "SSTORE at 1300 reached under no entry key"],
                 "ruled_out": {"0xaaaaaaaa": 1, "empty": 1},
                 "unreferenced_unreachable_blocks": [800, 900],
                 "diagnostics": ["dynamic internal call 55", "no selector variable"],
@@ -644,7 +673,7 @@ class FollowedCalls(unittest.TestCase):
                                     analyse.Write("slot(0x2)", "0x33333333")]}
         # The implementation's address, above it 12 bytes of another variable.
         self.slots = {(self.POOL, 5): int("0xff" + "00" * 11 + self.IMPLEMENTATION[2:], 16)}
-        self.excluded, self.unusable = set(), set()
+        self.excluded, self.unusable, self.partial = set(), set(), {}
         for name, value in (("analyse", self.analyse), ("fetch_code", lambda chain, address, block:
                              b"\x01" if address in self.calls else b""),
                             ("fetch_slot", lambda chain, address, slot, block: self.slots.get((address, slot), 0))):
@@ -661,7 +690,7 @@ class FollowedCalls(unittest.TestCase):
         if address in self.unusable:
             raise analyse.Unusable("no Gigahorse run completed")
         return analyse.Analysis(
-            {"contract": {"partial": []}, "calls": self.calls[address],
+            {"contract": {"partial": list(self.partial.get(address, []))}, "calls": self.calls[address],
              "reads": [{"id": read, "kind": "slot", "writers": []} for read in self.reads.get(address, [])]},
             self.writes.get(address, []), self.delegates[address])
 
@@ -691,6 +720,13 @@ class FollowedCalls(unittest.TestCase):
         self.assertEqual(listed["reads"][0]["writers"], [
             {"selector": self.SET_FEE, "code": self.ADMIN}])
         self.assertEqual(listed["contract"]["partial"], [])
+
+    def test_partial_analysis_of_code_without_a_list(self):
+        self.partial = {self.ADMIN: ["lost edge at 9"], self.POOL: ["lost edge at 8"]}
+        tree = self.tree(self.pool())
+        self.assertEqual(tree.list_of(self.IMPLEMENTATION)["contract"]["partial"], [f"lost edge at 9 in {self.ADMIN}"])
+        self.assertEqual(tree.list_of(self.POOL)["contract"]["partial"],
+                         ["lost edge at 8", f"lost edge at 9 in {self.ADMIN}"])
 
     def test_excluded_delegate_makes_the_lists_partial(self):
         self.excluded = {self.ADMIN}
