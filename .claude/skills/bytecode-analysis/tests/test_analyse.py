@@ -706,7 +706,7 @@ class FollowedCalls(unittest.TestCase):
         # The implementation's address, above it 12 bytes of another variable.
         self.slots = {(self.POOL, 5): int("0xff" + "00" * 11 + self.IMPLEMENTATION[2:], 16)}
         self.excluded, self.unusable, self.partial = set(), set(), {}
-        for name, value in (("analyse", self.analyse), ("fetch_code", lambda chain, address, block:
+        for name, value in (("analyse", self.fake_analysis), ("fetch_code", lambda chain, address, block:
                              b"\x01" if address in self.calls else b""),
                             ("fetch_slot", lambda chain, address, slot, block: self.slots.get((address, slot), 0))):
             patch = mock.patch.object(analyse, name, value)
@@ -719,7 +719,7 @@ class FollowedCalls(unittest.TestCase):
                 "selector": selector, "forwards_input": forwards,
                 "targets": constant + (["unknown"] if sources else [])}
 
-    def analyse(self, chain, address, block, code, keys) -> analyse.Analysis:
+    def fake_analysis(self, chain, address, block, code, keys) -> analyse.Analysis:
         if address in self.unusable:
             raise analyse.Unusable("no Gigahorse run completed")
         return analyse.Analysis(
