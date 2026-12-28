@@ -23,6 +23,13 @@ use crate::{
 
 /// Host serving Bebop's PMM API; every per-chain path hangs off it.
 const BEBOP_API_HOST: &str = "api.bebop.xyz";
+/// The expiry type of both the pricing stream and the firm quotes. Bebop prices the two
+/// differently per expiry type, so the stream's levels only match the firm quotes when they share
+/// one.
+const EXPIRY_TYPE: &str = "standard";
+/// Whether Bebop settles gaslessly, for both the pricing stream and the firm quotes. The quotes are
+/// executed by the taker, so the stream must price that too.
+const GASLESS: &str = "false";
 
 /// Requests binding Bebop quotes. One instance is shared (via `Arc`) by every state a
 /// [`BebopFeed`](super::feed::BebopFeed) emits, so all of them reuse the same HTTP
@@ -72,7 +79,10 @@ impl BebopPricingClient {
     /// A client for the pricing WebSocket of `chain`, authenticated with `key`.
     pub fn new(chain: BebopSupportedChain, key: String) -> Self {
         BebopPricingClient {
-            pricing_ws_endpoint: format!("wss://{}/pricing?format=protobuf", chain_path(chain)),
+            pricing_ws_endpoint: format!(
+                "wss://{}/pricing?format=protobuf&expiry_type={EXPIRY_TYPE}&gasless={GASLESS}",
+                chain_path(chain)
+            ),
             key,
         }
     }
@@ -142,8 +152,8 @@ impl BebopClient {
             ("approval_type", "Standard".into()),
             ("skip_validation", "true".into()),
             ("skip_taker_checks", "true".into()),
-            ("gasless", "false".into()),
-            ("expiry_type", "standard".into()),
+            ("gasless", GASLESS.into()),
+            ("expiry_type", EXPIRY_TYPE.into()),
             ("fee", "0".into()),
             ("is_ui", "false".into()),
         ];
@@ -770,7 +780,7 @@ mod tests {
         assert_eq!(client.quote_endpoint, "https://api.bebop.xyz/pmm/base/v3/quote");
         assert_eq!(
             pricing_client.pricing_ws_endpoint,
-            "wss://api.bebop.xyz/pmm/base/v3/pricing?format=protobuf"
+            "wss://api.bebop.xyz/pmm/base/v3/pricing?format=protobuf&expiry_type=standard&gasless=false"
         );
     }
 }
