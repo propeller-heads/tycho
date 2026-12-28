@@ -1,23 +1,19 @@
-// Block-level reachability from the contract's first block per entry key,
-// pruning JUMPI edges whose condition is a constant under that key.
+// Block-level reachability from the contract's first block per entry key, pruning JUMPI edges whose condition is a
+// constant under that key.
 //
-// An entry key is a 4-byte selector (calldata of at least 4 bytes that starts
-// with it), "empty" (calldata of size 0) or "other" (calldata of at least 4
-// bytes whose selector the code does not know, see UNKNOWN_SELECTOR). The
-// selector dispatcher is ordinary code: the selector variable is a constant of
-// the key, so constant pruning picks the path through it.
+// An entry key is a 4-byte selector (calldata of at least 4 bytes that starts with it), "empty" (calldata of size 0) or
+// "other" (calldata of at least 4 bytes whose selector the code does not know, see UNKNOWN_SELECTOR). The selector
+// dispatcher is ordinary code: the selector variable is a constant of the key, so constant pruning picks the path
+// through it.
 //
-// One monotone fixpoint over (entry key, block) and (entry key, variable,
-// possible value). A variable's value set holds canonical hex values and the
-// tokens
+// One monotone fixpoint over (entry key, block) and (entry key, variable, possible value). A variable's value set holds
+// canonical hex values and the tokens
 //   TOP    anything,
 //   GE4    the value of CALLDATASIZE under a key with a selector: some size >= 4.
-// An edge is followed when the value set of the condition allows it, so
-// pruning never negates a relation of the fixpoint: a missing "may be
-// non-zero" fact is what prunes. Every variable used in a reached block gets
-// at least one value (TOP when nothing better is known); the Diag* relations
-// at the end check that and name every place where the result may be
-// incomplete.
+// An edge is followed when the value set of the condition allows it, so pruning never negates a relation of the
+// fixpoint: a missing "may be non-zero" fact is what prunes. Every variable used in a reached block gets at least one
+// value (TOP when nothing better is known); the Diag* relations at the end check that and name every place where the
+// result may be incomplete.
 
 #pragma once
 #include "code.dl"
@@ -25,9 +21,8 @@
 #include "../clientlib/flows.dl"
 
 #define IS_CONCRETE(x) x != "TOP", x != "GE4"
-// The selector of the key "other", which stands for all the selectors the code
-// does not know. Code that tells such selectors apart, for example by their
-// range, is followed one way; a storage write the other ways lead to makes the
+// The selector of the key "other", which stands for all the selectors the code does not know. Code that tells such
+// selectors apart, for example by their range, is followed one way; a storage write the other ways lead to makes the
 // list partial (Partial_UnreachedWrite).
 #define UNKNOWN_SELECTOR "0x13371337"
 // "0x1a019e37" for the value "0x1a019e37", "0x00d8088a" for "0xd8088a".
@@ -41,11 +36,10 @@ Cdl0(v) :- Def(_, s, v, "CALLDATALOAD"), Statement_Uses(s, a, 0), Const1(a, "0x0
 
 // `v` holds the selector: the first 4 bytes of the calldata.
 .decl SelVar(v: Variable)
+SelVar(v) :- Def(_, s, v, "SHR"), Statement_Uses(s, a, 0), Const1(a, "0xe0"), Statement_Uses(s, x, 1), Cdl0(x).
 SelVar(v) :-
-  Def(_, s, v, "SHR"), Statement_Uses(s, a, 0), Const1(a, "0xe0"), Statement_Uses(s, x, 1), Cdl0(x).
-SelVar(v) :-
-  Def(_, s, v, "DIV"), Statement_Uses(s, x, 0), Cdl0(x), Statement_Uses(s, a, 1),
-  Const1(a, "0x100000000000000000000000000000000000000000000000000000000").
+  Def(_, s, v, "DIV"), Statement_Uses(s, x, 0), Cdl0(x),
+  Statement_Uses(s, a, 1), Const1(a, "0x100000000000000000000000000000000000000000000000000000000").
 
 // SUB and XOR are folded only where an operand is the selector variable.
 .decl SelBinDef(b: Block, op: Opcode, r: Variable, a: Variable, c: Variable)
@@ -69,41 +63,35 @@ SelTaint(v) :-
 
 // ---------------------------------------------------------------- entry keys
 
-// The requested entry keys, one per line: a selector as 8 hex digits
-// ("0x00d8088a"), "empty", or "all-public" for every selector of the contract
-// plus "empty". The file sits at a fixed place in the container.
+// The requested entry keys, one per line: a selector as 8 hex digits ("0x00d8088a"), "empty", or "all-public" for every
+// selector of the contract plus "empty". The file sits at a fixed place in the container.
 .decl EntryRequest(key: symbol)
 .input EntryRequest(filename="/analysis/entry_keys.facts")
 
-// Constants the code compares the selector with, and the selectors of the
-// decompiler's public functions. Those functions alone are not enough:
-// - The list can miss a selector, and then a writer is missing without a
-//   sign. "0x00000000" and "0xeeeeeeee" are the decompiler's names for the
-//   fallback and receive functions, so a function whose selector is
-//   0x00000000 is not told apart; the swap of the Ekubo V3 core is one.
+// Constants the code compares the selector with, and the selectors of the decompiler's public functions. Those
+// functions alone are not enough:
+// - The list can miss a selector, and then a writer is missing without a sign. "0x00000000" and "0xeeeeeeee" are the
+//   decompiler's names for the fallback and receive functions, so a function whose selector is 0x00000000 is not told
+//   apart; the swap of the Ekubo V3 core is one.
 // - It has one selector per function body, which several selectors can share.
-// - It gives the block a function starts at. A list also needs the branches
-//   before that block, which every call executes, and the selector's value
-//   wherever the code reads it again.
-// So reachability starts at the first block of the contract for every
-// selector, and the decompiler's list serves to find more selectors and as a
-// check (DiagPublicNotEntered).
+// - It gives the block a function starts at. A list also needs the branches before that block, which every call
+//   executes, and the selector's value wherever the code reads it again.
+// So reachability starts at the first block of the contract for every selector, and the decompiler's list serves to
+// find more selectors and as a check (DiagPublicNotEntered).
 .decl ContractSelector(val: symbol)
 ContractSelector(val) :-
   Statement_Opcode(s, op), (op = "EQ" ; op = "SUB" ; op = "XOR"),
-  Statement_Uses(s, v, i), SelVar(v), Statement_Uses(s, c, j), i != j, Const1(c, val),
-  strlen(val) <= 10.
+  Statement_Uses(s, v, i), SelVar(v),
+  Statement_Uses(s, c, j), i != j, Const1(c, val), strlen(val) <= 10.
 ContractSelector("0x0") :- Statement_Opcode(s, "ISZERO"), Statement_Uses(s, v, 0), SelVar(v).
 ContractSelector("0x0") :- JUMPI(_, _, v), SelVar(v).
 ContractSelector(val) :-
-  PublicFunctionSelector(_, sel), sel != "0x00000000", sel != "0xeeeeeeee",
-  val = @hex_normalized(sel).
+  PublicFunctionSelector(_, sel), sel != "0x00000000", sel != "0xeeeeeeee", val = @hex_normalized(sel).
 
 // key: the selector as the list file writes it; val: its canonical value.
 .decl SelKey(key: symbol, val: symbol)
 SelKey(PAD_SELECTOR(val), val) :- ContractSelector(val).
-SelKey(key, val) :-
-  EntryRequest(key), key != "empty", key != "all-public", val = @hex_normalized(key).
+SelKey(key, val) :- EntryRequest(key), key != "empty", key != "all-public", val = @hex_normalized(key).
 SelKey("other", UNKNOWN_SELECTOR).
 
 // Keys with at least 4 bytes of calldata.
@@ -115,8 +103,8 @@ DataKey(key) :- SelKey(key, _).
 Key(key) :- DataKey(key).
 Key("empty").
 
-// The keys the list file describes. Reachability is computed for every key,
-// because the writers of a storage construct are looked for under all of them.
+// The keys the list file describes. Reachability is computed for every key, because the writers of a storage construct
+// are looked for under all of them.
 .decl Listed(key: symbol)
 Listed(key) :- EntryRequest(key), key != "all-public".
 Listed(PAD_SELECTOR(val)) :- EntryRequest("all-public"), ContractSelector(val).
@@ -134,33 +122,26 @@ PhiDef(b, r, a) :- Def(b, s, r, "PHI"), !Trusted(r), Statement_Uses(s, a, _).
 
 // Block `b` defines `r` by the modelled operation `op` on `a`.
 .decl UnDef(b: Block, op: Opcode, r: Variable, a: Variable)
-UnDef(b, op, r, a) :-
-  Def(b, s, r, op), UnaryModelled(op), !Trusted(r), Statement_Uses(s, a, 0).
+UnDef(b, op, r, a) :- Def(b, s, r, op), UnaryModelled(op), !Trusted(r), Statement_Uses(s, a, 0).
 
 // Block `b` defines `r` by the modelled operation `op` on `a` and `c`, in this order.
 .decl BinDef(b: Block, op: Opcode, r: Variable, a: Variable, c: Variable)
 BinDef(b, op, r, a, c) :-
-  Def(b, s, r, op), BinaryModelled(op), !Trusted(r),
-  Statement_Uses(s, a, 0), Statement_Uses(s, c, 1).
+  Def(b, s, r, op), BinaryModelled(op), !Trusted(r), Statement_Uses(s, a, 0), Statement_Uses(s, c, 1).
 
 // Variables whose value is unknown wherever their block is reached.
 .decl OpaqueVar(b: Block, v: Variable)
-OpaqueVar(b, v) :-
-  Def(b, _, v, op), !Trusted(v), !KeyDep(v),
-  op != "PHI", !UnaryModelled(op), !BinaryModelled(op).
+OpaqueVar(b, v) :- Def(b, _, v, op), !Trusted(v), !KeyDep(v), op != "PHI", !UnaryModelled(op), !BinaryModelled(op).
 OpaqueVar(b, v) :- Def(b, s, v, "PHI"), !Trusted(v), !Statement_Uses(s, _, _).
 OpaqueVar(b, v) :- Def(b, s, v, op), UnaryModelled(op), !Trusted(v), !Statement_Uses(s, _, 0).
 OpaqueVar(b, v) :- Def(b, s, v, op), BinaryModelled(op), !Trusted(v), !Statement_Uses(s, _, 0).
 OpaqueVar(b, v) :- Def(b, s, v, op), BinaryModelled(op), !Trusted(v), !Statement_Uses(s, _, 1).
 OpaqueVar(b, v) :- ConstDef(b, v, x), ConstDef(b, v, y), x != y.
-OpaqueVar(b, v) :-
-  Statement_Block(s, b), Statement_Uses(s, v, _),
-  !Statement_Defines(_, v, _), !FormalArgs(_, v, _).
+OpaqueVar(b, v) :- Statement_Block(s, b), Statement_Uses(s, v, _), !Statement_Defines(_, v, _), !FormalArgs(_, v, _).
 
-// A use that the definition's block does not dominate. The decompiler's
-// output is in SSA form, where this cannot happen; it does where the
-// decompiler lost a value that merges at the use (the result of a call it
-// could not match with a return). The value at such a use is unknown.
+// A use that the definition's block does not dominate. The decompiler's output is in SSA form, where this cannot
+// happen; it does where the decompiler lost a value that merges at the use (the result of a call it could not match
+// with a return). The value at such a use is unknown.
 .decl UndominatedUse(b: Block, s: Statement, v: Variable)
 UndominatedUse(b, s, v) :-
   Statement_Block(s, b), Statement_Uses(s, v, _), !Statement_Opcode(s, "PHI"),
@@ -202,15 +183,14 @@ FnMayReturn(e, fn) :- Reach(e, x), ReturnBlock(x, fn).
 FnMayReturn(e, fn) :- Reach(e, en), FnEntry(fn, en), !HasReturnBlock(fn).
 // A function left by a jump into another one returns when that one does.
 FnMayReturn(e, fn) :-
-  Reach(e, b), ConstantTargetEdge(b, n), InFunction(b, fn), InFunction(n, other), fn != other,
-  FnMayReturn(e, other).
+  Reach(e, b), ConstantTargetEdge(b, n), InFunction(b, fn), InFunction(n, other), fn != other, FnMayReturn(e, other).
 
 CondMayBeNonZero(e, b) :- Reach(e, b), JumpiBlock(b, _, c), May(e, c, v), v != "0x0".
 CondMayBeZero(e, b) :- Reach(e, b), JumpiBlock(b, _, c), May(e, c, "0x0").
 CondMayBeZero(e, b) :- Reach(e, b), JumpiBlock(b, _, c), May(e, c, "TOP").
 
-// A call through a function pointer: every private function may be the
-// callee, with unknown arguments, and the call may return.
+// A call through a function pointer: every private function may be the callee, with unknown arguments, and the call may
+// return.
 ReachDynCall(e, b) :- Reach(e, b), DynamicPrivateCall(b, _).
 Reach(e, en) :- ReachDynCall(e, _), FnEntry(fn, en), !IsPublicFunction(fn), !DispatcherFn(fn).
 Reach(e, n) :- ReachDynCall(e, b), LocalBlockEdge(b, n).
@@ -220,14 +200,12 @@ May(e, f, "TOP") :- ReachDynCall(e, _), FormalArgs(_, f, _).
 May(e, v, val) :- Reach(e, b), ConstDef(b, v, val).
 May(e, v, "TOP") :- Reach(e, b), OpaqueVar(b, v).
 May(e, v, "TOP") :- Reach(e, b), UndominatedUse(b, _, v).
-May(e, v, "TOP") :-
-  Reach(e, b), InFunction(b, fn), EnteredMidway(fn), Statement_Block(s, b), Statement_Uses(s, v, _).
+May(e, v, "TOP") :- Reach(e, b), InFunction(b, fn), EnteredMidway(fn), Statement_Block(s, b), Statement_Uses(s, v, _).
 May(e, r, val) :- Reach(e, b), PhiDef(b, r, a), May(e, a, val).
 
 May(e, r, "TOP") :- Reach(e, b), UnDef(b, _, r, a), May(e, a, "TOP").
 May(e, r, "0x1") :- Reach(e, b), UnDef(b, "ISZERO", r, a), May(e, a, "0x0").
-May(e, r, "0x0") :-
-  Reach(e, b), UnDef(b, "ISZERO", r, a), May(e, a, x), x != "0x0", x != "TOP".
+May(e, r, "0x0") :- Reach(e, b), UnDef(b, "ISZERO", r, a), May(e, a, x), x != "0x0", x != "TOP".
 
 May(e, r, "TOP") :- Reach(e, b), BinDef(b, _, r, a, _), May(e, a, "TOP").
 May(e, r, "TOP") :- Reach(e, b), BinDef(b, _, r, _, c), May(e, c, "TOP").
@@ -248,26 +226,20 @@ May("empty", v, "0x0") :- Reach("empty", b), Def(b, _, v, _), SelVar(v).
 May("empty", v, "0x0") :- Reach("empty", b), Def(b, _, v, "CALLDATASIZE").
 May("empty", v, "0x0") :- Reach("empty", b), Def(b, _, v, "CALLDATALOAD").
 
-May(e, r, "TOP") :-
-  Reach(e, b), SelBinDef(b, _, r, a, _), May(e, a, x), (x = "TOP" ; x = "GE4").
-May(e, r, "TOP") :-
-  Reach(e, b), SelBinDef(b, _, r, _, c), May(e, c, x), (x = "TOP" ; x = "GE4").
+May(e, r, "TOP") :- Reach(e, b), SelBinDef(b, _, r, a, _), May(e, a, x), (x = "TOP" ; x = "GE4").
+May(e, r, "TOP") :- Reach(e, b), SelBinDef(b, _, r, _, c), May(e, c, x), (x = "TOP" ; x = "GE4").
 
-// The operands of a SUB or XOR on the selector variable, which defines `r`, can have the
-// constant values `x` and `y`.
+// The operands of a SUB or XOR on the selector variable, which defines `r`, can have the constant values `x` and `y`.
 .decl SelBinVals(e: symbol, r: Variable, op: Opcode, x: symbol, y: symbol)
 SelBinVals(e, r, op, x, y) :-
-  Reach(e, b), SelBinDef(b, op, r, a, c), May(e, a, x), May(e, c, y),
-  IS_CONCRETE(x), IS_CONCRETE(y).
+  Reach(e, b), SelBinDef(b, op, r, a, c), May(e, a, x), May(e, c, y), IS_CONCRETE(x), IS_CONCRETE(y).
 May(e, r, val) :- SelBinVals(e, r, "SUB", x, y), val = @sub_256(x, y).
 May(e, r, val) :- SelBinVals(e, r, "XOR", x, y), val = @xor_256(x, y).
 
 // A size of at least 4 against a constant c: decided when c is small enough.
 .decl Ge4Vals(e: symbol, r: Variable, op: Opcode, side: number, y: symbol)
-Ge4Vals(e, r, op, 0, y) :-
-  Reach(e, b), BinDef(b, op, r, a, c), May(e, a, "GE4"), May(e, c, y), IS_CONCRETE(y).
-Ge4Vals(e, r, op, 1, y) :-
-  Reach(e, b), BinDef(b, op, r, a, c), May(e, c, "GE4"), May(e, a, y), IS_CONCRETE(y).
+Ge4Vals(e, r, op, 0, y) :- Reach(e, b), BinDef(b, op, r, a, c), May(e, a, "GE4"), May(e, c, y), IS_CONCRETE(y).
+Ge4Vals(e, r, op, 1, y) :- Reach(e, b), BinDef(b, op, r, a, c), May(e, c, "GE4"), May(e, a, y), IS_CONCRETE(y).
 May(e, r, "TOP") :- Reach(e, b), BinDef(b, _, r, a, c), May(e, a, "GE4"), May(e, c, "GE4").
 May(e, r, "TOP") :- Ge4Vals(e, r, op, _, _), (op = "AND" ; op = "OR").
 // LT(size, c): 0 when c <= 4.  GT(c, size): 0 when c <= 4.
@@ -285,14 +257,11 @@ May(e, r, "0x0") :- Ge4Vals(e, r, "EQ", _, y), @lt_256(y, "0x4") = "0x1".
 May(e, r, "TOP") :- Ge4Vals(e, r, "EQ", _, y), @lt_256(y, "0x4") = "0x0".
 
 // Formal arguments take the values of the actuals at every reached call site.
-May(e, f, val) :-
-  Reach(e, cb), CallGraphEdge(cb, fn), FormalArgs(fn, f, n), ActualArgs(cb, a, n), May(e, a, val).
-May(e, f, "TOP") :-
-  Reach(e, cb), CallGraphEdge(cb, fn), FormalArgs(fn, f, n), !ActualArgs(cb, _, n).
+May(e, f, val) :- Reach(e, cb), CallGraphEdge(cb, fn), FormalArgs(fn, f, n), ActualArgs(cb, a, n), May(e, a, val).
+May(e, f, "TOP") :- Reach(e, cb), CallGraphEdge(cb, fn), FormalArgs(fn, f, n), !ActualArgs(cb, _, n).
 May(k, f, "TOP") :- Key(k), IsPublicFunction(fn), FormalArgs(fn, f, _).
 // A function entered by a jump gets its arguments from no call site.
-May(e, f, "TOP") :-
-  Reach(e, b), ConstantTargetEdge(b, en), FnEntry(fn, en), FormalArgs(fn, f, _).
+May(e, f, "TOP") :- Reach(e, b), ConstantTargetEdge(b, en), FnEntry(fn, en), FormalArgs(fn, f, _).
 
 // A statement reached under a listed key.
 .decl ListedStatement(s: Statement, key: symbol)
@@ -303,22 +272,18 @@ ListedStatement(s, k) :- Listed(k), Reach(k, b), Statement_Block(s, b).
 // A used variable without a value: the fixpoint is incomplete.
 .decl DiagUseNoValue(k: symbol, s: Statement, v: Variable)
 DiagUseNoValue(k, s, v) :-
-  Reach(k, b), Statement_Block(s, b),
-  Statement_Uses(s, v, _), !Statement_Opcode(s, "PHI"), !May(k, v, _).
+  Reach(k, b), Statement_Block(s, b), Statement_Uses(s, v, _), !Statement_Opcode(s, "PHI"), !May(k, v, _).
 
 // A reached JUMPI with no feasible edge.
 .decl DiagDeadJumpi(k: symbol, s: Statement)
-DiagDeadJumpi(k, s) :-
-  Reach(k, b), JumpiBlock(b, s, _), !CondMayBeNonZero(k, b), !CondMayBeZero(k, b).
+DiagDeadJumpi(k, s) :- Reach(k, b), JumpiBlock(b, s, _), !CondMayBeNonZero(k, b), !CondMayBeZero(k, b).
 
-// A value that is neither a token nor canonical hex: equal values could
-// compare as different.
+// A value that is neither a token nor canonical hex: equal values could compare as different.
 .decl DiagNonCanonicalValue(val: symbol)
 DiagNonCanonicalValue(val) :- May(_, _, val), IS_CONCRETE(val), substr(val, 0, 2) != "0x".
 DiagNonCanonicalValue(val) :- May(_, _, val), strlen(val) > 3, substr(val, 2, 1) = "0".
 
-// A reached edge that the decompiler's graph lacks and the constant target
-// of the jump gave.
+// A reached edge that the decompiler's graph lacks and the constant target of the jump gave.
 .decl DiagConstantTargetEdge(k: symbol, s: Statement, address: symbol)
 DiagConstantTargetEdge(k, s, address) :-
   Reach(k, b), ConstantJump(b, s, address), ConstantTargetEdge(b, _), !JumpiBlock(b, _, _).
@@ -328,8 +293,8 @@ DiagConstantTargetEdge(k, s, address) :-
 // Such an edge into a function that takes arguments: their values are unknown.
 .decl DiagJumpIntoFunctionWithArguments(k: symbol, s: Statement)
 DiagJumpIntoFunctionWithArguments(k, s) :-
-  DiagConstantTargetEdge(k, s, _), Statement_Block(s, b), ConstantTargetEdge(b, en),
-  FnEntry(fn, en), FormalArgs(fn, _, _).
+  DiagConstantTargetEdge(k, s, _), Statement_Block(s, b),
+  ConstantTargetEdge(b, en), FnEntry(fn, en), FormalArgs(fn, _, _).
 
 // A reached JUMPI whose pc is unknown.
 .decl DiagUnmappedJumpi(s: Statement)
@@ -338,18 +303,16 @@ DiagUnmappedJumpi(s) :- Reach(_, b), JumpiBlock(b, s, _), !StmtPc(s, _).
 // The decompiler's public function with the selector `val` is entered under the key of `val`.
 .decl EnteredUnderOwnKey(val: symbol)
 EnteredUnderOwnKey(val) :-
-  SelKey(k, val), PublicFunctionSelector(fn, sel), val = @hex_normalized(sel),
-  FnEntry(fn, en), Reach(k, en).
+  SelKey(k, val), PublicFunctionSelector(fn, sel), val = @hex_normalized(sel), FnEntry(fn, en), Reach(k, en).
 
-// The selector of a public function of the decompiler under whose key no
-// function with that selector is entered.
+// The selector of a public function of the decompiler under whose key no function with that selector is entered.
 .decl DiagPublicNotEntered(key: symbol)
 DiagPublicNotEntered(PAD_SELECTOR(val)) :-
-  PublicFunctionSelector(_, sel), sel != "0x00000000", sel != "0xeeeeeeee",
-  val = @hex_normalized(sel), !EnteredUnderOwnKey(val).
+  PublicFunctionSelector(_, sel), sel != "0x00000000", sel != "0xeeeeeeee", val = @hex_normalized(sel),
+  !EnteredUnderOwnKey(val).
 
-// No selector variable was recognised, so every selector key reaches the
-// same code: nothing is pruned in the dispatcher.
+// No selector variable was recognised, so every selector key reaches the same code: nothing is pruned in the
+// dispatcher.
 .decl DiagNoSelVar(pc: symbol)
 DiagNoSelVar("0x0") :- GlobalEntryBlock(_), !SelVar(_).
 
@@ -358,8 +321,8 @@ DiagNoSelVar("0x0") :- GlobalEntryBlock(_), !SelVar(_).
 Comparison("EQ"). Comparison("SUB"). Comparison("XOR"). Comparison("LT"). Comparison("GT").
 Comparison("ISZERO"). Comparison("JUMPI").
 
-// A comparison on a value derived from CALLDATALOAD(0) that has no constant
-// under a selector key: nothing is pruned there.
+// A comparison on a value derived from CALLDATALOAD(0) that has no constant under a selector key: nothing is pruned
+// there.
 .decl DiagSelUnresolved(k: symbol, s: Statement)
 DiagSelUnresolved(k, s) :-
   SelKey(k, _), Reach(k, b), Statement_Block(s, b), Statement_Opcode(s, op), Comparison(op),

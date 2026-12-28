@@ -1,6 +1,5 @@
-// The contract's code, whatever it is entered with: the raw bytecode, the pc of
-// each statement, the edges between blocks, and the variables that are
-// constants.
+// The contract's code, whatever it is entered with: the raw bytecode, the pc of each statement, the edges between
+// blocks, and the variables that are constants.
 
 #pragma once
 #include "../clientlib/decompiler_imports.dl"
@@ -21,12 +20,10 @@
 
 // ------------------------------------------------------- program counters
 
-// The pc of the bytecode instruction a statement of interest was decompiled
-// from. The decompiler maps some JUMPI statements to the PUSH of the jump
-// target right before the JUMPI.
+// The pc of the bytecode instruction a statement of interest was decompiled from. The decompiler maps some JUMPI
+// statements to the PUSH of the jump target right before the JUMPI.
 .decl StmtPc(s: Statement, pc: symbol)
-StmtPc(s, pc) :-
-  Statement_OriginalStatement(s, pc), Statement_Opcode(s, op), RawOpcode(pc, op).
+StmtPc(s, pc) :- Statement_OriginalStatement(s, pc), Statement_Opcode(s, op), RawOpcode(pc, op).
 StmtPc(s, pc) :-
   Statement_Opcode(s, "JUMPI"), Statement_OriginalStatement(s, push),
   RawOpcode(push, pushOp), substr(pushOp, 0, 4) = "PUSH",
@@ -46,8 +43,8 @@ StrictTakenEdge(b, n) :- JumpiBlock(b, _, _), LocalBlockEdge(b, n), !Fallthrough
 .decl StrictFallEdge(b: Block, n: Block)
 StrictFallEdge(b, n) :- JumpiBlock(b, _, _), FallthroughEdge(b, n).
 
-// A JUMPI block that lacks one kind of successor uses its other successors
-// for both outcomes, so a constant condition cannot cut the block off.
+// A JUMPI block that lacks one kind of successor uses its other successors for both outcomes, so a constant condition
+// cannot cut the block off.
 .decl TakenEdge(b: Block, n: Block)
 TakenEdge(b, n) :- StrictTakenEdge(b, n).
 TakenEdge(b, n) :- JumpiBlock(b, _, _), LocalBlockEdge(b, n), !StrictTakenEdge(b, _).
@@ -67,65 +64,54 @@ BlockAt(address, b) :- OriginalStatement_Block(address, b), RawOpcode(address, "
 
 // The jump `s` at the end of block `b` goes to the constant `address`.
 .decl ConstantJump(b: Block, s: Statement, address: symbol)
-ConstantJump(b, s, address) :-
-  (JUMPI(s, target, _) ; JUMP(s, target)), Statement_Block(s, b), Const1(target, address).
+ConstantJump(b, s, address) :- (JUMPI(s, target, _) ; JUMP(s, target)), Statement_Block(s, b), Const1(target, address).
 
-// The constant jump target `address` of block `b` is a successor the decompiler's graph has.
-// A JUMPI whose target is the block it also falls through to has one successor.
+// The constant jump target `address` of block `b` is a successor the decompiler's graph has. A JUMPI whose target is
+// the block it also falls through to has one successor.
 .decl SuccessorAt(b: Block, address: symbol)
 SuccessorAt(b, address) :- ConstantJump(b, _, address), LocalBlockEdge(b, n), BlockAt(address, n).
 
-// A jump with a constant target is an edge to the block at that address,
-// whatever functions the decompiler put its two ends in: the decompiler
-// drops an edge into the first block of a public function unless it comes
-// from the selector comparison it recognised for that function. The edge is
-// added where the decompiler's output has no successor for the jump, to
-// every copy the decompiler made of the target block: which copy runs is not
-// known. Where the output has a successor, that successor is the edge: the
-// target operand of a jump in an inlined block can name a constant of the
+// A jump with a constant target is an edge to the block at that address, whatever functions the decompiler put its two
+// ends in: the decompiler drops an edge into the first block of a public function unless it comes from the selector
+// comparison it recognised for that function. The edge is added where the decompiler's output has no successor for the
+// jump, to every copy the decompiler made of the target block: which copy runs is not known. Where the output has a
+// successor, that successor is the edge: the target operand of a jump in an inlined block can name a constant of the
 // surrounding code that is not where the jump goes.
 .decl ConstantTargetEdge(b: Block, n: Block)
 ConstantTargetEdge(b, n) :-
-  ConstantJump(b, s, address), JUMP(s, _), !LocalBlockEdge(b, _), !CallGraphEdge(b, _),
-  BlockAt(address, n).
+  ConstantJump(b, s, address), JUMP(s, _), !LocalBlockEdge(b, _), !CallGraphEdge(b, _), BlockAt(address, n).
 ConstantTargetEdge(b, n) :-
-  ConstantJump(b, s, address), JumpiBlock(b, s, _), !StrictTakenEdge(b, _),
-  !SuccessorAt(b, address), BlockAt(address, n).
+  ConstantJump(b, s, address), JumpiBlock(b, s, _), !StrictTakenEdge(b, _), !SuccessorAt(b, address),
+  BlockAt(address, n).
 
-// Such an edge into the middle of a function skips the definitions of the
-// blocks before it, so no value in that function is known.
+// Such an edge into the middle of a function skips the definitions of the blocks before it, so no value in that
+// function is known.
 .decl EnteredMidway(fn: Function)
 EnteredMidway(fn) :- ConstantTargetEdge(_, n), InFunction(n, fn), !FunctionEntry(n).
 
-// A block that ends in a jump without a successor of any kind: a jump to an
-// address that is not a constant. It is taken for a return of its function,
-// which is what a jump to an address the function was given is.
+// A block that ends in a jump without a successor of any kind: a jump to an address that is not a constant. It is taken
+// for a return of its function, which is what a jump to an address the function was given is.
 .decl UnresolvedJump(b: Block, s: Statement)
 UnresolvedJump(b, s) :-
-  JUMP(s, _), Statement_Block(s, b), !LocalBlockEdge(b, _), !CallGraphEdge(b, _),
-  !ConstantTargetEdge(b, _).
+  JUMP(s, _), Statement_Block(s, b), !LocalBlockEdge(b, _), !CallGraphEdge(b, _), !ConstantTargetEdge(b, _).
 
-// The call of `fn` at the end of block `cb` passes, as argument `n`, the address of the block
-// the decompiler continues the caller with.
+// The call of `fn` at the end of block `cb` passes, as argument `n`, the address of the block the decompiler continues
+// the caller with.
 .decl CallContinuesAt(cb: Block, fn: Function, n: number)
 CallContinuesAt(cb, fn, n) :-
-  CallGraphEdge(cb, fn), ActualArgs(cb, a, n), Const1(a, address), LocalBlockEdge(cb, next),
-  BlockAt(address, next).
+  CallGraphEdge(cb, fn), ActualArgs(cb, a, n), Const1(a, address), LocalBlockEdge(cb, next), BlockAt(address, next).
 
-// The unresolved jump of block `b` is known to be a return: its target is an argument of the
-// function, and at every call the argument is the address of the block the decompiler
-// continues the caller with.
+// The unresolved jump of block `b` is known to be a return: its target is an argument of the function, and at every
+// call the argument is the address of the block the decompiler continues the caller with.
 .decl JumpIsReturn(b: Block)
 JumpIsReturn(b) :-
   UnresolvedJump(b, s), JUMP(s, target), InFunction(b, fn), FormalArgs(fn, target, n),
   CallGraphEdge(_, fn), 0 = count : { CallGraphEdge(cb, fn), !CallContinuesAt(cb, fn, n) }.
 
-// A block that lacks a successor a block with its last statement has, after
-// the edges above.
+// A block that lacks a successor a block with its last statement has, after the edges above.
 .decl LostEdge(b: Block, s: Statement)
 LostEdge(b, s) :- UnresolvedJump(b, s), !JumpIsReturn(b).
-LostEdge(b, s) :-
-  JumpiBlock(b, s, _), !StrictTakenEdge(b, _), !ConstantTargetEdge(b, _), !ConstantJump(b, s, _).
+LostEdge(b, s) :- JumpiBlock(b, s, _), !StrictTakenEdge(b, _), !ConstantTargetEdge(b, _), !ConstantJump(b, s, _).
 LostEdge(b, s) :-
   JumpiBlock(b, s, _), !StrictTakenEdge(b, _), !ConstantTargetEdge(b, _),
   ConstantJump(b, s, address), !SuccessorAt(b, address).
@@ -175,21 +161,19 @@ BinaryPure("LT"). BinaryPure("GT"). BinaryPure("SLT"). BinaryPure("SGT"). Binary
 BinaryPure("AND"). BinaryPure("OR"). BinaryPure("XOR"). BinaryPure("BYTE").
 BinaryPure("SHL"). BinaryPure("SHR"). BinaryPure("SAR").
 
-// The decompiler's constant value for `v` is certain. Variable_Value also holds values guessed
-// by the decompiler's memory model (an MLOAD of an array length) and by a heuristic for the
-// formals of public functions. A value is trusted only when it is a pushed constant or a pure
-// operation folded over trusted operands.
+// The decompiler's constant value for `v` is certain. Variable_Value also holds values guessed by the decompiler's
+// memory model (an MLOAD of an array length) and by a heuristic for the formals of public functions. A value is trusted
+// only when it is a pushed constant or a pure operation folded over trusted operands.
 .decl Trusted(v: Variable)
 Trusted(v) :- Def(_, _, v, "CONST"), Variable_Value(v, _).
-Trusted(v) :-
-  Def(_, s, v, op), UnaryPure(op), Variable_Value(v, _), Statement_Uses(s, a, 0), Trusted(a).
+Trusted(v) :- Def(_, s, v, op), UnaryPure(op), Variable_Value(v, _), Statement_Uses(s, a, 0), Trusted(a).
 Trusted(v) :-
   Def(_, s, v, op), BinaryPure(op), Variable_Value(v, _),
-  Statement_Uses(s, a, 0), Trusted(a), Statement_Uses(s, c, 1), Trusted(c).
+  Statement_Uses(s, a, 0), Trusted(a),
+  Statement_Uses(s, c, 1), Trusted(c).
 
-// The decompiler writes some values with leading zero digits. Values are
-// compared as strings below, so every value enters in the canonical form the
-// arithmetic functors return: lower case, without leading zeros.
+// The decompiler writes some values with leading zero digits. Values are compared as strings below, so every value
+// enters in the canonical form the arithmetic functors return: lower case, without leading zeros.
 .decl TrustedValue(v: Variable, val: symbol)
 TrustedValue(v, val) :- Trusted(v), Variable_Value(v, raw), val = @hex_normalized(raw).
 

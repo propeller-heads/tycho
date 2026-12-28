@@ -1,8 +1,7 @@
-// Call sites: for every CALL, STATICCALL, DELEGATECALL and CALLCODE reached
-// under a listed entry key, the constant addresses it can call, where any
-// other address comes from, and the selector of its input when the code fixes
-// it. DELEGATECALL and CALLCODE run other code on this contract's storage, so
-// they are looked for under every entry key, like the writers.
+// Call sites: for every CALL, STATICCALL, DELEGATECALL and CALLCODE reached under a listed entry key, the constant
+// addresses it can call, where any other address comes from, and the selector of its input when the code fixes it.
+// DELEGATECALL and CALLCODE run other code on this contract's storage, so they are looked for under every entry key,
+// like the writers.
 
 #pragma once
 #include "../clientlib/guards.dl"
@@ -10,16 +9,12 @@
 #include "reach.dl"
 #include "storage.dl"
 
-// `s` calls the address `target` by the opcode `op`. The call's input is the `length` bytes of
-// memory from `start`.
+// `s` calls the address `target` by the opcode `op`. The call's input is the `length` bytes of memory from `start`.
 .decl ExternalCall(s: Statement, op: symbol, target: Variable, start: Variable, length: Variable)
 ExternalCall(s, "CALL", target, start, length) :- CALL(s, _, target, _, start, length, _, _, _).
-ExternalCall(s, "CALLCODE", target, start, length) :-
-  CALLCODE(s, _, target, _, start, length, _, _, _).
-ExternalCall(s, "STATICCALL", target, start, length) :-
-  STATICCALL(s, _, target, start, length, _, _, _).
-ExternalCall(s, "DELEGATECALL", target, start, length) :-
-  DELEGATECALL(s, _, target, start, length, _, _, _).
+ExternalCall(s, "CALLCODE", target, start, length) :- CALLCODE(s, _, target, _, start, length, _, _, _).
+ExternalCall(s, "STATICCALL", target, start, length) :- STATICCALL(s, _, target, start, length, _, _, _).
+ExternalCall(s, "DELEGATECALL", target, start, length) :- DELEGATECALL(s, _, target, start, length, _, _, _).
 
 // The external call `s` is reached under a listed key.
 .decl ListedCall(s: Statement)
@@ -32,8 +27,7 @@ SharesStorage("DELEGATECALL"). SharesStorage("CALLCODE").
 // The keys under which a call matters.
 .decl CallKey(s: Statement, key: symbol)
 CallKey(s, k) :- ExternalCall(s, _, _, _, _), ListedStatement(s, k).
-CallKey(s, k) :-
-  ExternalCall(s, op, _, _, _), SharesStorage(op), Statement_Block(s, b), Reach(k, b).
+CallKey(s, k) :- ExternalCall(s, op, _, _, _), SharesStorage(op), Statement_Block(s, b), Reach(k, b).
 
 // The external call at `pc` is reached under the listed `key`.
 .decl CallSite(pc: symbol, op: symbol, key: symbol)
@@ -41,36 +35,34 @@ CallSite(pc, op, k) :- ExternalCall(s, op, _, _, _), ListedStatement(s, k), Stmt
 
 // The calls that run other code on this contract's storage, under every key.
 .decl DelegateSite(pc: symbol, op: symbol, key: symbol)
-DelegateSite(pc, op, k) :-
-  ExternalCall(s, op, _, _, _), SharesStorage(op), CallKey(s, k), StmtPc(s, pc).
+DelegateSite(pc, op, k) :- ExternalCall(s, op, _, _, _), SharesStorage(op), CallKey(s, k), StmtPc(s, pc).
 
 #define HEX_DIGITS(val) (strlen(val) - 2)
 // A constant with all the 64 digits of a word: "0x00…04" for "0x4".
-#define WORD(val) cat("0x", cat(substr("0000000000000000000000000000000000000000000000000000000000000000", 0, 64 - HEX_DIGITS(val)), substr(val, 2, 64)))
+#define WORD(val) \
+  cat("0x", cat(substr("0000000000000000000000000000000000000000000000000000000000000000", 0, 64 - HEX_DIGITS(val)), \
+                substr(val, 2, 64)))
 
 // ------------------------------------------------------------- targets
-// The values the target may have, as reach.dl computes them: through internal
-// calls, over all places a shared helper is called from.
+// The values the target may have, as reach.dl computes them: through internal calls, over all places a shared helper is
+// called from.
 
 // The target of the call at `pc` can have the value `val`: a constant, TOP or GE4.
 .decl TargetValue(pc: symbol, val: symbol)
-TargetValue(pc, val) :-
-  ExternalCall(s, _, target, _, _), CallKey(s, k), StmtPc(s, pc), May(k, target, val).
+TargetValue(pc, val) :- ExternalCall(s, _, target, _, _), CallKey(s, k), StmtPc(s, pc), May(k, target, val).
 
 // The call at `pc` has a target that is not fully known.
 .decl OpenTarget(pc: symbol)
 OpenTarget(pc) :- TargetValue(pc, val), (val = "TOP" ; val = "GE4").
 
-// Where the decompiler merges several callers of a function, it no longer knows
-// after the return whose stack it is. A target that is not a constant then also
-// gets the other callers' values: return addresses, lengths, masks. Next to an
-// unknown value, a constant counts only when it looks like an address: 9 to 20
-// bytes, and not a mask.
+// Where the decompiler merges several callers of a function, it no longer knows after the return whose stack it is. A
+// target that is not a constant then also gets the other callers' values: return addresses, lengths, masks. Next to an
+// unknown value, a constant counts only when it looks like an address: 9 to 20 bytes, and not a mask.
 .decl ConstantTarget(pc: symbol, val: symbol)
 ConstantTarget(pc, val) :- TargetValue(pc, val), !OpenTarget(pc).
 ConstantTarget(pc, val) :-
-  TargetValue(pc, val), IS_CONCRETE(val), HEX_DIGITS(val) > 16, HEX_DIGITS(val) <= 40,
-  substr(val, 2, 16) != "ffffffffffffffff".
+  TargetValue(pc, val), IS_CONCRETE(val),
+  HEX_DIGITS(val) > 16, HEX_DIGITS(val) <= 40, substr(val, 2, 16) != "ffffffffffffffff".
 
 // The call at `pc` can go to `target`: an address of 20 bytes, or "unknown".
 .decl CallTarget(pc: symbol, target: symbol)
@@ -79,14 +71,12 @@ CallTarget(pc, cat("0x", substr(WORD(val), 26, 40))) :- ConstantTarget(pc, val).
 CallTarget(pc, "unknown") :- OpenTarget(pc).
 
 // ------------------------------------------------- where a target is from
-// The target followed backwards under one key, through PHIs, masks and the
-// arguments and results of internal functions, to the variables that are none
-// of these. A value that went through memory ends at the MLOAD.
+// The target followed backwards under one key, through PHIs, masks and the arguments and results of internal functions,
+// to the variables that are none of these. A value that went through memory ends at the MLOAD.
 
 // `v` is the value of a storage construct, which the read item `id` stands for.
 .decl StoredValue(v: Variable, id: symbol)
-StoredValue(v, cat("read:", name)) :-
-  StorageLoadWithLoc(_, loc, cons, v), ConstructName(loc, cons, name, _).
+StoredValue(v, cat("read:", name)) :- StorageLoadWithLoc(_, loc, cons, v), ConstructName(loc, cons, name, _).
 
 // The target of the call at `pc` can come from `v` under `key`.
 .decl TargetSlice(pc: symbol, key: symbol, v: Variable)
@@ -97,12 +87,9 @@ TargetSlice(pc, k, from) :-
 // `v` in block `b` is `from` with other upper bits, or one of several such.
 .decl SliceStep(b: Block, v: Variable, from: Variable)
 SliceStep(b, v, from) :- PHI(s, from, v), Statement_Block(s, b).
-SliceStep(b, v, from) :-
-  (AND(s, from, mask, v) ; AND(s, mask, from, v)), Const1(mask, _),
-  Statement_Block(s, b).
+SliceStep(b, v, from) :- (AND(s, from, mask, v) ; AND(s, mask, from, v)), Const1(mask, _), Statement_Block(s, b).
 SliceStep(b, v, from) :- FormalArgs(fn, v, n), CallGraphEdge(b, fn), ActualArgs(b, from, n).
-SliceStep(b, v, from) :-
-  ActualReturnArgs(b, v, n), FunctionCallReturn(b, fn, _), FormalReturnArgs(fn, from, n).
+SliceStep(b, v, from) :- ActualReturnArgs(b, v, n), FunctionCallReturn(b, fn, _), FormalReturnArgs(fn, from, n).
 
 // The search for the source of the target ends at `v`: it cannot be followed further back.
 .decl SliceEnd(pc: symbol, v: Variable)
@@ -118,17 +105,14 @@ TargetSource(pc, op) :-
 // Where reach.dl takes a value on the way as unknown, the sources found are not all.
 TargetSource(pc, "unknown") :- OpenTarget(pc), SliceEnd(pc, v), !Statement_Defines(_, v, _).
 TargetSource(pc, "unknown") :- OpenTarget(pc), TargetSlice(pc, _, v), UndominatedUse(_, _, v).
-TargetSource(pc, "unknown") :-
-  OpenTarget(pc), TargetSlice(pc, _, v), Variable_Function(v, fn), EnteredMidway(fn).
-TargetSource(pc, "unknown") :-
-  OpenTarget(pc), TargetSlice(pc, k, v), FormalArgs(_, v, _), ReachDynCall(k, _).
+TargetSource(pc, "unknown") :- OpenTarget(pc), TargetSlice(pc, _, v), Variable_Function(v, fn), EnteredMidway(fn).
+TargetSource(pc, "unknown") :- OpenTarget(pc), TargetSlice(pc, k, v), FormalArgs(_, v, _), ReachDynCall(k, _).
 TargetSource(pc, "unknown") :- OpenTarget(pc), !TargetSlice(pc, _, _).
 
 // ------------------------------------------------------------ selectors
-// The input of a call lies in memory. Gigahorse's memory model gives a memory
-// address as an allocation and a byte offset. The first word of the input is
-// what an MSTORE writes at the input's start, in a block from which the call
-// can be reached.
+// The input of a call lies in memory. Gigahorse's memory model gives a memory address as an allocation and a byte
+// offset. The first word of the input is what an MSTORE writes at the input's start, in a block from which the call can
+// be reached.
 
 // The input of `call` is shorter than 4 bytes, so it holds no selector.
 .decl ShortInput(call: Statement)
@@ -138,17 +122,15 @@ ShortInput(call) :- ExternalCall(call, _, _, _, length), Variable_NumericValue(l
 .decl FirstWord(call: Statement, v: Variable)
 FirstWord(call, v) :-
   CallKey(call, _), !ShortInput(call), ExternalCall(call, _, _, start, _),
-  Variable_SymbolicValue(start, startAddress),
-  FreePointerBasedValuesNumDiffNoMemReuse(address, startAddress, 0), Variable_SymbolicValue(at, address),
-  MSTORE(write, at, v), Statement_Block(write, writeBlock), Statement_Block(call, callBlock),
-  LocalBlockCanReach(writeBlock, callBlock).
+  Variable_SymbolicValue(start, startAddress), Variable_SymbolicValue(at, address),
+  FreePointerBasedValuesNumDiffNoMemReuse(address, startAddress, 0),
+  MSTORE(write, at, v),
+  Statement_Block(write, writeBlock), Statement_Block(call, callBlock), LocalBlockCanReach(writeBlock, callBlock).
 
-// `selector` is the first 4 bytes of the constant `v`, the first word of a call's input.
-// A constant with four zero bytes on top is taken for data, as in the input
-// of a precompile, and gives no selector.
+// `selector` is the first 4 bytes of the constant `v`, the first word of a call's input. A constant with four zero
+// bytes on top is taken for data, as in the input of a precompile, and gives no selector.
 .decl WordSelector(v: Variable, selector: symbol)
-WordSelector(v, substr(WORD(val), 0, 10)) :-
-  FirstWord(_, v), Const1(v, val), HEX_DIGITS(val) > 56.
+WordSelector(v, substr(WORD(val), 0, 10)) :- FirstWord(_, v), Const1(v, val), HEX_DIGITS(val) > 56.
 
 // The call at `pc` can have a selector that is not known.
 .decl UnknownSelector(pc: symbol)
@@ -161,29 +143,25 @@ SelectorAt(pc, selector) :- FirstWord(call, v), StmtPc(call, pc), WordSelector(v
 
 // The call at `pc` always has this selector.
 .decl CallSelector(pc: symbol, selector: symbol)
-CallSelector(pc, selector) :-
-  SelectorAt(pc, selector), !UnknownSelector(pc), 1 = count : { SelectorAt(pc, _) }.
+CallSelector(pc, selector) :- SelectorAt(pc, selector), !UnknownSelector(pc), 1 = count : { SelectorAt(pc, _) }.
 
 // `copy` copies the call data as a whole to the memory address `to`.
 .decl CopiesCalldata(copy: Statement, to: Variable)
-CopiesCalldata(copy, to) :-
-  CALLDATACOPY(copy, to, offset, size), Const1(offset, "0x0"), CALLDATASIZE(_, size).
+CopiesCalldata(copy, to) :- CALLDATACOPY(copy, to, offset, size), Const1(offset, "0x0"), CALLDATASIZE(_, size).
 
-// A call that passes the call data on as it is, as a proxy does: all of it is
-// copied to the place in memory where the call's input starts.
+// A call that passes the call data on as it is, as a proxy does: all of it is copied to the place in memory where the
+// call's input starts.
 .decl ForwardsInput(pc: symbol)
 ForwardsInput(pc) :-
   CallKey(call, _), ExternalCall(call, _, _, start, length), CALLDATASIZE(_, length),
   CopiesCalldata(copy, to), (to = start ; Const1(to, address), Const1(start, address)),
-  Statement_Block(copy, copyBlock), Statement_Block(call, callBlock),
-  LocalBlockCanReach(copyBlock, callBlock), StmtPc(call, pc).
+  Statement_Block(copy, copyBlock), Statement_Block(call, callBlock), LocalBlockCanReach(copyBlock, callBlock),
+  StmtPc(call, pc).
 
 // The contract passes its call data on as it is in a DELEGATECALL, as a proxy does.
 .decl ForwardsToDelegate()
-ForwardsToDelegate() :-
-  ForwardsInput(pc), ExternalCall(s, "DELEGATECALL", _, _, _), StmtPc(s, pc).
+ForwardsToDelegate() :- ForwardsInput(pc), ExternalCall(s, "DELEGATECALL", _, _, _), StmtPc(s, pc).
 
 // Names from the decompiler's signature database for the selectors found.
 .decl SelectorSignature(selector: symbol, signature: symbol)
-SelectorSignature(selector, signature) :-
-  CallSelector(_, selector), ConstantPossibleSigHash(_, selector, signature).
+SelectorSignature(selector, signature) :- CallSelector(_, selector), ConstantPossibleSigHash(_, selector, signature).
