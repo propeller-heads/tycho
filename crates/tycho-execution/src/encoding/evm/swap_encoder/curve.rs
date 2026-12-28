@@ -21,11 +21,19 @@ use crate::encoding::{
 /// `taker(20) | min_amount_in(32) | max_amount_in(32) | fee(32) | nonce(8) | deadline(4) |
 /// signature(65)`.
 const GRANT_LEN: usize = 20 + 32 + 32 + 32 + 8 + 4 + 65;
+/// Byte length of the observation time, in microseconds, of the Pyth report that a grant for a
+/// policy that checks a report (`FyndPolicy` version 2) signs.
+const REPORT_TIME_LEN: usize = 8;
+/// The longest signed Pyth report `PythReportBank` accepts (`MAX_UPDATE_BYTES`).
+const MAX_REPORT_LEN: usize = 301;
 
 /// Encodes a swap on a Curve pool through the given executor address.
 ///
 /// A swap whose `user_data` holds a grant for the pool's policy carries the grant after the pool
-/// data. The executor submits it to the policy before the swap.
+/// data. The executor submits it to the policy before the swap. A grant for a policy that checks a
+/// Pyth report carries the report's observation time and the signed report after the grant:
+/// `grant(193) | report_time_us(8) | report(1 to 301)`, and the executor delivers the report to
+/// `PythReportBank` before it submits the grant.
 ///
 /// # Fields
 /// * `executor_address` - The address of the executor contract that will perform the swap.
@@ -225,9 +233,13 @@ impl SwapEncoder for CurveSwapEncoder {
 
         let mut encoded = args.abi_encode_packed();
         if let Some(grant) = swap.user_data() {
-            if grant.len() != GRANT_LEN {
+            let report_len = grant
+                .len()
+                .saturating_sub(GRANT_LEN + REPORT_TIME_LEN);
+            if grant.len() != GRANT_LEN && !(1..=MAX_REPORT_LEN).contains(&report_len) {
                 return Err(EncodingError::InvalidInput(format!(
-                    "Curve grant user_data must be {GRANT_LEN} bytes, got {}",
+                    "Curve grant user_data must be {GRANT_LEN} bytes, or {GRANT_LEN} + \
+                     {REPORT_TIME_LEN} + a report of 1 to {MAX_REPORT_LEN} bytes; got {}",
                     grant.len()
                 )));
             }
@@ -680,14 +692,30 @@ mod tests {
     }
 
     #[test]
-    fn test_curve_encode_rejects_grant_of_wrong_length() {
-        let swap = twocrypto_usdc_weth_swap(Bytes::from(vec![0u8; GRANT_LEN - 1]));
+    fn test_curve_encode_grant_with_report() {
+        let grant = [vec![0x11; GRANT_LEN], vec![0x22; REPORT_TIME_LEN], vec![0x33; 112]].concat();
+
+        let encoded_swap =
+            encode_twocrypto_swap(&twocrypto_usdc_weth_swap(Bytes::from(grant.clone()))).unwrap();
+
+        // token in, token out, pool, pool type, i and j, then the user data as it is.
+        assert_eq!(encoded_swap.len(), 20 + 20 + 20 + 1 + 1 + 1 + grant.len());
+        assert!(encoded_swap.ends_with(&grant));
+    }
+
+    #[rstest]
+    #[case::short_grant(GRANT_LEN - 1)]
+    #[case::grant_and_time_without_report(GRANT_LEN + REPORT_TIME_LEN)]
+    #[case::report_too_long(GRANT_LEN + REPORT_TIME_LEN + MAX_REPORT_LEN + 1)]
+    fn test_curve_encode_rejects_grant_of_wrong_length(#[case] len: usize) {
+        let swap = twocrypto_usdc_weth_swap(Bytes::from(vec![0u8; len]));
 
         assert_eq!(
             encode_twocrypto_swap(&swap).unwrap_err(),
-            EncodingError::InvalidInput(
-                "Curve grant user_data must be 193 bytes, got 192".to_string()
-            )
+            EncodingError::InvalidInput(format!(
+                "Curve grant user_data must be 193 bytes, or 193 + 8 + a report of 1 to 301 \
+                 bytes; got {len}"
+            ))
         );
     }
 }
