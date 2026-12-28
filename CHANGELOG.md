@@ -1,3 +1,10 @@
+## [0.581.1](https://github.com/propeller-heads/tycho/compare/0.581.0...0.581.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **indexer:** revert giving new DCI params to every component ([18df2e5](https://github.com/propeller-heads/tycho/commit/18df2e558f6c6a8ba1ea7b4f0a787da67a8e34a7))
+
 ## [0.581.0](https://github.com/propeller-heads/tycho/compare/0.580.0...0.581.0) (2026-12-28)
 
 
