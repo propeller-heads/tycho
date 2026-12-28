@@ -2,14 +2,14 @@
 // constant under that key or is settled by an earlier test of the same value.
 //
 // An entry key is a 4-byte selector (calldata of at least 4 bytes that starts with it), "empty" (calldata of size 0) or
-// "other" (calldata of at least 4 bytes whose selector the code does not know, see UNKNOWN_SELECTOR). The selector
-// dispatcher is ordinary code: the selector variable is a constant of the key, so constant pruning picks the path
-// through it.
+// "other" (all other calldata: 1 to 3 bytes, or at least 4 bytes whose selector the code does not know, see
+// UNKNOWN_SELECTOR). The selector dispatcher is ordinary code: the selector variable is a constant of the key, so
+// constant pruning picks the path through it.
 //
 // One monotone fixpoint over (entry key, block) and (entry key, variable, possible value). A variable's value set holds
 // canonical hex values and the tokens
 //   TOP    anything,
-//   GE4    the value of CALLDATASIZE under a key with a selector: some size >= 4.
+//   GE4    a value of CALLDATASIZE under every key but "empty": some size >= 4.
 // An edge is followed when the value set of the condition allows it and no earlier test refutes it (RefutedEdge), so
 // pruning never negates a relation of the fixpoint: a missing "may be non-zero" fact is what prunes. Every variable
 // used in a reached block gets at least one value (TOP when nothing better is known); the Diag* relations at the end
@@ -94,7 +94,7 @@ SelKey(PAD_SELECTOR(val), val) :- ContractSelector(val).
 SelKey(key, val) :- EntryRequest(key), key != "empty", key != "all-public", val = @hex_normalized(key).
 SelKey("other", UNKNOWN_SELECTOR).
 
-// Keys with at least 4 bytes of calldata.
+// Keys of calls with calldata.
 .decl DataKey(key: symbol)
 DataKey(key) :- SelKey(key, _).
 
@@ -252,6 +252,7 @@ May(e, r, val) :- BinVals(e, r, "OR", x, y), val = @or_256(x, y).
 // Key-dependent values.
 May(k, v, val) :- SelKey(k, val), Reach(k, b), Def(b, _, v, _), SelVar(v).
 May(k, v, "GE4") :- DataKey(k), Reach(k, b), Def(b, _, v, "CALLDATASIZE").
+May("other", v, size) :- Reach("other", b), Def(b, _, v, "CALLDATASIZE"), (size = "0x1" ; size = "0x2" ; size = "0x3").
 May(k, v, "TOP") :- DataKey(k), Reach(k, b), Def(b, _, v, "CALLDATALOAD").
 May("empty", v, "0x0") :- Reach("empty", b), Def(b, _, v, _), SelVar(v).
 May("empty", v, "0x0") :- Reach("empty", b), Def(b, _, v, "CALLDATASIZE").

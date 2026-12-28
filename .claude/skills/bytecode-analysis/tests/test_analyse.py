@@ -364,6 +364,24 @@ class MixedUpStackValues(unittest.TestCase):
 
 
 @needs_image
+class InputLength(unittest.TestCase):
+    def test_writers_by_the_length_of_the_input(self):
+        # A hand-written contract that tells calls apart by the length of the input alone.
+        # 0x00 CALLDATASIZE ISZERO PUSH1 0x1a JUMPI
+        # 0x05 PUSH1 4 CALLDATASIZE LT PUSH1 0x14 JUMPI
+        # 0x0c SLOAD(0) POP SLOAD(1) POP STOP    4 bytes and more
+        # 0x14 JUMPDEST SSTORE(0, 1) STOP        1 to 3 bytes
+        # 0x1a JUMPDEST SSTORE(1, 1) STOP        no input
+        code = "3615601a57" + "60043610601457" + "5f5450" "60015450" "00" + "5b60015f5500" + "5b600160015500"
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "contract.hex"
+            file.write_text(code)
+            listed, _ = outputs_of_code(file, "ethereum", "0x" + "11" * 20, ("0x11111111",))
+        self.assertEqual({read["id"]: read["writers"] for read in listed["reads"]}, {
+            "read:slot(0x0)": [{"selector": "other"}], "read:slot(0x1)": [{"selector": "empty"}]})
+
+
+@needs_image
 class RepeatedTest(unittest.TestCase):
     """Two hand-written contracts that call the address in the call data, test the success of the call and
     test it again."""
@@ -785,6 +803,13 @@ class FollowedCalls(unittest.TestCase):
                          {f"{self.ROOT} call 0xa: CALL with an unknown selector to {self.POOL}"})
         self.assertEqual(self.tree(analyse.Example(self.POOL, self.SWAP, "transaction")).missing, set())
 
+    def test_input_shorter_than_a_selector_is_missing(self):
+        self.calls[self.ROOT][0]["selector"] = None
+        tree = self.tree(analyse.Example(self.POOL, "0x12ab", "transaction"))
+        self.assertEqual(tree.missing, {
+            f"{self.ROOT} call 0xa: CALL with the input 0x12ab to {self.POOL}, too short for an entry key"})
+        self.assertEqual(list(tree.contracts), [self.ROOT])
+
     def test_failed_analysis_is_kept_apart(self):
         self.unusable = {self.ADMIN}
         tree = self.tree(self.pool())
@@ -820,21 +845,23 @@ class Examples(unittest.TestCase):
                 self.load(f"examples:\n  - {entry}\n")
 
     def test_calls_of_a_transaction(self):
-        # A calls B, B delegates to C, and after both returned A calls B again without input.
+        # A calls B, B delegates to C, and after both returned A calls B again without input and with 2 bytes.
         c = "0x" + "c" * 40
         root = {"to": self.A, "calls": [
             {"to": self.B, "input": "0x022c0d9f" + "00" * 32, "calls": [{"to": c, "input": "0x11111111"}]},
-            {"to": self.B, "input": "0x"}]}
+            {"to": self.B, "input": "0x"}, {"to": self.B, "input": "0x12ab"}]}
         def step(depth, pc, op, to="0x0"):
             return {"depth": depth, "pc": pc, "op": op, "stack": [to, "0x5208"]}
         steps = [step(1, 5, "CALL", self.B), step(2, 6, "DELEGATECALL", c), step(3, 0, "STOP"), step(2, 7, "STOP"),
-                 step(1, 8, "CALL", self.B), step(2, 0, "STOP"), step(1, 9, "STOP")]
+                 step(1, 8, "CALL", self.B), step(2, 0, "STOP"), step(1, 9, "CALL", self.B), step(2, 0, "STOP"),
+                 step(1, 10, "STOP")]
         with mock.patch.object(analyse, "rpc_url", lambda chain: "unused"), \
                 mock.patch.object(analyse, "rpc", side_effect=[root, {"structLogs": steps}]):
             found = analyse.traced_calls("base", "0x01")
         self.assertEqual(found, {(self.A, "0x5"): {analyse.Example(self.B, "0x022c0d9f", "transaction")},
                                  (self.B, "0x6"): {analyse.Example(c, "0x11111111", "transaction")},
-                                 (self.A, "0x8"): {analyse.Example(self.B, "empty", "transaction")}})
+                                 (self.A, "0x8"): {analyse.Example(self.B, "empty", "transaction")},
+                                 (self.A, "0x9"): {analyse.Example(self.B, "0x12ab", "transaction")}})
 
 
 class CompiledClient(unittest.TestCase):

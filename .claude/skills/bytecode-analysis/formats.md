@@ -127,11 +127,11 @@ what the given entry keys can reach in one contract.
   `unmodelled` (the decompiler could not name the construct; one entry per site, `id`
   `read:unmodelled@<pc>`).
   `writers` lists every entry key under which a statement that writes bytes of the construct is
-  reached, listed keys or not. `selector` is a selector, `empty`, or `other` for a call whose
-  selector the code compares against nothing. An unmodelled read has every key that reaches a
-  storage write. `code` is given for a writer in another contract that runs on the same storage by
-  DELEGATECALL, and names it; `analyse.py --follow` finds those. Who may call a writer is not
-  listed.
+  reached, listed keys or not. `selector` is a selector, `empty`, or `other` for any other
+  input: 1 to 3 bytes, or a selector the code compares against nothing. An unmodelled read has
+  every key that reaches a storage write. `code` is given for a writer in another contract that
+  runs on the same storage by DELEGATECALL, and names it; `analyse.py --follow` finds those. Who
+  may call a writer is not listed.
 - `calls` holds one entry per CALL, STATICCALL, DELEGATECALL and CALLCODE reachable from an entry
   key, `id` `call:<pc>`. `targets` holds every constant address it can call, over all
   places a shared helper is called from, and `unknown` when it can call an address that is not a

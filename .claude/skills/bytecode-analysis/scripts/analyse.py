@@ -560,7 +560,7 @@ ALL_KEYS = None  # as the keys of a guest: every function of it can be entered
 @dataclass(frozen=True)
 class Example:
     target: str  # an address, or `none` for a call that is not made
-    key: str | None  # the entry key of the call's input
+    key: str | None  # the entry key of the call's input, or the input itself when it has 1 to 3 bytes
     origin: str
 
 
@@ -617,7 +617,7 @@ def traced_calls(chain: str, transaction: str) -> dict[tuple[str, str], set[Exam
             if int(entered["to"], 16) != int(step["stack"][-2], 16) % 2**160:
                 fail(f"the two traces of {transaction} do not fit together at pc {step['pc']:#x}")
             call_input = entered.get("input", "0x")
-            key = call_input[:10] if len(call_input) >= 10 else "empty"
+            key = call_input[:10] if call_input != "0x" else "empty"
             found[frames[-1]["to"].lower(), hex(step["pc"])].add(Example(entered["to"].lower(), key, "transaction"))
     return found
 
@@ -706,6 +706,9 @@ class CallTree:
                     self.lines.setdefault(address, set()).add(
                         f"  {site['pc']:>6} {site['op']:<12} {target} {names} ({origins})")
                     if why_not:
+                        continue
+                    if short := sorted(key for key in entered if not KEY.fullmatch(key)):
+                        self.missing.add(f"{place}the input {', '.join(short)} to {target}, too short for an entry key")
                         continue
                     if not entered:
                         self.missing.add(f"{place}an unknown selector to {target}")
