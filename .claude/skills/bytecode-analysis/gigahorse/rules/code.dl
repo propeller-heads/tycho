@@ -9,15 +9,15 @@
 
 // The disassembly the decompiler started from, next to its output directory.
 .decl RawOpcode(pc: symbol, op: Opcode)
-.input RawOpcode(IO="file", filename="../Statement_Opcode.facts", delimiter="\t")
+.input RawOpcode(filename="../Statement_Opcode.facts")
 
 // The instruction at `next` follows the one at `pc` in the bytecode.
 .decl RawNext(pc: symbol, next: symbol)
-.input RawNext(IO="file", filename="../Statement_Next.facts", delimiter="\t")
+.input RawNext(filename="../Statement_Next.facts")
 
 // The PUSH at `pc` pushes `value`.
 .decl RawPushValue(pc: symbol, value: symbol)
-.input RawPushValue(IO="file", filename="../PushValue.facts", delimiter="\t")
+.input RawPushValue(filename="../PushValue.facts")
 
 // ------------------------------------------------------- program counters
 

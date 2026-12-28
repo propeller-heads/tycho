@@ -73,7 +73,7 @@ SelTaint(v) :-
 // ("0x00d8088a"), "empty", or "all-public" for every selector of the contract
 // plus "empty". The file sits at a fixed place in the container.
 .decl EntryRequest(key: symbol)
-.input EntryRequest(IO="file", filename="/analysis/entry_keys.facts", delimiter="\t")
+.input EntryRequest(filename="/analysis/entry_keys.facts")
 
 // Constants the code compares the selector with, and the selectors of the
 // decompiler's public functions. Those functions alone are not enough:
