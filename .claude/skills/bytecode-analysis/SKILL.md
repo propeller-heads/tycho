@@ -61,11 +61,12 @@ Without `--follow` the command lists the one contract.
 
 - An **entry key** is the selector a call enters the contract with, or `empty` for a call
   without input. `--follow` finds the keys of the contracts it reaches. Compare them with traces of
-  real swaps and quotes: the selector of every frame that enters a contract, callbacks included. `--all-public` lists every selector instead; use
-  it for an executor, where every function the router can call is in scope.
-- Without `--follow`, analyse the code that runs: for a proxy, the implementation's address. For bytecode that is not
-  on chain (an executor before deployment), pass `--code <hex file>` with the address it will be
-  analysed under.
+  real swaps and quotes: the selector of every frame that enters a contract, callbacks included.
+  `--all-public` lists every selector instead; use it for an executor, where every function the
+  router can call is in scope.
+- Without `--follow`, analyse the code that runs: for a proxy, the implementation's address. For
+  bytecode that is not on chain (an executor before deployment), pass `--code <hex file>` with the
+  address it will be analysed under.
 - Which contracts: every contract in which a swap or a quote executes code, except a traded token
   that the swap calls only through the standard ERC-20 selectors. Any other exclusion needs
   evidence and is a decision for the person.
@@ -80,6 +81,20 @@ Read the result in this order:
 2. `contract.diagnostics`. The list is complete there, but wider than the code.
 3. `reads` with their `writers`, `calls` (one entry for a shared helper, with the
    constant targets of all its callers), `env` with `flows_to`, then `branches`.
+
+To look behind an entry of a list, take the first of these that answers the question:
+
+1. The verified source.
+2. `<chain>-<address>.tac`, the code as the decompiler sees it: blocks of single steps with named
+   values, and the blocks before and after each. The `pc` of the lists stands at the end of a line,
+   as the decompiler renumbers what it copies or moves. Search for it, do not read the file from
+   the top: `grep -n '// 0x1663$' <file>.tac`. Before a write, look for a comparison with `CALLER`
+   to see who may make it.
+3. `<chain>-<address>.hex`, the bytecode itself, for code the decompiler lost (`lost edge`,
+   `referenced unreachable block`) or a statement of the `.tac` file that looks wrong:
+   `cast disassemble "$(cat <file>.hex)"`.
+
+`--follow` writes both also for code that has no list because only its writers matter.
 
 ## Coverage and the check
 
@@ -110,7 +125,7 @@ Read the result in this order:
      it, do not decide around it.
    - A **writer** names a function that can change what a swap reads. Look up in the source who may
      call it and which event it emits, before deciding how the integration follows the change.
-     Without verified source, take both from the bytecode and past transactions.
+     Without verified source, take both from the `.tac` file and past transactions.
    - An **open item** closes, in this order of preference: by a test case that executes it (the
      reverting edge of a guard is executed by a case the harness expects to fail); by a decision
      the check verifies (`tracked`, `constant`, `target`); by `accepted` with a

@@ -52,8 +52,9 @@ DEPLOYED = {"jump_to_fallback": ("base", "0x96386042b06da6886a0d815c56dc52f5500c
 
 
 @functools.cache
-def analysed(name: str, keys: tuple[str, ...]) -> dict:
-    """The list file analyse.py writes for a fixture under the given entry keys, or all public ones for none."""
+def outputs(name: str, keys: tuple[str, ...]) -> tuple[dict, str]:
+    """The list file and the decompiled code analyse.py writes for a fixture under the given entry keys, or all
+    public ones for none."""
     if name in DEPLOYED:
         chain, address = DEPLOYED[name]
     else:
@@ -65,7 +66,12 @@ def analysed(name: str, keys: tuple[str, ...]) -> dict:
             capture_output=True, text=True)
         if run.returncode:
             raise AssertionError(f"analyse.py failed on {name}:\n{run.stderr}")
-        return json.loads((Path(out) / f"{chain}-{address}.json").read_text())
+        return tuple(read((Path(out) / f"{chain}-{address}.{suffix}").read_text())
+                     for suffix, read in (("json", json.loads), ("tac", str)))
+
+
+def analysed(name: str, keys: tuple[str, ...]) -> dict:
+    return outputs(name, keys)[0]
 
 
 def guards_with_reason(listed: dict, key: str) -> dict[str, list[int]]:
@@ -135,6 +141,10 @@ class UnknownSelector(unittest.TestCase):
                             address, "--code", str(path), "--entry", "0x07a2d13a", "--out", directory],
                            capture_output=True, check=True)
             listed = json.loads((Path(directory) / f"base-{address}.json").read_text())
+            bytecode = (Path(directory) / f"base-{address}.hex").read_text()
+            decompiled = (Path(directory) / f"base-{address}.tac").read_text()
+        self.assertEqual(bytecode, "0x5f3560e01c638000000010600f57005b600160055500\n")
+        self.assertRegex(decompiled, r"(?m)^ *0x14: SSTORE .*  // 0x14$")
         self.assertIn("SSTORE at 0x14 reached under no entry key", listed["contract"]["partial"])
 
 
@@ -321,6 +331,21 @@ class Psm3Calls(unittest.TestCase):
             "id": "call:0x1d7b", "pc": "0x1d7b", "op": "CALL", "entrypoints": [SWAP_EXACT_IN],
             "targets": [self.USDC, "unknown"], "unknown_from": ["CALLDATALOAD"],
             "selector": None, "signature": None, "forwards_input": False})
+
+
+@needs_image
+class DecompiledCode(unittest.TestCase):
+    """The .tac file names the pc of each statement, also where the decompiler renumbered it."""
+
+    def test_every_listed_position_is_found(self):
+        listed, tac = outputs("univ2", ())
+        found = {(line.rpartition("  // ")[2], opcode) for line in tac.splitlines() if "  // " in line
+                 for opcode in ("JUMPI", "CALL", "STATICCALL", "DELEGATECALL", "SLOAD", "TLOAD") if f" {opcode} " in line}
+        # The JUMPI of the dispatcher at 0x19 is moved, the SLOAD at 0x2496 is in a copied block.
+        self.assertLessEqual({("0x19", "JUMPI"), ("0x2496", "SLOAD")}, found)
+        self.assertLessEqual({(branch["pc"], "JUMPI") for branch in listed["branches"]}
+                             | {(call["pc"], call["op"]) for call in listed["calls"]}
+                             | {(site["pc"], site["op"]) for read in listed["reads"] for site in read["sites"]}, found)
 
 
 @needs_image
@@ -694,7 +719,7 @@ class FollowedCalls(unittest.TestCase):
         return analyse.Analysis(
             {"contract": {"partial": list(self.partial.get(address, []))}, "calls": self.calls[address],
              "reads": [{"id": read, "kind": "slot", "writers": []} for read in self.reads.get(address, [])]},
-            self.writes.get(address, []), self.delegates[address])
+            self.writes.get(address, []), self.delegates[address], b"\x01", "")
 
     def tree(self, *examples: analyse.Example) -> analyse.CallTree:
         tree = analyse.CallTree("ethereum", 1, self.ROOT, b"\x01", [self.SWAP],

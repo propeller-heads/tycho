@@ -162,6 +162,14 @@ what the given entry keys can reach in one contract.
   internal functions, not through memory, storage or hashing, so a missing entry does not show
   that the value stays away. A GAS read whose only use is the gas operand of calls is left out.
 
+## Code files
+
+`<run>/bytecode/<chain>-<address>.hex` is the runtime bytecode that was analysed, and
+`<chain>-<address>.tac` the decompiled code, as text, that the list was derived from. In the `.tac`
+file a value is `v<name>(<constant>)` when the decompiler knows it, and the constant can be a guess
+of its memory model. `// <pc>` ends the line of a statement that is an opcode of the bytecode; a
+copied one has several lines. `--follow` writes them for every contract it analysed.
+
 ## Call tree
 
 `<run>/bytecode/<chain>-call-tree.txt`, written by `analyse.py --follow`, for reading. One block per

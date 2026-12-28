@@ -17,6 +17,11 @@
 .output List_Key
 List_Key(key) :- Listed(key).
 
+// The position in the bytecode of every statement that has one.
+.decl List_StatementPc(s: Statement, pc: symbol)
+.output List_StatementPc
+List_StatementPc(s, pc) :- StmtPc(s, pc).
+
 // Names from the decompiler's signature database, for the keys it knows.
 .decl List_KeySignature(key: symbol, signature: symbol)
 .output List_KeySignature

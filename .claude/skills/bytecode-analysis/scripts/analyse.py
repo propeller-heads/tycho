@@ -4,7 +4,8 @@
 The bytecode is decompiled by Gigahorse in a container (image built by `gigahorse/build_image.sh`)
 and queried by the Datalog client `gigahorse/rules/analysis.dl`. Every fact of the list file is derived
 there; this script fetches the code, runs the toolchain, joins the client's output relations and
-writes `<out>/<chain>-<address>.json` in the list-file format of `formats.md`.
+writes `<out>/<chain>-<address>.json` in the list-file format of `formats.md`. Next to it are the
+bytecode (`.hex`) and the decompiled code (`.tac`).
 
 usage:
   analyse.py --chain <chain> --address <0x…> [--block <n>] --out <dir> (--entry <key>... | --all-public)
@@ -166,7 +167,8 @@ def gigahorse_command(container: str, run_dir: Path, mounts: tuple[str, ...] = (
             "-v", f"{run_dir}:/analysis:ro", "-v", f"{CLIENT_DIR}:{TOOLCHAIN}/tycho:ro", *mounts,
             "-w", RESULTS, IMAGE, "/analysis/contract.hex",
             "--cache_dir", IMAGE_PROGRAMS, "-w", f"{RESULTS}/work", "-r", f"{RESULTS}/results.json",
-            "--reuse_datalog_bin", "-j", "1", "-T", str(ANALYSIS_TIMEOUT), "-C", f"{TOOLCHAIN}/tycho/analysis.dl"]
+            "--reuse_datalog_bin", "-j", "1", "-T", str(ANALYSIS_TIMEOUT),
+            "-C", f"{TOOLCHAIN}/tycho/analysis.dl,{TOOLCHAIN}/clients/visualizeout.py"]
 
 
 def rules_version() -> str:
@@ -314,6 +316,16 @@ class Relations:
             fail(f"the client did not write the relation {relation} ({path})")
         with open(path, newline="") as f:
             return list(csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE))
+
+
+def decompiled_code(relations: Relations, tac: str) -> str:
+    """The decompiler's text with the pc behind each statement: the decompiler renumbers what it copies or moves."""
+    pcs = dict(relations.rows("List_StatementPc"))
+    lines = []
+    for line in tac.splitlines():
+        pc = pcs.get(line.strip().partition(": ")[0])
+        lines.append(f"{line.rstrip()}  // {pc}\n" if pc else f"{line.rstrip()}\n")
+    return "".join(lines)
 
 
 def key_order(key: str) -> tuple[int, str]:
@@ -525,6 +537,8 @@ class Analysis:
     result: dict  # the list file
     writes: list[Write]
     delegates: list[dict]  # call records
+    code: bytes
+    tac: str  # the decompiled code
 
 
 @functools.cache
@@ -541,7 +555,8 @@ def analyse(chain: str, address: str, block: int | None, code: bytes, keys: tupl
                     "constants": {hex(pc): "0x" + value.hex() for pc, value in constants(code).items()},
                     "gigahorse": gigahorse, "partial": partial}
         relations = Relations(relations_dir)
-        return Analysis(list_file(relations, contract), writes(relations), calls(relations, "List_Delegate"))
+        return Analysis(list_file(relations, contract), writes(relations), calls(relations, "List_Delegate"),
+                        code, decompiled_code(relations, (relations_dir / "contract.tac").read_text()))
 
 
 def not_followed(site: dict, address: str | None = None) -> str:
@@ -788,10 +803,14 @@ class CallTree:
 # ---------------------------------------------------------------------------------------- main
 
 def write_list(out: Path, result: dict):
-    out.mkdir(parents=True, exist_ok=True)
     path = out / f"{result['contract']['chain']}-{result['contract']['address']}.json"
     path.write_text(json.dumps(result, indent=1) + "\n")
     print(path)
+
+
+def write_code(out: Path, chain: str, address: str, analysis: Analysis):
+    (out / f"{chain}-{address}.hex").write_text(f"0x{analysis.code.hex()}\n")
+    (out / f"{chain}-{address}.tac").write_text(analysis.tac)
 
 
 def main() -> None:
@@ -834,7 +853,9 @@ def main() -> None:
         except Unusable as e:
             fail(str(e))
         analysis.result["contract"]["partial"] += [not_followed(site) for site in analysis.delegates]
+        args.out.mkdir(parents=True, exist_ok=True)
         write_list(args.out, analysis.result)
+        write_code(args.out, args.chain, address, analysis)
         return
 
     examples, excluded = load_examples(args.examples, args.chain) if args.examples else ({}, set())
@@ -843,10 +864,13 @@ def main() -> None:
             examples[place] = examples.get(place, set()) | found
     tree = CallTree(args.chain, block, address, code, requested, examples, excluded)
     tree.build()
+    args.out.mkdir(parents=True, exist_ok=True)
     for contract in sorted(tree.contracts):
         if contract not in tree.failed:
             write_list(args.out, tree.list_of(contract))
-    args.out.mkdir(parents=True, exist_ok=True)
+    for contract in sorted({*tree.contracts, *(guest for guests in tree.guests.values() for guest in guests)}):
+        if analysis := tree.analysis(contract):
+            write_code(args.out, args.chain, contract, analysis)
     path = args.out / f"{args.chain}-call-tree.txt"
     path.write_text(tree.text())
     print(path)
