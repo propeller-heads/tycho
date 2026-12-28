@@ -363,7 +363,8 @@ where
     /// state.
     ///
     /// `InvalidInput` failures are never retried: the simulation itself succeeded and the input
-    /// was merely clamped to the pool's limit. Note that under overrides the limit is itself
+    /// was merely clamped to the pool's limit, or the limit is zero and there was nothing to
+    /// simulate. Note that under overrides the limit is itself
     /// override-derived (it reflects the size the live maker quote covers), and that clamp is
     /// treated as authoritative rather than retried against the indexed pool's larger limit.
     fn run_with_indexed_fallback<T>(
@@ -968,6 +969,15 @@ where
         } else {
             (sell_amount, false)
         };
+
+        // Nothing can be sold, so there is no partial result to simulate. Adapters fail on a swap
+        // of zero (they revert or return no price), which would reach the caller as a `FatalError`.
+        if sell_amount_exceeds_limit && sell_amount_limit.is_zero() {
+            return Err(SimulationError::InvalidInput(
+                format!("Sell amount exceeds limit {sell_amount_limit}"),
+                None,
+            ));
+        }
 
         let overwrites_with_sell_limit = self.get_overwrites(
             &[sell_token_address, buy_token_address],
@@ -1603,6 +1613,30 @@ mod tests {
             }
             _ => panic!("Test failed: was expecting an Err(SimulationError::RetryDifferentInput(_, _)) value"),
         }
+    }
+
+    /// A hard limit of zero is a side the pool cannot fill now, not a broken pool: a caller must
+    /// not take the refusal for a `FatalError` and drop the pool with its other direction.
+    #[tokio::test]
+    async fn test_get_amount_out_zero_sell_limit() {
+        let pool_state = setup_pool_state().await;
+        let context = LimitContext {
+            block: pool_state.current_engine_block(),
+            block_env: pool_state.block_env(None),
+        };
+        pool_state.caches.insert_limits(
+            (dai_addr(), bal_addr()),
+            (U256::ZERO, U256::ZERO),
+            context,
+        );
+
+        let result = pool_state.get_amount_out(BigUint::one(), &dai(), &bal());
+
+        let Err(SimulationError::InvalidInput(message, partial)) = result else {
+            panic!("expected InvalidInput, got {:?}", result.map(|r| r.amount));
+        };
+        assert_eq!(message, "Sell amount exceeds limit 0");
+        assert!(partial.is_none(), "nothing was filled");
     }
 
     #[tokio::test]
