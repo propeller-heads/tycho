@@ -353,12 +353,16 @@ DiagPublicNotEntered(PAD_SELECTOR(val)) :-
 .decl DiagNoSelVar(pc: symbol)
 DiagNoSelVar("0x0") :- GlobalEntryBlock(_), !SelVar(_).
 
+// The operations that tell selectors apart.
+.decl Comparison(op: Opcode)
+Comparison("EQ"). Comparison("SUB"). Comparison("XOR"). Comparison("LT"). Comparison("GT").
+Comparison("ISZERO"). Comparison("JUMPI").
+
 // A comparison on a value derived from CALLDATALOAD(0) that has no constant
 // under a selector key: nothing is pruned there.
 .decl DiagSelUnresolved(k: symbol, s: Statement)
 DiagSelUnresolved(k, s) :-
-  SelKey(k, _), Reach(k, b), Statement_Block(s, b), Statement_Opcode(s, op),
-  (op = "EQ" ; op = "SUB" ; op = "XOR" ; op = "LT" ; op = "GT" ; op = "ISZERO" ; op = "JUMPI"),
+  SelKey(k, _), Reach(k, b), Statement_Block(s, b), Statement_Opcode(s, op), Comparison(op),
   Statement_Uses(s, v, _), (SelTaint(v) ; SelVar(v)), May(k, v, "TOP").
 
 // A reached use of a value the decompiler lost: it counts as unknown.

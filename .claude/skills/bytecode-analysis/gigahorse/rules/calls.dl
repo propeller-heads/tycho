@@ -45,6 +45,8 @@ DelegateSite(pc, op, k) :-
   ExternalCall(s, op, _, _, _), SharesStorage(op), CallKey(s, k), StmtPc(s, pc).
 
 #define HEX_DIGITS(val) (strlen(val) - 2)
+// A constant with all the 64 digits of a word: "0x00…04" for "0x4".
+#define WORD(val) cat("0x", cat(substr("0000000000000000000000000000000000000000000000000000000000000000", 0, 64 - HEX_DIGITS(val)), substr(val, 2, 64)))
 
 // ------------------------------------------------------------- targets
 // The values the target may have, as reach.dl computes them: through internal
@@ -72,12 +74,8 @@ ConstantTarget(pc, val) :-
 
 // The call at `pc` can go to `target`: an address of 20 bytes, or "unknown".
 .decl CallTarget(pc: symbol, target: symbol)
-CallTarget(pc, cat("0x", cat(substr("0000000000000000000000000000000000000000", 0, 40 - HEX_DIGITS(val)),
-                             substr(val, 2, 40)))) :-
-  ConstantTarget(pc, val), HEX_DIGITS(val) <= 40.
 // The EVM calls the address in the low 20 bytes of the operand.
-CallTarget(pc, cat("0x", substr(val, strlen(val) - 40, 40))) :-
-  ConstantTarget(pc, val), HEX_DIGITS(val) > 40.
+CallTarget(pc, cat("0x", substr(WORD(val), 26, 40))) :- ConstantTarget(pc, val).
 CallTarget(pc, "unknown") :- OpenTarget(pc).
 
 // ------------------------------------------------- where a target is from
@@ -149,8 +147,7 @@ FirstWord(call, v) :-
 // A constant with four zero bytes on top is taken for data, as in the input
 // of a precompile, and gives no selector.
 .decl WordSelector(v: Variable, selector: symbol)
-WordSelector(v, cat("0x", cat(substr("00000000", 0, 64 - HEX_DIGITS(val)),
-                              substr(val, 2, HEX_DIGITS(val) - 56)))) :-
+WordSelector(v, substr(WORD(val), 0, 10)) :-
   FirstWord(_, v), Const1(v, val), HEX_DIGITS(val) > 56.
 
 // The call at `pc` can have a selector that is not known.
@@ -167,13 +164,17 @@ SelectorAt(pc, selector) :- FirstWord(call, v), StmtPc(call, pc), WordSelector(v
 CallSelector(pc, selector) :-
   SelectorAt(pc, selector), !UnknownSelector(pc), 1 = count : { SelectorAt(pc, _) }.
 
+// `copy` copies the call data as a whole to the memory address `to`.
+.decl CopiesCalldata(copy: Statement, to: Variable)
+CopiesCalldata(copy, to) :-
+  CALLDATACOPY(copy, to, offset, size), Const1(offset, "0x0"), CALLDATASIZE(_, size).
+
 // A call that passes the call data on as it is, as a proxy does: all of it is
 // copied to the place in memory where the call's input starts.
 .decl ForwardsInput(pc: symbol)
 ForwardsInput(pc) :-
   CallKey(call, _), ExternalCall(call, _, _, start, length), CALLDATASIZE(_, length),
-  CALLDATACOPY(copy, to, offset, size), Const1(offset, "0x0"), CALLDATASIZE(_, size),
-  (to = start ; Const1(to, address), Const1(start, address)),
+  CopiesCalldata(copy, to), (to = start ; Const1(to, address), Const1(start, address)),
   Statement_Block(copy, copyBlock), Statement_Block(call, callBlock),
   LocalBlockCanReach(copyBlock, callBlock), StmtPc(call, pc).
 

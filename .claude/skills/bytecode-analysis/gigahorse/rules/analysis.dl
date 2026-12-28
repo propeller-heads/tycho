@@ -42,6 +42,9 @@ RuledOutEdges(key, edges) :- Listed(key), edges = count : { RuledOut(key, _, _) 
 
 // ------------------------------------------------- reasons for a partial list
 
+// A copy of a block is named after its original: `0x3766B0x1a2` is a copy of `0x3766`.
+#define IS_COPY_OF(copy, original) strlen(copy) > strlen(original), substr(copy, 0, strlen(original) + 1) = cat(original, "B")
+
 // The code compares no selector with a constant, and the contract is not a proxy.
 .decl Partial_NoPublicFunctions()
 // A proxy passes every call on by DELEGATECALL and compares no selector.
@@ -61,9 +64,7 @@ Partial_NoPublicFunctions() :- GlobalEntryBlock(_), !ContractSelector(_), !Forwa
 UnreachableAddress(address) :- DecompilerUnreachableBlock(address).
 UnreachableAddress(address) :- DecompilerDeadBlock(address), RawOpcode(address, _).
 UnreachableAddress(address) :-
-  DecompilerDeadBlock(block), RawOpcode(address, "JUMPDEST"),
-  strlen(block) > strlen(address), substr(block, 0, strlen(address)) = address,
-  substr(block, strlen(address), 1) = "B".
+  DecompilerDeadBlock(block), RawOpcode(address, "JUMPDEST"), IS_COPY_OF(block, address).
 
 // Referenced: a block reached under a listed key pushes the address, so a
 // jump to the block may exist that the decompiler lost. An unreachable block
@@ -88,8 +89,7 @@ UnreferencedUnreachableBlock(address) :-
 .decl OutputBlockOf(block: symbol, b: Block)
 OutputBlockOf(block, b) :- DecompilerMissingEdge(block), InFunction(b, _), b = as(block, Block).
 OutputBlockOf(block, b) :-
-  DecompilerMissingEdge(block), InFunction(b, _), strlen(b) > strlen(block),
-  substr(b, 0, strlen(block) + 1) = cat(block, "B").
+  DecompilerMissingEdge(block), InFunction(b, _), IS_COPY_OF(b, block).
 
 // A block that lacks a successor after the constant-target edges of code.dl:
 // the decompiler lists it, or its output has it. The pc is that of the jump;
