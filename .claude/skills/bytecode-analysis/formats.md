@@ -32,7 +32,6 @@ what the given entry keys can reach in one contract.
     "gigahorse": { "commit": "e5a3a26a13bb6684bf66dad68a78546bbd623473", "patch": "42b86be",
                    "mode": "default", "context_depth": 20 },
     "partial": [],
-    "ruled_out": { "0x1a019e37": 11, "empty": 1 },
     "unreferenced_unreachable_blocks": [],
     "diagnostics": []
   },
@@ -57,8 +56,7 @@ what the given entry keys can reach in one contract.
       "targets": ["0x…", "unknown"], "selector": null, "signature": null }
   ],
   "env": [
-    { "id": "env:ADDRESS@0x165b", "pc": "0x165b", "op": "ADDRESS", "entrypoints": ["0x1a019e37"],
-      "flows_to": ["branch:0x1663 condition"] }
+    { "id": "env:ADDRESS@0x165b", "pc": "0x165b", "op": "ADDRESS", "entrypoints": ["0x1a019e37"] }
   ]
 }
 ```
@@ -93,9 +91,6 @@ what the given entry keys can reach in one contract.
 - `contract.code_hash` is the SHA-256 of the runtime bytecode. Contracts with one hash are the same
   version and need one list between them. `contract.constants` holds the operand of every PUSH32 by
   its `pc`: versions with one skeleton differ in these values and in nothing else.
-- `contract.ruled_out` gives, per listed entry key, the number of edges of the JUMPIs it reaches
-  that are left out of `feasible`, because the condition is a constant under that key or an earlier
-  test of the same value settles it.
 - `contract.unreferenced_unreachable_blocks` lists the pcs of the other blocks the decompiler
   found no path to. It is information, the list is complete without them.
 - `contract.diagnostics` lists the places where the list is complete but wider than the code:
@@ -130,9 +125,7 @@ what the given entry keys can reach in one contract.
   elements of an array of 4, `mapping(0x3)+1` the member one slot into a struct value, and
   `transient.` in front marks transient storage. `kind` is `slot`, `mapping`, `array` or
   `unmodelled` (the decompiler could not name the construct; one entry per site, `id`
-  `read:unmodelled@<pc>`). `keys`, present for a mapping or array, has one entry per nesting
-  level, outermost first: `address` when every access in the contract uses an address there, else
-  null.
+  `read:unmodelled@<pc>`).
   `writers` lists every entry key under which a statement that writes bytes of the construct is
   reached, listed keys or not. `selector` is a selector, `empty`, or `other` for a call whose
   selector the code compares against nothing. An unmodelled read has every key that reaches a
@@ -155,13 +148,7 @@ what the given entry keys can reach in one contract.
   contract's own address or balance, or another account's code or balance: `op` is CALLER, ORIGIN,
   ADDRESS, BALANCE, SELFBALANCE, EXTCODESIZE, EXTCODEHASH, EXTCODECOPY, TIMESTAMP, NUMBER,
   COINBASE, PREVRANDAO, GASLIMIT, CHAINID, BASEFEE, GASPRICE, BLOCKHASH, BLOBHASH, BLOBBASEFEE or
-  GAS, and `id` is `env:<op>@<pc>`. `flows_to` names what the value read, or a value computed from
-  it, reaches under the listed keys: `branch:<pc> condition` (the condition of the JUMPI at `pc`),
-  `call:<pc> target`, `call:<pc> value`, `call:<pc> gas`, `write:<pc> value` (the value an
-  SSTORE or TSTORE stores) and `write:<pc> key` (a mapping key or array index of the construct it
-  writes). A value is followed through arithmetic and through the arguments and results of
-  internal functions, not through memory, storage or hashing, so a missing entry does not show
-  that the value stays away. A GAS read whose only use is the gas operand of calls is left out.
+  GAS, and `id` is `env:<op>@<pc>`. A GAS read whose only use is the gas operand of calls is left out.
 
 ## Code files
 

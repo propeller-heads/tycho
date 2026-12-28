@@ -496,7 +496,7 @@ class ReadDecisionTest(CheckCase):
             data["indexed_contracts"] = [POOL_A]
 
         self.edit("coverage.json", change)
-        self.assert_open_item(f"- `read:mapping(0x2)` (mapping keyed by address, read at pc 0xa0, written by `0x1a019e37`): "
+        self.assert_open_item(f"- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): "
                               f"`tracked: storage` fails: the read used the storage of `{POOL_B}`, which the run's "
                               "`indexed_contracts` lacks")
 
@@ -505,12 +505,12 @@ class ReadDecisionTest(CheckCase):
             data["reads"] = [r for r in data["reads"] if r["pc"] != "0xa0"]
 
         self.edit("coverage.json", change)
-        self.assert_open_item("- `read:mapping(0x2)` (mapping keyed by address, read at pc 0xa0, written by `0x1a019e37`): "
+        self.assert_open_item("- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): "
                               "`tracked: storage` fails: no traced call executed the read at pc 0xa0")
 
     def test_tracked_with_another_value(self):
         self.declare("tracked: storage", "tracked: balances")
-        self.assert_open_item("- `read:mapping(0x2)` (mapping keyed by address, read at pc 0xa0, written by `0x1a019e37`): "
+        self.assert_open_item("- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): "
                               "`tracked: balances` fails: the value must be `storage` or `attribute:<name>`")
 
     def test_constant_on_a_read_with_a_writer(self):
@@ -533,7 +533,7 @@ class ReadDecisionTest(CheckCase):
 class MappingKeyTest(CheckCase):
     """The hashes are the output of `cast keccak` for the 64 bytes named in each test."""
 
-    ACCEPTED = "- `read:mapping(0x2)` (mapping keyed by address, read at pc 0xa0, written by `0x1a019e37`): indexed"
+    ACCEPTED = "- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): indexed"
 
     def test_more_than_three_keys_are_counted(self):
         # keccak(key . 2) for the keys 0x11, 0x22 and 0x33, each key and the slot padded to 32 bytes.
@@ -555,9 +555,9 @@ class MappingKeyTest(CheckCase):
         self.assertEqual(code, 0)
         lines = out.splitlines()
         self.assertEqual(lines[lines.index(self.ACCEPTED) + 1],
-                         "  - traced mapping keys, as slot[key]: `0x2[0x0000000000000000000000000000000000000011]`, "
-                         "`0x2[0x0000000000000000000000000000000000000022]`, "
-                         "`0x2[0x0000000000000000000000000000000000000033]` and 2 more")
+                         "  - traced mapping keys, as slot[key]: `0x2[0x11]`, "
+                         "`0x2[0x22]`, "
+                         "`0x2[0x33]` and 2 more")
 
     def test_keys_of_a_nested_mapping(self):
         # The fixture records keccak(0xc1… . 3) and the hash of 7 with that hash, 0xcb37…614f.
@@ -570,7 +570,7 @@ class MappingKeyTest(CheckCase):
         code, out, _ = self.check()
         self.assertEqual(code, 0)
         lines = out.splitlines()
-        accepted = ("- `read:mapping(mapping(0x3))+1` (mapping keyed by address then unknown, read at pc 0xb4, written "
+        accepted = ("- `read:mapping(mapping(0x3))+1` (mapping, read at pc 0xb4, written "
                     "by `empty`, `other`): an allowance that only a withdrawal spends")
         self.assertEqual(lines[lines.index(accepted) + 1],
                          f"  - traced mapping keys, as slot[key]: `0x3[{TOKEN_X}][0x7]`")
@@ -698,7 +698,7 @@ class CallDecisionTest(CheckCase):
 
 
 class DecisionShapeTest(CheckCase):
-    ENV = "- `env:CALLER@0x8c` (CALLER at pc 0x8c, flows to call:0x258 target): "
+    ENV = "- `env:CALLER@0x8c` (CALLER at pc 0x8c): "
     ACCEPTED = "        accepted: the caller is the router, which holds the input tokens\n"
 
     def test_decision_without_a_decision_key(self):
@@ -720,7 +720,7 @@ class DecisionShapeTest(CheckCase):
 
     def test_target_on_a_read(self):
         self.declare("tracked: storage", "target: excluded")
-        self.assert_open_item("- `read:mapping(0x2)` (mapping keyed by address, read at pc 0xa0, written by `0x1a019e37`): `target` "
+        self.assert_open_item("- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): `target` "
                               "does not apply; an item of kind `read` takes `tracked`, `constant` or `accepted`")
 
     def test_undecided_writer(self):
@@ -762,7 +762,7 @@ class CoverageRequirementTest(CheckCase):
         needs_a_run = "needs a run: it is checked against a coverage file, and none was given"
         for line in (
             f"- `call:0x32` (CALL at pc 0x32, `swap(uint256)`): `target: pool` {needs_a_run}",
-            f"- `read:mapping(0x2)` (mapping keyed by address, read at pc 0xa0, written by `0x1a019e37`): `tracked: storage` {needs_a_run}",
+            f"- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): `tracked: storage` {needs_a_run}",
             "- `read:slot(0x1)[0:19]` (slot, read at pc 0x96, written by `0x03fa0d0b`): `tracked: attribute:pocket` "
             + needs_a_run,
             f"- `call:0x1f4` (STATICCALL at pc 0x1f4, constant target `{ORACLE}`, `getConversionRate()`): "

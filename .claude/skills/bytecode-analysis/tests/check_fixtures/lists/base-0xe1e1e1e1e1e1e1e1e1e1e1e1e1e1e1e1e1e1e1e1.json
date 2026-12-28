@@ -8,7 +8,6 @@
     "constants": {},
     "gigahorse": { "commit": "e5a3a26a13bb6684bf66dad68a78546bbd623473", "mode": "default", "context_depth": 20 },
     "partial": [],
-    "ruled_out": { "0x01020304": 0 },
     "unreferenced_unreachable_blocks": [],
     "diagnostics": []
   },
@@ -18,7 +17,7 @@
       "feasible": { "0x01020304": ["taken", "fallthrough"] } }
   ],
   "reads": [
-    { "id": "read:transient.array(0x5, 4)", "kind": "array", "keys": [null],
+    { "id": "read:transient.array(0x5, 4)", "kind": "array",
       "sites": [ { "pc": "0x1e", "op": "TLOAD", "entrypoints": ["0x01020304"] } ],
       "writers": [ { "selector": "0x01020304" } ] },
     { "id": "read:unmodelled@0x14", "kind": "unmodelled",

@@ -210,14 +210,6 @@ class Psm3Swap(unittest.TestCase):
         # pc 11 tests the call value, which the selector does not decide.
         self.assertEqual(feasible[11], ["taken", "fallthrough"])
 
-    def test_ruled_out_counts_the_edges_left_out(self):
-        # The eight dispatcher JUMPIs of the test above each lose one edge to the selector.
-        ruled_out = self.listed["contract"]["ruled_out"]
-        self.assertEqual(list(ruled_out), [SWAP_EXACT_IN])
-        self.assertGreaterEqual(ruled_out[SWAP_EXACT_IN], 8)
-        left_out = sum(2 - len(b["feasible"][SWAP_EXACT_IN]) for b in self.listed["branches"])
-        self.assertEqual(ruled_out[SWAP_EXACT_IN], left_out)
-
     def test_branches_are_those_of_the_swap(self):
         # The bytecode has 105 JUMPI opcodes (linear sweep). The recorded calls with this selector
         # executed 41 of them; the list has those and the two jumps to the invalid-asset revert no
@@ -263,14 +255,13 @@ class Psm3Storage(unittest.TestCase):
         # `pocket` is assigned in setPocket alone.
         self.assertEqual(read["writers"], [{"selector": SET_POCKET}])
 
-    def test_shares_is_a_mapping_keyed_by_an_address(self):
+    def test_shares_is_a_mapping(self):
         # shares(address), selector 0xce7c2ac2, is the getter of the mapping. deposit
         # (0x8340f549) adds to shares[receiver] and withdraw (0xd9caed12) subtracts from
         # shares[msg.sender].
         read, = analysed("psm3", ("0xce7c2ac2",))["reads"]
         self.assertEqual(read["id"], "read:mapping(0x3)")
         self.assertEqual(read["kind"], "mapping")
-        self.assertEqual(read["keys"], ["address"])
         self.assertEqual(read["writers"], [{"selector": "0x8340f549"},
                                            {"selector": "0xd9caed12"}])
 
@@ -452,8 +443,8 @@ class Psm3Env(unittest.TestCase):
 
     # msg.sender in _pullAsset: IERC20(asset).safeTransferFrom(msg.sender, custodian, amount).
     PULL_CALLER = 5619
-    # address(this) in _pushAsset's `pocket != address(this)`, and the JUMPI that tests it.
-    PUSH_ADDRESS, PUSH_BRANCH = 5723, 5731
+    # address(this) in _pushAsset's `pocket != address(this)`.
+    PUSH_ADDRESS = 5723
     # address(this) in _getAssetCustodian, the recipient of the pull for an asset other than usdc.
     CUSTODIAN_ADDRESS = 6410
     # The GAS before each of the three calls of the swap, used as the call's gas only.
@@ -467,15 +458,14 @@ class Psm3Env(unittest.TestCase):
         code = fixture_code("psm3")
         self.assertEqual(code[self.PULL_CALLER], 0x33)
         self.assertEqual([code[self.PUSH_ADDRESS], code[self.CUSTODIAN_ADDRESS]], [0x30, 0x30])
-        self.assertEqual(code[self.PUSH_BRANCH], 0x57)
         self.assertEqual([code[pc] for pc in self.FORWARDED_GAS], [0x5a] * 3)
 
     def test_caller_is_read_for_the_pull(self):
         item = self.env["env:CALLER@0x15f3"]
         self.assertEqual((item["pc"], item["op"], item["entrypoints"]), ("0x15f3", "CALLER", [SWAP_EXACT_IN]))
 
-    def test_own_address_is_compared_with_the_pocket(self):
-        self.assertEqual(self.env["env:ADDRESS@0x165b"]["flows_to"], ["branch:0x1663 condition"])
+    def test_own_address_is_read_for_the_comparison_with_the_pocket(self):
+        self.assertIn("env:ADDRESS@0x165b", self.env)
 
     def test_own_address_is_read_for_the_custodian(self):
         self.assertIn("env:ADDRESS@0x190a", self.env)
@@ -485,60 +475,32 @@ class Psm3Env(unittest.TestCase):
 
 
 @needs_image
-class Univ2Flows(unittest.TestCase):
-    """What the environment reads of sync() and transfer(address,uint256) reach in the univ2
-    fixture. From the verified source of the pair:
+class Univ2Sync(unittest.TestCase):
+    """What sync() of the univ2 fixture reads and calls. From the verified source of the pair:
 
         sync()      _update(IERC20(token0).balanceOf(address(this)),
                             IERC20(token1).balanceOf(address(this)), reserve0, reserve1)
-        _update     blockTimestamp = uint32(block.timestamp % 2**32);
-                    timeElapsed = blockTimestamp - blockTimestampLast;
-                    if (timeElapsed > 0 && ...) {
-                        price0CumulativeLast += ... * timeElapsed;
-                        price1CumulativeLast += ... * timeElapsed;
-                    }
-                    ...; blockTimestampLast = blockTimestamp;
-        transfer    _transfer(msg.sender, to, value), which starts with
-                    balanceOf[from] = balanceOf[from].sub(value)
+        _update     blockTimestamp = uint32(block.timestamp % 2**32); ...
 
-    Storage layout: `balanceOf` is the mapping at slot 1, `token0` is in slot 6, the reserves and
-    `blockTimestampLast` share slot 8, the cumulative prices are slots 9 and 10."""
+    Storage layout: `token0` is in slot 6."""
 
     SYNC = "0xfff6cae9"
-    TRANSFER = "0xa9059cbb"
-    # The TIMESTAMP of _update and its three SSTOREs, each after the PUSH1 of its slot.
-    TIMESTAMP = 9088
-    STORES = {9297: (9254, 0x09), 9361: (9318, 0x0a), 9554: (9363, 0x08)}
-    # The CALLER of transfer and the first SSTORE of _transfer, behind a hash with slot 1.
-    TRANSFER_CALLER, BALANCE_STORE = 6353, 9836
-    # The first balanceOf STATICCALL of sync.
-    BALANCE_OF_CALL = 7904
+    # The TIMESTAMP of _update and the first balanceOf STATICCALL of sync.
+    TIMESTAMP, BALANCE_OF_CALL = 9088, 7904
 
     @classmethod
     def setUpClass(cls):
-        cls.listed = analysed("univ2", (cls.SYNC, cls.TRANSFER))
-        cls.env = {item["id"]: item for item in cls.listed["env"]}
+        cls.listed = analysed("univ2", (cls.SYNC,))
 
     def test_fixture_holds_what_the_expectations_name(self):
         code = fixture_code("univ2")
-        self.assertEqual(code[self.TIMESTAMP], 0x42)
-        for store, (push, slot) in self.STORES.items():
-            self.assertEqual((code[store], code[push], code[push + 1]), (0x55, 0x60, slot))
-        self.assertEqual((code[self.TRANSFER_CALLER], code[self.BALANCE_STORE]), (0x33, 0x55))
-        # PUSH1 1, PUSH1 0x20, MSTORE: the mapping's slot goes into the hashed key.
-        self.assertEqual(code[9823:9828], bytes.fromhex("6001602052"))
-        self.assertEqual(code[self.BALANCE_OF_CALL], 0xfa)
+        self.assertEqual((code[self.TIMESTAMP], code[self.BALANCE_OF_CALL]), (0x42, 0xfa))
         self.assertEqual(code[7865:7870], bytes.fromhex("6370a08231"))
 
-    def test_timestamp_reaches_the_three_stores_of_update(self):
-        item = self.env["env:TIMESTAMP@0x2380"]
-        self.assertEqual(item["entrypoints"], [self.SYNC])
-        self.assertEqual([flow for flow in item["flows_to"] if flow.startswith("write:")],
-                         ["write:0x2451 value", "write:0x2491 value", "write:0x2552 value"])
-
-    def test_caller_is_the_key_of_the_balance_written(self):
-        item = self.env["env:CALLER@0x18d1"]
-        self.assertEqual((item["entrypoints"], item["flows_to"]), ([self.TRANSFER], ["write:0x266c key"]))
+    def test_timestamp_is_read(self):
+        item, = (item for item in self.listed["env"] if item["op"] == "TIMESTAMP")
+        self.assertEqual(item, {"id": "env:TIMESTAMP@0x2380", "pc": "0x2380", "op": "TIMESTAMP",
+                                "entrypoints": [self.SYNC]})
 
     def test_balance_query(self):
         call, = (call for call in self.listed["calls"] if int(call["pc"], 16) == self.BALANCE_OF_CALL)
@@ -614,7 +576,6 @@ class Join(unittest.TestCase):
         "Partial_ReferencedUnreachableBlock": "0x2bc\n",
         "Partial_LostEdge": "block 0x2144b8\n0x4b0\n0x22\n",
         "Partial_UnreachedWrite": "SSTORE\t0x514\nDELEGATECALL\t0x3b6\n",
-        "RuledOutEdges": "empty\t1\n0xaaaaaaaa\t1\n",
         # slot(0x1) is read at two pcs. 0xbbbbbbbb writes it and 0xcccccccc bytes of it.
         # `other` writes slot 9, which only the unmodelled read can be a read of.
         "ReadSite": "read:slot(0x1)\tslot\t0x3c\tSLOAD\t0xaaaaaaaa\n"
@@ -622,9 +583,6 @@ class Join(unittest.TestCase):
                          "read:slot(0x1)\tslot\t0x3d\tSLOAD\t0xaaaaaaaa\n"
                          "read:mapping(mapping(0x2))\tmapping\t0x3e\tSLOAD\tempty\n"
                          "read:unmodelled@0x3f\tunmodelled\t0x3f\tTLOAD\tempty\n",
-        "ReadKeyKind": "read:mapping(mapping(0x2))\t0\taddress\n"
-                            "read:mapping(mapping(0x2))\t1\taddress\n"
-                            "read:mapping(mapping(0x2))\t1\tunknown\n",
         "Write": "slot(0x1)\t0xbbbbbbbb\nslot(0x1)[0:19]\t0xcccccccc\nslot(0x9)\tother\n",
         # Call 80 has one target. Call 81 has two and others the code does not fix.
         "CallSite": "0x50\tSTATICCALL\t0xaaaaaaaa\n0x50\tSTATICCALL\tempty\n0x51\tCALL\t0xaaaaaaaa\n",
@@ -637,9 +595,6 @@ class Join(unittest.TestCase):
                                   "0xa9059cbb\ttransfer(address,uint256)\n"
                                   "0xa9059cbb\tmany_msg_babbage(bytes1)\n",
         "EnvKey": "0x55\tCALLER\t0xaaaaaaaa\n0x55\tCALLER\tempty\n0x56\tTIMESTAMP\tempty\n",
-        "EnvFlow": "0x55\tCALLER\twrite:0x46 key\n0x55\tCALLER\tcall:0x65 target\n"
-                        "0x55\tCALLER\tcall:0x51 value\n0x55\tCALLER\tbranch:0x1e condition\n"
-                        "0x55\tCALLER\tcall:0x51 target\n0x55\tCALLER\tbranch:0x64 condition\n",
         "UnreferencedUnreachableBlock": "0x384\n0x320\n",
         "Diagnostic": "dynamic internal call\t0x37\nno selector variable\t\n",
     }
@@ -657,7 +612,6 @@ class Join(unittest.TestCase):
                             "lost edge at 0x4b0", "lost edge at block 0x2144b8",
                             "DELEGATECALL at 0x3b6 reached under no entry key",
                             "SSTORE at 0x514 reached under no entry key"],
-                "ruled_out": {"0xaaaaaaaa": 1, "empty": 1},
                 "unreferenced_unreachable_blocks": ["0x320", "0x384"],
                 "diagnostics": ["dynamic internal call 0x37", "no selector variable"],
             },
@@ -670,7 +624,7 @@ class Join(unittest.TestCase):
                  "feasible": {"0xaaaaaaaa": ["taken", "fallthrough"], "empty": ["taken"]}},
             ],
             "reads": [
-                {"id": "read:mapping(mapping(0x2))", "kind": "mapping", "keys": ["address", None],
+                {"id": "read:mapping(mapping(0x2))", "kind": "mapping",
                  "sites": [{"pc": "0x3e", "op": "SLOAD", "entrypoints": ["empty"]}], "writers": []},
                 {"id": "read:slot(0x1)", "kind": "slot",
                  "sites": [{"pc": "0x3c", "op": "SLOAD", "entrypoints": ["0xaaaaaaaa", "empty"]},
@@ -692,11 +646,8 @@ class Join(unittest.TestCase):
                  "selector": "0xa9059cbb", "signature": None, "forwards_input": False},
             ],
             "env": [
-                {"id": "env:CALLER@0x55", "pc": "0x55", "op": "CALLER", "entrypoints": ["0xaaaaaaaa", "empty"],
-                 "flows_to": ["branch:0x1e condition", "branch:0x64 condition", "call:0x51 target",
-                              "call:0x51 value", "call:0x65 target", "write:0x46 key"]},
-                {"id": "env:TIMESTAMP@0x56", "pc": "0x56", "op": "TIMESTAMP", "entrypoints": ["empty"],
-                 "flows_to": []},
+                {"id": "env:CALLER@0x55", "pc": "0x55", "op": "CALLER", "entrypoints": ["0xaaaaaaaa", "empty"]},
+                {"id": "env:TIMESTAMP@0x56", "pc": "0x56", "op": "TIMESTAMP", "entrypoints": ["empty"]},
             ],
         })
 

@@ -119,37 +119,9 @@ StatementRead(s, cat("read:unmodelled@", pc), "unmodelled") :-
 .decl ReadSite(id: symbol, kind: symbol, pc: symbol, op: symbol, key: symbol)
 ReadSite(id, kind, pc, op, k) :- StatementRead(s, id, kind), StorageRead(s, op), ListedStatement(s, k), StmtPc(s, pc).
 
-// The construct behind the read item `id`.
-.decl ListedReadConstruct(id: symbol, loc: StorageLocation, cons: StorageConstruct)
-ListedReadConstruct(cat("read:", name), loc, cons) :-
-  StorageRead(s, _), ListedStatement(s, _), AccessConstruct(s, loc, cons), ConstructName(loc, cons, name, _).
-
 // A storage access the model has a construct for that this file cannot name.
 .decl UnnamedAccess(s: Statement)
 UnnamedAccess(s) :- AccessConstruct(s, loc, cons), !ConstructName(loc, cons, _, _).
-
-// `v` is an address: it is the caller, the origin or the contract itself, or was cut or checked to 160 bits.
-.decl AddressLike(v: Variable)
-AddressLike(v) :- CALLER(_, v) ; ORIGIN(_, v) ; ADDRESS(_, v).
-AddressLike(v) :- (AND(_, _, mask, v) ; AND(_, mask, _, v)), Const1(mask, "0xffffffffffffffffffffffffffffffffffffffff").
-AddressLike(v) :-
-  (AND(_, v, mask, cut) ; AND(_, mask, v, cut)),
-  Const1(mask, "0xffffffffffffffffffffffffffffffffffffffff"),
-  (EQ(_, v, cut, _) ; EQ(_, cut, v, _)).
-
-// An access of the construct uses `v` as mapping key or array index at the nesting `level`.
-.decl ConstructKey(loc: StorageLocation, cons: StorageConstruct, level: number, v: Variable)
-ConstructKey(loc, cons, level, v) :-
-  StorageStmtToIndexAndConstruct(s, _, loc, _, cons), StorageStmt_HighLevelUses(s, v, _, level, _).
-
-// What the mapping key or array index of a read item is at the nesting `level`: "address" when every access of the
-// construct in the contract uses an address, else "unknown".
-.decl ReadKeyKind(id: symbol, level: number, kind: symbol)
-ReadKeyKind(id, level, "address") :-
-  ListedReadConstruct(id, loc, cons), ConstructKey(loc, cons, level, _),
-  0 = count : { ConstructKey(loc, cons, level, v), !AddressLike(v) }.
-ReadKeyKind(id, level, "unknown") :-
-  ListedReadConstruct(id, loc, cons), ConstructKey(loc, cons, level, v), !AddressLike(v).
 
 // ------------------------------------------------------------------ writers
 // Looked for under every entry key of the contract, not only the listed ones.

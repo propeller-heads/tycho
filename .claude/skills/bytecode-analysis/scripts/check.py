@@ -316,8 +316,6 @@ class Writer:
 class Read:
     id: str
     kind: str
-    # Per nesting level of a mapping or array, outermost first, `address` or None; empty for other kinds.
-    keys: list[str | None]
     sites: list[Site]
     writers: list[Writer]
 
@@ -353,7 +351,6 @@ class Env:
     id: str
     pc: int
     op: str
-    flows_to: list[str]
 
 
 @dataclass
@@ -421,10 +418,7 @@ def load_list(path: Path) -> ListFile:
         for w in r.at("writers").each():
             code = w.find("code")
             writers.append(Writer(w.at("selector").writer_key(), code.text() if code else None))
-        keys = r.find("keys")
-        reads.append(Read(read_id, r.at("kind").text(),
-                          [None if k.value is None else k.text() for k in keys.each()] if keys else [],
-                          sites, writers))
+        reads.append(Read(read_id, r.at("kind").text(), sites, writers))
 
     calls = []
     for c in root.at("calls").each():
@@ -437,11 +431,7 @@ def load_list(path: Path) -> ListFile:
             signature=signature.text() if signature else None,
         ))
 
-    env = []
-    for e in root.at("env").each():
-        flows_to = e.find("flows_to")
-        env.append(Env(e.at("id").text(), e.at("pc").pc(), e.at("op").text(),
-                       [f.text() for f in flows_to.each()] if flows_to else []))
+    env = [Env(e.at("id").text(), e.at("pc").pc(), e.at("op").text()) for e in root.at("env").each()]
 
     for pc, count in collections.Counter(b.pc for b in branches).items():
         if count > 1:
@@ -499,8 +489,7 @@ def merge_versions(versions: list[ListFile]) -> ListFile:
         branches=[merge_branch(same) for same in grouped((b for v in versions for b in v.branches), lambda b: b.pc)],
         reads=[merge_read(same) for same in grouped((r for v in versions for r in v.reads), lambda r: r.id)],
         calls=[merge_call(same) for same in grouped((c for v in versions for c in v.calls), lambda c: c.id)],
-        env=[dataclasses.replace(same[0], flows_to=union(e.flows_to for e in same))
-             for same in grouped((e for v in versions for e in v.env), lambda e: e.id)],
+        env=[same[0] for same in grouped((e for v in versions for e in v.env), lambda e: e.id)],
     )
 
 
@@ -521,15 +510,10 @@ def merge_branch(same: list[Branch]) -> Branch:
 def merge_read(same: list[Read]) -> Read:
     return dataclasses.replace(
         same[0],
-        keys=merge_words([r.keys for r in same]),
         sites=[Site(sites[0].pc, union(s.entrypoints for s in sites))
                for sites in grouped((s for r in same for s in r.sites), lambda s: s.pc)],
         writers=union(r.writers for r in same),
     )
-
-
-def merge_words(same: list[list[str | None]]) -> list[str | None]:
-    return [agreed(list(words)) for words in itertools.zip_longest(*same)]
 
 
 def merge_call(same: list[Call]) -> Call:
@@ -879,8 +863,7 @@ def entry_items(entry: CodeEntry, found: ListFile, traced: Traced | None) -> lis
     for read in reads:
         pcs = ", ".join(hex(pc) for pc in sorted({s.pc for s in read.sites}))
         writers = ticks(sorted({w.selector for w in read.writers}))
-        keyed = " keyed by " + " then ".join(key or "unknown" for key in read.keys) if read.keys else ""
-        items.append(Item(read.id, "read", f"{read.kind}{keyed}, read at pc {pcs}, " +
+        items.append(Item(read.id, "read", f"{read.kind}, read at pc {pcs}, " +
                           (f"written by {writers}" if read.writers else "no writers"), read))
 
     for call in sorted(found.calls, key=lambda c: (c.pc, c.id)):
@@ -891,10 +874,7 @@ def entry_items(entry: CodeEntry, found: ListFile, traced: Traced | None) -> lis
         items.append(Item(call.id, "call", about, call))
 
     for env in sorted(found.env, key=lambda e: (e.pc, e.id)):
-        about = f"{env.op} at pc {env.pc:#x}"
-        if env.flows_to:
-            about += ", flows to " + ", ".join(env.flows_to)
-        items.append(Item(env.id, "env", about, env))
+        items.append(Item(env.id, "env", f"{env.op} at pc {env.pc:#x}", env))
 
     for read in reads:
         for selector in sorted({w.selector for w in read.writers}):
@@ -1083,13 +1063,8 @@ def traced_mapping_keys(read: Read, coverage: Coverage, traced: Traced) -> str:
     if not accesses:
         return ""
 
-    def show(slot: int, keys: tuple[int, ...]) -> str:
-        # A key at a level the list types as an address is shown as its 20 bytes.
-        levels = read.keys if len(read.keys) == len(keys) else [None] * len(keys)
-        return f"{slot:#x}" + "".join(f"[{key:#042x}]" if level == "address" else f"[{key:#x}]"
-                                      for level, key in zip(levels, keys))
-
-    shown = ticks(show(*access) for access in accesses[:SHOWN_MAPPING_KEYS])
+    shown = ticks(f"{slot:#x}" + "".join(f"[{key:#x}]" for key in keys)
+                  for slot, keys in accesses[:SHOWN_MAPPING_KEYS])
     more = f" and {len(accesses) - SHOWN_MAPPING_KEYS} more" if len(accesses) > SHOWN_MAPPING_KEYS else ""
     return f"\n  - traced mapping keys, as slot[key]: {shown}{more}"
 

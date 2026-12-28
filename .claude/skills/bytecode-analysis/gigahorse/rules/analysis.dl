@@ -15,11 +15,11 @@
 // must not be one of those.
 
 .output Listed, KeySignature, StmtPc
-.output BranchEdge, RuledOutEdges, Guard, PanicGuardCode, RevertTarget, GuardReasonWord
-.output ReadSite, ReadKeyKind, Write
+.output BranchEdge, Guard, PanicGuardCode, RevertTarget, GuardReasonWord
+.output ReadSite, Write
 .output CallSite, DelegateSite, CallTarget, TargetSource
 .output CallSelector, SelectorSignature, ForwardsInput
-.output EnvKey, EnvFlow
+.output EnvKey
 .output Partial_NoPublicFunctions, Partial_ReferencedUnreachableBlock
 .output Partial_LostEdge, Partial_UnreachedWrite
 .output UnreferencedUnreachableBlock, Diagnostic, Fatal
@@ -27,14 +27,6 @@
 // Names from the decompiler's signature database, for the keys it knows.
 .decl KeySignature(key: symbol, signature: symbol)
 KeySignature(key, signature) :- Listed(key), ConstantPossibleSigHash(_, key, signature), key != "0x00000000".
-
-// The edges of the JUMPIs reached under a key that are not followed under that key.
-.decl RuledOut(key: symbol, pc: symbol, edge: symbol)
-RuledOut(key, pc, edge) :- BranchEdge(pc, key, _), (edge = "taken" ; edge = "fallthrough"), !BranchEdge(pc, key, edge).
-
-// The number of edges ruled out under a listed key.
-.decl RuledOutEdges(key: symbol, edges: number)
-RuledOutEdges(key, edges) :- Listed(key), edges = count : { RuledOut(key, _, _) }.
 
 // ------------------------------------------------- reasons for a partial list
 

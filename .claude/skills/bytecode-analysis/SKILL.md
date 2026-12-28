@@ -80,7 +80,7 @@ Read the result in this order:
    the check does not cover it.
 2. `contract.diagnostics`. The list is complete there, but wider than the code.
 3. `reads` with their `writers`, `calls` (one entry for a shared helper, with the
-   constant targets of all its callers), `env` with `flows_to`, then `branches`.
+   constant targets of all its callers), `env`, then `branches`.
 
 To look behind an entry of a list, take the first of these that answers the question:
 

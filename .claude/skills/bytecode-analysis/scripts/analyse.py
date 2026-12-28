@@ -430,18 +430,11 @@ def reads(relations: Relations) -> list[dict]:
     for read, kind, pc, op, key in relations.rows("ReadSite"):
         kinds[read] = kind
         sites[read][int(pc, 16), op].add(key)
-    key_kinds: dict[str, dict[int, set[str]]] = collections.defaultdict(lambda: collections.defaultdict(set))
-    for read, level, kind in relations.rows("ReadKeyKind"):
-        key_kinds[read][int(level)].add(kind)
 
     own_writes = writes(relations)
     records = []
     for read in sorted(sites):
         record: dict = {"id": read, "kind": kinds[read]}
-        if read in key_kinds:
-            # Per nesting level, outermost first; null where the accesses do not agree on a kind.
-            record["keys"] = [kinds_.pop() if kinds_ == {"address"} else None
-                              for _, kinds_ in sorted(key_kinds[read].items())]
         record["sites"] = [{"pc": hex(pc), "op": op, "entrypoints": sorted(keys, key=key_order)}
                            for (pc, op), keys in sorted(sites[read].items())]
         record["writers"] = writers(record, own_writes)
@@ -481,21 +474,11 @@ def calls(relations: Relations, sites: str = "CallSite") -> list[dict]:
     return records
 
 
-def flow_order(flow: str) -> tuple[str, int, str]:
-    """Orders `call:0x1d7b target` by kind, pc and operand."""
-    kind, pc, operand = re.fullmatch(r"(\w+):(0x[0-9a-f]+) (\w+)", flow).groups()
-    return kind, int(pc, 16), operand
-
-
 def env(relations: Relations) -> list[dict]:
     keys = collections.defaultdict(set)
     for pc, op, key in relations.rows("EnvKey"):
         keys[int(pc, 16), op].add(key)
-    flows = collections.defaultdict(set)
-    for pc, op, flow in relations.rows("EnvFlow"):
-        flows[int(pc, 16), op].add(flow)
-    return [{"id": f"env:{op}@{pc:#x}", "pc": hex(pc), "op": op, "entrypoints": sorted(keys[pc, op], key=key_order),
-             "flows_to": sorted(flows[pc, op], key=flow_order)}
+    return [{"id": f"env:{op}@{pc:#x}", "pc": hex(pc), "op": op, "entrypoints": sorted(keys[pc, op], key=key_order)}
             for pc, op in sorted(keys)]
 
 
@@ -521,8 +504,6 @@ def list_file(relations: Relations, contract: dict) -> dict:
     contract["partial"] += [f"lost edge at {where}" for where in lost]
     contract["partial"] += [f"{op} at {pc} reached under no entry key" for op, pc in
                             sorted(relations.rows("Partial_UnreachedWrite"), key=lambda row: int(row[1], 16))]
-    contract["ruled_out"] = {key: int(edges) for key, edges in
-                             sorted(relations.rows("RuledOutEdges"), key=lambda row: key_order(row[0]))}
     contract["unreferenced_unreachable_blocks"] = sorted(
         (pc for pc, in relations.rows("UnreferencedUnreachableBlock")), key=lambda pc: int(pc, 16))
     contract["diagnostics"] = sorted({f"{name} {detail}".strip() for name, detail in relations.rows("Diagnostic")})

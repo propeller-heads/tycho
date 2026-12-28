@@ -8,7 +8,6 @@
     "constants": { "0x0": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
     "gigahorse": { "commit": "e5a3a26a13bb6684bf66dad68a78546bbd623473", "mode": "default", "context_depth": 20 },
     "partial": [],
-    "ruled_out": { "0x1a019e37": 3, "0x2e1a7d4d": 1 },
     "unreferenced_unreachable_blocks": [],
     "diagnostics": []
   },
@@ -29,10 +28,10 @@
     { "id": "read:slot(0x1)[0:19]", "kind": "slot",
       "sites": [ { "pc": "0x96", "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
       "writers": [ { "selector": "0x03fa0d0b" } ] },
-    { "id": "read:mapping(0x2)", "kind": "mapping", "keys": ["address"],
+    { "id": "read:mapping(0x2)", "kind": "mapping",
       "sites": [ { "pc": "0xa0", "op": "SLOAD", "entrypoints": ["0x1a019e37", "0x2e1a7d4d"] } ],
       "writers": [ { "selector": "0x1a019e37" } ] },
-    { "id": "read:mapping(mapping(0x3))+1", "kind": "mapping", "keys": ["address", null],
+    { "id": "read:mapping(mapping(0x3))+1", "kind": "mapping",
       "sites": [ { "pc": "0xb4", "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
       "writers": [ { "selector": "other" },
                    { "selector": "empty" } ] },
@@ -49,7 +48,6 @@
       "selector": "0xa9059cbb", "signature": "transfer(address,uint256)" }
   ],
   "env": [
-    { "id": "env:CALLER@0x8c", "pc": "0x8c", "op": "CALLER", "entrypoints": ["0x1a019e37"],
-      "flows_to": ["call:0x258 target"] }
+    { "id": "env:CALLER@0x8c", "pc": "0x8c", "op": "CALLER", "entrypoints": ["0x1a019e37"] }
   ]
 }
