@@ -177,7 +177,7 @@ fn has_untrusted_rebase_tokens(component: &ComponentWithState) -> bool {
     //
     // LINK/stLINK is not listed: a StableSwap-NG pool with a rebasing coin reads every coin's
     // balance through `balanceOf(pool)`, but the substreams traces that call only for the coins
-    // that rebase. The indexed storage has no LINK balance, so the hybrid would read it as zero.
+    // that rebase. The indexed storage has no LINK balance, so the hybrid cannot decode the pool.
     const TRUSTED_REBASE_POOLS: [&str; 3] = [
         // Lido ETH/stETH, the legacy StableSwap pool.
         "0xdc24316b9ae028f1497c275eb9192a3ea0f67022",
