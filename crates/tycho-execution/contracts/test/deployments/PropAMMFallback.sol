@@ -1,6 +1,7 @@
 pragma solidity ^0.8.26;
 
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
+import {IPropAMMRouter} from "@interfaces/IPropAMMRouter.sol";
 import {IUniswapV3StaticQuoter} from "@interfaces/IUniswapV3StaticQuoter.sol";
 import {PropAMMFallbackRouter} from "@src/fallback/PropAMMFallbackRouter.sol";
 import {
@@ -30,7 +31,8 @@ abstract contract PropAMMFallbackDeployment is ExecutorDeployments {
         _propAMMFallbackRouter = new PropAMMFallbackRouter(
             IPoolManager(ETHEREUM_POOL_MANAGER),
             FLUIDV1_LIQUIDITY,
-            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER)
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER),
+            IPropAMMRouter(address(0))
         );
         return ExecutorDeployment(
             PROP_AMM_FALLBACK_PROTOCOL_SYSTEM,

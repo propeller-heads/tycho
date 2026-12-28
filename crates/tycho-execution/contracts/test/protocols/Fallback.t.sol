@@ -30,6 +30,7 @@ import {
     PropAMMFallbackRouter
 } from "../../src/fallback/PropAMMFallbackRouter.sol";
 import {UniswapV2Math__ZeroReserves} from "../../lib/UniswapV2Math.sol";
+import {IPropAMMRouter} from "@interfaces/IPropAMMRouter.sol";
 import {IUniswapV3StaticQuoter} from "@interfaces/IUniswapV3StaticQuoter.sol";
 import {
     ALICE,
@@ -332,7 +333,8 @@ abstract contract PropAMMFallbackRouterTestBase is
         router = new PropAMMFallbackRouter(
             IPoolManager(ETHEREUM_POOL_MANAGER),
             FLUIDV1_LIQUIDITY,
-            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER)
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER),
+            IPropAMMRouter(address(0))
         );
         pamm = new MockPropAMM();
     }
@@ -1079,7 +1081,8 @@ contract PropAMMFallbackRouterMultichainTest is PropAMMFallbackRouterTestBase {
         PropAMMFallbackRouter noV4 = new PropAMMFallbackRouter(
             IPoolManager(address(0)),
             FLUIDV1_LIQUIDITY,
-            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER)
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER),
+            IPropAMMRouter(address(0))
         );
         TychoFallbackRouter.Swap memory swap_ =
             FallbackSwaps.swap(USDE_ADDR, USDT_ADDR, 100 ether, BOB);
@@ -1103,7 +1106,8 @@ contract PropAMMFallbackRouterMultichainTest is PropAMMFallbackRouterTestBase {
         PropAMMFallbackRouter noFluid = new PropAMMFallbackRouter(
             IPoolManager(ETHEREUM_POOL_MANAGER),
             address(0),
-            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER)
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER),
+            IPropAMMRouter(address(0))
         );
         deal(USDC_ADDR, address(noFluid), USDC_IN);
 
@@ -1127,7 +1131,8 @@ contract PropAMMFallbackRouterMultichainTest is PropAMMFallbackRouterTestBase {
         PropAMMFallbackRouter simulated = new PropAMMFallbackRouter(
             IPoolManager(address(0)),
             address(0),
-            IUniswapV3StaticQuoter(address(0))
+            IUniswapV3StaticQuoter(address(0)),
+            IPropAMMRouter(address(0))
         );
         TychoFallbackRouter.Swap memory swap_ =
             FallbackSwaps.swap(USDC_ADDR, WETH_ADDR, USDC_IN, BOB);
@@ -1289,7 +1294,8 @@ contract PropAMMFallbackRouterAerodromeTest is
         router = new PropAMMFallbackRouter(
             IPoolManager(BASE_POOL_MANAGER),
             address(0),
-            IUniswapV3StaticQuoter(BASE_STATIC_QUOTER)
+            IUniswapV3StaticQuoter(BASE_STATIC_QUOTER),
+            IPropAMMRouter(address(0))
         );
         pamm = new MockPropAMM();
     }

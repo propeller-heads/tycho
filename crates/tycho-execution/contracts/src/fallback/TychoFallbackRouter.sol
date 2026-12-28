@@ -185,8 +185,8 @@ abstract contract TychoFallbackRouter is
         uniswapV3StaticQuoter = uniswapV3StaticQuoter_;
     }
 
-    /// @notice Runs whichever of the primary and `fallbackSwap` quotes more; equal quotes keep
-    /// the primary.
+    /// @notice Runs whichever of the best primary and `fallbackSwap` quotes more; equal quotes
+    /// keep the primary.
     function _swap(
         Swap calldata swap_,
         address primary,
@@ -194,13 +194,14 @@ abstract contract TychoFallbackRouter is
         bytes calldata fallbackSwap
     ) internal nonReentrant {
         FallbackReason reason = FallbackReason.FallbackQuotedHigher;
-        if (
-            _runsPrimaryFirst()
-                || _primaryQuotesHigher(
-                    swap_, primary, primaryData, fallbackSwap
-                )
-        ) {
-            try this.executePrimary(swap_, primary, primaryData) {
+        bool runsPrimary = true;
+        address venue = primary;
+        if (!_runsPrimaryFirst()) {
+            (runsPrimary, venue) =
+                _primaryQuotesHigher(swap_, primary, primaryData, fallbackSwap);
+        }
+        if (runsPrimary) {
+            try this.executePrimary(swap_, venue, primaryData) {
                 return;
             } catch {}
             reason = FallbackReason.PrimaryFailed;
@@ -208,7 +209,7 @@ abstract contract TychoFallbackRouter is
 
         FallbackProtocol protocol = _executeFallback(swap_, fallbackSwap);
         emit FallbackSwap(
-            primary,
+            venue,
             swap_.tokenIn,
             swap_.tokenOut,
             swap_.amountIn,
@@ -217,26 +218,28 @@ abstract contract TychoFallbackRouter is
         );
     }
 
-    /// @dev Whether the primary quotes at least as much as the fallback. A fallback quote that
-    /// reverts counts as zero.
+    /// @dev Whether the best primary quotes at least as much as the fallback, and that primary.
+    /// A fallback quote that reverts counts as zero.
     function _primaryQuotesHigher(
         Swap calldata swap_,
         address primary,
         bytes calldata primaryData,
         bytes calldata fallbackSwap
-    ) internal returns (bool) {
-        uint256 primaryAmountOut = _quotePrimary(swap_, primary, primaryData);
+    ) internal returns (bool, address venue) {
+        uint256 primaryAmountOut;
+        (primaryAmountOut, venue) =
+            _quoteBestPrimary(swap_, primary, primaryData);
         // A primary that cannot quote skips the fallback quote, which for Uniswap V4 is a
         // simulated swap.
         if (primaryAmountOut == 0) {
-            return false;
+            return (false, venue);
         }
         try this.quoteFallback(swap_, fallbackSwap) returns (
             uint256 fallbackAmountOut
         ) {
-            return fallbackAmountOut <= primaryAmountOut;
+            return (fallbackAmountOut <= primaryAmountOut, venue);
         } catch {
-            return true;
+            return (true, venue);
         }
     }
 
@@ -258,6 +261,16 @@ abstract contract TychoFallbackRouter is
         returns (uint256 amountOut)
     {
         return 0;
+    }
+
+    /// @notice The primary to run and its quote: `primary` itself, unless a router asks another
+    /// contract which venue quotes the most.
+    function _quoteBestPrimary(
+        Swap calldata swap_,
+        address primary,
+        bytes calldata primaryData
+    ) internal virtual returns (uint256 amountOut, address venue) {
+        return (_quotePrimary(swap_, primary, primaryData), primary);
     }
 
     /// @notice Pays the primary and delivers `swap_.tokenOut` to `swap_.receiver`.
