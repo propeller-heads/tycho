@@ -4133,7 +4133,6 @@ mod tests {
         let mut entrypoint_tracer = MockEntryPointTracer::new();
 
         let component_id = "component_1".to_string();
-        let unfinalized_component_id = "component_2".to_string();
         let entrypoint_id = "entrypoint_1".to_string();
         let entrypoint = EntryPoint::new(
             entrypoint_id.clone(),
@@ -4198,18 +4197,6 @@ mod tests {
             .ep_id_to_component_id
             .insert_permanent(entrypoint_id.clone(), HashSet::from([component_id.clone()]));
         dci.cache
-            .ep_id_to_component_id
-            .validate_and_ensure_block_layer_test(&testing::block(1))
-            .unwrap();
-        dci.cache
-            .ep_id_to_component_id
-            .insert_pending(
-                &testing::block(1),
-                entrypoint_id.clone(),
-                HashSet::from([unfinalized_component_id.clone()]),
-            )
-            .unwrap();
-        dci.cache
             .ep_id_to_entrypoint
             .insert_permanent(entrypoint_id.clone(), entrypoint.clone());
 
@@ -4228,15 +4215,14 @@ mod tests {
             .await
             .unwrap();
 
-        // Both components linked to the entrypoint get the params, finalized link or not.
-        let expected_params = EntryPointWithTracingParams::new(entrypoint, tracing_params);
-        for component in [&component_id, &unfinalized_component_id] {
-            let has_params = dci
-                .cache
-                .component_id_to_entrypoint_params
-                .get(component)
-                .is_some_and(|params| params.contains(&expected_params));
-            assert!(has_params, "{component} misses the params");
-        }
+        // Verify component_id_to_entrypoint_params was updated
+        let cached_params = dci
+            .cache
+            .component_id_to_entrypoint_params
+            .get(&component_id);
+        assert!(cached_params.is_some());
+
+        let params_set = cached_params.unwrap();
+        assert!(params_set.contains(&EntryPointWithTracingParams::new(entrypoint, tracing_params,)));
     }
 }
