@@ -157,7 +157,7 @@ class Psm3Swap(unittest.TestCase):
     def test_contract_record(self):
         contract = self.listed["contract"]
         self.assertEqual(contract["gigahorse"], {"commit": "e5a3a26a13bb6684bf66dad68a78546bbd623473",
-                                                 "mode": "default", "context_depth": 20})
+                                                 "patch": "42b86be", "mode": "default", "context_depth": 20})
         self.assertEqual(contract["partial"], [])
         self.assertEqual(contract["diagnostics"], [])
         self.assertEqual(list(self.listed["entrypoints"]), [SWAP_EXACT_IN])

@@ -81,8 +81,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from skeleton import code_hash, constants, parse_hex, skeleton  # noqa: E402
 
 GIGAHORSE_COMMIT = "e5a3a26a13bb6684bf66dad68a78546bbd623473"
-IMAGE = f"tycho-gigahorse:{GIGAHORSE_COMMIT[:7]}"
 CLIENT_DIR = Path(__file__).resolve().parents[1] / "gigahorse" / "rules"
+# The start of the hash of the patch that gigahorse/build_image.sh applies to that commit.
+GIGAHORSE_PATCH = hashlib.sha256((CLIENT_DIR.parent / "shared_code.patch").read_bytes()).hexdigest()[:7]
+IMAGE = f"tycho-gigahorse:{GIGAHORSE_COMMIT[:7]}-{GIGAHORSE_PATCH}"
 TOOLCHAIN = "/opt/gigahorse/gigahorse-toolchain"  # where the image holds Gigahorse
 IMAGE_PROGRAMS = f"{TOOLCHAIN}/cache"  # where gigahorse/Dockerfile puts Gigahorse's own compiled programs
 RESULTS = "/results"  # where a run writes in its container
@@ -285,12 +287,16 @@ def decompile(run_dir: Path) -> tuple[Path, dict, list[str]]:
     client's relations, the `contract.gigahorse` record and the partial reasons of the run."""
     if docker("image", "inspect", IMAGE).returncode:
         fail(f"the image {IMAGE} does not exist; build it with {CLIENT_DIR.parent / 'build_image.sh'}")
+
+    def record(mode: str, depth: int) -> dict:
+        return {"commit": GIGAHORSE_COMMIT, "patch": GIGAHORSE_PATCH, "mode": mode, "context_depth": depth}
+
     with compiled_client():
         outcomes = []
         for depth in CONTEXT_DEPTHS:
             outcome, relations, mode = reported_run(run_dir, depth, fallback=False)
             if outcome == "ok":
-                return relations, {"commit": GIGAHORSE_COMMIT, "mode": mode, "context_depth": depth}, []
+                return relations, record(mode, depth), []
             outcomes.append(outcome)
         outcome, relations, mode = reported_run(run_dir, DEFAULT_CONTEXT_DEPTH, fallback=True)
     if outcome != "ok":
@@ -299,7 +305,7 @@ def decompile(run_dir: Path) -> tuple[Path, dict, list[str]]:
     partial = [] if mode == "default" else ["fallback mode"]
     if "memory" in outcomes:
         partial.append("memory limit")
-    return relations, {"commit": GIGAHORSE_COMMIT, "mode": mode, "context_depth": DEFAULT_CONTEXT_DEPTH}, partial
+    return relations, record(mode, DEFAULT_CONTEXT_DEPTH), partial
 
 
 # ------------------------------------------------------------------------------------- joining

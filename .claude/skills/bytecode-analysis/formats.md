@@ -29,7 +29,7 @@ what the given entry keys can reach in one contract.
     "code_hash": "0x…",
     "skeleton": "0x…",
     "constants": { "0x86": "0x…" },
-    "gigahorse": { "commit": "e5a3a26a13bb6684bf66dad68a78546bbd623473",
+    "gigahorse": { "commit": "e5a3a26a13bb6684bf66dad68a78546bbd623473", "patch": "42b86be",
                    "mode": "default", "context_depth": 20 },
     "partial": [],
     "ruled_out": { "0x1a019e37": 11, "empty": 1 },
