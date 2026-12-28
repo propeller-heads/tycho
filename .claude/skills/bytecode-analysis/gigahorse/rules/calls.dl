@@ -80,7 +80,7 @@ TargetSlice(pc, k, from) :-
 .decl SliceStep(b: Block, v: Variable, from: Variable)
 SliceStep(b, v, from) :- PHI(s, from, v), Statement_Block(s, b).
 SliceStep(b, v, from) :-
-  (AND(s, from, mask, v) ; AND(s, mask, from, v)), Const1(mask, _), !Const1(from, _),
+  (AND(s, from, mask, v) ; AND(s, mask, from, v)), Const1(mask, _),
   Statement_Block(s, b).
 SliceStep(b, v, from) :- FormalArgs(fn, v, n), CallGraphEdge(b, fn), ActualArgs(b, from, n).
 SliceStep(b, v, from) :-
