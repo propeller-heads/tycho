@@ -26,6 +26,10 @@ address constant SUSD_ADDR =
     address(0x57Ab1ec28D129707052df4dF418D58a2D46d5f51);
 address constant FRAX_ADDR =
     address(0x853d955aCEf822Db058eb8505911ED77F175b99e);
+address constant CVX_ADDR = address(0x4e3FBD56CD56c3e72c1403e103b45Db9da5B9D2B);
+address constant T_ADDR = address(0xCdF7028ceAB81fA0C6971208e83fa7872994beE5);
+address constant FRXETH_ADDR =
+    address(0x5E8422345238F34275888049021821E8E08CAa1f);
 address constant DOLA_ADDR =
     address(0x865377367054516e17014CcdED1e7d814EDC9ce4);
 address constant XYO_ADDR = address(0x55296f69f40Ea6d20E478533C15A6B08B654E758);
@@ -43,6 +47,10 @@ address constant FRAXPYUSD_POOL =
 address constant TRICRYPTO2_POOL = 0xD51a44d3FaE010294C616388b506AcdA1bfAAE46;
 address constant SUSD_POOL = 0xA5407eAE9Ba41422680e2e00537571bcC53efBfD;
 address constant FRAX_USDC_POOL = 0xDcEF968d416a41Cdac0ED8702fAC8128A64241A2;
+address constant TRICRYPTO1_POOL = 0x80466c64868E1ab14a1Ddf27A676C3fcBE638Fe5;
+address constant CVX_ETH_POOL = 0xB576491F1E6e5E62f1d8F26062Ee822B40B0E0d4;
+address constant T_ETH_POOL = 0x752eBeb79963cf0732E9c0fec72a49FD1DEfAEAC;
+address constant FRXETH_ETH_POOL = 0xa1F8A6807c402E4A15ef4EBa36528A3FED24E577;
 address constant USDE_USDC_POOL = 0x02950460E2b9529D0E00284A5fA2d7bDF3fA4d72;
 address constant DOLA_FRAXPYUSD_POOL =
     0xef484de8C07B6e2d732A92B5F78e81B38f99f95E;
@@ -245,6 +253,190 @@ contract CurveExecutorTest is Test, TestUtils, Constants {
 
         assertEq(
             IERC20(USDC_ADDR).balanceOf(address(curveExecutorExposed)), 998097
+        );
+    }
+
+    function testTricrypto1Pool() public {
+        // Swapping WETH -> WBTC on the first Tricrypto pool
+        uint256 amountIn = 1 ether;
+        deal(WETH_ADDR, address(curveExecutorExposed), amountIn);
+
+        bytes memory data = _getData(WETH_ADDR, WBTC_ADDR, TRICRYPTO1_POOL, 3);
+
+        vm.prank(address(curveExecutorExposed));
+        IERC20(WETH_ADDR).approve(TRICRYPTO1_POOL, amountIn);
+        curveExecutorExposed.swap(amountIn, data, ALICE);
+
+        // get_dy at this block.
+        assertEq(
+            IERC20(WBTC_ADDR).balanceOf(address(curveExecutorExposed)), 2233477
+        );
+    }
+
+    function testCvxEthPool() public {
+        // Swapping WETH -> CVX on CVXETHPool
+        uint256 amountIn = 1 ether;
+        deal(WETH_ADDR, address(curveExecutorExposed), amountIn);
+
+        bytes memory data = _getData(WETH_ADDR, CVX_ADDR, CVX_ETH_POOL, 2);
+
+        vm.prank(address(curveExecutorExposed));
+        IERC20(WETH_ADDR).approve(CVX_ETH_POOL, amountIn);
+        curveExecutorExposed.swap(amountIn, data, ALICE);
+
+        // get_dy at this block.
+        assertEq(
+            IERC20(CVX_ADDR).balanceOf(address(curveExecutorExposed)),
+            1038080260291214347763
+        );
+    }
+
+    function testCvxEthPoolToWeth() public {
+        // Swapping CVX -> WETH on CVXETHPool
+        uint256 amountIn = 100 ether;
+        deal(CVX_ADDR, address(curveExecutorExposed), amountIn);
+
+        bytes memory data = _getData(CVX_ADDR, WETH_ADDR, CVX_ETH_POOL, 2);
+
+        vm.prank(address(curveExecutorExposed));
+        IERC20(CVX_ADDR).approve(CVX_ETH_POOL, amountIn);
+        curveExecutorExposed.swap(amountIn, data, ALICE);
+
+        // get_dy at this block.
+        assertEq(
+            IERC20(WETH_ADDR).balanceOf(address(curveExecutorExposed)),
+            95615596996872001
+        );
+    }
+
+    function testTEthPool() public {
+        // Swapping WETH -> T on TETHPool
+        uint256 amountIn = 1 ether;
+        deal(WETH_ADDR, address(curveExecutorExposed), amountIn);
+
+        bytes memory data = _getData(WETH_ADDR, T_ADDR, T_ETH_POOL, 2);
+
+        vm.prank(address(curveExecutorExposed));
+        IERC20(WETH_ADDR).approve(T_ETH_POOL, amountIn);
+        curveExecutorExposed.swap(amountIn, data, ALICE);
+
+        // get_dy at this block.
+        assertEq(
+            IERC20(T_ADDR).balanceOf(address(curveExecutorExposed)),
+            114110884751145103865288
+        );
+    }
+
+    function testCvxEthPoolFromEth() public {
+        // Swapping native ETH -> CVX on a pool whose coins(0) is WETH and which holds ETH
+        uint256 amountIn = 1 ether;
+        deal(address(curveExecutorExposed), amountIn);
+
+        bytes memory data = abi.encodePacked(
+            ETH_ADDR, CVX_ADDR, CVX_ETH_POOL, uint8(2), uint8(0), uint8(1)
+        );
+
+        curveExecutorExposed.swap(amountIn, data, ALICE);
+
+        // get_dy at this block.
+        assertEq(
+            IERC20(CVX_ADDR).balanceOf(address(curveExecutorExposed)),
+            1038080260291214347763
+        );
+        assertEq(address(curveExecutorExposed).balance, 0);
+    }
+
+    function testCvxEthPoolToEth() public {
+        // Swapping CVX -> native ETH on a pool whose coins(0) is WETH and which holds ETH
+        uint256 amountIn = 100 ether;
+        deal(CVX_ADDR, address(curveExecutorExposed), amountIn);
+
+        bytes memory data = abi.encodePacked(
+            CVX_ADDR, ETH_ADDR, CVX_ETH_POOL, uint8(2), uint8(1), uint8(0)
+        );
+
+        vm.prank(address(curveExecutorExposed));
+        IERC20(CVX_ADDR).approve(CVX_ETH_POOL, amountIn);
+        uint256 ethBefore = address(curveExecutorExposed).balance;
+        curveExecutorExposed.swap(amountIn, data, ALICE);
+
+        // get_dy at this block.
+        assertEq(
+            address(curveExecutorExposed).balance - ethBefore, 95615596996872001
+        );
+    }
+
+    function testTEthPoolFromEth() public {
+        // Swapping native ETH -> T on a pool whose coins(0) is WETH and which holds ETH
+        uint256 amountIn = 1 ether;
+        deal(address(curveExecutorExposed), amountIn);
+
+        bytes memory data = abi.encodePacked(
+            ETH_ADDR, T_ADDR, T_ETH_POOL, uint8(2), uint8(0), uint8(1)
+        );
+
+        curveExecutorExposed.swap(amountIn, data, ALICE);
+
+        // get_dy at this block.
+        assertEq(
+            IERC20(T_ADDR).balanceOf(address(curveExecutorExposed)),
+            114110884751145103865288
+        );
+        assertEq(address(curveExecutorExposed).balance, 0);
+    }
+
+    function testTEthPoolToEth() public {
+        // Swapping T -> native ETH on a pool whose coins(0) is WETH and which holds ETH
+        uint256 amountIn = 10_000 ether;
+        deal(T_ADDR, address(curveExecutorExposed), amountIn);
+
+        bytes memory data = abi.encodePacked(
+            T_ADDR, ETH_ADDR, T_ETH_POOL, uint8(2), uint8(1), uint8(0)
+        );
+
+        vm.prank(address(curveExecutorExposed));
+        IERC20(T_ADDR).approve(T_ETH_POOL, amountIn);
+        uint256 ethBefore = address(curveExecutorExposed).balance;
+        curveExecutorExposed.swap(amountIn, data, ALICE);
+
+        // get_dy at this block.
+        assertEq(
+            address(curveExecutorExposed).balance - ethBefore, 86420656011812305
+        );
+    }
+
+    function testFrxEthPool() public {
+        // Swapping ETH -> frxETH on FRXETHPool
+        uint256 amountIn = 1 ether;
+        deal(address(curveExecutorExposed), amountIn);
+
+        bytes memory data = _getData(ETH_ADDR, FRXETH_ADDR, FRXETH_ETH_POOL, 1);
+
+        curveExecutorExposed.swap(amountIn, data, ALICE);
+
+        // get_dy at this block.
+        assertEq(
+            IERC20(FRXETH_ADDR).balanceOf(address(curveExecutorExposed)),
+            1004212744890651891
+        );
+    }
+
+    function testFrxEthPoolToEth() public {
+        // Swapping frxETH -> ETH on FRXETHPool
+        uint256 amountIn = 1 ether;
+        deal(FRXETH_ADDR, address(curveExecutorExposed), amountIn);
+
+        bytes memory data = _getData(FRXETH_ADDR, ETH_ADDR, FRXETH_ETH_POOL, 1);
+
+        vm.prank(address(curveExecutorExposed));
+        IERC20(FRXETH_ADDR).approve(FRXETH_ETH_POOL, amountIn);
+        uint256 ethBefore = address(curveExecutorExposed).balance;
+        curveExecutorExposed.swap(amountIn, data, ALICE);
+
+        // get_dy at this block.
+        assertEq(
+            address(curveExecutorExposed).balance - ethBefore,
+            995387593767877403
         );
     }
 

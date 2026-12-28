@@ -368,6 +368,86 @@ tests:
         skip_simulation: false
         skip_execution: true # the block is before the Shanghai upgrade and our router needs functionality introduced there
 
+  # Unique pool (no factory) tricrypto - 0x80466c64868e1ab14a1ddf27a676c3fcbe638fe5
+  - name: test_tricrypto
+    start_block: 12521538
+    stop_block: 12526538
+    expected_components:
+      - id: "0x80466c64868e1ab14a1ddf27a676c3fcbe638fe5"
+        tokens:
+          - "0xdac17f958d2ee523a2206206994597c13d831ec7"
+          - "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+          - "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+        static_attributes:
+          name: "0x74726963727970746f" # tricrypto
+          factory_name: "0x4e41" # NA
+          factory: "0x307830303030303030303030303030303030303030303030303030303030303030303030303030303030" # 0x0000000000000000000000000000000000000000
+          coins: "0x5b22307864616331376639353864326565353233613232303632303639393435393763313364383331656337222c22307832323630666163356535353432613737336161343466626366656466376331393362633263353939222c22307863303261616133396232323366653864306130653563346632376561643930383363373536636332225d" # ["0xdac17f958d2ee523a2206206994597c13d831ec7","0x2260fac5e5542a773aa44fbcfedf7c193bc2c599","0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"]
+        creation_tx: "0x91bcb470b2511d848d1d32e0cd14651ade28919991bbfada97e91f1e49e2d164"
+        skip_simulation: false
+        skip_execution: true # the range predates EIP-1559, whose base fee the harness needs
+
+  # Unique pool (no factory) cvxeth - 0xb576491f1e6e5e62f1d8f26062ee822b40b0e0d4
+  - name: test_cvxeth
+    start_block: 13783426
+    stop_block: 13788426
+    initialized_accounts:
+      - "0xc4ad29ba4b3c580e6d59105fff484999997675ff" # tricrypto2 LP token
+    expected_components:
+      - id: "0xb576491f1e6e5e62f1d8f26062ee822b40b0e0d4"
+        tokens:
+          - "0x0000000000000000000000000000000000000000" # ETH
+          - "0x4e3fbd56cd56c3e72c1403e103b45db9da5b9d2b"
+        static_attributes:
+          name: "0x637678657468" # cvxeth
+          factory_name: "0x4e41" # NA
+          factory: "0x307830303030303030303030303030303030303030303030303030303030303030303030303030303030" # 0x0000000000000000000000000000000000000000
+          coins: "0x5b22307865656565656565656565656565656565656565656565656565656565656565656565656565656565222c22307834653366626435366364353663336537326331343033653130336234356462396461356239643262225d" # ["0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","0x4e3fbd56cd56c3e72c1403e103b45db9da5b9d2b"]
+        creation_tx: "0xaa027a511b56a6c54d63fbf861babaf76716fcfffabe2ff4da6209ad8ee4a3e9"
+        skip_simulation: false
+        skip_execution: true # the range predates Shanghai, whose PUSH0 the router needs
+
+  # Unique pool (no factory) teth - 0x752ebeb79963cf0732e9c0fec72a49fd1defaeac
+  - name: test_teth
+    start_block: 13931849
+    stop_block: 13936849
+    initialized_accounts:
+      - "0xc4ad29ba4b3c580e6d59105fff484999997675ff" # tricrypto2 LP token
+    expected_components:
+      - id: "0x752ebeb79963cf0732e9c0fec72a49fd1defaeac"
+        tokens:
+          - "0x0000000000000000000000000000000000000000" # ETH
+          - "0xcdf7028ceab81fa0c6971208e83fa7872994bee5"
+        static_attributes:
+          name: "0x74657468" # teth
+          factory_name: "0x4e41" # NA
+          factory: "0x307830303030303030303030303030303030303030303030303030303030303030303030303030303030" # 0x0000000000000000000000000000000000000000
+          coins: "0x5b22307865656565656565656565656565656565656565656565656565656565656565656565656565656565222c22307863646637303238636561623831666130633639373132303865383366613738373239393462656535225d" # ["0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","0xcdf7028ceab81fa0c6971208e83fa7872994bee5"]
+        creation_tx: "0x941a1db568d7c99fe6ea6263a3506404fb1dd769d98ef3f1c8583e45abee617a"
+        skip_simulation: false
+        skip_execution: true # the range predates Shanghai, whose PUSH0 the router needs
+
+  # Unique pool (no factory) frxeth - 0xa1f8a6807c402e4a15ef4eba36528a3fed24e577
+  - name: test_frxeth
+    start_block: 15741010
+    stop_block: 15750510
+    initialized_accounts:
+      - "0xc4ad29ba4b3c580e6d59105fff484999997675ff" # tricrypto2 LP token
+      - "0xf18056bbd320e96a48e3fbf8bc061322531aac99" # Cryptopool Factory
+    expected_components:
+      - id: "0xa1f8a6807c402e4a15ef4eba36528a3fed24e577"
+        tokens:
+          - "0x0000000000000000000000000000000000000000" # ETH
+          - "0x5e8422345238f34275888049021821e8e08caa1f"
+        static_attributes:
+          name: "0x667278657468" # frxeth
+          factory_name: "0x4e41" # NA
+          factory: "0x307830303030303030303030303030303030303030303030303030303030303030303030303030303030" # 0x0000000000000000000000000000000000000000
+          coins: "0x5b22307865656565656565656565656565656565656565656565656565656565656565656565656565656565222c22307835653834323233343532333866333432373538383830343930323138323165386530386361613166225d" # ["0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","0x5e8422345238f34275888049021821e8e08caa1f"]
+        creation_tx: "0x94579d1aaf718518c61e75ddfda9054ecdba817317ca9bd549671da009257a09"
+        skip_simulation: false
+        skip_execution: true # the range predates Shanghai, whose PUSH0 the router needs
+
   # CryptoSwapNG factory 0x6A8cbed756804B16E05E741eDaBd5cB544AE21bf - MetaPool
   - name: test_crypto_swap_ng_factory_metapool
     start_block: 19216042

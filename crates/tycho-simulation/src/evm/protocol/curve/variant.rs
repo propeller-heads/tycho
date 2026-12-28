@@ -49,11 +49,15 @@ const BASE_TWOCRYPTO_FACTORY: AlloyAddress = address!("c9fe0c63af9a39402e8a5514f
 const ETHEREUM_TWOCRYPTO_CUSTOM_MATH: AlloyAddress =
     address!("79839c2d74531a8222c0f555865aac1834e82e51");
 
-// Manually admitted legacy Ethereum pools (no factory) that need an explicit variant.
+// Manually admitted legacy Ethereum pools (no factory), resolved from the table without probing.
 const ETHEREUM_POOL_3POOL: AlloyAddress = address!("bebc44782c7db0a1a60cb6fe97d0b483032ff1c7");
 const ETHEREUM_POOL_STETH: AlloyAddress = address!("dc24316b9ae028f1497c275eb9192a3ea0f67022");
 const ETHEREUM_POOL_TRICRYPTO2: AlloyAddress = address!("d51a44d3fae010294c616388b506acda1bfaae46");
 const ETHEREUM_POOL_FRAXUSDC: AlloyAddress = address!("dcef968d416a41cdac0ed8702fac8128a64241a2");
+const ETHEREUM_POOL_TRICRYPTO: AlloyAddress = address!("80466c64868e1ab14a1ddf27a676c3fcbe638fe5");
+const ETHEREUM_POOL_CVXETH: AlloyAddress = address!("b576491f1e6e5e62f1d8f26062ee822b40b0e0d4");
+const ETHEREUM_POOL_TETH: AlloyAddress = address!("752ebeb79963cf0732e9c0fec72a49fd1defaeac");
+const ETHEREUM_POOL_FRXETH: AlloyAddress = address!("a1f8a6807c402e4a15ef4eba36528a3fed24e577");
 
 /// The Curve deployments of one chain that resolve a pool's variant without probing.
 struct ChainDeployments {
@@ -86,6 +90,10 @@ const ETHEREUM: ChainDeployments = ChainDeployments {
         (ETHEREUM_POOL_STETH, CurveVariant::StableSwapSTETH),
         (ETHEREUM_POOL_TRICRYPTO2, CurveVariant::TriCryptoV1),
         (ETHEREUM_POOL_FRAXUSDC, CurveVariant::StableSwapV2),
+        (ETHEREUM_POOL_TRICRYPTO, CurveVariant::TriCryptoV1),
+        (ETHEREUM_POOL_CVXETH, CurveVariant::TwoCryptoV1),
+        (ETHEREUM_POOL_TETH, CurveVariant::TwoCryptoV1),
+        (ETHEREUM_POOL_FRXETH, CurveVariant::StableSwapV2),
     ],
 };
 
@@ -230,6 +238,8 @@ fn attr_address(attrs: &HashMap<String, Bytes>, key: &str) -> Option<AlloyAddres
 mod tests {
     use std::str::FromStr;
 
+    use rstest::rstest;
+
     use super::*;
 
     fn attrs(factory: &str) -> HashMap<String, Bytes> {
@@ -256,6 +266,22 @@ mod tests {
         let three_pool =
             AlloyAddress::from_str("0xbebc44782c7db0a1a60cb6fe97d0b483032ff1c7").unwrap();
         assert_eq!(three_pool, ETHEREUM_POOL_3POOL);
+    }
+
+    #[rstest]
+    #[case::tricrypto("0x80466c64868e1ab14a1ddf27a676c3fcbe638fe5", CurveVariant::TriCryptoV1)]
+    #[case::cvxeth("0xb576491f1e6e5e62f1d8f26062ee822b40b0e0d4", CurveVariant::TwoCryptoV1)]
+    #[case::teth("0x752ebeb79963cf0732e9c0fec72a49fd1defaeac", CurveVariant::TwoCryptoV1)]
+    #[case::frxeth("0xa1f8a6807c402e4a15ef4eba36528a3fed24e577", CurveVariant::StableSwapV2)]
+    fn legacy_table_lists_factoryless_pool(#[case] pool: &str, #[case] variant: CurveVariant) {
+        let pool = AlloyAddress::from_str(pool).unwrap();
+
+        let entry = chain_deployments(Chain::Ethereum)
+            .legacy_pool_variants
+            .iter()
+            .find(|(address, _)| *address == pool);
+
+        assert_eq!(entry, Some(&(pool, variant)));
     }
 
     #[test]
