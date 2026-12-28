@@ -47,7 +47,7 @@ OpenTarget(pc) :- TargetValue(pc, val), (val = "TOP" ; val = "GE4").
 // values. Next to an unknown value, a constant counts only when it looks like
 // an address: 9 to 20 bytes, and not a mask.
 .decl ConstantTarget(pc: symbol, val: symbol)
-ConstantTarget(pc, val) :- TargetValue(pc, val), IS_CONCRETE(val), !OpenTarget(pc).
+ConstantTarget(pc, val) :- TargetValue(pc, val), !OpenTarget(pc).
 ConstantTarget(pc, val) :-
   TargetValue(pc, val), IS_CONCRETE(val), HEX_DIGITS(val) > 16, HEX_DIGITS(val) <= 40,
   substr(val, 2, 16) != "ffffffffffffffff".
