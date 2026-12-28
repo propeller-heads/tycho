@@ -151,7 +151,7 @@ UndominatedUse(b, s, v) :-
 // When two JUMPIs test the same value, the first one can settle which way the second one goes. The fixpoint keeps no
 // relation between them, so the edges that an earlier test rules out are found here. One example is the code
 // of Solidity's via-IR pipeline after a call: it reverts when the call failed, and then tests the success again to
-// decode the output.
+// decode the output. Seen from solc 0.7.5, the first version with that pipeline, up to 0.9.0.
 
 // The JUMPI at the end of `b` takes `edge` exactly when `v` is `outcome`, "zero" or "nonzero".
 .decl TestEdge(b: Block, v: Variable, edge: symbol, outcome: symbol)
