@@ -28,7 +28,7 @@
 .decl KeySignature(key: symbol, signature: symbol)
 KeySignature(key, signature) :- Listed(key), ConstantPossibleSigHash(_, key, signature), key != "0x00000000".
 
-// The edges of the JUMPIs reached under a key whose condition is a constant under that key.
+// The edges of the JUMPIs reached under a key that are not followed under that key.
 .decl RuledOut(key: symbol, pc: symbol, edge: symbol)
 RuledOut(key, pc, edge) :- BranchEdge(pc, key, _), (edge = "taken" ; edge = "fallthrough"), !BranchEdge(pc, key, edge).
 

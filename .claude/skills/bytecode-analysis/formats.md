@@ -94,7 +94,8 @@ what the given entry keys can reach in one contract.
   version and need one list between them. `contract.constants` holds the operand of every PUSH32 by
   its `pc`: versions with one skeleton differ in these values and in nothing else.
 - `contract.ruled_out` gives, per listed entry key, the number of edges of the JUMPIs it reaches
-  that are left out of `feasible` because the condition is a constant under that key.
+  that are left out of `feasible`, because the condition is a constant under that key or an earlier
+  test of the same value settles it.
 - `contract.unreferenced_unreachable_blocks` lists the pcs of the other blocks the decompiler
   found no path to. It is information, the list is complete without them.
 - `contract.diagnostics` lists the places where the list is complete but wider than the code:

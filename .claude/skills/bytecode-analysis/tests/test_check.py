@@ -482,7 +482,7 @@ class BranchDecisionTest(CheckCase):
         self.assertEqual(code, 1)
         lines = out.splitlines()
         self.assertIn("- `branch:0x12c/fallthrough`: a second decision for the same item", lines)
-        self.assertIn("- branch edges: 8 feasible, 5 executed, 1 panic-exempt, 2 accepted, 0 open, 2 ruled out by a constant", lines)
+        self.assertIn("- branch edges: 8 feasible, 5 executed, 1 panic-exempt, 2 accepted, 0 open, 2 ruled out", lines)
 
 
 class ReadDecisionTest(CheckCase):
@@ -770,7 +770,7 @@ class CoverageRequirementTest(CheckCase):
             f"- `call:0x258` (CALL at pc 0x258, constant target `{TOKEN_Y}` or an unknown one, `transfer(address,uint256)`): `target: excluded` {needs_a_run}",
         ):
             self.assertIn(line, lines)
-        self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 2 accepted, 0 open, 5 not measured, 2 ruled out by a constant",
+        self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 2 accepted, 0 open, 5 not measured, 2 ruled out",
                       lines)
 
     def test_undecided_items_other_than_branches_are_open_without_a_run(self):
@@ -783,7 +783,7 @@ class CoverageRequirementTest(CheckCase):
         self.assertIn("- result: open (0 alarms, 1 open item, 0 decision problems)", lines)
         self.assertIn("- `read:slot(0x7)` (slot, read at pc 0xaa, no writers): closes with `constant: true` or "
                       "`accepted: <reason>`", lines)
-        self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 1 accepted, 0 open, 6 not measured, 2 ruled out by a constant",
+        self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 1 accepted, 0 open, 6 not measured, 2 ruled out",
                       lines)
 
     def test_failing_branch_decision_is_open_without_a_run(self):

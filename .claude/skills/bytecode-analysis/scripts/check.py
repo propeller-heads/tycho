@@ -1126,7 +1126,7 @@ def render_entry(chain: str, entry: CodeEntry, found: ListFile, result: EntryRes
     if not measured:
         branch.append(f"{result.count('branch', 'unmeasured')} not measured")
     ruled_out = sum(len(EDGES) - len(edges) for b in found.branches for edges in b.feasible.values())
-    branch.append(f"{ruled_out} ruled out by a constant")
+    branch.append(f"{ruled_out} ruled out")
     lines.append("- branch edges: " + ", ".join(branch))
     for label, kind in (("reads", "read"), ("calls", "call"), ("env", "env"), ("writers", "writer")):
         lines.append(f"- {label}: {result.count(kind, 'decided', 'accepted')} decided, {result.count(kind, '')} open")

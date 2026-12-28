@@ -59,13 +59,17 @@ def outputs(name: str, keys: tuple[str, ...]) -> tuple[dict, str]:
         chain, address = DEPLOYED[name]
     else:
         chain, address = executed(name)["chain"], executed(name)["address"]
+    return outputs_of_code(FIXTURES / f"{name}.hex", chain, address, keys)
+
+
+def outputs_of_code(code: Path, chain: str, address: str, keys: tuple[str, ...]) -> tuple[dict, str]:
     with tempfile.TemporaryDirectory() as out:
         run = subprocess.run(
             [sys.executable, "-I", str(SKILL / "scripts" / "analyse.py"), "--chain", chain, "--address", address,
-             "--code", str(FIXTURES / f"{name}.hex"), "--out", out, *(("--entry", *keys) if keys else ("--all-public",))],
+             "--code", str(code), "--out", out, *(("--entry", *keys) if keys else ("--all-public",))],
             capture_output=True, text=True)
         if run.returncode:
-            raise AssertionError(f"analyse.py failed on {name}:\n{run.stderr}")
+            raise AssertionError(f"analyse.py failed on {code.name}:\n{run.stderr}")
         return tuple(read((Path(out) / f"{chain}-{address}.{suffix}").read_text())
                      for suffix, read in (("json", json.loads), ("tac", str)))
 
@@ -366,6 +370,37 @@ class MixedUpStackValues(unittest.TestCase):
         calls = analysed("balv3vault", (self.WRAP_OR_UNWRAP,))["calls"]
         self.assertIn((hex(self.DEPOSIT_CALL), "deposit(uint256,address)"), [(c["pc"], c["signature"]) for c in calls])
         self.assertEqual({target for call in calls for target in call["targets"]}, {"unknown"})
+
+
+@needs_image
+class RepeatedTest(unittest.TestCase):
+    """Two hand-written contracts that call the address in the call data, test the success of the call and
+    test it again."""
+
+    # CALLDATALOAD(4), the target, and STATICCALL(gas, target, 0, 0, 0, 0).
+    CALL = "5f5f5f5f" "600435" "5a" "fa"
+
+    def feasible(self, code: str) -> dict[str, list[str]]:
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "contract.hex"
+            file.write_text(code)
+            listed, _ = outputs_of_code(file, "ethereum", "0x" + "11" * 20, ("empty",))
+        return {branch["pc"]: branch["feasible"]["empty"] for branch in listed["branches"]}
+
+    def test_second_test_has_the_outcome_of_the_first(self):
+        # 0x09 DUP1 ISZERO PUSH1 0x15 JUMPI   reverts when the call failed
+        # 0x0e PUSH1 0x13 JUMPI               jumps when it succeeded
+        # 0x11 STOP STOP   0x13 JUMPDEST STOP   0x15 JUMPDEST PUSH0 PUSH0 REVERT
+        code = self.CALL + "8015601557" + "601357" + "0000" + "5b00" + "5b5f5ffd"
+        self.assertEqual(self.feasible(code), {"0xd": ["taken", "fallthrough"], "0x10": ["taken"]})
+
+    def test_second_test_behind_both_outcomes_is_open(self):
+        # 0x09 DUP1 ISZERO PUSH1 0x10 JUMPI   goes on at 0x10 in both cases
+        # 0x0e GAS POP
+        # 0x10 JUMPDEST PUSH1 0x16 JUMPI
+        # 0x14 STOP STOP   0x16 JUMPDEST STOP
+        code = self.CALL + "8015601057" + "5a50" + "5b601657" + "0000" + "5b00"
+        self.assertEqual(self.feasible(code), {"0xd": ["taken", "fallthrough"], "0x13": ["taken", "fallthrough"]})
 
 
 @needs_image

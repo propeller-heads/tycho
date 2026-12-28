@@ -1,5 +1,5 @@
 // Block-level reachability from the contract's first block per entry key, pruning JUMPI edges whose condition is a
-// constant under that key.
+// constant under that key or is settled by an earlier test of the same value.
 //
 // An entry key is a 4-byte selector (calldata of at least 4 bytes that starts with it), "empty" (calldata of size 0) or
 // "other" (calldata of at least 4 bytes whose selector the code does not know, see UNKNOWN_SELECTOR). The selector
@@ -10,10 +10,10 @@
 // canonical hex values and the tokens
 //   TOP    anything,
 //   GE4    the value of CALLDATASIZE under a key with a selector: some size >= 4.
-// An edge is followed when the value set of the condition allows it, so pruning never negates a relation of the
-// fixpoint: a missing "may be non-zero" fact is what prunes. Every variable used in a reached block gets at least one
-// value (TOP when nothing better is known); the Diag* relations at the end check that and name every place where the
-// result may be incomplete.
+// An edge is followed when the value set of the condition allows it and no earlier test refutes it (RefutedEdge), so
+// pruning never negates a relation of the fixpoint: a missing "may be non-zero" fact is what prunes. Every variable
+// used in a reached block gets at least one value (TOP when nothing better is known); the Diag* relations at the end
+// check that and name every place where the result may be incomplete.
 
 #pragma once
 #include "code.dl"
@@ -147,6 +147,37 @@ UndominatedUse(b, s, v) :-
   Statement_Block(s, b), Statement_Uses(s, v, _), !Statement_Opcode(s, "PHI"),
   Statement_Defines(def, v, _), Statement_Block(def, d), d != b, !Dominates(d, b).
 
+// ---------------------------------------------------- values tested before
+// When two JUMPIs test the same value, the first one can settle which way the second one goes. The fixpoint keeps no
+// relation between them, so the edges that an earlier test rules out are found here. One example is the code
+// of Solidity's via-IR pipeline after a call: it reverts when the call failed, and then tests the success again to
+// decode the output.
+
+// The JUMPI at the end of `b` takes `edge` exactly when `v` is `outcome`, "zero" or "nonzero".
+.decl TestEdge(b: Block, v: Variable, edge: symbol, outcome: symbol)
+TestEdge(b, v, "taken", "nonzero") :- JumpiBlock(b, _, v), !UndominatedUse(_, _, v).
+TestEdge(b, v, "fallthrough", "zero") :- JumpiBlock(b, _, v), !UndominatedUse(_, _, v).
+TestEdge(b, v, edge, "zero") :- TestEdge(b, c, edge, "nonzero"), ISZERO(_, v, c), !UndominatedUse(_, _, v).
+TestEdge(b, v, edge, "nonzero") :- TestEdge(b, c, edge, "zero"), ISZERO(_, v, c), !UndominatedUse(_, _, v).
+
+// The edge from `b` is the only way into block `n`.
+.decl OnlyEdge(b: Block, n: Block)
+OnlyEdge(b, n) :-
+  LocalBlockEdge(b, n), 1 = count : { LocalBlockEdge(_, n) },
+  !FunctionEntry(n), InFunction(n, fn), !EnteredMidway(fn).
+
+// Block `n` runs only after the JUMPI at the end of `b` took `edge`. A JUMPI with one successor in the decompiler's
+// graph can lead there by both edges.
+.decl BehindEdge(b: Block, edge: symbol, n: Block)
+BehindEdge(b, "taken", n) :- StrictTakenEdge(b, m), StrictFallEdge(b, _), OnlyEdge(b, m), Dominates(m, n).
+BehindEdge(b, "fallthrough", n) :- StrictFallEdge(b, m), StrictTakenEdge(b, _), OnlyEdge(b, m), Dominates(m, n).
+
+// The JUMPI at the end of `b` never takes `edge`: an earlier test of the same variable had another outcome than `edge`
+// needs.
+.decl RefutedEdge(b: Block, edge: symbol)
+RefutedEdge(b, edge) :-
+  TestEdge(b, v, edge, needed), TestEdge(before, v, went, had), had != needed, BehindEdge(before, went, b).
+
 // ------------------------------------------------------------- the fixpoint
 
 // Block `b` can be executed under the entry key `e`.
@@ -185,9 +216,9 @@ FnMayReturn(e, fn) :- Reach(e, en), FnEntry(fn, en), !HasReturnBlock(fn).
 FnMayReturn(e, fn) :-
   Reach(e, b), ConstantTargetEdge(b, n), InFunction(b, fn), InFunction(n, other), fn != other, FnMayReturn(e, other).
 
-CondMayBeNonZero(e, b) :- Reach(e, b), JumpiBlock(b, _, c), May(e, c, v), v != "0x0".
-CondMayBeZero(e, b) :- Reach(e, b), JumpiBlock(b, _, c), May(e, c, "0x0").
-CondMayBeZero(e, b) :- Reach(e, b), JumpiBlock(b, _, c), May(e, c, "TOP").
+CondMayBeNonZero(e, b) :- Reach(e, b), JumpiBlock(b, _, c), May(e, c, v), v != "0x0", !RefutedEdge(b, "taken").
+CondMayBeZero(e, b) :-
+  Reach(e, b), JumpiBlock(b, _, c), May(e, c, v), (v = "0x0" ; v = "TOP"), !RefutedEdge(b, "fallthrough").
 
 // A call through a function pointer: every private function may be the callee, with unknown arguments, and the call may
 // return.
