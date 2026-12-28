@@ -1,12 +1,18 @@
 //! One side of a listing as the door quoted it: exact outputs at sampled input sizes, and what
 //! may be quoted between them.
 
+use std::collections::BTreeMap;
+
 use alloy::primitives::{U256, U512};
 use serde::{Deserialize, Serialize};
 use tycho_common::simulation::errors::SimulationError;
 
 use crate::{
-    evm::protocol::utils::solidity_math::mul_div, pamm::protocols::efficient_prop::walk::SideWalk,
+    evm::protocol::utils::solidity_math::mul_div,
+    pamm::protocols::efficient_prop::{
+        steps::{RungGas, StepGasClass},
+        walk::SideWalk,
+    },
 };
 
 /// The door's quotes on one side at increasing input sizes: `(amount in, amount out)`, strictly
@@ -41,29 +47,52 @@ pub(super) struct Ladder {
     /// pool's custody, those from it through the route. `None` where every point fills inside
     /// custody, as on every listing without a credit mode.
     route_from: Option<usize>,
+    /// Per-point gas resolved from `swapSteps` when the pool answers `swapSteps` (`bit 255 == 1`);
+    /// `None` on legacy pools without `swapSteps` and on non-credit listings.
+    point_gas: Option<Vec<u64>>,
+    /// Indices where a gas-class transition or unstable boundary split the ladder into a fresh
+    /// run: no chord is interpolated across these boundaries, so every quotable span has one
+    /// exact gas figure.
+    step_breaks: Vec<usize>,
     /// The front's walk of the side, which pays exactly every sample: what it quotes between them.
     walk: Option<SideWalk>,
 }
 
 /// A ladder as it is serialized: its points alone where every one fills inside custody, with the
-/// index of its first routed point where it routes, and with its walk where it carries one.
+/// index of its first routed point where it routes, with per-point gas where `swapSteps` priced
+/// each rung, and with its walk where it carries one.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum LadderWire {
     Custody(Vec<(U256, U256)>),
-    Stepped { points: Vec<(U256, U256)>, route_from: usize },
-    Walked { points: Vec<(U256, U256)>, walk: SideWalk },
+    SteppedWithGas {
+        points: Vec<(U256, U256)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_from: Option<usize>,
+        point_gas: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        step_breaks: Vec<usize>,
+    },
+    Stepped {
+        points: Vec<(U256, U256)>,
+        route_from: usize,
+    },
+    Walked {
+        points: Vec<(U256, U256)>,
+        walk: SideWalk,
+    },
 }
 
 /// Neighbouring samples of a side, `(amount in, amount out)`, whose fills take one path.
 type Run = [(U256, U256)];
 
-/// The path a fill takes, which its gas follows: inside its pool's custody, or, on a credit
-/// listing, through the pool's credit route.
+/// The path a fill takes, which its gas follows: inside its pool's custody, through the pool's
+/// credit route, or at an explicit fork-measured gas figure resolved from `swapSteps`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FillPath {
     Custody,
     Route,
+    StepGas(u64),
 }
 
 /// Why a ladder does not quote an amount.
@@ -82,6 +111,9 @@ pub(super) enum Refusal {
     /// solver is told custody takes ([`most_sent`]) and its output ride along, zero where custody
     /// was sampled at one size.
     AcrossStep { custody_most: U256, custody_out: U256, route_least: U256 },
+    /// Between two runs separated by an output drop at a gas-class transition: no chord is
+    /// interpolated across the drop, and the limit of the run before it rides along.
+    AcrossGasStep { prev_most: U256, prev_out: U256, prev_path: FillPath, next_least: U256 },
 }
 
 impl Ladder {
@@ -90,6 +122,17 @@ impl Ladder {
     pub(super) fn new(
         points: Vec<(U256, U256)>,
         route_from: Option<usize>,
+    ) -> Result<Self, String> {
+        Self::new_with_steps(points, route_from, None, Vec::new())
+    }
+
+    /// Fails for non-increasing points, an out-of-range `route_from`, a `point_gas` vector whose
+    /// length differs from `points` or contains zero, or invalid `step_breaks`.
+    pub(super) fn new_with_steps(
+        points: Vec<(U256, U256)>,
+        route_from: Option<usize>,
+        point_gas: Option<Vec<u64>>,
+        step_breaks: Vec<usize>,
     ) -> Result<Self, String> {
         if points
             .first()
@@ -106,15 +149,45 @@ impl Ladder {
         if let Some(from) = route_from.filter(|&from| from >= points.len()) {
             return Err(format!("a first routed point {from} past the {} points", points.len()));
         }
+        if let Some(ref gases) = point_gas {
+            if gases.len() != points.len() {
+                return Err(format!(
+                    "point_gas length {} does not match {} points",
+                    gases.len(),
+                    points.len()
+                ));
+            }
+            if gases.contains(&0) {
+                return Err("a sample with zero gas".into());
+            }
+        }
+        let mut prev_break = 0usize;
+        for &brk in &step_breaks {
+            if brk == 0 || brk >= points.len() || brk <= prev_break || route_from == Some(brk) {
+                return Err(format!("invalid step break {brk} for {} points", points.len()));
+            }
+            prev_break = brk;
+        }
+        if let Some(ref gases) = point_gas {
+            for i in 1..gases.len() {
+                if gases[i] != gases[i - 1] && route_from != Some(i) && !step_breaks.contains(&i) {
+                    return Err(format!(
+                        "missing step break at gas transition {i} ({} -> {})",
+                        gases[i - 1],
+                        gases[i]
+                    ));
+                }
+            }
+        }
         // Each run's first stretch quotes its chord, having none before it to be judged against;
-        // the stretch across the step is never quoted.
-        let starts_run = |i: usize| i == 0 || route_from == Some(i);
+        // stretches across run breaks are never quoted.
+        let starts_run = |i: usize| i == 0 || route_from == Some(i) || step_breaks.contains(&i);
         let mut chords = Vec::with_capacity(points.len().saturating_sub(1));
         for i in 0..points.len().saturating_sub(1) {
             let concave = starts_run(i) || !steeper(&points[i - 1..=i + 1]);
             chords.push(concave);
         }
-        Ok(Self { points, chords, route_from, walk: None })
+        Ok(Self { points, chords, route_from, point_gas, step_breaks, walk: None })
     }
 
     /// The ladder quoting `walk` between its samples: fails where no listing has the walk's step
@@ -127,7 +200,11 @@ impl Ladder {
                 walk.step_base_ppm, walk.offset_ppm
             ));
         }
-        if self.route_from.is_some() || self.points.is_empty() {
+        if self.route_from.is_some() ||
+            self.point_gas.is_some() ||
+            !self.step_breaks.is_empty() ||
+            self.points.is_empty()
+        {
             return Err("a side that routes, or quoted nothing, is not walked".into());
         }
         if let Some((input, output)) = self
@@ -173,6 +250,105 @@ impl Ladder {
         Self::new(points, route_from).expect("the run kept is strictly increasing")
     }
 
+    /// The ladder of `samples` with per-sample resolution ([`RungGas`]) from `swapSteps`.
+    ///
+    /// - Any [`RungGas::UnstableBoundary`] sample (filled across the window, but whose `(path,
+    ///   step_count, gas)` flipped) is skipped with a `step_break` inserted across it instead of
+    ///   truncating higher-size liquidity.
+    /// - Any gas change (`gas != last_gas`), whether or not output drops across the transition,
+    ///   starts a fresh run in `step_breaks` so no chord ever interpolates across a gas-class
+    ///   change and every quotable span carries one exact gas figure.
+    /// - Samples whose output drops or stays flat across a gas-class transition are skipped until
+    ///   the new class pays strictly more than the last kept output.
+    pub(super) fn from_stepped_samples(
+        samples: &[(U256, Option<U256>)],
+        route_from: Option<U256>,
+        rung_gas: &BTreeMap<U256, RungGas>,
+    ) -> Self {
+        let routed = |input: U256| route_from.is_some_and(|least| input >= least);
+        let mut points: Vec<(U256, U256)> = Vec::new();
+        let mut point_gas: Vec<u64> = Vec::new();
+        let mut point_classes: Vec<StepGasClass> = Vec::new();
+        let mut step_breaks: Vec<usize> = Vec::new();
+        let mut pending_break = false;
+
+        for &(input, output) in samples {
+            if matches!(rung_gas.get(&input), Some(RungGas::UnstableBoundary)) {
+                if !points.is_empty() {
+                    pending_break = true;
+                }
+                continue;
+            }
+            let Some(output) = output else {
+                if !points.is_empty() {
+                    break;
+                }
+                continue;
+            };
+            if points.is_empty() && (input.is_zero() || output.is_zero()) {
+                continue;
+            }
+            let Some(&RungGas::Stable { gas, class }) = rung_gas
+                .get(&input)
+                .filter(|rung| matches!(rung, RungGas::Stable { gas, .. } if *gas > 0))
+            else {
+                if !points.is_empty() {
+                    break;
+                }
+                continue;
+            };
+            let Some(last) = points.last_mut() else {
+                points.push((input, output));
+                point_gas.push(gas);
+                point_classes.push(class);
+                continue;
+            };
+            if input <= last.0 {
+                break;
+            }
+            let last_gas = *point_gas
+                .last()
+                .expect("point_gas matches points");
+            let last_class = *point_classes
+                .last()
+                .expect("point_classes matches points");
+            let entering_route = routed(input) && !routed(last.0);
+            let gas_changed = gas != last_gas;
+            if output <= last.1 {
+                if entering_route {
+                    continue;
+                }
+                if pending_break || gas_changed || class != last_class {
+                    pending_break = true;
+                    continue;
+                }
+                if output < last.1 {
+                    break;
+                }
+                // Same output within the same gas class: larger input stands.
+                last.0 = input;
+                continue;
+            }
+            if (pending_break || gas_changed) && !entering_route {
+                step_breaks.push(points.len());
+            }
+            pending_break = false;
+            points.push((input, output));
+            point_gas.push(gas);
+            point_classes.push(class);
+        }
+
+        if points.is_empty() {
+            return Self::new(Vec::new(), None).expect("empty ladder is valid");
+        }
+        let route_from = route_from
+            .map(|least| points.partition_point(|&(input, _)| input < least))
+            .filter(|&from| from < points.len());
+        step_breaks.retain(|&brk| route_from != Some(brk));
+        Self::new_with_steps(points, route_from, Some(point_gas), step_breaks)
+            .expect("the stepped run kept is strictly increasing")
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.points.is_empty()
     }
@@ -193,24 +369,40 @@ impl Ladder {
         self.points.last().copied()
     }
 
-    /// The samples custody fills and those the route does, either of them empty where the side has
-    /// none.
-    fn runs(&self) -> (&Run, &Run) {
-        let from = self
+    /// Contiguous `[start, end)` index ranges of each unsplit run in increasing size.
+    fn run_ranges(&self) -> Vec<(usize, usize)> {
+        if self.points.is_empty() {
+            return Vec::new();
+        }
+        let mut breaks: Vec<usize> = self
             .route_from
-            .unwrap_or(self.points.len());
-        self.points.split_at(from)
+            .into_iter()
+            .filter(|&from| from > 0)
+            .chain(self.step_breaks.iter().copied())
+            .collect();
+        breaks.sort_unstable();
+        breaks.dedup();
+        let mut ranges = Vec::with_capacity(breaks.len() + 1);
+        let mut start = 0usize;
+        for brk in breaks {
+            if brk > start {
+                ranges.push((start, brk));
+            }
+            start = brk;
+        }
+        if start < self.points.len() {
+            ranges.push((start, self.points.len()));
+        }
+        ranges
     }
 
     /// The most a solver is told the side takes ([`most_sent`]), the output quoted for it and the
-    /// path of its fill: the route's, or custody's where there is no route or it was sampled at
-    /// one size. `None` where neither run has one, a side the feed leaves out. Where the top
-    /// stretch holds its lower sample's output ([`Self::quote`]), that is the output here: too
-    /// low, never too high.
+    /// path of its fill: the highest run that has one, or `None` where no run does.
     pub(super) fn limit(&self) -> Option<(U256, U256, FillPath)> {
-        let (custody, route) = self.runs();
-        self.sent(route)
-            .or_else(|| self.sent(custody))
+        self.run_ranges()
+            .into_iter()
+            .rev()
+            .find_map(|(start, end)| self.sent(&self.points[start..end]))
     }
 
     /// The most a solver is told `run` takes, the output quoted for it and the path of its fill.
@@ -222,14 +414,14 @@ impl Ladder {
 
     /// Contiguous input spans `(low, high)` a solver may be sent to, in ascending order, splitting
     /// on individual sampled rungs, ending each run at the most it is told of ([`most_sent`]) and
-    /// skipping the unquoted custody-to-route gap on credit ladders.
+    /// skipping unquoted custody-to-route and step-drop gaps.
     ///
     /// Within any single span `[low, high)` the ladder quotes a single chord, a concave walk, or
     /// its lower sample's output. A single-point run emits none.
     pub(super) fn quotable_spans(&self) -> Vec<(U256, U256)> {
-        let (custody, route) = self.runs();
         let mut spans = Vec::new();
-        for run in [custody, route] {
+        for (start, end) in self.run_ranges() {
+            let run = &self.points[start..end];
             let Some(most) = most_sent(run) else { continue };
             spans.extend(
                 run.windows(2)
@@ -248,6 +440,9 @@ impl Ladder {
 
     /// The path the fill of point `i` takes.
     fn path(&self, i: usize) -> FillPath {
+        if let Some(ref gases) = self.point_gas {
+            return FillPath::StepGas(gases[i]);
+        }
         if self
             .route_from
             .is_some_and(|from| i >= from)
@@ -284,10 +479,20 @@ impl Ladder {
         }
         let (a0, o0) = self.points[upper - 1];
         if self.route_from == Some(upper) {
-            let (custody_most, custody_out, _) =
-                self.sent(self.runs().0)
-                    .unwrap_or((U256::ZERO, U256::ZERO, FillPath::Custody));
+            let (custody_most, custody_out, _) = self
+                .sent(&self.points[..upper])
+                .unwrap_or((U256::ZERO, U256::ZERO, FillPath::Custody));
             return Err(Refusal::AcrossStep { custody_most, custody_out, route_least: a1 });
+        }
+        if self.step_breaks.contains(&upper) {
+            let (prev_most, prev_out, prev_path) = self
+                .run_ranges()
+                .into_iter()
+                .filter(|&(_, end)| end <= upper)
+                .rev()
+                .find_map(|(start, end)| self.sent(&self.points[start..end]))
+                .unwrap_or_else(|| (U256::ZERO, U256::ZERO, self.path(upper - 1)));
+            return Err(Refusal::AcrossGasStep { prev_most, prev_out, prev_path, next_least: a1 });
         }
         // Between two samples a walk that pays every sample pays what the front's fill pays.
         if let Some((taken, output)) = self
@@ -356,6 +561,9 @@ impl TryFrom<LadderWire> for Ladder {
     fn try_from(wire: LadderWire) -> Result<Self, Self::Error> {
         match wire {
             LadderWire::Custody(points) => Self::new(points, None),
+            LadderWire::SteppedWithGas { points, route_from, point_gas, step_breaks } => {
+                Self::new_with_steps(points, route_from, Some(point_gas), step_breaks)
+            }
             LadderWire::Stepped { points, route_from } => Self::new(points, Some(route_from)),
             LadderWire::Walked { points, walk } => Self::new(points, None)?.with_walk(walk),
         }
@@ -371,6 +579,14 @@ impl From<Ladder> for Vec<(U256, U256)> {
 
 impl From<Ladder> for LadderWire {
     fn from(ladder: Ladder) -> Self {
+        if let Some(point_gas) = ladder.point_gas {
+            return Self::SteppedWithGas {
+                points: ladder.points,
+                route_from: ladder.route_from,
+                point_gas,
+                step_breaks: ladder.step_breaks,
+            };
+        }
         match (ladder.route_from, ladder.walk) {
             (None, None) => Self::Custody(ladder.points),
             (None, Some(walk)) => Self::Walked { points: ladder.points, walk },
@@ -392,6 +608,9 @@ impl From<Refusal> for SimulationError {
             Refusal::AcrossStep { custody_most, route_least, .. } => format!(
                 "amount between the most the listing fills from its pool's custody, \
                  {custody_most}, and the least its credit route was quoted at, {route_least}"
+            ),
+            Refusal::AcrossGasStep { prev_most, next_least, .. } => format!(
+                "amount across a credit step transition between {prev_most} and {next_least}"
             ),
         };
         SimulationError::InvalidInput(message, None)
@@ -850,5 +1069,233 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// A ladder with per-rung gas quotes each rung's gas across custody, own-coins, 1-step and
+    /// 2-step classes, inserts step breaks at every gas-class transition (never interpolating a
+    /// chord across a gas change), and round-trips through serde with its invariants enforced.
+    #[test]
+    fn a_stepped_gas_ladder_quotes_per_rung_gas_and_round_trips() {
+        use crate::pamm::protocols::efficient_prop::steps::{StepKey, StepOp, VenueKind};
+        let s1 = StepGasClass::OneStep(StepKey {
+            op: StepOp::RepayFullAndFree,
+            kind: VenueKind::MorphoBlue,
+        });
+        let s2 = StepGasClass::TwoStep(
+            StepKey { op: StepOp::RepayFullAndFree, kind: VenueKind::MorphoBlue },
+            StepKey { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue },
+        );
+        let stable = |gas, class| RungGas::Stable { gas, class };
+        let samples = vec![
+            (u(50), Some(u(149))),
+            (u(100), Some(u(299))),
+            (u(200), Some(u(590))),
+            (u(250), Some(u(735))),
+            (u(300), Some(u(880))),
+            (u(498), Some(u(1_450))),
+            (u(502), Some(u(1_460))),
+            (u(1_000), Some(u(2_850))),
+        ];
+        let rung_gas = BTreeMap::from([
+            (u(50), stable(91_000, StepGasClass::OwnCoinsCheapFill)),
+            (u(100), stable(91_000, StepGasClass::OwnCoinsCheapFill)),
+            (u(200), stable(210_000, StepGasClass::OwnCoinsNoLenderRead)),
+            (u(250), stable(210_000, StepGasClass::OwnCoinsNoLenderRead)),
+            (u(300), stable(420_000, s1)),
+            (u(498), stable(420_000, s1)),
+            (u(502), stable(920_000, s2)),
+            (u(1_000), stable(920_000, s2)),
+        ]);
+
+        let side = Ladder::from_stepped_samples(&samples, Some(u(200)), &rung_gas);
+
+        assert_eq!(side.quote(u(100)), Ok((u(299), FillPath::StepGas(91_000))));
+        assert!(matches!(side.quote(u(150)), Err(Refusal::AcrossStep { .. })));
+        assert_eq!(side.quote(u(200)), Ok((u(590), FillPath::StepGas(210_000))));
+        assert_eq!(side.quote(u(225)).unwrap().1, FillPath::StepGas(210_000));
+        // Non-dropping `own_coins (210k) -> 1-step (420k)` refuses chord interpolation.
+        assert!(matches!(
+            side.quote(u(275)),
+            Err(Refusal::AcrossGasStep {
+                prev_path: FillPath::StepGas(210_000),
+                next_least,
+                ..
+            }) if next_least == u(300)
+        ));
+        assert_eq!(side.quote(u(400)).unwrap().1, FillPath::StepGas(420_000));
+        assert_eq!(side.quote(u(498)), Ok((u(1_450), FillPath::StepGas(420_000))));
+        // Non-dropping `1-step (420k) -> 2-step (920k)` refuses chord interpolation even though
+        // `1_460 > 1_450`.
+        assert!(matches!(
+            side.quote(u(500)),
+            Err(Refusal::AcrossGasStep {
+                prev_path: FillPath::StepGas(420_000),
+                next_least,
+                ..
+            }) if next_least == u(502)
+        ));
+        assert_eq!(side.quote(u(502)), Ok((u(1_460), FillPath::StepGas(920_000))));
+        assert_eq!(side.quote(u(750)).unwrap().1, FillPath::StepGas(920_000));
+
+        let json = serde_json::to_string(&side).unwrap();
+        assert_eq!(serde_json::from_str::<Ladder>(&json).unwrap(), side);
+
+        // Corrupt `point_gas` length, zero gas, or missing `step_breaks` across a gas change all
+        // fail deserialization.
+        let mut bad_len: serde_json::Value = serde_json::from_str(&json).unwrap();
+        bad_len["point_gas"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(serde_json::from_value::<Ladder>(bad_len).is_err());
+        let mut zero_gas: serde_json::Value = serde_json::from_str(&json).unwrap();
+        zero_gas["point_gas"][0] = serde_json::json!(0);
+        assert!(serde_json::from_value::<Ladder>(zero_gas).is_err());
+        let mut dropped_breaks: serde_json::Value = serde_json::from_str(&json).unwrap();
+        dropped_breaks["step_breaks"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<Ladder>(dropped_breaks).is_err());
+    }
+
+    /// An unstable boundary point (`RungGas::UnstableBoundary`, where a grid size flipped gas
+    /// class across the sampling window) is skipped with a `step_break` inserted across it,
+    /// preserving all 1-step rungs below and all 2-step rungs above rather than truncating.
+    #[test]
+    fn unstable_boundary_sample_inserts_step_break_without_amputating_two_step_run() {
+        use crate::pamm::protocols::efficient_prop::steps::{StepKey, StepOp, VenueKind};
+        let s1 = StepGasClass::OneStep(StepKey {
+            op: StepOp::RepayFullAndFree,
+            kind: VenueKind::VenusCore,
+        });
+        let s2 = StepGasClass::TwoStep(
+            StepKey { op: StepOp::RepayFullAndFree, kind: VenueKind::VenusCore },
+            StepKey { op: StepOp::BorrowFirst, kind: VenueKind::VenusCore },
+        );
+        let samples = vec![
+            (u(100), Some(u(290))),
+            (u(498), Some(u(1_444))),
+            // Unstable grid point right on the shifting step boundary.
+            (u(500), None),
+            (u(502), Some(u(1_455))),
+            (u(1_000), Some(u(2_890))),
+        ];
+        let rung_gas = BTreeMap::from([
+            (u(100), RungGas::Stable { gas: 1_100_000, class: s1 }),
+            (u(498), RungGas::Stable { gas: 1_100_000, class: s1 }),
+            (u(500), RungGas::UnstableBoundary),
+            (u(502), RungGas::Stable { gas: 2_550_000, class: s2 }),
+            (u(1_000), RungGas::Stable { gas: 2_550_000, class: s2 }),
+        ]);
+
+        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas);
+
+        assert_eq!(
+            side.points(),
+            &points(&[(100, 290), (498, 1_444), (502, 1_455), (1_000, 2_890)])
+        );
+        assert_eq!(side.quotable_spans(), vec![(u(100), u(497)), (u(502), u(999))]);
+        assert_eq!(side.quote(u(300)).unwrap().1, FillPath::StepGas(1_100_000));
+        assert!(matches!(
+            side.quote(u(500)),
+            Err(Refusal::AcrossGasStep {
+                prev_most,
+                prev_path: FillPath::StepGas(1_100_000),
+                next_least,
+                ..
+            }) if prev_most == u(497) && next_least == u(502)
+        ));
+        assert_eq!(side.quote(u(502)), Ok((u(1_455), FillPath::StepGas(2_550_000))));
+        assert_eq!(side.quote(u(800)).unwrap().1, FillPath::StepGas(2_550_000));
+    }
+
+    /// When output drops across a gas-class transition, no chord is interpolated across the drop:
+    /// sizes in the gap return `AcrossGasStep` with the prior run's limit and gas, and
+    /// `quotable_spans` skips the gap.
+    #[test]
+    fn output_drop_across_gas_class_transition_forbids_chord_interpolation() {
+        use crate::pamm::protocols::efficient_prop::steps::{StepKey, StepOp, VenueKind};
+        let s1 =
+            StepGasClass::OneStep(StepKey { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue });
+        let s2 = StepGasClass::TwoStep(
+            StepKey { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue },
+            StepKey { op: StepOp::BorrowFirst, kind: VenueKind::Unknown(1) },
+        );
+        let samples = vec![
+            (u(100), Some(u(290))),
+            (u(200), Some(u(580))),
+            // Drop across 1-step -> 2-step transition.
+            (u(205), Some(u(560))),
+            (u(250), Some(u(700))),
+            (u(500), Some(u(1_380))),
+        ];
+        let rung_gas = BTreeMap::from([
+            (u(100), RungGas::Stable { gas: 420_000, class: s1 }),
+            (u(200), RungGas::Stable { gas: 420_000, class: s1 }),
+            (u(205), RungGas::Stable { gas: 900_000, class: s2 }),
+            (u(250), RungGas::Stable { gas: 900_000, class: s2 }),
+            (u(500), RungGas::Stable { gas: 900_000, class: s2 }),
+        ]);
+
+        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas);
+
+        assert_eq!(side.points(), &points(&[(100, 290), (200, 580), (250, 700), (500, 1_380)]));
+        assert_eq!(side.quotable_spans(), vec![(u(100), u(199)), (u(250), u(499))]);
+        assert!(matches!(
+            side.quote(u(220)),
+            Err(Refusal::AcrossGasStep {
+                prev_most,
+                prev_path: FillPath::StepGas(420_000),
+                next_least,
+                ..
+            }) if prev_most == u(199) && next_least == u(250)
+        ));
+        assert_eq!(side.quote(u(250)), Ok((u(700), FillPath::StepGas(900_000))));
+        let json = serde_json::to_string(&side).unwrap();
+        assert_eq!(serde_json::from_str::<Ladder>(&json).unwrap(), side);
+    }
+
+    /// A narrow middle gas band holding a single sampled point cannot emit a continuous chord
+    /// span, yet exact-point quotes keep its gas and `AcrossGasStep` above it falls back to the
+    /// highest quotable lower run rather than returning zero.
+    #[test]
+    fn single_point_middle_op_band_preserves_lower_run_fallback_on_across_gas_step() {
+        use crate::pamm::protocols::efficient_prop::steps::{StepKey, StepOp, VenueKind};
+        let low_op = StepGasClass::OneStep(StepKey {
+            op: StepOp::RepayPartial,
+            kind: VenueKind::MorphoBlue,
+        });
+        let mid_op = StepGasClass::OneStep(StepKey {
+            op: StepOp::RepayFullAndFree,
+            kind: VenueKind::MorphoBlue,
+        });
+        let high_op =
+            StepGasClass::OneStep(StepKey { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue });
+        let samples = vec![
+            (u(100), Some(u(290))),
+            (u(200), Some(u(580))),
+            (u(300), Some(u(870))),
+            (u(400), Some(u(1_160))),
+            (u(800), Some(u(2_320))),
+        ];
+        let rung_gas = BTreeMap::from([
+            (u(100), RungGas::Stable { gas: 470_000, class: low_op }),
+            (u(200), RungGas::Stable { gas: 470_000, class: low_op }),
+            (u(300), RungGas::Stable { gas: 495_000, class: mid_op }),
+            (u(400), RungGas::Stable { gas: 535_000, class: high_op }),
+            (u(800), RungGas::Stable { gas: 535_000, class: high_op }),
+        ]);
+
+        let side = Ladder::from_stepped_samples(&samples, Some(u(100)), &rung_gas);
+
+        assert_eq!(side.quotable_spans(), vec![(u(100), u(199)), (u(400), u(799))]);
+        assert_eq!(side.quote(u(300)), Ok((u(870), FillPath::StepGas(495_000))));
+        assert!(matches!(
+            side.quote(u(350)),
+            Err(Refusal::AcrossGasStep {
+                prev_most,
+                prev_path: FillPath::StepGas(470_000),
+                next_least,
+                ..
+            }) if prev_most == u(199) && next_least == u(400)
+        ));
     }
 }

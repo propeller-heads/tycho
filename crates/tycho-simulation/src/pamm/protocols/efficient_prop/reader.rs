@@ -82,7 +82,11 @@ use crate::{
             ladder::{FillPath, LIMIT_MARGIN},
             overrides::{endpoint_text, Cadence, NextBlock, NextBlockReader, Wanted, SLOT_SECS},
             slots::{HeadWords, ListingSlots, SLOT_RULE},
-            state::{PricedBlock, CTOKEN_ROUTE_GAS, ROUTE_GAS},
+            state::{PricedBlock, CTOKEN_ROUTE_GAS, GAS_LIMIT_ADDITION, ROUTE_GAS},
+            steps::{
+                decode_plan, swapStepsCall, CreditGas, RungGas, StepCapability, StepDesc,
+                StepGasClass, StepStatus, SwapStepsMode, VenueKind,
+            },
             telemetry::{self, Fault, NotCovered, NotKept, PollOutcome, Warned},
             walk::{Quote, SideWalk},
         },
@@ -342,9 +346,13 @@ pub(super) type Samples = Vec<(U256, Option<U256>)>;
 /// were of.
 type CallsOutOfGas = BTreeSet<(Address, Option<u32>)>;
 
-/// A credit listing's read: the least size of each side its credit route fills, its charge, and
-/// what its pool holds of the two tokens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Per-rung step resolution from `swapSteps` keyed by input size.
+pub(super) type RungGasMap = BTreeMap<U256, RungGas>;
+
+/// A credit listing's read: the least size of each side its credit route fills, its charge,
+/// optional per-rung gas resolved from `swapSteps`, what its pool holds of the two tokens, and
+/// its pool-worst-case gas-limit addition.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CreditRead {
     /// The least bid size whose sample the credit route fills: every sample kept at or above it
     /// routes, and every one below it fills inside the pool's custody. `None` where no bid sample
@@ -359,6 +367,13 @@ pub(super) struct CreditRead {
     pub bid_held: U256,
     /// The same of the base token, which the ask pays.
     pub ask_held: U256,
+    /// Per-rung `(gas, StepGasClass)` resolved from `swapSteps` when the pool answers `swapSteps`
+    /// (`bit 255 == 1`); `None` on legacy pools without `swapSteps`.
+    pub bid_rung_gas: Option<RungGasMap>,
+    /// The same for the ask.
+    pub ask_rung_gas: Option<RungGasMap>,
+    /// Pool-worst-case gas-limit addition (`GAS_LIMIT_ADDITION` on legacy v5 and 1-step pools).
+    pub gas_limit_addition: u64,
 }
 
 /// One door's answers.
@@ -504,6 +519,9 @@ struct Reach {
     output: U256,
     /// The next size asked above it, which the door refused; zero where it answered the largest.
     refused: U256,
+    /// Exact Step-1/Step-2 input boundary (`step1BoundIn`) reported by `swapSteps`, or zero when
+    /// `swapSteps` is inactive or no Step 2 boundary applies.
+    step1_bound_in: U256,
 }
 
 /// A door that answered as one of the front's, with the most each side fills.
@@ -536,6 +554,8 @@ struct OpenDoor {
     /// Whether it has a credit mode: its sizes are then classified by the path the front's plan
     /// takes.
     credit: bool,
+    /// How this credit listing's pool answered `swapSteps(tokenIn, tokenOut, 0)`.
+    step_mode: SwapStepsMode,
     /// The pool whose custody pays its fills: its views are asked beside the door's samples
     /// ([`pool_views`]), and the book names it in `pool_address`.
     pool: Address,
@@ -548,6 +568,20 @@ impl OpenDoor {
         let side = if bid { &self.bid } else { &self.ask };
         side.walk
             .filter(|_| !self.prints && !self.credit)
+    }
+
+    /// The capability header of side `bid` when `swapSteps` is active on this pool.
+    fn side_cap(&self, bid: bool) -> Option<StepCapability> {
+        match self.step_mode {
+            SwapStepsMode::Enabled { bid: b, ask: a } => {
+                if bid {
+                    b
+                } else {
+                    a
+                }
+            }
+            SwapStepsMode::Legacy => None,
+        }
     }
 }
 
@@ -1453,6 +1487,10 @@ pub(super) struct DoorsReader {
     slow: Arc<Mutex<BTreeMap<Address, Option<Instant>>>>,
     /// Where in their order the next read of several pools begins: see [`Self::by_pool`].
     first_pool: Arc<AtomicUsize>,
+    /// Credit step gas and pool-worst-case gas-limit table ([`CreditGas::measured`] in production,
+    /// keeping `ROUTE_GAS`/`GAS_LIMIT_ADDITION` for unmeasured 1-step lenders and falling back to
+    /// the dearest measured row for unmeasured 2-step pairs).
+    pub(super) credit_gas: CreditGas,
 }
 
 impl DoorsReader {
@@ -1498,6 +1536,7 @@ impl DoorsReader {
             pools_within: Duration::from_secs(2),
             slow: Arc::default(),
             first_pool: Arc::default(),
+            credit_gas: CreditGas::measured(),
         })
     }
 
@@ -2869,7 +2908,11 @@ impl DoorsReader {
             ]);
         }
         // After the doors, what each credit listing's pool pays of its own tokens on the bid and
-        // on the ask.
+        // on the ask, followed by the `swapSteps(..., 0)` capability probes in both directions.
+        let credit_count = listings
+            .iter()
+            .filter(|(listing, _)| listing.credit)
+            .count();
         calls.extend(
             listings
                 .iter()
@@ -2881,6 +2924,23 @@ impl DoorsReader {
                         let room = laneStateOfCall { sidePair: pair | U256::from(side) };
                         call(listing.pool, room.abi_encode())
                     })
+                }),
+        );
+        calls.extend(
+            listings
+                .iter()
+                .filter(|(listing, _)| listing.credit)
+                .flat_map(|(listing, _)| {
+                    [(listing.token0, listing.token1), (listing.token1, listing.token0)].map(
+                        |(token_in, token_out)| {
+                            let cap = swapStepsCall {
+                                tokenIn: token_in,
+                                tokenOut: token_out,
+                                amountIn: U256::ZERO,
+                            };
+                            call(listing.pool, cap.abi_encode())
+                        },
+                    )
                 }),
         );
         // The implementation again, at the block every door is read at: the first request's read
@@ -2904,15 +2964,17 @@ impl DoorsReader {
             return Err(refused_next_block());
         }
         let answers = answers.unwrap_or_default();
-        let (answers, own) = answers.split_at(
+        let (answers, credit_views) = answers.split_at(
             answers
                 .len()
                 .min(listings.len() * DOOR_CALLS),
         );
+        let (own, cap_views) = credit_views.split_at(credit_views.len().min(credit_count * 2));
         let mut own = own.iter().map(|answer| {
             decode::<laneStateOfCall>(answer, "pool's laneStateOf")
                 .map_or(U256::ZERO, |state| state.room)
         });
+        let mut caps = cap_views.iter();
         let mut words = words.into_iter();
         let mut open = Vec::new();
         let mut answered = Answered::Whole;
@@ -2948,6 +3010,8 @@ impl DoorsReader {
                     .unwrap_or_default()
             };
             let (bid_own_out, ask_own_out) = (own_out(), own_out());
+            let (cap0, cap1) =
+                if listing.credit { (caps.next(), caps.next()) } else { (None, None) };
             // An unread board word leaves its side sampled as it would be with no post: its
             // boundaries move sizes only, so the read is whole without them.
             let (bid_board, ask_board) = (bid_board.ok(), ask_board.ok());
@@ -3068,17 +3132,29 @@ impl DoorsReader {
                 OpenSide { fillable, fillable_out, own_out, probe, walk }
             };
             // `fill0` sells token0 and `fill1` token1: the bid's is the one selling the base.
-            let (quote, bid, ask) = if base == listing.token0 {
+            let (quote, bid, ask, step_mode) = if base == listing.token0 {
+                let mode = if listing.credit {
+                    SwapStepsMode::from_answers(cap0, cap1)
+                } else {
+                    SwapStepsMode::Legacy
+                };
                 (
                     listing.token1,
                     side(fill0, *probe0, bid_board, true),
                     side(fill1, *probe1, ask_board, false),
+                    mode,
                 )
             } else if base == listing.token1 {
+                let mode = if listing.credit {
+                    SwapStepsMode::from_answers(cap1, cap0)
+                } else {
+                    SwapStepsMode::Legacy
+                };
                 (
                     listing.token0,
                     side(fill1, *probe1, bid_board, true),
                     side(fill0, *probe0, ask_board, false),
+                    mode,
                 )
             } else {
                 warn!(
@@ -3104,6 +3180,7 @@ impl DoorsReader {
                 tip_cap_wei: listing.tip_cap_wei,
                 carries: listing_carries(settings),
                 credit: listing.credit,
+                step_mode,
                 pool: listing.pool,
             });
         }
@@ -3465,14 +3542,34 @@ impl DoorsReader {
         }
         let mut reads = Vec::with_capacity(doors.len());
         for (d, door) in doors.iter().enumerate() {
-            let take = |s: usize| -> (Samples, Option<U256>, bool, u64) {
+            let views = pools.next().unwrap_or_default();
+            let Ok(pool_plan) = self.pool_to_quote(door, views) else {
+                continue;
+            };
+            let take = |s: usize,
+                        bid: bool|
+             -> (Vec<(U256, Option<ClassifiedSample>)>, bool, u64) {
                 let (sizes, calls, _) = &sides[s];
                 let size_count = sizes.len();
                 let call_count = calls.len();
-                // One group's answers for the side, each size with the path its fill takes.
+                let side_cap = door.side_cap(bid);
+                // One group's answers for the side, each size with its path and optional step
+                // class.
                 let classified = |answers: &[Call3Result]| {
-                    let (quotes, plans) = answers.split_at(size_count.min(answers.len()));
-                    classify(sizes, quotes, door.credit.then_some(plans))
+                    let n = size_count.min(answers.len());
+                    let (quotes, rest) = answers.split_at(n);
+                    let (plans, steps) = if door.credit {
+                        let p = n.min(rest.len());
+                        let (plans, step_rest) = rest.split_at(p);
+                        let steps = door
+                            .step_mode
+                            .uses_step_plans()
+                            .then_some(step_rest);
+                        (Some(plans), steps)
+                    } else {
+                        (None, None)
+                    };
+                    classify(sizes, quotes, plans, steps, side_cap, Some(&pool_plan), bid)
                 };
                 // Where its print lapses within the book's life, the side's own life ends at the
                 // last block the fourth request found its print living, run without a gap from
@@ -3539,7 +3636,12 @@ impl DoorsReader {
                             later
                                 .iter()
                                 .try_fold(first, |least, there| {
-                                    Some(over_both(least, there.get(k)?.1?))
+                                    Some(over_both(
+                                        least,
+                                        there.get(k)?.1?,
+                                        &self.credit_gas,
+                                        &pool_plan.lenders.reachable_kinds,
+                                    ))
                                 })
                         });
                         (amount, least)
@@ -3569,32 +3671,30 @@ impl DoorsReader {
                         "side's print lapses within the book's life: served only until then"
                     );
                 }
-                let (mut samples, route_from) = stepped(if known { samples } else { first });
+                let mut chosen = if known { samples } else { first };
                 // A size the door refuses at any ask within the side's life is not quoted.
                 for &(small, large) in side_asks.iter().flatten() {
-                    let last = samples.len() - 1;
+                    let last = chosen.len() - 1;
                     if !small {
-                        samples[0].1 = None;
+                        chosen[0].1 = None;
                     }
                     if !large {
-                        samples[last].1 = None;
+                        chosen[last].1 = None;
                     }
                 }
                 // a listing reading no print prices the same over the life: its read's samples
                 // hold. A stock's module may begin to refuse within it, and such a fill reverts
                 let holds = !door.prints || (known && print_holds);
                 let side_until_ms = lives_to.map_or(until_ms, |at| at.ms.saturating_add(1));
-                (samples, route_from, holds, side_until_ms)
-            };
-            let views = pools.next().unwrap_or_default();
-            let Ok(route_gas) = self.pool_to_quote(door, views) else {
-                continue;
+                (chosen, holds, side_until_ms)
             };
             let [bid_held, ask_held] = held(views);
-            let (bid, bid_route_from, bid_holds, bid_until_ms) = take(2 * d);
-            let (ask, ask_route_from, ask_holds, ask_until_ms) = take(2 * d + 1);
-            let (bid, bid_route_from) = custody_run(bid, bid_route_from, route_gas.is_none());
-            let (ask, ask_route_from) = custody_run(ask, ask_route_from, route_gas.is_none());
+            let (bid_raw, bid_holds, bid_until_ms) = take(2 * d, true);
+            let (ask_raw, ask_holds, ask_until_ms) = take(2 * d + 1, false);
+            let (bid, bid_route_from, bid_rung_gas) =
+                finalize_side_samples(bid_raw, &pool_plan, door.step_mode, &self.credit_gas);
+            let (ask, ask_route_from, ask_rung_gas) =
+                finalize_side_samples(ask_raw, &pool_plan, door.step_mode, &self.credit_gas);
             reads.push(DoorRead {
                 listing: door.listing,
                 door: door.door,
@@ -3612,9 +3712,12 @@ impl DoorsReader {
                 credit: door.credit.then_some(CreditRead {
                     bid_route_from,
                     ask_route_from,
-                    route_gas,
+                    route_gas: pool_plan.lenders.route_gas,
                     bid_held,
                     ask_held,
+                    bid_rung_gas,
+                    ask_rung_gas,
+                    gas_limit_addition: pool_plan.gas_limit_addition,
                 }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
@@ -3723,15 +3826,58 @@ impl DoorsReader {
             .flatten();
         let answered =
             if carries && at_after.is_none() { Answered::InPart } else { Answered::Whole };
+        let pool_offset: usize = sides
+            .iter()
+            .map(|(_, calls)| calls.len())
+            .sum();
+        let pool_views: Vec<&[Call3Result]> = views_of(
+            doors,
+            at_target
+                .get(pool_offset..)
+                .unwrap_or_default(),
+        )
+        .collect();
+        let pool_plans: Vec<Result<PoolQuotePlan, &'static str>> = doors
+            .iter()
+            .zip(&pool_views)
+            .map(|(door, views)| self.pool_to_quote(door, views))
+            .collect();
         let (mut offset, mut after_offset) = (0, 0);
         let mut taken = Vec::with_capacity(sides.len());
         for (s, (sizes, calls)) in sides.iter().enumerate() {
             let door = &doors[s / 2];
+            let reachable_kinds: &[VenueKind] = match &pool_plans[s / 2] {
+                Ok(plan) => &plan.lenders.reachable_kinds,
+                Err(_) => &[],
+            };
+            let bid = s.is_multiple_of(2);
             let count = calls.len();
-            // The door's quotes, then on a credit listing the front's plans, at one block.
+            let side_cap = door.side_cap(bid);
+            // The door's quotes, then on a credit listing the front's plans and optional
+            // `swapSteps` answers, at one block.
             let classified = |answers: &[Call3Result]| {
-                let (quotes, plans) = answers.split_at(sizes.len().min(answers.len()));
-                classify(sizes, quotes, door.credit.then_some(plans))
+                let n = sizes.len().min(answers.len());
+                let (quotes, rest) = answers.split_at(n);
+                let (plans, steps) = if door.credit {
+                    let p = n.min(rest.len());
+                    let (plans, step_rest) = rest.split_at(p);
+                    let steps = door
+                        .step_mode
+                        .uses_step_plans()
+                        .then_some(step_rest);
+                    (Some(plans), steps)
+                } else {
+                    (None, None)
+                };
+                classify(
+                    sizes,
+                    quotes,
+                    plans,
+                    steps,
+                    side_cap,
+                    pool_plans[s / 2].as_ref().ok(),
+                    bid,
+                )
             };
             // The next block at each of its times: a size every one fills, at the least of their
             // outputs, since the block lands at one of them (see [`over_both`]).
@@ -3741,9 +3887,9 @@ impl DoorsReader {
                     .iter_mut()
                     .zip(classified(&answers[offset..offset + count]))
                 {
-                    *here = here
-                        .zip(there)
-                        .map(|(here, there)| over_both(here, there));
+                    *here = here.zip(there).map(|(here, there)| {
+                        over_both(here, there, &self.credit_gas, reachable_kinds)
+                    });
                 }
             }
             offset += count;
@@ -3765,7 +3911,14 @@ impl DoorsReader {
                             // A size the block after refuses ends the carry.
                             Some(here) => there
                                 .iter()
-                                .try_fold(*here, |least, there| Some(over_both(least, there[k].1?)))
+                                .try_fold(*here, |least, there| {
+                                    Some(over_both(
+                                        least,
+                                        there[k].1?,
+                                        &self.credit_gas,
+                                        reachable_kinds,
+                                    ))
+                                })
                                 .map(Some),
                         })
                         .collect()
@@ -3774,7 +3927,7 @@ impl DoorsReader {
                     later
                         .iter()
                         .flatten()
-                        .any(|(output, _)| !output.is_zero())
+                        .any(|sample| !sample.output.is_zero())
                 }) {
                     for ((_, sample), least) in samples.iter_mut().zip(later) {
                         *sample = least;
@@ -3782,32 +3935,28 @@ impl DoorsReader {
                     until_ms = moments.after_until_ms;
                 }
             }
-            let (samples, route_from) = stepped(samples);
-            taken.push((samples, route_from, until_ms));
+            taken.push((samples, until_ms));
         }
         let mut taken = taken.into_iter();
-        let mut pools = views_of(
-            doors,
-            at_target
-                .get(offset..)
-                .unwrap_or_default(),
-        );
         let mut reads = Vec::with_capacity(doors.len());
-        for door in doors {
-            let views = pools.next().unwrap_or_default();
-            let (
-                Some((bid, bid_route_from, bid_until_ms)),
-                Some((ask, ask_route_from, ask_until_ms)),
-            ) = (taken.next(), taken.next())
+        for ((door, views), pool_plan) in doors
+            .iter()
+            .zip(pool_views)
+            .zip(pool_plans)
+        {
+            let (Some((bid_raw, bid_until_ms)), Some((ask_raw, ask_until_ms))) =
+                (taken.next(), taken.next())
             else {
                 break;
             };
-            let Ok(route_gas) = self.pool_to_quote(door, views) else {
+            let Ok(pool_plan) = pool_plan else {
                 continue;
             };
             let [bid_held, ask_held] = held(views);
-            let (bid, bid_route_from) = custody_run(bid, bid_route_from, route_gas.is_none());
-            let (ask, ask_route_from) = custody_run(ask, ask_route_from, route_gas.is_none());
+            let (bid, bid_route_from, bid_rung_gas) =
+                finalize_side_samples(bid_raw, &pool_plan, door.step_mode, &self.credit_gas);
+            let (ask, ask_route_from, ask_rung_gas) =
+                finalize_side_samples(ask_raw, &pool_plan, door.step_mode, &self.credit_gas);
             reads.push(DoorRead {
                 listing: door.listing,
                 door: door.door,
@@ -3827,9 +3976,12 @@ impl DoorsReader {
                 credit: door.credit.then_some(CreditRead {
                     bid_route_from,
                     ask_route_from,
-                    route_gas,
+                    route_gas: pool_plan.lenders.route_gas,
                     bid_held,
                     ask_held,
+                    bid_rung_gas,
+                    ask_rung_gas,
+                    gas_limit_addition: pool_plan.gas_limit_addition,
                 }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
@@ -3838,21 +3990,29 @@ impl DoorsReader {
         Ok((reads, answered))
     }
 
-    /// What a routed size of `door`, whose listing is quoted, is charged where its pool's own
-    /// tokens do not cover it, from `views`, the pool's answers beside the door's samples
-    /// ([`pool_views`]). `None` where it is served the sizes its pool's custody fills and no other:
-    /// on a listing with no credit mode, and on a credit listing whose route the pool's lenders do
-    /// not let be quoted ([`routable`]). Fails, with the reason logged, where the listing is not
-    /// quoted on that pool ([`quotable_pool`]): it is left out of this read, and no other is.
+    /// Pool checks apply to both directions. Each size checks its own step header and lenders.
+    /// The state has one gas limit, so reserve the larger of the two directional limits.
     fn pool_to_quote(
         &self,
         door: &OpenDoor,
         views: &[Call3Result],
-    ) -> Result<Option<u64>, &'static str> {
+    ) -> Result<PoolQuotePlan, &'static str> {
         quotable_pool(views, &self.pool_versions).inspect_err(|reason| {
             debug!(listing = door.listing, pool = %door.pool, reason, "skipping listing");
         })?;
-        Ok(routable(views, door.indices))
+        let (lenders, gas_limit_addition) = match door.step_mode {
+            SwapStepsMode::Legacy => {
+                let route_gas = if door.credit { routable(views, door.indices) } else { None };
+                (StepsLenderScan { route_gas, ..Default::default() }, GAS_LIMIT_ADDITION)
+            }
+            SwapStepsMode::Enabled { bid, ask } => {
+                let scan = routable_with_steps(views, door.indices, &self.credit_gas);
+                let limit = |cap| scan.limit(cap, &self.credit_gas);
+                let gas_limit_addition = limit(bid).max(limit(ask));
+                (scan, gas_limit_addition)
+            }
+        };
+        Ok(PoolQuotePlan { lenders, gas_limit_addition, held: held(views) })
     }
 
     /// The front's plan for each of `sizes` on one side of a credit listing's `door`, the bid
@@ -3879,12 +4039,16 @@ impl DoorsReader {
 
     /// One side of `door`, the bid where `bid`, reaching `reach`: the sizes it is sampled at, in
     /// increasing size, and the door's `quote` call at each, then on a credit listing the front's
-    /// plan at each ([`Self::plan_quotes`]).
+    /// plan at each ([`Self::plan_quotes`]), and when `swapSteps` is active, the pool's
+    /// `swapSteps` call at each.
     fn side_quotes(&self, door: &OpenDoor, bid: bool, reach: Reach) -> (Vec<U256>, Vec<Call3>) {
         let sizes = self.side_sizes(door, bid, reach);
         let mut calls = quote_calls(door, bid, &sizes);
         if door.credit {
             calls.extend(self.plan_quotes(door, bid, &sizes));
+            if door.step_mode.uses_step_plans() {
+                calls.extend(step_calls(door, bid, &sizes));
+            }
         }
         (sizes, calls)
     }
@@ -3976,6 +4140,28 @@ impl DoorsReader {
             all.sort_unstable();
             all.dedup();
         }
+        if door
+            .side_cap(bid)
+            .is_some_and(|cap| cap.max_pool_steps > 1) &&
+            !reach.step1_bound_in.is_zero()
+        {
+            let upper_cap = if reach.size > side.fillable {
+                if !reach.refused.is_zero() {
+                    reach.refused
+                } else {
+                    reach.size
+                }
+            } else {
+                side.fillable
+            };
+            all.extend(
+                step1_bound_sizes(reach.step1_bound_in)
+                    .into_iter()
+                    .filter(|size| !size.is_zero() && *size >= floor && *size <= upper_cap),
+            );
+            all.sort_unstable();
+            all.dedup();
+        }
         all
     }
 
@@ -4004,8 +4190,22 @@ impl DoorsReader {
             .filter(|(_, door)| door.credit)
             .flat_map(|(d, door)| {
                 [true, false].map(|bid| {
-                    let probes = reach_probes(if bid { &door.bid } else { &door.ask });
-                    (d, bid, probes)
+                    let side = if bid { &door.bid } else { &door.ask };
+                    let probes = reach_probes(side);
+                    let step_probes = if door
+                        .side_cap(bid)
+                        .is_some_and(|cap| cap.max_pool_steps > 1)
+                    {
+                        let mut sizes = Vec::with_capacity(probes.len() + 1);
+                        if !side.fillable.is_zero() {
+                            sizes.push(side.fillable);
+                        }
+                        sizes.extend_from_slice(&probes);
+                        sizes
+                    } else {
+                        Vec::new()
+                    };
+                    (d, bid, probes, step_probes)
                 })
             })
             .collect();
@@ -4014,7 +4214,11 @@ impl DoorsReader {
         }
         let calls: Vec<_> = asked
             .iter()
-            .flat_map(|(d, bid, probes)| quote_calls(&doors[*d], *bid, probes))
+            .flat_map(|(d, bid, probes, step_probes)| {
+                quote_calls(&doors[*d], *bid, probes)
+                    .into_iter()
+                    .chain(step_calls(&doors[*d], *bid, step_probes))
+            })
             .collect();
         let BatchAnswers { groups, .. } = self
             .batch(
@@ -4032,12 +4236,16 @@ impl DoorsReader {
             .flatten()
             .ok_or_else(refused_next_block)?;
         let mut offset = 0;
-        for (d, bid, probes) in &asked {
+        for (d, bid, probes, step_probes) in &asked {
             let answered = answers
                 .get(offset..offset + probes.len())
                 .ok_or_else(|| FeedError::Parsing("multicall answered too few calls".into()))?;
             offset += probes.len();
-            let reach = probes
+            let step_answered = answers
+                .get(offset..offset + step_probes.len())
+                .ok_or_else(|| FeedError::Parsing("multicall answered too few calls".into()))?;
+            offset += step_probes.len();
+            let mut reach = probes
                 .iter()
                 .zip(answered)
                 .enumerate()
@@ -4048,9 +4256,43 @@ impl DoorsReader {
                         .get(k + 1)
                         .copied()
                         .unwrap_or_default();
-                    Some(Reach { size, output, refused })
-                });
-            reaches[*d][usize::from(!*bid)] = reach.unwrap_or_default();
+                    Some(Reach { size, output, refused, step1_bound_in: U256::ZERO })
+                })
+                .unwrap_or_default();
+            if !step_probes.is_empty() {
+                let side = if *bid { &doors[*d].bid } else { &doors[*d].ask };
+                let max_filled = reach.size.max(side.fillable);
+                // Prefer the smallest filled 2-step probe reporting a non-zero `step1BoundIn`
+                // (closest to the step edge, where its price is most exact); if none does, check
+                // the smallest probe above `max_filled` whose boundary falls below `reach.refused`
+                // so step-edge probing still fires on poll 1.
+                let side_cap = doors[*d].side_cap(*bid);
+                let from_filled = step_probes
+                    .iter()
+                    .zip(step_answered)
+                    .find_map(|(&size, answer)| {
+                        if !max_filled.is_zero() && size > max_filled {
+                            return None;
+                        }
+                        decode_plan(answer)?.boundary(side_cap)
+                    });
+                let from_above = || {
+                    step_probes
+                        .iter()
+                        .zip(step_answered)
+                        .find_map(|(&size, answer)| {
+                            if size <= max_filled {
+                                return None;
+                            }
+                            let bound = decode_plan(answer)?.boundary(side_cap)?;
+                            (reach.refused.is_zero() || bound < reach.refused).then_some(bound)
+                        })
+                };
+                reach.step1_bound_in = from_filled
+                    .or_else(from_above)
+                    .unwrap_or(U256::ZERO);
+            }
+            reaches[*d][usize::from(!*bid)] = reach;
         }
         Ok(reaches)
     }
@@ -4954,24 +5196,140 @@ fn quotable_pool(views: &[Call3Result], versions: &BTreeSet<u32>) -> Result<(), 
     Ok(())
 }
 
-/// One side's samples at one block: the door's `quotes` at each of `sizes` and, on a credit
-/// listing, the front's `plans` at each (see [`DoorsReader::plan_quotes`]). Each answered size is
-/// paired with the path its fill takes: inside custody on a listing without plans, and on a
-/// credit listing the route where the plan's answer is tagged `ROUTED`, custody where it is
-/// untagged and equal to the door's quote. A size whose plan answers anything else (another
-/// output, a refusal) is no sample: the door and the front's plan do not agree on how it fills.
+/// The limit is common to both directions. Lender access is checked per plan.
+#[derive(Debug, Clone)]
+struct PoolQuotePlan {
+    lenders: StepsLenderScan,
+    gas_limit_addition: u64,
+    held: [U256; 2],
+}
+
+#[derive(Debug, Clone, Default)]
+struct StepsLenderScan {
+    route_gas: Option<u64>,
+    reachable_kinds: Vec<VenueKind>,
+    // Keep the original venue ids even when a lender cannot be used.
+    venues: Vec<Option<(VenueKind, u8)>>,
+    multi_pairs: BTreeSet<u8>,
+    incomplete: bool,
+}
+
+impl StepsLenderScan {
+    fn accepts(&self, step: StepDesc, cap: StepCapability) -> bool {
+        let Some(&Some((kind, pair))) = self
+            .venues
+            .get(usize::from(step.venue_id))
+        else {
+            return false;
+        };
+        step.kind == kind && (cap.multi_lender_pair || !self.multi_pairs.contains(&pair))
+    }
+
+    fn incomplete_for(&self, cap: Option<StepCapability>) -> bool {
+        self.incomplete ||
+            (!self.multi_pairs.is_empty() && cap.is_none_or(|c| !c.multi_lender_pair))
+    }
+
+    fn limit(&self, cap: Option<StepCapability>, gas: &CreditGas) -> u64 {
+        let steps = cap.map_or(2, |c| c.max_pool_steps);
+        // An unread slot can conceal a more expensive kind. A complete empty list cannot.
+        if steps == 2 && self.incomplete_for(cap) {
+            return gas.unmeasured_step_gas_limit;
+        }
+        let ceiling = if steps == 2 && self.reachable_kinds.is_empty() { 1 } else { steps };
+        gas.gas_limit_addition(ceiling, &self.reachable_kinds)
+            .unwrap_or(gas.unmeasured_step_gas_limit)
+    }
+}
+
+/// Loans and repayments use only live, unfenced lenders without bad debt.
+/// A refused or unreadable slot cannot back either step of a size.
+fn routable_with_steps(
+    views: &[Call3Result],
+    (base, quote): (u8, u8),
+    credit_gas: &CreditGas,
+) -> StepsLenderScan {
+    let mut scan = StepsLenderScan { incomplete: true, ..Default::default() };
+    let Some([_, _, count, lenders @ ..]) = views.get(POOL_VIEWS..) else {
+        return scan;
+    };
+    let Some(count) = whole::<venueCountCall>(count)
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|&n| n <= MAX_LENDERS)
+    else {
+        return scan;
+    };
+    scan.incomplete = false;
+    scan.venues
+        .resize(usize::from(count), None);
+    let mut pairs = BTreeSet::new();
+    for (id, slot) in scan.venues.iter_mut().enumerate() {
+        let Some(lender) = lenders
+            .get(id)
+            .and_then(whole::<venueInfoCall>)
+        else {
+            scan.incomplete = true;
+            continue;
+        };
+        let pair = (lender.collIdx, lender.debtIdx);
+        if (pair != (base, quote) && pair != (quote, base)) ||
+            lender.flags & (LENDER_LIVE | LENDER_FENCED | LENDER_IN_BAD_DEBT) != LENDER_LIVE
+        {
+            continue;
+        }
+        let Some(kind) = VenueKind::from_u8(lender.kind).filter(|&k| credit_gas.supports_kind(k))
+        else {
+            scan.incomplete = true;
+            continue;
+        };
+        if lender.flags & LENDER_LENDS != 0 && !pairs.insert(lender.pairId) {
+            scan.multi_pairs.insert(lender.pairId);
+        }
+        *slot = Some((kind, lender.pairId));
+        if !scan.reachable_kinds.contains(&kind) {
+            scan.reachable_kinds.push(kind);
+        }
+        let gas = match kind {
+            VenueKind::VenusCore => CTOKEN_ROUTE_GAS,
+            VenueKind::MorphoBlue | VenueKind::Unknown(_) => ROUTE_GAS,
+            VenueKind::ListaMoolah => credit_gas.unmeasured_step_gas,
+        };
+        scan.route_gas = Some(
+            scan.route_gas
+                .map_or(gas, |prior| prior.min(gas)),
+        );
+    }
+    scan
+}
+
+/// One classified sample at one moment: its output, path, optional `swapSteps` gas class, and
+/// whether its `(path, step_count, resolved_gas)` flipped across moments of the sampling window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClassifiedSample {
+    output: U256,
+    path: FillPath,
+    step_class: Option<StepGasClass>,
+    unstable_step: bool,
+}
+
+/// One side's samples at one block: the door's `quotes` at each of `sizes`, on a credit listing
+/// the front's `plans` at each, and when `swapSteps` is active the pool's `steps` at each.
 fn classify(
     sizes: &[U256],
     quotes: &[Call3Result],
     plans: Option<&[Call3Result]>,
-) -> Vec<(U256, Option<(U256, FillPath)>)> {
+    steps: Option<&[Call3Result]>,
+    side_cap: Option<StepCapability>,
+    pool: Option<&PoolQuotePlan>,
+    bid: bool,
+) -> Vec<(U256, Option<ClassifiedSample>)> {
     sizes
         .iter()
         .zip(quotes)
         .enumerate()
         .map(|(k, (&size, quote))| {
             let output = quoted(quote);
-            let sample = match plans {
+            let base = match plans {
                 None => output.map(|output| (output, FillPath::Custody)),
                 Some(plans) => output
                     .zip(plans.get(k))
@@ -4984,20 +5342,170 @@ fn classify(
                         }
                     }),
             };
+            let sample = match (base, steps) {
+                (None, _) => None,
+                (Some((output, path)), None) => {
+                    Some(ClassifiedSample { output, path, step_class: None, unstable_step: false })
+                }
+                (Some((output, FillPath::Custody)), Some(_)) => {
+                    // Direct custody fills (`!ROUTED`) settle at the door without entering
+                    // `pool.swap`, so they always charge `OWN_TOKENS_GAS` (91,000) regardless of
+                    // `pool.swapSteps`.
+                    Some(ClassifiedSample {
+                        output,
+                        path: FillPath::Custody,
+                        step_class: Some(StepGasClass::OwnCoinsCheapFill),
+                        unstable_step: false,
+                    })
+                }
+                (Some((output, path @ FillPath::Route)), Some(steps)) => {
+                    let plan = steps.get(k).and_then(decode_plan);
+                    plan.and_then(|plan| {
+                        let cap = side_cap?;
+                        if plan.status != StepStatus::Fillable || plan.capability != cap {
+                            return None;
+                        }
+                        let pool = pool?;
+                        let lenders = &pool.lenders;
+                        if plan.step_count() > 0 {
+                            if !plan
+                                .step1
+                                .into_iter()
+                                .chain(plan.step2)
+                                .all(|step| lenders.accepts(step, cap))
+                            {
+                                return None;
+                            }
+                        } else if (lenders.route_gas.is_none() || lenders.incomplete_for(side_cap)) &&
+                            output > pool.held[usize::from(!bid)]
+                        {
+                            return None;
+                        }
+                        let step_class = plan.gas_class(path)?;
+                        Some(ClassifiedSample {
+                            output,
+                            path,
+                            step_class: Some(step_class),
+                            unstable_step: false,
+                        })
+                    })
+                }
+                (Some((_, FillPath::StepGas(_))), Some(_)) => None,
+            };
             (size, sample)
         })
         .collect()
 }
 
-/// One size's fill over two moments: the lesser output where both take one path. A size that
-/// routes at one of them alone has neither gas nor output known over the two: it is a routed size
-/// that pays nothing, which the ladder leaves out between its runs ([`Ladder::from_samples`]).
-fn over_both((here, path): (U256, FillPath), (there, later): (U256, FillPath)) -> (U256, FillPath) {
-    if path == later {
-        (here.min(there), path)
-    } else {
-        (U256::ZERO, FillPath::Route)
+/// One size's fill over two moments: the lesser output where both take the same path and share
+/// the same `(path_bucket, step_count, resolved_gas)` window key.
+///
+/// - Two 1-step ops that resolve to identical gas (such as `RepayFullAndFree` and `RepayPartial` on
+///   the same lender) stay stable instead of dropping the sample.
+/// - When `(path, step_count, resolved_gas)` flips across the window, marks `unstable_step = true`
+///   so the ladder skips that boundary point with a step break instead of truncating higher
+///   liquidity (while legacy pools keep their exact zero-output routed sentinel).
+fn over_both(
+    here: ClassifiedSample,
+    there: ClassifiedSample,
+    credit_gas: &CreditGas,
+    reachable_kinds: &[VenueKind],
+) -> ClassifiedSample {
+    let any_routed = here.path == FillPath::Route || there.path == FillPath::Route;
+    if here.unstable_step || there.unstable_step {
+        return ClassifiedSample {
+            output: U256::ZERO,
+            path: if any_routed { FillPath::Route } else { FillPath::Custody },
+            step_class: None,
+            unstable_step: true,
+        };
     }
+    let same_step = match (here.step_class, there.step_class) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.window_key(credit_gas, reachable_kinds) == b.window_key(credit_gas, reachable_kinds)
+        }
+        (Some(_), None) | (None, Some(_)) => false,
+    };
+    if here.path == there.path && same_step {
+        ClassifiedSample {
+            output: here.output.min(there.output),
+            path: here.path,
+            step_class: here.step_class,
+            unstable_step: false,
+        }
+    } else if here.step_class.is_some() || there.step_class.is_some() {
+        ClassifiedSample {
+            output: U256::ZERO,
+            path: if any_routed { FillPath::Route } else { FillPath::Custody },
+            step_class: None,
+            unstable_step: true,
+        }
+    } else {
+        ClassifiedSample {
+            output: U256::ZERO,
+            path: FillPath::Route,
+            step_class: None,
+            unstable_step: false,
+        }
+    }
+}
+
+/// Resolves classified samples for one side into `(samples, route_from, optional per-rung gas)`.
+/// On legacy pools this runs [`stepped`] and [`custody_run`] identically to before; when
+/// `swapSteps` is active, each sample's gas is looked up in `credit_gas`, any refused step class
+/// (such as Lista Moolah) closes that size as `None`, and any window-unstable
+/// boundary point is recorded as [`RungGas::UnstableBoundary`] so the ladder skips it with a step
+/// break instead of amputating higher-size liquidity.
+fn finalize_side_samples(
+    samples: Vec<(U256, Option<ClassifiedSample>)>,
+    pool_plan: &PoolQuotePlan,
+    step_mode: SwapStepsMode,
+    credit_gas: &CreditGas,
+) -> (Samples, Option<U256>, Option<RungGasMap>) {
+    if !step_mode.uses_step_plans() {
+        let plain: Vec<_> = samples
+            .into_iter()
+            .map(|(size, sample)| (size, sample.map(|s| (s.output, s.path))))
+            .collect();
+        let (samples, route_from) = stepped(plain);
+        let (samples, route_from) =
+            custody_run(samples, route_from, pool_plan.lenders.route_gas.is_none());
+        return (samples, route_from, None);
+    }
+    let mut route_from = None;
+    let mut rung_gas = BTreeMap::new();
+    let out = samples
+        .into_iter()
+        .map(|(size, sample)| {
+            let Some(sample) = sample else {
+                return (size, None);
+            };
+            match sample.path {
+                FillPath::Custody if route_from.is_some() => (size, None),
+                FillPath::Route | FillPath::Custody => {
+                    if sample.path == FillPath::Route {
+                        route_from.get_or_insert(size);
+                    }
+                    if sample.unstable_step {
+                        rung_gas.insert(size, RungGas::UnstableBoundary);
+                        return (size, None);
+                    }
+                    let Some(class) = sample.step_class else {
+                        return (size, None);
+                    };
+                    let Some(gas) = credit_gas.rung_gas(class, &pool_plan.lenders.reachable_kinds)
+                    else {
+                        return (size, None);
+                    };
+                    rung_gas.insert(size, RungGas::Stable { gas, class });
+                    (size, Some(sample.output))
+                }
+                FillPath::StepGas(_) => (size, None),
+            }
+        })
+        .collect();
+    (out, route_from, Some(rung_gas))
 }
 
 /// A side's classified samples as its ladder takes them, and the least size that routes: a
@@ -5014,7 +5522,7 @@ fn stepped(samples: Vec<(U256, Option<(U256, FillPath)>)>) -> (Samples, Option<U
                     Some(output)
                 }
                 Some((output, FillPath::Custody)) if route_from.is_none() => Some(output),
-                Some((_, FillPath::Custody)) | None => None,
+                Some((_, FillPath::Custody | FillPath::StepGas(_))) | None => None,
             };
             (size, output)
         })
@@ -5203,6 +5711,30 @@ fn own_end_sizes(side: &OpenSide) -> [U256; 3] {
         .map_or(U256::ZERO, |paid| paid / side.fillable_out);
     let part = end >> 8usize;
     [end - (end >> 5usize), end - part, end.saturating_add(part)]
+}
+
+/// Two sizes flanking the Step-1/Step-2 input boundary (`step1BoundIn`):
+/// `bound - bound/256` and `bound + bound/256` (with delta at least 1 for tiny bounds),
+/// or zeros when `bound == 0`. Exact `bound` is intentionally omitted because borrow interest or
+/// slight price drift can flip it across the sampling window.
+pub(super) fn step1_bound_sizes(bound: U256) -> [U256; 2] {
+    if bound.is_zero() {
+        return [U256::ZERO; 2];
+    }
+    let delta = (bound >> 8usize).max(U256::from(1u8));
+    [bound.saturating_sub(delta), bound.saturating_add(delta)]
+}
+
+/// The pool's `swapSteps` call at each of `sizes` on one side of `door`, the bid where `bid`.
+fn step_calls(door: &OpenDoor, bid: bool, sizes: &[U256]) -> Vec<Call3> {
+    let (token_in, token_out) = if bid { (door.base, door.quote) } else { (door.quote, door.base) };
+    sizes
+        .iter()
+        .map(|&amount| {
+            let steps = swapStepsCall { tokenIn: token_in, tokenOut: token_out, amountIn: amount };
+            call(door.pool, steps.abi_encode())
+        })
+        .collect()
 }
 
 /// The door's `quote` call at each of `sizes` on one side of `door`, the bid where `bid`.
@@ -5932,6 +6464,7 @@ mod tests {
             tip_cap_wei: None,
             carries: false,
             credit,
+            step_mode: SwapStepsMode::Legacy,
             pool: Address::ZERO,
         };
 
@@ -6236,6 +6769,123 @@ mod tests {
             ("more than are read", views(MAX_LENDERS + 1, vec![morpho; 8]), (0, 1), None),
         ] {
             assert_eq!(routable(&views, pair), gas, "{case}");
+        }
+    }
+
+    /// `step1_bound_sizes` brackets `step1BoundIn` at `bound - bound/256` and `bound + bound/256`
+    /// without injecting exact `bound`, using delta 1 for tiny non-zero bounds and zeros for `0`.
+    #[test]
+    fn step1_bound_sizes_straddle_the_step_edge() {
+        assert_eq!(step1_bound_sizes(U256::ZERO), [U256::ZERO; 2]);
+        let bound = U256::from(500_000_000_000_000_000u64);
+        let delta = bound >> 8usize;
+        assert_eq!(step1_bound_sizes(bound), [bound - delta, bound + delta]);
+        // Tiny bound under 256 still brackets both sides using delta = 1.
+        assert_eq!(step1_bound_sizes(U256::from(100u8)), [U256::from(99u8), U256::from(101u8)]);
+    }
+
+    /// `routable_with_steps` allows two lending lenders on one `pairId` strictly when
+    /// `CAP_MULTI_LENDER_PAIR` is set for that lender's direction.
+    #[test]
+    fn routable_with_steps_gates_multi_lender_pair_strictly_by_capability() {
+        use crate::pamm::protocols::efficient_prop::test_support::FakeLender;
+        let views_of_lenders = |lenders: &[FakeLender]| {
+            let answer = |success, data: Vec<u8>| Call3Result {
+                success,
+                returnData: AlloyBytes::from(data),
+            };
+            let ahead = POOL_VIEWS + 2;
+            let mut views = vec![answer(true, Vec::new()); ahead];
+            views.push(answer(true, U256::from(lenders.len()).to_be_bytes_vec()));
+            for lender in lenders {
+                views.push(answer(true, lender.words().abi_encode()));
+            }
+            let asked = ahead + 1 + usize::from(MAX_LENDERS);
+            views.resize(asked, answer(false, Vec::new()));
+            views
+        };
+        let lenders = [
+            FakeLender { flags: LENDER_LIVE | LENDER_LENDS, pair: 0, tokens: (0, 1), kind: 0 },
+            FakeLender { flags: LENDER_LIVE | LENDER_LENDS, pair: 0, tokens: (0, 1), kind: 1 },
+        ];
+        let views = views_of_lenders(&lenders);
+        let gas = CreditGas::measured();
+        let no_multi =
+            StepCapability { multi_lender_pair: false, two_way_cross: true, max_pool_steps: 2 };
+        let multi =
+            StepCapability { multi_lender_pair: true, two_way_cross: false, max_pool_steps: 2 };
+
+        let scan = routable_with_steps(&views, (0, 1), &gas);
+        let step = StepDesc {
+            op: crate::pamm::protocols::efficient_prop::steps::StepOp::BorrowFirst,
+            venue_id: 0,
+            kind: VenueKind::MorphoBlue,
+        };
+        assert!(!scan.accepts(step, no_multi));
+        assert!(scan.accepts(step, multi));
+        assert!(scan.incomplete_for(Some(no_multi)));
+        assert!(!scan.incomplete_for(Some(multi)));
+        assert_eq!(scan.route_gas, Some(ROUTE_GAS));
+        assert!(!scan.incomplete);
+        assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue, VenueKind::Unknown(1)]);
+
+        for kind_code in [1u8, 4, 5, 6, 16] {
+            let unmeasured = [FakeLender {
+                flags: LENDER_LIVE | LENDER_LENDS,
+                pair: 0,
+                tokens: (0, 1),
+                kind: kind_code,
+            }];
+            let scan = routable_with_steps(&views_of_lenders(&unmeasured), (0, 1), &gas);
+            assert_eq!(scan.route_gas, Some(ROUTE_GAS));
+            assert!(!scan.incomplete);
+            assert_eq!(scan.reachable_kinds, vec![VenueKind::from_u8(kind_code).unwrap()]);
+        }
+
+        for excluded in [LENDER_LIVE | LENDER_FENCED, LENDER_LIVE | LENDER_IN_BAD_DEBT, 0] {
+            for kind in [0, 2, 3] {
+                let shut =
+                    FakeLender { flags: excluded | LENDER_LENDS, pair: 0, tokens: (0, 1), kind };
+                let sole = routable_with_steps(
+                    &views_of_lenders(std::slice::from_ref(&shut)),
+                    (0, 1),
+                    &gas,
+                );
+                assert_eq!(sole.route_gas, None);
+                assert!(!sole.incomplete);
+                assert!(sole.reachable_kinds.is_empty());
+                assert_eq!(sole.limit(Some(no_multi), &gas), 3_500_000);
+
+                let mixed = [
+                    shut,
+                    FakeLender {
+                        flags: LENDER_LIVE | LENDER_LENDS,
+                        pair: 0,
+                        tokens: (0, 1),
+                        kind: 0,
+                    },
+                ];
+                let scan = routable_with_steps(&views_of_lenders(&mixed), (0, 1), &gas);
+                assert_eq!(scan.route_gas, Some(ROUTE_GAS));
+                assert!(!scan.incomplete);
+                assert!(scan.accepts(StepDesc { venue_id: 1, ..step }, no_multi));
+                assert_eq!(scan.venues, vec![None, Some((VenueKind::MorphoBlue, 0))]);
+                assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue]);
+                assert_eq!(scan.limit(Some(multi), &gas), 3_500_000);
+            }
+        }
+        let mixed = [
+            FakeLender { flags: LENDER_LIVE | LENDER_LENDS, pair: 0, tokens: (0, 1), kind: 3 },
+            FakeLender { flags: LENDER_LIVE | LENDER_LENDS, pair: 1, tokens: (1, 0), kind: 0 },
+        ];
+        let mut views = views_of_lenders(&mixed);
+        for success in [true, false] {
+            views[POOL_VIEWS + 3].success = success;
+            let scan = routable_with_steps(&views, (0, 1), &gas);
+            assert_eq!(scan.venues, vec![None, Some((VenueKind::MorphoBlue, 1))]);
+            assert!(scan.incomplete);
+            assert_eq!(scan.limit(Some(no_multi), &gas), 4_000_000);
+            assert_eq!(scan.limit(None, &gas), 4_000_000);
         }
     }
 }

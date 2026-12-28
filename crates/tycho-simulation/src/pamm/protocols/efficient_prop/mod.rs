@@ -6,10 +6,10 @@
 //! BNB Chain as Ethereum does (see [On BNB Chain](#on-bnb-chain)).
 //!
 //! On every chain a listing is served only where its maker's desk contract is approved
-//! ([`EfficientPropFeedBuilder::with_approved_desks`]), and each swap sent direct is charged one of
-//! four fixed gas figures (see [Gas](#gas)). A new pool, pair, lender, price source or safety
-//! hook, and an upgrade of the front, change none of a feed's settings, as long as the feed was
-//! given both tokens of the pair (see [What this integration depends
+//! ([`EfficientPropFeedBuilder::with_approved_desks`]), and each swap sent direct is charged a
+//! fixed gas figure by what pays its fill (see [Gas](#gas)). A new pool, pair, lender, price source
+//! or safety hook, and an upgrade of the front, change none of a feed's settings, as long as the
+//! feed was given both tokens of the pair (see [What this integration depends
 //! on](#what-this-integration-depends-on)).
 //!
 //! The front prices every listing on chain from what its operator last posted, so the feed does not
@@ -288,38 +288,46 @@
 //!
 //! # Gas
 //!
-//! A swap sent direct is charged one of four fixed figures, the same on every pool, chain, price
-//! source and side: 91,000 where the listing's pool pays the fill from its own tokens by its direct
-//! lane; 210,000 where the front routes it through the pool's own swap and the pool's own tokens
-//! cover what it pays; and for a larger routed fill 1,100,000 at a cToken market (Venus) and
-//! 420,000 at any other lender, the least of them where the pool has several open for the pair.
-//! Each figure is set under the least first fill in a fresh block measured of its kind, so a
-//! slightly cheaper build of the front or the pool needs no change here. The fills are measured
-//! through `PropAMMExecutor` on Ethereum and BNB Chain, net of their refund. One may cost more:
-//! from a pool's own tokens up to about 76,000 above its figure was measured by the direct lane and
-//! about 142,000 through the pool's swap, through Morpho Blue about 213,000 and through Venus about
-//! 1,119,000. Three kinds of fill cost far more than the 210,000 they are charged: one within the
-//! pool's price band (1 % on the pools measured) of all it holds reads the pool's lender though it
-//! borrows nothing, 1,200,072 beside Venus; one a little past all it holds, which pays more than
-//! that while its quote, drawn between two samples, does not, borrows, 1,765,284 to 2,219,235 at
-//! Venus; and a pool that owes has its lender pay while it is paused or a safety hook of its caps
-//! what it pays. A pool with no price band, or with a price feed cheaper to read than two plain
-//! ones, was not measured: a fill charged 210,000 can cost less there. A pool's safety hooks add
-//! their own. A tokenized stock's fills are charged the same figures, and its asset module's checks
-//! add their own too. A swap through the fallback router is charged that path's figure (see [On
-//! Ethereum](#on-ethereum)).
+//! A pool that answers `swapSteps` says which lender steps a size takes. The feed asks it beside
+//! every sample, at the same block, and charges each size by them: 91,000 where the pool pays it
+//! from its own tokens by its direct lane, 210,000 where it pays by way of its own swap, and the
+//! figures of this module's `README.md` for one or two lender steps. Between two sizes charged
+//! differently nothing is quoted.
+//!
+//! On a pool without `swapSteps` a swap sent direct is charged one of four fixed figures, the same
+//! on every pool, chain, price source and side: 91,000 where the listing's pool pays the fill from
+//! its own tokens by its direct lane; 210,000 where the front routes it through the pool's own swap
+//! and the pool's own tokens cover what it pays; and for a larger routed fill 1,100,000 at a cToken
+//! market (Venus) and 420,000 at any other lender, the least of them where the pool has several
+//! open for the pair. Each figure is set under the least first fill in a fresh block measured of
+//! its kind, so a slightly cheaper build of the front or the pool needs no change here. The fills
+//! are measured through `PropAMMExecutor` on Ethereum and BNB Chain, net of their refund. One may
+//! cost more: from a pool's own tokens up to about 76,000 above its figure was measured by the
+//! direct lane and about 142,000 through the pool's swap, through Morpho Blue about 213,000 and
+//! through Venus about 1,119,000. Three kinds of fill cost far more than the 210,000 they are
+//! charged: one within the pool's price band (1 % on the pools measured) of all it holds reads the
+//! pool's lender though it borrows nothing, 1,200,072 beside Venus; one a little past all it holds,
+//! which pays more than that while its quote, drawn between two samples, does not, borrows,
+//! 1,765,284 to 2,219,235 at Venus; and a pool that owes has its lender pay while it is paused or a
+//! safety hook of its caps what it pays. A pool with no price band, or with a price feed cheaper to
+//! read than two plain ones, was not measured: a fill charged 210,000 can cost less there. A pool's
+//! safety hooks add their own. A tokenized stock's fills are charged the same figures, and its
+//! asset module's checks add their own too. A swap through the fallback router is charged that
+//! path's figure (see [On Ethereum](#on-ethereum)).
 //!
 //! Each book carries two more figures, as static attributes. [`GAS_LIMIT_ADDITION_ATTRIBUTE`] is
-//! what one swap's call adds to a transaction's gas limit: 3,500,000 on every book, the dearest
-//! call measured on any route (2,305,335 before refunds, a first borrow through Venus) and half of
-//! it, rounded up to 50,000. Size no limit from a charge: it is net of a refund, each nested call
-//! holds back a 64th of the gas it is given, and on a listing with a credit mode the front routes a
-//! fill wherever the pool's custody falls short when it lands, whatever its book quoted. The limit
-//! does not count the pool a solver names to fall back on. [`EXPECTED_GAS_ATTRIBUTE`] is under the
-//! least a fill the pool pays from its own tokens costs, in a charge's terms: the charge itself
-//! sent direct, and 91,794 through the fallback router, that and the least the router adds (48,794)
-//! less the 48,000 tycho-execution's estimator adds at the least. A listing with a credit mode
-//! carries none, since its routed fills cost several times that.
+//! what one swap's call adds to a transaction's gas limit: 3,500,000, the dearest call with one
+//! lender step measured (2,305,335 before refunds, a first borrow through Venus) and half of it,
+//! rounded up to 50,000. It is 4,000,000 where a swap can take two lender steps, unless the lenders
+//! it can reach are known and all Morpho Blue's. Size no limit from a charge: it is net of a
+//! refund, each nested call holds back a 64th of the gas it is given, and on a listing with a
+//! credit mode the front routes a fill wherever the pool's custody falls short when it lands,
+//! whatever its book quoted. The limit does not count the pool a solver names to fall back on.
+//! [`EXPECTED_GAS_ATTRIBUTE`] is under the least a fill the pool pays from its own tokens costs, in
+//! a charge's terms: the charge itself sent direct, and 91,794 through the fallback router, that
+//! and the least the router adds (48,794) less the 48,000 tycho-execution's estimator adds at the
+//! least. A listing with a credit mode carries none, since its routed fills cost several times
+//! that.
 //!
 //! # The tip cap: a limit no book can enforce
 //!
@@ -538,14 +546,16 @@
 //! and supplies the other or withdraws it. That moves what the pool's other listings fill after it
 //! in the same transaction, which no book shows (see [Fills between polls](#fills-between-polls)).
 //!
-//! A credit listing is served its custody sizes alone where its pool's lenders do not show that its
-//! route fills what it previews. The pool is asked for them beside every sample (`venueCount()` and
-//! `venueInfo(uint8)`), and the route is quoted only where they are at most eight and all answer
-//! whole, one at least that takes either of the listing's tokens and lends the other is live,
-//! neither fenced off nor in bad debt, no such one is Moolah's (Lista, kind 3), which gives no loan
-//! under a least size, so a route that borrows less reverts after a good quote, and no two of them
-//! lend to one of the pool's credit pairs: the pool then borrows from one of the two by the size,
-//! and the door may refuse a size between two it fills. The pool is asked there too what it holds
+//! Direct custody sizes need no lender. For loans and repayments the pool reports up to eight
+//! lenders (`venueCount()` and `venueInfo(uint8)`). Only live, unfenced lenders without bad debt
+//! count. The bid and ask each report their own `swapSteps` crossing flag, multiple-lender flag and
+//! step ceiling. A routed size must match its direction's header. Each step must name a readable,
+//! eligible lender of the stated kind for this pair. A pair with two lenders offering new loans
+//! requires the multiple-lender flag in that direction.
+//!
+//! When both header calls revert, the flat route requires a complete lender list, an eligible
+//! lender, no eligible Moolah lender and at most one lender offering new loans per credit pair.
+//! The pool is asked there too what it holds
 //! of the listing's two tokens (`custodyOf(uint8)`), which says which routed sizes its own tokens
 //! pay (see [Gas](#gas)). Where it does not answer that whole, every routed size is charged its
 //! lender's figure.
@@ -739,6 +749,7 @@ mod overrides;
 mod reader;
 mod slots;
 pub mod state;
+mod steps;
 mod telemetry;
 mod walk;
 
@@ -793,9 +804,9 @@ pub const ASK_VALID_UNTIL_MS_ATTRIBUTE: &str = "ask_valid_until_ms";
 pub const EXPECTED_GAS_ATTRIBUTE: &str = "expected_gas";
 
 /// Static attribute holding what one swap's call adds to a transaction's gas limit, big-endian:
-/// 3,500,000 on every book, the dearest call measured on any route and half of it. An addition for
-/// the swap's call, not the transaction's limit, and it never covers the pool a solver falls back
-/// on. See the module doc, Gas.
+/// 3,500,000, or 4,000,000 where a swap can take two lender steps and a lender it can reach is not
+/// Morpho Blue's. An addition for the swap's call, not the transaction's limit, and it never covers
+/// the pool a solver falls back on. See the module doc, Gas.
 pub const GAS_LIMIT_ADDITION_ATTRIBUTE: &str = "gas_limit_addition";
 
 /// The `PropAMMFront` proxy, at one address on every chain served.

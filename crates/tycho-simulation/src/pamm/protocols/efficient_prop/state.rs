@@ -248,8 +248,8 @@ pub struct PricedBlock {
 /// the read. A fill is the door's all or nothing, so the state after a swap quotes nothing: the
 /// listing's next quote depends on how the fill moved the front, which was not
 /// sampled. On a credit listing it quotes nothing between the largest size its pool's custody
-/// fills and the smallest its credit route was sampled at. A fill is charged one of four fixed gas
-/// figures, by the path it takes and what that path draws on.
+/// fills and the smallest its credit route was sampled at. A fill is charged a fixed gas figure,
+/// by the path it takes and what that path draws on.
 ///
 /// A side may stop quoting at a wall-clock moment, and a state read back from its serialized form
 /// refuses from that same moment: to replay a recording, set its `bid_until` and `ask_until` to
@@ -430,6 +430,7 @@ impl EfficientPropState {
             FillPath::Custody => OWN_TOKENS_GAS,
             FillPath::Route if output <= held => OWN_TOKENS_ROUTE_GAS,
             FillPath::Route => self.route_gas,
+            FillPath::StepGas(gas) => gas,
         })
     }
 
@@ -681,6 +682,15 @@ impl ProtocolSim for EfficientPropState {
                          {route_least}. Input amount: {amount_in}, consumed amount: {custody_most}"
                     ),
                     self.handed_back(direction, custody_out, FillPath::Custody),
+                ))
+            }
+            Err(Refusal::AcrossGasStep { prev_most, prev_out, prev_path, next_least }) => {
+                Err(SimulationError::InvalidInput(
+                    format!(
+                        "Pool is not quoted across a credit step transition, quoted from \
+                         {next_least}. Input amount: {amount_in}, consumed amount: {prev_most}"
+                    ),
+                    self.handed_back(direction, prev_out, prev_path),
                 ))
             }
             Err(refusal) => Err(refusal.into()),
@@ -1845,5 +1855,104 @@ mod tests {
             state.spot_price(&huge_base, &huge_quote),
             Err(SimulationError::InvalidInput(_, None))
         ));
+    }
+
+    /// A state carrying per-rung gas charges each rung its own measured figure across custody,
+    /// own-coins, 1-step and 2-step ranges, preserves per-rung gas on partial results, and skips
+    /// step-drop gaps cleanly in `query_pool_swap`.
+    #[test]
+    fn a_stepped_gas_state_charges_per_rung_gas_and_handles_step_drop_gaps() {
+        use std::collections::BTreeMap;
+
+        use crate::pamm::protocols::efficient_prop::steps::{
+            RungGas, StepGasClass, StepKey, StepOp, VenueKind,
+        };
+
+        let s1 = StepGasClass::OneStep(StepKey {
+            op: StepOp::RepayFullAndFree,
+            kind: VenueKind::MorphoBlue,
+        });
+        let s2 = StepGasClass::TwoStep(
+            StepKey { op: StepOp::RepayFullAndFree, kind: VenueKind::MorphoBlue },
+            StepKey { op: StepOp::BorrowFirst, kind: VenueKind::MorphoBlue },
+        );
+        let samples = vec![
+            (U256::from(100_000_000_000_000_000u64), Some(U256::from(299_000_000u64))),
+            (U256::from(200_000_000_000_000_000u64), Some(U256::from(590_000_000u64))),
+            (U256::from(400_000_000_000_000_000u64), Some(U256::from(1_160_000_000u64))),
+            // Drop right across the 1-step -> 2-step boundary, then higher 2-step run.
+            (U256::from(410_000_000_000_000_000u64), Some(U256::from(1_100_000_000u64))),
+            (U256::from(500_000_000_000_000_000u64), Some(U256::from(1_350_000_000u64))),
+            (U256::from(1_000_000_000_000_000_000u64), Some(U256::from(2_650_000_000u64))),
+        ];
+        let rung_gas = BTreeMap::from([
+            (
+                U256::from(100_000_000_000_000_000u64),
+                RungGas::Stable { gas: OWN_TOKENS_GAS, class: StepGasClass::OwnCoinsCheapFill },
+            ),
+            (U256::from(200_000_000_000_000_000u64), RungGas::Stable { gas: ROUTE_GAS, class: s1 }),
+            (U256::from(400_000_000_000_000_000u64), RungGas::Stable { gas: ROUTE_GAS, class: s1 }),
+            (U256::from(410_000_000_000_000_000u64), RungGas::Stable { gas: 920_000, class: s2 }),
+            (U256::from(500_000_000_000_000_000u64), RungGas::Stable { gas: 920_000, class: s2 }),
+            (U256::from(1_000_000_000_000_000_000u64), RungGas::Stable { gas: 920_000, class: s2 }),
+        ]);
+        let bid = Ladder::from_stepped_samples(
+            &samples,
+            Some(U256::from(200_000_000_000_000_000u64)),
+            &rung_gas,
+        );
+        let state = EfficientPropState { bid, ..weth_usdc_state() };
+
+        // Custody, 1-step, and 2-step charges.
+        assert_eq!(
+            state
+                .get_amount_out(amount(100_000_000_000_000_000), &weth(), &usdc())
+                .unwrap()
+                .gas,
+            amount(OWN_TOKENS_GAS)
+        );
+        assert_eq!(
+            state
+                .get_amount_out(amount(300_000_000_000_000_000), &weth(), &usdc())
+                .unwrap()
+                .gas,
+            amount(ROUTE_GAS)
+        );
+        assert_eq!(
+            state
+                .get_amount_out(amount(750_000_000_000_000_000), &weth(), &usdc())
+                .unwrap()
+                .gas,
+            amount(920_000)
+        );
+
+        // Inside the step-drop gap (0.45 WETH): refuses with the 1-step partial fill & 1-step gas.
+        let err = state
+            .get_amount_out(amount(450_000_000_000_000_000), &weth(), &usdc())
+            .unwrap_err();
+        let SimulationError::InvalidInput(msg, Some(partial)) = err else {
+            panic!("expected AcrossGasStep partial fill, got {err:?}");
+        };
+        assert!(msg.contains("step transition"), "{msg}");
+        assert_eq!(partial.gas, amount(ROUTE_GAS));
+
+        // Above the largest sample: hands back the 2-step limit with 2-step gas.
+        let err = state
+            .get_amount_out(amount(2_000_000_000_000_000_000), &weth(), &usdc())
+            .unwrap_err();
+        let SimulationError::InvalidInput(_, Some(partial)) = err else {
+            panic!("expected AboveLargest partial fill, got {err:?}");
+        };
+        assert_eq!(partial.gas, amount(920_000));
+
+        // `query_pool_swap` skips the step-drop gap cleanly when limit clears only the 1-step run.
+        let cleared_one_step = state
+            .query_pool_swap(&QueryPoolSwapParams::new(
+                weth(),
+                usdc(),
+                trade_limit(2_800_000_000, 1_000_000_000_000_000_000, None, None),
+            ))
+            .unwrap();
+        assert_eq!(cleared_one_step.amount_in(), &amount(399_960_000_000_000_000));
     }
 }

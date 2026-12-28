@@ -41,6 +41,10 @@ use crate::{
             POOL_VERSION,
         },
         state::EfficientPropState,
+        steps::{
+            encode_capability, encode_plan, swapStepsCall, PoolPath, StepCapability, StepDesc,
+            StepStatus, SwapStepPlan,
+        },
         walk::{Quote, SideWalk},
         EfficientPropDeployment,
     },
@@ -339,6 +343,9 @@ pub(super) struct FakeSide {
     /// price (output atoms per `per` input atoms), as the pool's own preview prices it, below the
     /// ladder's.
     pub credit_route: Option<(U256, U256)>,
+    /// Optional Step-2 credit route pricing: an input above the first amount fills whole at the
+    /// second's price (overrides `credit_route` above the Step-1/Step-2 boundary).
+    pub step2_route: Option<(U256, U256)>,
     /// Where set, the most the side's `quoteFillable` reports of a probe the side does not fill
     /// whole: what its pool's custody fills, as a credit listing's door answers where its
     /// pool's preview does not fill the maker's whole depth. A probe it fills whole is answered
@@ -359,6 +366,7 @@ impl FakeSide {
             max_in: u(1_000_000_000_000_000_000),
             rungs: Vec::new(),
             credit_route: None,
+            step2_route: None,
             custody_most: None,
             walk: None,
         }
@@ -373,6 +381,7 @@ impl FakeSide {
             max_in: u(3_010_000_000),
             rungs: Vec::new(),
             credit_route: None,
+            step2_route: None,
             custody_most: None,
             walk: None,
         }
@@ -386,6 +395,7 @@ impl FakeSide {
             max_in: U256::ZERO,
             rungs: Vec::new(),
             credit_route: None,
+            step2_route: None,
             custody_most: None,
             walk: None,
         }
@@ -430,6 +440,11 @@ impl FakeSide {
         }
         let ppm = u(1_000_000);
         let kept = ppm - U256::from(discount);
+        if let Some((bound, price)) = self.step2_route {
+            if amount_in > bound {
+                return Some(amount_in * price * kept / (self.per * ppm));
+            }
+        }
         if let Some((prefix, price)) = self.credit_route {
             if amount_in > prefix {
                 return Some(amount_in * price * kept / (self.per * ppm));
@@ -458,7 +473,7 @@ impl FakeSide {
     /// The output the front's plan gives `amount_in` on the credit route, which reads no
     /// preview: the ladder's own price, as if custody held the output.
     fn planned(&self, amount_in: U256) -> Option<U256> {
-        Self { credit_route: None, ..self.clone() }.quote(amount_in)
+        Self { credit_route: None, step2_route: None, ..self.clone() }.quote(amount_in)
     }
 
     /// What the pool pays on the side out of its own balance: the ladder's output for the largest
@@ -602,6 +617,179 @@ impl PoolView {
                 .map(|call| Self::Custody(call.token)),
             _ => None,
         }
+    }
+}
+
+/// Optional override for a mock pool's `swapSteps(..., 0)` return bytes.
+#[derive(Clone, Debug)]
+pub(super) enum RawCapabilityOverride {
+    Revert,
+    Bytes(Vec<u8>),
+}
+
+/// Mock `swapSteps(tokenIn, tokenOut, amountIn)` behaviour for one direction of an upgraded pool.
+#[derive(Clone, Debug)]
+pub(super) struct FakeSideSteps {
+    pub capability: StepCapability,
+    pub custody_max: U256,
+    pub own_coins_max: U256,
+    pub own_lender_read_max: U256,
+    pub step1: Option<StepDesc>,
+    pub step1_bound_in: u128,
+    pub step2: Option<StepDesc>,
+    /// When set, `step1_bound_in` shifts to `.1` once the front's clock reaches `.0` ms.
+    pub step1_bound_from: Option<(u64, u128)>,
+    /// When set, `step1` switches to `.1` once the front's clock reaches `.0` ms (for testing
+    /// same-gas op-code transitions across the sampling window, e.g. `RepayFullAndFree` ->
+    /// `RepayPartial`).
+    pub step1_from: Option<(u64, StepDesc)>,
+    /// When set, 2-step plans for `amountIn >= .0` report `.1` as `step1_bound_in` (for testing
+    /// that `reaches` selects the smallest fillable 2-step probe's boundary).
+    pub step1_bound_in_large: Option<(U256, u128)>,
+    /// Optional raw return override for `amountIn == 0`.
+    pub raw_capability_override: Option<RawCapabilityOverride>,
+    /// Optional raw 256-bit word returned for `amountIn > step1_bound_in` (for testing invalid
+    /// step codes or malformed sized plans).
+    pub raw_above_bound: Option<U256>,
+    /// Optional override for one exact `amountIn`: `Some((size, None))` reverts `swapSteps` at
+    /// `size`; `Some((size, Some(word)))` returns `word` verbatim at `size`.
+    pub raw_on_size: Option<(U256, Option<U256>)>,
+}
+
+impl FakeSideSteps {
+    pub(super) fn second_step_off(max_pool_steps: u8) -> Self {
+        Self {
+            capability: StepCapability {
+                multi_lender_pair: false,
+                two_way_cross: false,
+                max_pool_steps,
+            },
+            custody_max: U256::ZERO,
+            own_coins_max: U256::ZERO,
+            own_lender_read_max: U256::ZERO,
+            step1: None,
+            step1_bound_in: 0,
+            step2: None,
+            step1_bound_from: None,
+            step1_from: None,
+            step1_bound_in_large: None,
+            raw_capability_override: None,
+            raw_above_bound: None,
+            raw_on_size: None,
+        }
+    }
+
+    fn answer(&self, amount_in: U256, now_ms: u64) -> Option<Vec<u8>> {
+        if amount_in.is_zero() {
+            if let Some(ref raw) = self.raw_capability_override {
+                return match raw {
+                    RawCapabilityOverride::Revert => None,
+                    RawCapabilityOverride::Bytes(bytes) => Some(bytes.clone()),
+                };
+            }
+            let word = encode_capability(self.capability);
+            return Some(swapStepsCall::abi_encode_returns(&word));
+        }
+        if let Some((target_size, raw)) = self.raw_on_size {
+            if amount_in == target_size {
+                return raw.map(|word| swapStepsCall::abi_encode_returns(&word));
+            }
+        }
+        let bound = match self.step1_bound_from {
+            Some((from_ms, moved)) if now_ms >= from_ms => moved,
+            _ => self.step1_bound_in,
+        };
+        let active_step1 = match self.step1_from {
+            Some((from_ms, moved)) if now_ms >= from_ms => Some(moved),
+            _ => self.step1,
+        };
+        let bound_u256 = U256::from(bound);
+        let reported_bound = match self.step1_bound_in_large {
+            Some((threshold, alt)) if amount_in >= threshold => alt,
+            _ => bound,
+        };
+        // `step1BoundIn` is 0 for 0-step or 1-step plans, and populated on 2-step plans.
+        let plan = if amount_in <= self.custody_max {
+            SwapStepPlan {
+                capability: self.capability,
+                status: StepStatus::Fillable,
+                pool_path: PoolPath::OwnCoinsCheapFill,
+                step1: None,
+                step2: None,
+                step1_bound_in: 0,
+            }
+        } else if amount_in <= self.own_coins_max {
+            SwapStepPlan {
+                capability: self.capability,
+                status: StepStatus::Fillable,
+                pool_path: PoolPath::OwnCoinsNoLenderRead,
+                step1: None,
+                step2: None,
+                step1_bound_in: 0,
+            }
+        } else if amount_in <= self.own_lender_read_max {
+            SwapStepPlan {
+                capability: self.capability,
+                status: StepStatus::Fillable,
+                pool_path: PoolPath::OwnCoinsAfterLenderRead,
+                step1: None,
+                step2: None,
+                step1_bound_in: 0,
+            }
+        } else if bound == 0 || amount_in <= bound_u256 {
+            match active_step1 {
+                Some(s1) => SwapStepPlan {
+                    capability: self.capability,
+                    status: StepStatus::Fillable,
+                    pool_path: PoolPath::LenderSteps,
+                    step1: Some(s1),
+                    step2: None,
+                    step1_bound_in: 0,
+                },
+                None => SwapStepPlan {
+                    capability: self.capability,
+                    status: StepStatus::Unfillable,
+                    pool_path: PoolPath::OwnCoinsCheapFill,
+                    step1: None,
+                    step2: None,
+                    step1_bound_in: 0,
+                },
+            }
+        } else {
+            if let Some(raw_word) = self.raw_above_bound {
+                return Some(swapStepsCall::abi_encode_returns(&raw_word));
+            }
+            // A 2-step swap always finishes step 1 in full (`self.step1`), whereas `step1_from`
+            // models a 1-step size transitioning from full to partial repay as interest accrues.
+            match (self.step1, self.step2) {
+                (Some(s1), Some(s2)) => SwapStepPlan {
+                    capability: self.capability,
+                    status: StepStatus::Fillable,
+                    pool_path: PoolPath::LenderSteps,
+                    step1: Some(s1),
+                    step2: Some(s2),
+                    step1_bound_in: reported_bound,
+                },
+                (Some(s1), None) => SwapStepPlan {
+                    capability: self.capability,
+                    status: StepStatus::Fillable,
+                    pool_path: PoolPath::LenderSteps,
+                    step1: Some(s1),
+                    step2: None,
+                    step1_bound_in: 0,
+                },
+                _ => SwapStepPlan {
+                    capability: self.capability,
+                    status: StepStatus::Unfillable,
+                    pool_path: PoolPath::OwnCoinsCheapFill,
+                    step1: None,
+                    step2: None,
+                    step1_bound_in: 0,
+                },
+            }
+        };
+        let word = encode_plan(plan);
+        Some(swapStepsCall::abi_encode_returns(&word))
     }
 }
 
@@ -799,6 +987,8 @@ pub(super) struct FakeListing {
     pub view_gas: u64,
     /// Its maker's quote as its record holds it.
     pub quoted: FakeQuote,
+    /// Optional mock `swapSteps` answers for `(bid, ask)`. `None` reverts (a pool without it).
+    pub swap_steps: Option<(FakeSideSteps, FakeSideSteps)>,
 }
 
 /// Listing `id`'s own pool in the fixtures.
@@ -867,6 +1057,7 @@ impl FakeListing {
             quote_gas: 110_000,
             view_gas: 60_000,
             quoted: FakeQuote::default(),
+            swap_steps: None,
         }
     }
 
@@ -1265,6 +1456,10 @@ pub(super) struct FakeNode {
     /// How many views of a pool the node has answered: its code version, its compliance hook
     /// and its lenders.
     pub pool_views: Arc<AtomicUsize>,
+    /// How many `swapSteps` calls the node has answered on pools.
+    pub swap_steps_calls: Arc<AtomicUsize>,
+    /// How many `swapSteps` calls with `amountIn > 0` the node has answered on pools.
+    pub swap_steps_sized_calls: Arc<AtomicUsize>,
     /// What the node answers for `eth_gasPrice`, wei: BNB Chain's minimum by default.
     pub gas_price_wei: u64,
     /// The most requests the node takes in one JSON-RPC batch; `None` for no limit.
@@ -1564,6 +1759,8 @@ impl FakeNode {
             door_quotes: Arc::default(),
             door_quotes_by_number: Arc::default(),
             pool_views: Arc::default(),
+            swap_steps_calls: Arc::default(),
+            swap_steps_sized_calls: Arc::default(),
             gas_price_wei: BNB_GAS_PRICE_WEI,
             batch_limit: None,
             base_time_deployed: true,
@@ -2178,7 +2375,7 @@ impl FakeNode {
                 // A pool's views are read where its door's quotes are: in the next block.
                 assert!(
                     !self.lands_in_block ||
-                        !self.is_pool_view(call) ||
+                        (!self.is_pool_view(call) && !self.is_pool_swap_steps(call)) ||
                         (block_overridden && overridden.is_some()),
                     "a pool asked on Ethereum without the next block's overrides"
                 );
@@ -2234,6 +2431,15 @@ impl FakeNode {
     /// Whether `call` asks one of the listings' pools one of its views.
     fn is_pool_view(&self, call: &Call3) -> bool {
         PoolView::of(&call.callData).is_some() &&
+            self.listings
+                .iter()
+                .any(|listing| listing.pool == call.target)
+    }
+
+    /// Whether `call` asks one of the listings' pools `swapSteps`.
+    fn is_pool_swap_steps(&self, call: &Call3) -> bool {
+        call.callData
+            .starts_with(&swapStepsCall::SELECTOR) &&
             self.listings
                 .iter()
                 .any(|listing| listing.pool == call.target)
@@ -2525,6 +2731,30 @@ impl FakeNode {
                 .listing(id)
                 .map_or_else(DoorView::default, FakeListing::door_view);
             return Some(doorViewCall::abi_encode_returns(&view));
+        }
+        if selector == swapStepsCall::SELECTOR {
+            self.swap_steps_calls
+                .fetch_add(1, Ordering::SeqCst);
+            let call = swapStepsCall::abi_decode(data).ok()?;
+            if !call.amountIn.is_zero() {
+                self.swap_steps_sized_calls
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            let ms = self.front_ms(at);
+            return self
+                .listings
+                .iter()
+                .filter(|listing| listing.pool == target)
+                .find_map(|listing| {
+                    let (bid_steps, ask_steps) = listing.swap_steps.as_ref()?;
+                    if (call.tokenIn, call.tokenOut) == (listing.base, listing.quote) {
+                        bid_steps.answer(call.amountIn, ms)
+                    } else if (call.tokenIn, call.tokenOut) == (listing.quote, listing.base) {
+                        ask_steps.answer(call.amountIn, ms)
+                    } else {
+                        None
+                    }
+                });
         }
         if let Some(view) = PoolView::of(data) {
             // A pool asked one of its views answers as its listing says; an address that is no
