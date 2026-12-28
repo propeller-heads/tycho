@@ -19,7 +19,7 @@
 - `read:unmodelled@20` (unmodelled, read at pc 20, no writers): closes with `tracked: attribute:<name>`, `tracked: storage`, `constant: true` or `accepted: <reason>`
 - `call:50` (CALL at pc 50, `swap(uint256)`, traced to `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`, `0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2`): closes with `target: <code entry>`, `target: excluded` or `accepted: <reason>`
 - `call:60` (CALL at pc 60, not traced): closes with `accepted: <reason>`
-- `writer:transient.array(0x5, 4)/0x01020304` (no caller check found): closes with `accepted: <reason>`
+- `writer:transient.array(0x5, 4)/0x01020304` (in the contract's own code): closes with `accepted: <reason>`
 
 ## pool on base
 
@@ -42,10 +42,10 @@
 - `read:slot(0x7)` (slot, read at pc 170, no writers): closes with `tracked: attribute:<name>`, `tracked: storage`, `constant: true` or `accepted: <reason>`
 - `call:500` (STATICCALL at pc 500, constant target `0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1`, `getConversionRate()`, traced to `0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1`): closes with `target: <code entry>`, `target: excluded` or `accepted: <reason>`
 - `call:600` (CALL at pc 600, constant target `0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2` or an unknown one, `transfer(address,uint256)`, traced to `0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1`, `0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2`): `target: pool` fails: the traced target `0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1` has the skeleton of no code entry
-- `writer:mapping(0x2)/0x1a019e37` (no caller check found): closes with `accepted: <reason>`
-- `writer:mapping(mapping(0x3))+1/empty` (guarded by `CALLER == 0xf1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1`): closes with `accepted: <reason>`
-- `writer:mapping(mapping(0x3))+1/other` (no caller check found): closes with `accepted: <reason>`
-- `writer:slot(0x1)[0:19]/0x03fa0d0b` (guarded by `CALLER == slot(0x0)[0:19]`): closes with `accepted: <reason>`
+- `writer:mapping(0x2)/0x1a019e37` (in the contract's own code): closes with `accepted: <reason>`
+- `writer:mapping(mapping(0x3))+1/empty` (in the contract's own code): closes with `accepted: <reason>`
+- `writer:mapping(mapping(0x3))+1/other` (in the contract's own code): closes with `accepted: <reason>`
+- `writer:slot(0x1)[0:19]/0x03fa0d0b` (in the contract's own code): closes with `accepted: <reason>`
 
 ### Decision problems
 

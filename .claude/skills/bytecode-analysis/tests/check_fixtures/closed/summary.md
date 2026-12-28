@@ -18,7 +18,7 @@
 - `read:transient.array(0x5, 4)` (array keyed by unknown, read at pc 30, written by `0x01020304`): scratch values that the executor writes before it reads them
 - `read:unmodelled@20` (unmodelled, read at pc 20, no writers): transient flag that the router sets and clears within one call
 - `call:60` (CALL at pc 60, not traced): callback path that the encoder never selects
-- `writer:transient.array(0x5, 4)/0x01020304` (no caller check found): written and read within the same swap
+- `writer:transient.array(0x5, 4)/0x01020304` (in the contract's own code): written and read within the same swap
 
 ## pool on base
 
@@ -36,10 +36,10 @@
 - `branch:300/fallthrough` (guard, reverts on fallthrough with `Pool/amount-too-low`): the executor passes a minimum of zero
 - `read:mapping(mapping(0x3))+1` (mapping keyed by address then unknown, read at pc 180, written by `empty`, `other`): an allowance that only a withdrawal spends
 - `env:CALLER@140` (CALLER at pc 140, flows to call:600 target): the caller is the router, which holds the input tokens
-- `writer:mapping(0x2)/0x1a019e37` (no caller check found): the swap writes the balances, which the indexer tracks as storage
-- `writer:mapping(mapping(0x3))+1/empty` (guarded by `CALLER == 0xf1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1`): only the router sends a call without input
-- `writer:mapping(mapping(0x3))+1/other` (no caller check found): reached by no selector that the indexer has to follow
-- `writer:slot(0x1)[0:19]/0x03fa0d0b` (guarded by `CALLER == slot(0x0)[0:19]`): indexed from the event the setter emits
+- `writer:mapping(0x2)/0x1a019e37` (in the contract's own code): the swap writes the balances, which the indexer tracks as storage
+- `writer:mapping(mapping(0x3))+1/empty` (in the contract's own code): only the router sends a call without input
+- `writer:mapping(mapping(0x3))+1/other` (in the contract's own code): reached by no selector that the indexer has to follow
+- `writer:slot(0x1)[0:19]/0x03fa0d0b` (in the contract's own code): indexed from the event the setter emits
 
 ### Exempt panics, for information
 

@@ -221,20 +221,19 @@ class Psm3Storage(unittest.TestCase):
         self.assertEqual(len(read["sites"]), 3)
         for site in read["sites"]:
             self.assertEqual((site["op"], site["entrypoints"]), ("SLOAD", [SWAP_EXACT_IN]))
-        # `pocket` is assigned in setPocket alone, which is `onlyOwner`: Ownable reverts unless
-        # the caller is the owner.
-        self.assertEqual(read["writers"], [{"selector": SET_POCKET, "guard": "CALLER == slot(0x0)[0:19]"}])
+        # `pocket` is assigned in setPocket alone.
+        self.assertEqual(read["writers"], [{"selector": SET_POCKET}])
 
     def test_shares_is_a_mapping_keyed_by_an_address(self):
         # shares(address), selector 0xce7c2ac2, is the getter of the mapping. deposit
         # (0x8340f549) adds to shares[receiver] and withdraw (0xd9caed12) subtracts from
-        # shares[msg.sender]; neither checks the caller against a stored or constant address.
+        # shares[msg.sender].
         read, = analysed("psm3", ("0xce7c2ac2",))["reads"]
         self.assertEqual(read["id"], "read:mapping(0x3)")
         self.assertEqual(read["kind"], "mapping")
         self.assertEqual(read["keys"], ["address"])
-        self.assertEqual(read["writers"], [{"selector": "0x8340f549", "guard": None},
-                                           {"selector": "0xd9caed12", "guard": None}])
+        self.assertEqual(read["writers"], [{"selector": "0x8340f549"},
+                                           {"selector": "0xd9caed12"}])
 
 
 def fixture_code(name: str) -> bytes:
@@ -510,9 +509,7 @@ class Join(unittest.TestCase):
         "Partial_ReferencedUnreachableBlock": "700\n",
         "Partial_LostEdge": "block 0x2144b8\n1200\n34\n",
         "List_RuledOut": "empty\t1\n0xaaaaaaaa\t1\n",
-        # slot(0x1) is read at two pcs. 0xbbbbbbbb writes it with two statements, both behind
-        # check 40 and one also behind check 50; 0xcccccccc writes bytes of it with one unchecked
-        # statement. `other` writes slot 9, which only the unmodelled read can be a read of.
+        # slot(0x1) is read at two pcs. 0xbbbbbbbb writes it and 0xcccccccc bytes of it. `other` writes slot 9, which only the unmodelled read can be a read of.
         "List_ReadSite": "read:slot(0x1)\tslot\t60\tSLOAD\t0xaaaaaaaa\n"
                          "read:slot(0x1)\tslot\t60\tSLOAD\tempty\n"
                          "read:slot(0x1)\tslot\t61\tSLOAD\t0xaaaaaaaa\n"
@@ -521,10 +518,7 @@ class Join(unittest.TestCase):
         "List_ReadKeyKind": "read:mapping(mapping(0x2))\t0\taddress\n"
                             "read:mapping(mapping(0x2))\t1\taddress\n"
                             "read:mapping(mapping(0x2))\t1\tunknown\n",
-        "List_Write": "slot(0x1)\t0xbbbbbbbb\t70\nslot(0x1)\t0xbbbbbbbb\t71\n"
-                      "slot(0x1)[0:19]\t0xcccccccc\t72\nslot(0x9)\tother\t73\n",
-        "List_WriteCheck": "0xbbbbbbbb\t70\t40\n0xbbbbbbbb\t71\t40\n0xbbbbbbbb\t71\t50\n",
-        "List_CallerCheck": "40\tCALLER == slot(0x0)[0:19]\n50\tCALLER == ADDRESS\n",
+        "List_Write": "slot(0x1)\t0xbbbbbbbb\nslot(0x1)[0:19]\t0xcccccccc\nslot(0x9)\tother\n",
         # Call 80 has one target. Call 81 has two and others the code does not fix.
         "List_Call": "80\tSTATICCALL\t0xaaaaaaaa\n80\tSTATICCALL\tempty\n81\tCALL\t0xaaaaaaaa\n",
         "List_CallTarget": "80\t0x" + "11" * 20 + "\n81\tunknown\n81\t0x" + "33" * 20 + "\n81\t0x" + "22" * 20 + "\n",
@@ -571,12 +565,12 @@ class Join(unittest.TestCase):
                 {"id": "read:slot(0x1)", "kind": "slot",
                  "sites": [{"pc": 60, "op": "SLOAD", "entrypoints": ["0xaaaaaaaa", "empty"]},
                            {"pc": 61, "op": "SLOAD", "entrypoints": ["0xaaaaaaaa"]}],
-                 "writers": [{"selector": "0xbbbbbbbb", "guard": "CALLER == slot(0x0)[0:19]"},
-                             {"selector": "0xcccccccc", "guard": None}]},
+                 "writers": [{"selector": "0xbbbbbbbb"},
+                             {"selector": "0xcccccccc"}]},
                 {"id": "read:unmodelled@63", "kind": "unmodelled",
                  "sites": [{"pc": 63, "op": "TLOAD", "entrypoints": ["empty"]}],
-                 "writers": [{"selector": "0xbbbbbbbb", "guard": "CALLER == slot(0x0)[0:19]"},
-                             {"selector": "0xcccccccc", "guard": None}, {"selector": "other", "guard": None}]},
+                 "writers": [{"selector": "0xbbbbbbbb"},
+                             {"selector": "0xcccccccc"}, {"selector": "other"}]},
             ],
             "calls": [
                 {"id": "call:80", "pc": 80, "op": "STATICCALL", "entrypoints": ["0xaaaaaaaa", "empty"],
@@ -595,12 +589,6 @@ class Join(unittest.TestCase):
                  "flows_to": []},
             ],
         })
-
-    def test_writer_guarded_by_two_checks(self):
-        both = self.RELATIONS["List_WriteCheck"] + "0xbbbbbbbb\t70\t50\n"
-        writers = self.join(List_WriteCheck=both)["reads"][1]["writers"]
-        self.assertEqual(writers[0], {"selector": "0xbbbbbbbb",
-                                      "guard": "CALLER == slot(0x0)[0:19] and CALLER == ADDRESS"})
 
     def test_reason_needs_every_copy_of_the_guard(self):
         one_copy = "30\t0x1f\t36\t0x2\n30\t0x1f\t68\t0x6e6f" + "00" * 30 + "\n"
@@ -652,8 +640,8 @@ class FollowedCalls(unittest.TestCase):
             self.IMPLEMENTATION: [self.call(30, "DELEGATECALL", [], [self.ADMIN], forwards=True, keys=["other"])],
             self.ADMIN: []}
         self.reads = {self.IMPLEMENTATION: ["read:slot(0x1)"]}
-        self.writes = {self.ADMIN: [analyse.Write("slot(0x1)[0:3]", self.SET_FEE, {7: "CALLER == slot(0x0)"}),
-                                    analyse.Write("slot(0x2)", "0x33333333", {})]}
+        self.writes = {self.ADMIN: [analyse.Write("slot(0x1)[0:3]", self.SET_FEE),
+                                    analyse.Write("slot(0x2)", "0x33333333")]}
         # The implementation's address, above it 12 bytes of another variable.
         self.slots = {(self.POOL, 5): int("0xff" + "00" * 11 + self.IMPLEMENTATION[2:], 16)}
         self.excluded, self.unusable = set(), set()
@@ -701,7 +689,7 @@ class FollowedCalls(unittest.TestCase):
     def test_writer_in_code_no_swap_executes(self):
         listed = self.tree(self.pool()).list_of(self.IMPLEMENTATION)
         self.assertEqual(listed["reads"][0]["writers"], [
-            {"selector": self.SET_FEE, "guard": "CALLER == slot(0x0)", "code": self.ADMIN}])
+            {"selector": self.SET_FEE, "code": self.ADMIN}])
         self.assertEqual(listed["contract"]["partial"], [])
 
     def test_excluded_delegate_makes_the_lists_partial(self):

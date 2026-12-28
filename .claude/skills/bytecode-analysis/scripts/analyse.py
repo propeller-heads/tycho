@@ -375,22 +375,15 @@ def branches(relations: Relations) -> list[dict]:
     return records
 
 
-@dataclass
+@dataclass(frozen=True)
 class Write:
-    """A statement that writes storage, under one entry key."""
+    """An entry key under which the code writes a construct."""
     construct: str  # the name of what it writes, or `unmodelled`
     key: str
-    checks: dict[int, str]  # the caller checks on every path to it, by pc
 
 
 def writes(relations: Relations) -> list[Write]:
-    texts = collections.defaultdict(set)
-    for check, text in relations.rows("List_CallerCheck"):
-        texts[int(check)].add(text)
-    checks: dict[tuple[str, str], dict[int, str]] = collections.defaultdict(dict)
-    for key, pc, check in relations.rows("List_WriteCheck"):
-        checks[key, pc][int(check)] = " or ".join(sorted(texts[int(check)]))
-    return [Write(construct, key, checks[key, pc]) for construct, key, pc in relations.rows("List_Write")]
+    return [Write(construct, key) for construct, key in relations.rows("List_Write")]
 
 
 def slot_bytes(construct: str) -> tuple[str, int, int]:
@@ -408,17 +401,9 @@ def writers(read: dict, candidates: list[Write]) -> list[dict]:
     """The entry keys that write what `read` reads. An access the decompiler has no name for can be to
     any construct."""
     construct = read["id"].removeprefix("read:")
-    by_key = collections.defaultdict(list)
-    for write in candidates:
-        if "unmodelled" in (read["kind"], write.construct) or overlap(construct, write.construct):
-            by_key[write.key].append(write.checks)
-    found = []
-    for key in sorted(by_key, key=key_order):
-        # The checks that guard every statement with which the function writes the construct.
-        common = set.intersection(*(set(checks) for checks in by_key[key]))
-        guard = " and ".join(by_key[key][0][check] for check in sorted(common))
-        found.append({"selector": key, "guard": guard or None})
-    return found
+    keys = {write.key for write in candidates
+            if "unmodelled" in (read["kind"], write.construct) or overlap(construct, write.construct)}
+    return [{"selector": key} for key in sorted(keys, key=key_order)]
 
 
 def reads(relations: Relations) -> list[dict]:

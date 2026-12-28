@@ -108,6 +108,9 @@ Read the result in this order:
      not analysed (write the list again with it), code that is neither declared nor excluded, or
      an edge, read or call missing from a list. The last kind is a defect of the analysis: report
      it, do not decide around it.
+   - A **writer** names a function that can change what a swap reads. Look up in the source who may
+     call it and which event it emits, before deciding how the integration follows the change.
+     Without verified source, take both from the bytecode and past transactions.
    - An **open item** closes, in this order of preference: by a test case that executes it (the
      reverting edge of a guard is executed by a case the harness expects to fail); by a decision
      the check verifies (`tracked`, `constant`, `target`); by `accepted` with a

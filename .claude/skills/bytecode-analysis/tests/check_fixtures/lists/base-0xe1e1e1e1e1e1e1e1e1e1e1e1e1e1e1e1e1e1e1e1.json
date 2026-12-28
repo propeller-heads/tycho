@@ -20,7 +20,7 @@
   "reads": [
     { "id": "read:transient.array(0x5, 4)", "kind": "array", "keys": [null],
       "sites": [ { "pc": 30, "op": "TLOAD", "entrypoints": ["0x01020304"] } ],
-      "writers": [ { "selector": "0x01020304", "guard": null } ] },
+      "writers": [ { "selector": "0x01020304" } ] },
     { "id": "read:unmodelled@20", "kind": "unmodelled",
       "sites": [ { "pc": 20, "op": "TLOAD", "entrypoints": ["0x01020304"] } ],
       "writers": [] }

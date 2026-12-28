@@ -302,10 +302,10 @@ class Site:
     entrypoints: list[str]
 
 
-@dataclass
+@dataclass(frozen=True)
 class Writer:
     selector: str
-    guard: str | None
+    code: str | None  # the contract whose code writes when it is another one, on the same storage
 
 
 @dataclass
@@ -415,8 +415,8 @@ def load_list(path: Path) -> ListFile:
                  for s in r.at("sites").each()]
         writers = []
         for w in r.at("writers").each():
-            guard = w.find("guard")
-            writers.append(Writer(w.at("selector").writer_key(), guard.text() if guard else None))
+            code = w.find("code")
+            writers.append(Writer(w.at("selector").writer_key(), code.text() if code else None))
         keys = r.find("keys")
         reads.append(Read(read_id, r.at("kind").text(),
                           [None if k.value is None else k.text() for k in keys.each()] if keys else [],
@@ -515,16 +515,12 @@ def merge_branch(same: list[Branch]) -> Branch:
 
 
 def merge_read(same: list[Read]) -> Read:
-    writers = []
-    for by_selector in grouped((w for r in same for w in r.writers), lambda w: w.selector):
-        guards = union([w.guard] for w in by_selector)
-        writers.append(Writer(by_selector[0].selector, None if None in guards else " or ".join(guards)))
     return dataclasses.replace(
         same[0],
         keys=merge_words([r.keys for r in same]),
         sites=[Site(sites[0].pc, union(s.entrypoints for s in sites))
                for sites in grouped((s for r in same for s in r.sites), lambda s: s.pc)],
-        writers=writers,
+        writers=union(r.writers for r in same),
     )
 
 
@@ -897,13 +893,10 @@ def entry_items(entry: CodeEntry, found: ListFile, traced: Traced | None) -> lis
         items.append(Item(env.id, "env", about, env))
 
     for read in reads:
-        guards: dict[str, list[str]] = {}
-        for writer in read.writers:
-            guards.setdefault(writer.selector, [])
-            if writer.guard and writer.guard not in guards[writer.selector]:
-                guards[writer.selector].append(writer.guard)
-        for selector in sorted(guards):
-            about = "guarded by " + ticks(guards[selector], " and ") if guards[selector] else "no caller check found"
+        for selector in sorted({w.selector for w in read.writers}):
+            codes = {w.code for w in read.writers if w.selector == selector}
+            about = "in " + " and ".join((["the contract's own code"] if None in codes else [])
+                                         + [f"the code of `{code}`" for code in sorted(codes - {None})])
             items.append(Item(f"writer:{read.id.removeprefix('read:')}/{selector}", "writer", about, read))
     return items
 

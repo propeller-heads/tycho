@@ -28,14 +28,14 @@
   "reads": [
     { "id": "read:slot(0x1)[0:19]", "kind": "slot",
       "sites": [ { "pc": 150, "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
-      "writers": [ { "selector": "0x03fa0d0b", "guard": "CALLER == slot(0x0)[0:19]" } ] },
+      "writers": [ { "selector": "0x03fa0d0b" } ] },
     { "id": "read:mapping(0x2)", "kind": "mapping", "keys": ["address"],
       "sites": [ { "pc": 160, "op": "SLOAD", "entrypoints": ["0x1a019e37", "0x2e1a7d4d"] } ],
-      "writers": [ { "selector": "0x1a019e37", "guard": null } ] },
+      "writers": [ { "selector": "0x1a019e37" } ] },
     { "id": "read:mapping(mapping(0x3))+1", "kind": "mapping", "keys": ["address", null],
       "sites": [ { "pc": 180, "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
-      "writers": [ { "selector": "other", "guard": null },
-                   { "selector": "empty", "guard": "CALLER == 0xf1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1" } ] },
+      "writers": [ { "selector": "other" },
+                   { "selector": "empty" } ] },
     { "id": "read:slot(0x7)", "kind": "slot",
       "sites": [ { "pc": 170, "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
       "writers": [] }

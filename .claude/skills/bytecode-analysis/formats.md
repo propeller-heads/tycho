@@ -48,7 +48,7 @@ what the given entry keys can reach in one contract.
   "reads": [
     { "id": "read:slot(0x1)[0:19]", "kind": "slot",
       "sites": [ { "pc": 5713, "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
-      "writers": [ { "selector": "0x03fa0d0b", "guard": "CALLER == slot(0x0)[0:19]" } ] }
+      "writers": [ { "selector": "0x03fa0d0b" } ] }
   ],
   "calls": [
     { "id": "call:6610", "pc": 6610, "op": "STATICCALL", "entrypoints": ["0x1a019e37"],
@@ -126,14 +126,12 @@ what the given entry keys can reach in one contract.
   `read:unmodelled@<pc>`). `keys`, present for a mapping or array, has one entry per nesting
   level, outermost first: `address` when every access in the contract uses an address there, else
   null.
-  `writers` lists every entry key under which a statement that writes bytes of
-  the construct is reached, listed keys or not. `code` is given for a writer in another contract
-  that runs on the same storage by DELEGATECALL, and names it; `analyse.py --follow` finds those.
-  `selector` is a selector, `empty`, or `other` for a call whose selector the code compares against nothing. An unmodelled read has every key that
-  reaches a storage write. `guard` is the caller check that every path to those statements passes
-  under that key, null when none was found: `CALLER == <construct>`, `CALLER == 0x…` (a constant),
-  `CALLER == ADDRESS`, with `ORIGIN` in place of `CALLER` for the origin, several joined by
-  ` and `. Only a check whose two operands are computed in the function of the JUMPI is found.
+  `writers` lists every entry key under which a statement that writes bytes of the construct is
+  reached, listed keys or not. `selector` is a selector, `empty`, or `other` for a call whose
+  selector the code compares against nothing. An unmodelled read has every key that reaches a
+  storage write. `code` is given for a writer in another contract that runs on the same storage by
+  DELEGATECALL, and names it; `analyse.py --follow` finds those. Who may call a writer is not
+  listed.
 - `calls` holds one entry per CALL, STATICCALL, DELEGATECALL and CALLCODE reachable from an entry
   key, `id` `call:<pc>`. `targets` holds every constant address it can call, over all
   places a shared helper is called from, and `unknown` when it can call an address that is not a

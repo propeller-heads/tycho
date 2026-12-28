@@ -726,7 +726,7 @@ class DecisionShapeTest(CheckCase):
     def test_undecided_writer(self):
         self.declare("      - item: writer:slot(0x1)[0:19]/0x03fa0d0b\n        accepted: indexed from the event the "
                      "setter emits\n", "")
-        self.assert_open_item("- `writer:slot(0x1)[0:19]/0x03fa0d0b` (guarded by `CALLER == slot(0x0)[0:19]`): "
+        self.assert_open_item("- `writer:slot(0x1)[0:19]/0x03fa0d0b` (in the contract's own code): "
                               "closes with `accepted: <reason>`")
 
     def test_decision_for_a_writer_the_list_does_not_have(self):
@@ -991,22 +991,20 @@ class VersionsTest(CheckCase):
 
     def test_constant_with_a_writer_in_one_version(self):
         def change(data):
-            data["reads"][3]["writers"] = [{"selector": "0x11111111", "guard": None}]
+            data["reads"][3]["writers"] = [{"selector": "0x11111111"}]
 
         self.edit(POOL_B_LIST, change)
         self.assert_open_item(
             "- `read:slot(0x7)` (slot, read at pc 170, written by `0x11111111`): `constant: true` fails: the read is "
             "written by `0x11111111`", "- result: open (0 alarms, 2 open items, 0 decision problems)")
 
-    def test_writer_guards_that_differ(self):
-        self.edit(POOL_B_LIST, lambda data: data["reads"][0]["writers"][0].update(guard="CALLER == slot(0x9)"))
+    def test_writer_in_the_code_of_another_contract(self):
+        admin = "0x" + "d" * 40
+        self.edit(POOL_B_LIST, lambda data: data["reads"][0]["writers"].append(
+            {"selector": "0x03fa0d0b", "code": admin}))
         _, out, _ = self.check()
-        self.assertIn("(guarded by `CALLER == slot(0x0)[0:19] or CALLER == slot(0x9)`)", out)
-
-    def test_writer_that_one_version_does_not_guard(self):
-        self.edit(POOL_B_LIST, lambda data: data["reads"][0]["writers"][0].update(guard=None))
-        _, out, _ = self.check()
-        self.assertIn("- `writer:slot(0x1)[0:19]/0x03fa0d0b` (no caller check found): ", out)
+        self.assertIn("- `writer:slot(0x1)[0:19]/0x03fa0d0b` (in the contract's own code and the code of "
+                      "`0xdddddddddddddddddddddddddddddddddddddddd`): ", out)
 
     def test_read_of_another_slot_in_one_version(self):
         def change(data):

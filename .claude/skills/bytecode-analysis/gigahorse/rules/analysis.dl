@@ -69,17 +69,9 @@ List_ReadSite(id, kind, PC_NUMBER(pc), op, key) :- ReadSite(id, kind, pc, op, ke
 .output List_ReadKeyKind
 List_ReadKeyKind(id, level, kind) :- ReadKeyKind(id, level, kind).
 
-.decl List_Write(name: symbol, key: symbol, pc: number)
+.decl List_Write(name: symbol, key: symbol)
 .output List_Write
-List_Write(name, key, PC_NUMBER(pc)) :- Write(name, key, pc).
-
-.decl List_WriteCheck(key: symbol, pc: number, check: number)
-.output List_WriteCheck
-List_WriteCheck(key, PC_NUMBER(pc), PC_NUMBER(check)) :- WriteCheck(key, pc, check).
-
-.decl List_CallerCheck(pc: number, text: symbol)
-.output List_CallerCheck
-List_CallerCheck(PC_NUMBER(pc), text) :- CallerCheck(pc, text).
+List_Write(name, key) :- Write(name, key).
 
 // ------------------------------------------------------------------ calls
 
@@ -200,7 +192,7 @@ List_Diagnostic("dynamic internal call", to_string(PC_NUMBER(pc))) :-
 List_Diagnostic("value lost by the decompiler", to_string(PC_NUMBER(pc))) :-
   DiagUndominatedUse(_, s), Statement_OriginalStatement(s, pc).
 List_Diagnostic("unmodelled storage write", to_string(PC_NUMBER(pc))) :-
-  UnmodelledWrite(s), ReachedWrite(s, _, pc).
+  UnmodelledWrite(s), ReachedWrite(s, _), StmtPc(s, pc).
 List_Diagnostic("edge missing in the decompiler's graph",
                 cat(to_string(PC_NUMBER(pc)), cat(" -> ", to_string(PC_NUMBER(address))))) :-
   DiagConstantTargetEdge(_, s, address), StmtPc(s, pc).
