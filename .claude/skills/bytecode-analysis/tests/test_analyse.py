@@ -349,10 +349,11 @@ class DecompiledCode(unittest.TestCase):
 
 
 @needs_image
-class MergedCallers(unittest.TestCase):
+class MixedUpStackValues(unittest.TestCase):
     """erc4626BufferWrapOrUnwrap of the Balancer V3 vault calls the wrapped token its caller names, so
-    no constant is a target. Its helpers return to several callers whose stacks the decompiler merges:
-    the token of the deposit then also has 0x111b as a value, a jump target of the vault's own code."""
+    no constant is a target. The code that decodes the results of its calls is shared and jumps back to each
+    of them. A decompiler that mixes up their stacks, as Gigahorse does without shared_code.patch, gives the
+    token of the deposit the value 0x111b, a jump target of the vault's own code."""
 
     WRAP_OR_UNWRAP = "0x43583be5"
     DEPOSIT_CALL = 0x37e8
@@ -361,7 +362,7 @@ class MergedCallers(unittest.TestCase):
         code = fixture_code("balv3vault")
         self.assertEqual((code[self.DEPOSIT_CALL], code[0x111b]), (0xf1, 0x5b))
 
-    def test_values_of_other_callers_are_no_targets(self):
+    def test_values_of_other_stack_positions_are_no_targets(self):
         calls = analysed("balv3vault", (self.WRAP_OR_UNWRAP,))["calls"]
         self.assertIn((hex(self.DEPOSIT_CALL), "deposit(uint256,address)"), [(c["pc"], c["signature"]) for c in calls])
         self.assertEqual({target for call in calls for target in call["targets"]}, {"unknown"})

@@ -55,14 +55,11 @@ TargetValue(pc, val) :- ExternalCall(s, _, target, _, _), CallKey(s, k), StmtPc(
 .decl OpenTarget(pc: symbol)
 OpenTarget(pc) :- TargetValue(pc, val), (val = "TOP" ; val = "GE4").
 
-// Where the decompiler merges several callers of a function, it no longer knows after the return whose stack it is. A
-// target that is not a constant then also gets the other callers' values: return addresses, lengths, masks. Next to an
-// unknown value, a constant counts only when it looks like an address: 9 to 20 bytes, and not a mask.
+// The call at `pc` can have the constant `val` as its target. No code is at the zero address, so a zero next to an
+// unknown value is left out: it is the default of a variable that the code sets before the call.
 .decl ConstantTarget(pc: symbol, val: symbol)
 ConstantTarget(pc, val) :- TargetValue(pc, val), !OpenTarget(pc).
-ConstantTarget(pc, val) :-
-  TargetValue(pc, val), IS_CONCRETE(val),
-  HEX_DIGITS(val) > 16, HEX_DIGITS(val) <= 40, substr(val, 2, 16) != "ffffffffffffffff".
+ConstantTarget(pc, val) :- TargetValue(pc, val), IS_CONCRETE(val), val != "0x0".
 
 // The call at `pc` can go to `target`: an address of 20 bytes, or "unknown".
 .decl CallTarget(pc: symbol, target: symbol)
