@@ -12,7 +12,10 @@ use tycho_common::storage::{
 };
 
 use crate::postgres::{
-    instance::{active::ActiveInstance, InstanceId},
+    instance::{
+        active::{instance_limits, InstanceLimits},
+        InstanceId,
+    },
     maybe_lookup_version_ts,
 };
 
@@ -44,11 +47,10 @@ impl ReadAt {
     }
 }
 
-/// Resolves the version `at` of `instance` to the rows that answer it. The head, the base and the
-/// history horizon are the ones the read looked up with the instance.
+/// Resolves the version `at` of `instance` to the rows that answer it.
 ///
 /// In this order:
-/// - `None` or the `Latest` block with kind `Last`: `Current`. Reads nothing.
+/// - `None` or the `Latest` block with kind `Last`: `Current`, without a query.
 /// - a timestamp at or after the head, or any timestamp when the instance has no head: `Current`.
 /// - a timestamp before the history horizon: `Unsupported`, because older history is dropped.
 /// - a timestamp before the base block of the instance: `Unsupported`, because the instance has no
@@ -57,7 +59,7 @@ impl ReadAt {
 ///
 /// A version kind other than `Last` is `Unsupported`.
 pub(super) async fn resolve_version(
-    instance: &ActiveInstance,
+    instance: InstanceId,
     at: Option<&Version>,
     conn: &mut AsyncPgConnection,
 ) -> Result<ReadAt, StorageError> {
@@ -68,21 +70,30 @@ pub(super) async fn resolve_version(
         return Ok(ReadAt::Current);
     }
     let ts = maybe_lookup_version_ts(at, conn).await?;
-    let Some(head) = instance.head.filter(|head| ts < *head) else {
+    let limits = instance_limits(instance, conn).await?;
+    resolve_ts(instance, &limits, ts)
+}
+
+/// Resolves a timestamp as [`resolve_version`] does, for an instance with these `limits`.
+fn resolve_ts(
+    instance: InstanceId,
+    limits: &InstanceLimits,
+    ts: NaiveDateTime,
+) -> Result<ReadAt, StorageError> {
+    let Some(head) = limits.head.filter(|head| ts < *head) else {
         return Ok(ReadAt::Current);
     };
-    if ts < instance.history_horizon {
+    if ts < limits.history_horizon {
         return Err(StorageError::Unsupported(format!(
             "version {ts} is before the history horizon {} (now() - partition_retention()): older \
              history is dropped",
-            instance.history_horizon
+            limits.history_horizon
         )));
     }
-    if let Some(base) = instance.base.filter(|base| ts < *base) {
+    if let Some(base) = limits.base.filter(|base| ts < *base) {
         return Err(StorageError::Unsupported(format!(
-            "version {ts} is before the base block of instance {} at {base}: the instance has no \
-             history before it",
-            instance.id
+            "version {ts} is before the base block of instance {instance} at {base}: the instance \
+             has no history before it"
         )));
     }
     Ok(ReadAt::Past { ts, head })

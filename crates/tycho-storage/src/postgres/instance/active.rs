@@ -1,10 +1,12 @@
 //! # Active-instance filters
 //!
-//! Readers see the instance that `public.protocol_system.active_instance_id` points to.
+//! Readers see the instance that `public.protocol_system.active_instance_id` points to, except on
+//! a gateway bound to an instance: its reads of one protocol see that instance.
 //!
-//! Look up the instances once per read and filter every query of the read on the bound ids:
+//! Look up the instances once per read and filter every query of the read on the ids:
 //!
-//! - one protocol: [`active_instance`], then `instance_id.eq(id)`.
+//! - one protocol: `PostgresGatewayNew::read_instance`, then `instance_id.eq(id)`. It calls
+//!   [`active_instance`] only when the gateway is not bound.
 //! - all protocols: [`active_instance_ids`], then `instance_id.eq_any(&ids)`.
 //! - some protocols: [`active_instance_ids_of`], then `instance_id.eq_any(&ids)`.
 //!
@@ -27,14 +29,12 @@ use crate::postgres::{
         InstanceId,
     },
     schema::protocol_system,
-    PostgresError, StorageError,
+    storage_error_from_diesel, PostgresError, StorageError,
 };
 
-/// The active instance of a protocol system, with its head, its base block time and the history
-/// horizon.
+/// The versions an instance can answer: its head, its base block time and the history horizon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ActiveInstance {
-    pub id: InstanceId,
+pub struct InstanceLimits {
     /// The block timestamp of the instance's extraction state. `None` if it has none yet.
     pub head: Option<NaiveDateTime>,
     /// The block timestamp of the base block of an imported or migrated instance. `None` for an
@@ -69,42 +69,29 @@ pub async fn active_instance(
     Ok(id.flatten())
 }
 
-/// The active instance of the protocol system `name`, with its head, its base block time and the
-/// history horizon, in one query.
+/// The head, the base block time and the history horizon of `instance`, in one query.
 ///
-/// `None` if the protocol system has no active instance, or if no protocol system has that name.
-/// Filter with the returned id as a bound value, as for [`active_instance`].
-pub async fn active_instance_limits(
-    name: &str,
+/// `NotFound` if there is no such instance.
+pub async fn instance_limits(
+    instance: InstanceId,
     conn: &mut AsyncPgConnection,
-) -> Result<Option<ActiveInstance>, StorageError> {
-    let row = protocol_system::table
+) -> Result<InstanceLimits, StorageError> {
+    let (head, base, history_horizon) = protocol_instance::table
         .left_join(
-            extraction_state::table.on(extraction_state::instance_id
-                .nullable()
-                .eq(protocol_system::active_instance_id)),
+            extraction_state::table.on(extraction_state::instance_id.eq(protocol_instance::id)),
         )
-        .left_join(
-            protocol_instance::table.on(protocol_instance::id
-                .nullable()
-                .eq(protocol_system::active_instance_id)),
-        )
-        .filter(protocol_system::name.eq(name))
+        .filter(protocol_instance::id.eq(instance))
         .select((
-            protocol_system::active_instance_id,
             extraction_state::block_ts.nullable(),
-            protocol_instance::base_block_ts.nullable(),
+            protocol_instance::base_block_ts,
             diesel::dsl::sql::<Timestamptz>("now() - partition_retention()"),
         ))
-        .first::<(Option<InstanceId>, Option<NaiveDateTime>, Option<NaiveDateTime>, NaiveDateTime)>(
-            conn,
-        )
+        .first(conn)
         .await
-        .optional()
-        .map_err(PostgresError::from)?;
-    Ok(row.and_then(|(id, head, base, history_horizon)| {
-        id.map(|id| ActiveInstance { id, head, base, history_horizon })
-    }))
+        .map_err(|err| {
+            storage_error_from_diesel(err, "ProtocolInstance", &instance.to_string(), None)
+        })?;
+    Ok(InstanceLimits { head, base, history_horizon })
 }
 
 /// The active instance of every protocol system that has one.
