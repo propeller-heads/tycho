@@ -717,6 +717,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_activate_instance_moves_the_pointer_and_the_tvl() {
+        let mut versions = setup_versions().await;
+        record_switch(&mut versions).await;
+        let Versions { mut conn, epoch, old, new } = versions;
+        let system: i64 = schema::protocol_system::table
+            .select(schema::protocol_system::id)
+            .filter(schema::protocol_system::name.eq("vm:curve"))
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        let third = db_fixtures::insert_instance(&mut conn, system, "v0.0.3").await;
+        for external_id in ["shared", "only_new"] {
+            db_fixtures::insert_instance_component(&mut conn, third, external_id, &[]).await;
+        }
+        db_fixtures::insert_chain(&mut conn, "ethereum").await;
+        for (external_id, tvl) in [("shared", 10.0), ("shared_stale", 20.0)] {
+            let id = db_fixtures::insert_instance_component(&mut conn, old, external_id, &[]).await;
+            db_fixtures::insert_instance_tvl(&mut conn, old, id, tvl).await;
+        }
+        let only_old =
+            db_fixtures::insert_instance_component(&mut conn, old, "only_old", &[]).await;
+        db_fixtures::insert_instance_tvl(&mut conn, old, only_old, 30.0).await;
+        let shared = db_fixtures::insert_instance_component(&mut conn, new, "shared", &[]).await;
+        // A read of a component fails when it has no token.
+        let token = Bytes::from("0x01");
+        let stale =
+            db_fixtures::insert_instance_component(&mut conn, new, "shared_stale", &[token]).await;
+        db_fixtures::insert_instance_tvl(&mut conn, new, stale, 1.0).await;
+        db_fixtures::insert_instance_component(&mut conn, new, "only_new", &[]).await;
+        // An imported instance can use the numeric ids of another one for other components.
+        diesel::update(
+            protocol_component::table
+                .filter(protocol_component::instance_id.eq(third))
+                .filter(protocol_component::external_id.eq("only_new")),
+        )
+        .set(protocol_component::id.eq(only_old))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        activate_instance(new, epoch, &mut conn)
+            .await
+            .unwrap();
+
+        assert_eq!(pointers(&mut conn, "vm:curve").await, (Some(new), None));
+        assert_eq!(tvls(&mut conn, new).await, vec![(shared, 10.0), (stale, 20.0)]);
+        assert_eq!(tvls(&mut conn, third).await, Vec::new());
+        let page = PostgresGatewayNew::from_connection(&mut conn)
+            .await
+            .get_protocol_components(
+                &Chain::Ethereum,
+                Some("vm:curve".to_string()),
+                None,
+                Some(15.0),
+                None,
+                &mut conn,
+            )
+            .await
+            .unwrap();
+        let ids: Vec<&str> = page
+            .entity
+            .iter()
+            .map(|component| component.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["shared_stale"]);
+    }
+
+    /// Why [`activate_instance`] refuses to move the pointer.
+    #[derive(Debug, Clone, Copy)]
+    enum Refusal {
+        OtherProtocolHasPool,
+        SwitchNotRecorded,
+        StaleEpoch,
+    }
+
+    #[rstest]
+    #[case::other_protocol_has_pool(Refusal::OtherProtocolHasPool)]
+    #[case::switch_not_recorded(Refusal::SwitchNotRecorded)]
+    #[case::stale_epoch(Refusal::StaleEpoch)]
+    #[tokio::test]
+    async fn test_activate_instance_changes_nothing_when_it_refuses(#[case] refusal: Refusal) {
+        let mut versions = setup_versions().await;
+        let (old, new) = (versions.old, versions.new);
+        let old_pool =
+            db_fixtures::insert_instance_component(&mut versions.conn, old, "0xpool", &[]).await;
+        db_fixtures::insert_instance_tvl(&mut versions.conn, old, old_pool, 10.0).await;
+        db_fixtures::insert_instance_component(&mut versions.conn, new, "0xpool", &[]).await;
+        let mut epoch = versions.epoch;
+        match refusal {
+            Refusal::OtherProtocolHasPool => {
+                record_switch(&mut versions).await;
+                insert_other_protocol_with(&mut versions.conn, "0xPool").await;
+            }
+            Refusal::SwitchNotRecorded => {}
+            Refusal::StaleEpoch => {
+                record_switch(&mut versions).await;
+                epoch -= 1;
+            }
+        }
+        let mut conn = versions.conn;
+        let before = pointers(&mut conn, "vm:curve").await;
+
+        let result = activate_instance(new, epoch, &mut conn).await;
+
+        match (refusal, &result) {
+            (Refusal::OtherProtocolHasPool, Err(StorageError::DuplicateEntry(_, id))) => {
+                assert_eq!(id, "0xpool");
+            }
+            (Refusal::SwitchNotRecorded, Err(StorageError::Unsupported(_))) |
+            (Refusal::StaleEpoch, Err(StorageError::Fenced { .. })) => {}
+            _ => panic!("{refusal:?} gave {result:?}"),
+        }
+        assert_eq!(pointers(&mut conn, "vm:curve").await, before);
+        assert_eq!(tvls(&mut conn, new).await, Vec::new());
+    }
+
+    #[tokio::test]
     async fn test_plan_instance_reads_without_writing() {
         let (mut conn, _) = setup().await;
 
