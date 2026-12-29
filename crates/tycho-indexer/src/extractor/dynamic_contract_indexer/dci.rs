@@ -37,7 +37,7 @@ where
     G: EntryPointGateway + ProtocolGateway + Send + Sync,
 {
     chain: Chain,
-    protocol: String,
+    pub(super) protocol: String,
     entrypoint_gw: G,
     storage_source: AE,
     tracer: T,

@@ -88,7 +88,7 @@ where
             .db_gateway
             .get_protocol_components(
                 &self.chain,
-                Some("uniswap_v4_hooks".to_string()),
+                Some(self.inner_dci.protocol.clone()),
                 None, // ids - load all
                 None, // min_tvl - no filter
                 None, // pagination - load all
@@ -153,7 +153,7 @@ where
         if !component_ids_for_batch.is_empty() {
             info!(batch_size = component_ids_for_batch.len(), "Starting batch entrypoint loading");
 
-            let filter = EntryPointFilter::new("uniswap_v4_hooks".to_string())
+            let filter = EntryPointFilter::new(self.inner_dci.protocol.clone())
                 .with_component_ids(component_ids_for_batch.clone());
 
             let all_entrypoints = self
