@@ -727,16 +727,15 @@ pub struct CachedGateway {
 
     // TODO: Remove Mutex. It is not needed but avoids changing the Extractor trait.
     open_tx: Arc<Mutex<Option<OpenTx>>>,
-    /// Instance this gateway writes for, see [`CachedGateway::for_instance`].
-    instance: Option<InstanceId>,
     /// Height of the newest block whose staged writes reached the store. `0` means
     /// nothing flushed yet, so a real flushed height of 0 reads as `None`.
     flushed_block_height: AtomicU64,
     tx: mpsc::Sender<DBCacheMessage>,
     pool: Pool<AsyncPgConnection>,
     pool_label: &'static str,
-    /// Serves the reads and runs the writes that skip the batch. The write executor, when there is
-    /// one, holds the same gateway.
+    /// Serves the reads and runs the writes that skip the batch. It holds the instance this
+    /// gateway is bound to, see [`CachedGateway::for_instance`]. The write executor, when there is
+    /// one, holds the unbound gateway, which shares the caches and the writer epoch.
     instance_gateway: Arc<PostgresGatewayNew>,
 }
 
@@ -745,7 +744,6 @@ impl Clone for CachedGateway {
         Self {
             // create a separate open tx state for new instances
             open_tx: Arc::new(Mutex::new(None)),
-            instance: self.instance,
             // each instance tracks the flush progress of its own transactions
             flushed_block_height: AtomicU64::new(0),
             tx: self.tx.clone(),
@@ -798,7 +796,7 @@ impl CachedGateway {
                     priority,
                     size: 0,
                     operations: vec![],
-                    instance: self.instance,
+                    instance: self.instance_gateway.bound_instance(),
                     tx,
                     owner: owner.map(String::from),
                     caller_span: tracing::Span::none(),
@@ -955,7 +953,6 @@ impl CachedGateway {
         CachedGateway {
             tx,
             open_tx: Arc::new(Mutex::new(None)),
-            instance: None,
             flushed_block_height: AtomicU64::new(0),
             pool,
             pool_label: EXTRACTION_POOL,
@@ -970,12 +967,11 @@ impl CachedGateway {
     /// (e.g. for a restarted extractor) rather than sharing cache state.
     ///
     /// It keeps the instance set by [`CachedGateway::for_instance`], so a restarted extractor
-    /// writes to the same instance.
+    /// reads and writes the same instance.
     pub fn new_instance(&self) -> Self {
         CachedGateway {
             tx: self.tx.clone(),
             open_tx: Arc::new(Mutex::new(None)),
-            instance: self.instance,
             // a fresh writer has not flushed anything yet
             flushed_block_height: AtomicU64::new(0),
             pool: self.pool.clone(),
@@ -984,14 +980,28 @@ impl CachedGateway {
         }
     }
 
-    /// Creates a fresh gateway, as [`CachedGateway::new_instance`] does, whose batches the write
-    /// executor runs on `instance`.
+    /// Creates a fresh gateway, as [`CachedGateway::new_instance`] does, bound to `instance` of
+    /// `protocol_system`. The write executor runs its batches on `instance`.
+    ///
+    /// A read that names `protocol_system` reads `instance`, active or not. A read that names
+    /// another known protocol system fails with `Unexpected`, and an unknown one with `NotFound`. A
+    /// read that names none (tokens, prices, token owners, all components or TVLs) reads the active
+    /// instances, as on an unbound gateway.
+    ///
+    /// Nothing checks that `instance` belongs to `protocol_system`: pass the name that
+    /// `ensure_instance` got.
+    ///
+    /// `get_state` reads the state of `instance` whatever name it gets: that is an extractor name.
     ///
     /// When an operation of a batch fails, nothing of that batch is written. `upsert_tx` stores
     /// nothing: the write executor reads the transactions of a batch only for the block and order
     /// of each versioned change.
-    pub fn for_instance(&self, instance: InstanceId) -> Self {
-        CachedGateway { instance: Some(instance), ..self.new_instance() }
+    pub fn for_instance(&self, protocol_system: &str, instance: InstanceId) -> Self {
+        let instance_gateway = Arc::new(
+            self.instance_gateway
+                .bound_to(protocol_system, instance),
+        );
+        CachedGateway { instance_gateway, ..self.new_instance() }
     }
 
     /// Runs `instance::create::ensure_instance` on a connection from this gateway's pool. That
@@ -1086,7 +1096,7 @@ impl CachedGateway {
 impl ExtractionStateGateway for CachedGateway {
     #[instrument(skip_all)]
     async fn get_state(&self, name: &str, chain: &Chain) -> Result<ExtractionState, StorageError> {
-        let Some(instance) = self.instance else {
+        let Some(instance) = self.instance_gateway.bound_instance() else {
             return Err(StorageError::Unexpected(
                 "get_state needs a gateway bound to an instance".into(),
             ));

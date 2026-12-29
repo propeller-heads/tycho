@@ -19,8 +19,10 @@
 //! Tables in `public` (tokens, blocks, protocol types and names) stay shared; instance tables
 //! refer to them by natural key, with no foreign key.
 //!
-//! `CachedGateway` reads these tables through [`gateway::PostgresGatewayNew`]. A `CachedGateway`
-//! bound to an instance also writes its batches into them; an op that fails fails the whole
+//! `CachedGateway` reads these tables through [`gateway::PostgresGatewayNew`]. A read of one
+//! protocol sees its active instance, or, on a `CachedGateway` bound to an instance, the bound
+//! instance, active or not. A read across protocols always sees the active instances. A bound
+//! `CachedGateway` also writes its batches into its instance; an op that fails fails the whole
 //! batch.
 //!
 //! - No transactions are stored. Versioned rows take their block timestamp and tx index from the
