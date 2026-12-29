@@ -317,6 +317,8 @@ pub struct ExtractorRunner {
     /// If `None` the default tokio runtime will be used.
     runtime_handle: Option<Handle>,
     partial_blocks: bool,
+    /// The stop block of the stream's request, `None` when the stream follows the chain head.
+    stop_block: Option<u64>,
 }
 
 impl ExtractorRunner {
@@ -327,8 +329,17 @@ impl ExtractorRunner {
         stop_rx: oneshot::Receiver<()>,
         runtime_handle: Option<Handle>,
         partial_blocks: bool,
+        stop_block: Option<u64>,
     ) -> Self {
-        ExtractorRunner { extractor, substreams, state, stop_rx, runtime_handle, partial_blocks }
+        ExtractorRunner {
+            extractor,
+            substreams,
+            state,
+            stop_rx,
+            runtime_handle,
+            partial_blocks,
+            stop_block,
+        }
     }
 
     pub fn run(mut self) -> JoinHandle<Result<(), ExtractionError>> {
@@ -357,7 +368,8 @@ impl ExtractorRunner {
     }
 
     /// Feeds the stream's blocks to the extractor until a stop signal, the end of the stream or
-    /// an error. Shuts the extractor down on a stop signal.
+    /// an error. Shuts the extractor down on a stop signal, and finishes it when the stream ends
+    /// at its stop block (see [`Self::finish_at_stop_block`]).
     async fn process_stream(&mut self) -> Result<(), ExtractionError> {
         let id = self.extractor.get_id();
         let slow_client_removals = slow_client_removals(&id);
@@ -479,6 +491,13 @@ impl ExtractorRunner {
                                 }
                             }
                             Some(Ok(BlockResponse::Ended)) => {
+                                let finish =
+                                    Self::finish_at_stop_block(extractor.as_ref(), self.stop_block);
+                                if let Err(err) = finish.await {
+                                    error!(error = %err, "Failed to finish at the stream end");
+                                    tracing::Span::current().record("otel.status_code", "error");
+                                    return Err(err);
+                                }
                                 tracing::Span::current().record("otel.status_code", "ok");
                                 return Ok(false);
                             }
@@ -501,6 +520,39 @@ impl ExtractorRunner {
                 break Ok(());
             }
         }
+    }
+
+    /// Finishes `extractor` after its stream ended, or fails when the stream did not end at
+    /// `stop_block`.
+    ///
+    /// Substreams ends a stream on its own only at the stop block of the request, which is
+    /// exclusive: the last block it sends is `stop_block - 1`. The stream reached its stop block
+    /// when that is the last block the extractor processed, in this run or in the run whose
+    /// cursor it resumed from. Any other end, and every end without a stop block, is an error,
+    /// so the supervisor restarts the extractor from its cursor.
+    async fn finish_at_stop_block(
+        extractor: &dyn Extractor,
+        stop_block: Option<u64>,
+    ) -> Result<(), ExtractionError> {
+        let id = extractor.get_id();
+        let Some(last_requested) = stop_block.and_then(|stop_block| stop_block.checked_sub(1))
+        else {
+            return Err(ExtractionError::SubstreamsError(format!(
+                "{id}: stream ended without a stop block"
+            )));
+        };
+        let last_block = extractor
+            .get_last_processed_block()
+            .await
+            .map(|block| block.number);
+        if last_block != Some(last_requested) {
+            return Err(ExtractionError::SubstreamsError(format!(
+                "{id}: stream ended after block {last_block:?}, not after block {last_requested}, \
+                 the last one before the stop block"
+            )));
+        }
+        info!(last_block = last_requested, "ExtractorReachedStopBlock");
+        extractor.finish_at_stop_block().await
     }
 
     /// Processes block-scoped data from the stream: always sends the input to the extractor,

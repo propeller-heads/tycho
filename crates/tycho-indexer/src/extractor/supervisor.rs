@@ -404,8 +404,9 @@ impl ExtractorSupervisor {
         )
     }
 
-    /// Runs the supervision loop. Returns `Ok` when the extractor exited gracefully or was
-    /// stopped via `ControlMessage::Stop`.
+    /// Runs the supervision loop. Returns `Ok` when the extractor exited gracefully, which it
+    /// does once its stream reached the stop block, or was stopped via `ControlMessage::Stop`.
+    /// A graceful exit is not restarted.
     ///
     /// Returns `Err` only in exceptional situations that cannot be recovered from inside the
     /// process, and callers are expected to treat it as fatal:

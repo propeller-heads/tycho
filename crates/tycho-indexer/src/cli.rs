@@ -387,6 +387,8 @@ pub struct RunSpkgArgs {
     /// Substreams stop block
     ///
     /// Optional. If not provided, the extractor will run until the latest block.
+    /// The stop block itself is not indexed: the process exits once the extractor has committed
+    /// every block before it, and restarts the extractor while one of them is not final yet.
     /// If prefixed with a `+` the value is interpreted as an increment to the start block.
     /// Defaults to STOP_BLOCK env var or None.
     #[clap(long)]
