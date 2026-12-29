@@ -188,8 +188,8 @@ struct ExternalId {
 }
 
 /// Fails with `DuplicateEntry` for the first external id of a component of `instance` that a
-/// component of another active instance has too, ignoring case. Reads with an external id that has no protocol
-/// system rely on external ids being unique across the active instances.
+/// component of another active instance has too, ignoring case. Reads with an external id that has
+/// no protocol system rely on external ids being unique across the active instances.
 async fn check_external_ids_unique(
     instance: InstanceId,
     conn: &mut AsyncPgConnection,
