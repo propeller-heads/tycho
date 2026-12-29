@@ -88,7 +88,7 @@ where
             .db_gateway
             .get_protocol_components(
                 &self.chain,
-                Some("uniswap_v4_hooks".to_string()),
+                Some(self.inner_dci.protocol.clone()),
                 None, // ids - load all
                 None, // min_tvl - no filter
                 None, // pagination - load all
@@ -153,7 +153,7 @@ where
         if !component_ids_for_batch.is_empty() {
             info!(batch_size = component_ids_for_batch.len(), "Starting batch entrypoint loading");
 
-            let filter = EntryPointFilter::new("uniswap_v4_hooks".to_string())
+            let filter = EntryPointFilter::new(self.inner_dci.protocol.clone())
                 .with_component_ids(component_ids_for_batch.clone());
 
             let all_entrypoints = self
@@ -1002,14 +1002,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_initialize() {
+    async fn test_initialize_reads_the_protocol_of_the_extractor() {
         let gateway = get_mock_gateway();
         let account_extractor = MockAccountExtractor::new();
         let entrypoint_tracer = MockEntryPointTracer::new();
 
         let inner_dci = DynamicContractIndexer::new(
             Chain::Ethereum,
-            "test".to_string(),
+            "other_hooks".to_string(),
             gateway,
             account_extractor,
             entrypoint_tracer,
@@ -1026,8 +1026,19 @@ mod tests {
         let mut gateway2 = MockGateway::new();
         gateway2
             .expect_get_protocol_components()
+            .withf(|_, system, _, _, _| system.as_deref() == Some("other_hooks"))
+            .times(1)
             .return_once(move |_, _, _, _, _| {
-                Box::pin(async move { Ok(WithTotal { entity: vec![], total: Some(0) }) })
+                let component =
+                    create_hook_component("pool", create_hook_address_with_swap_permissions());
+                Box::pin(async move { Ok(WithTotal { entity: vec![component], total: Some(1) }) })
+            });
+        gateway2
+            .expect_get_entry_points_tracing_params()
+            .withf(|filter, _| filter.protocol_system == "other_hooks")
+            .times(1)
+            .return_once(move |_, _| {
+                Box::pin(async move { Ok(WithTotal { entity: HashMap::new(), total: None }) })
             });
 
         let mut hook_dci = UniswapV4HookDCI::new(
@@ -1040,8 +1051,13 @@ mod tests {
             3, // max_retries
         );
 
-        // Should initialize successfully
         hook_dci.initialize().await.unwrap();
+
+        assert!(hook_dci
+            .cache
+            .component_states
+            .get(&"pool".to_string())
+            .is_some());
     }
 
     #[tokio::test]
@@ -2028,7 +2044,7 @@ mod tests {
                 .expect_get_protocol_components()
                 .withf(move |chain, system, ids, min_tvl, pagination| {
                     chain == &Chain::Ethereum &&
-                        system.as_deref() == Some("uniswap_v4_hooks") &&
+                        system.as_deref() == Some("test_extractor") &&
                         ids.is_none() &&
                         min_tvl.is_none() &&
                         pagination.is_none()
@@ -2043,7 +2059,7 @@ mod tests {
             db_gateway2
                 .expect_get_entry_points_tracing_params()
                 .withf(move |filter: &EntryPointFilter, _| {
-                    filter.protocol_system == "uniswap_v4_hooks"
+                    filter.protocol_system == "test_extractor"
                         && filter
                         .component_ids
                         .as_ref()
@@ -2185,7 +2201,7 @@ mod tests {
             db_gateway
                 .expect_get_entry_points_tracing_params()
                 .withf(move |filter: &EntryPointFilter, _| {
-                    filter.protocol_system == "uniswap_v4_hooks"
+                    filter.protocol_system == "test_extractor"
                 })
                 .return_once(move |_, _| {
                     let mut entrypoints = HashMap::new();
