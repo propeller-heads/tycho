@@ -478,14 +478,11 @@ fn run_indexer(global_args: &GlobalArgs, index_args: &IndexArgs) -> Result<(), E
 
     let services_ctrl_tx = control_tx;
     main_runtime.spawn(async move {
-        let (res, _, _) = select_all(other_tasks).await;
-        let res = res.unwrap_or_else(|join_err| {
-            Err(ExtractionError::Unknown(format!("Task panicked: {join_err}")))
-        });
+        let res = first_end(other_tasks).await;
         report_task_end(&services_ctrl_tx, IndexerTask::Services, res);
     });
 
-    match wait_for_indexer_end(&control_rx, SERVICES_STOP_TIMEOUT) {
+    match wait_for_indexer_end(&control_rx, SECOND_TASK_TIMEOUT) {
         Ok(()) => Ok(()),
         Err(err) => {
             error!(error = %err, "Fatal error, shutting down");
@@ -518,8 +515,7 @@ async fn run_spkg(global_args: &GlobalArgs, run_args: RunSpkgArgs) -> Result<(),
             run_args.protocol_system.clone(),
             chain,
             ImplementationType::Vm,
-            1, /* TODO: if we want to increase this, we need to commit the cache when we
-                * reached `end_block` */
+            1,
             run_args.start_block,
             run_args.stop_block()?,
             run_args
@@ -539,7 +535,7 @@ async fn run_spkg(global_args: &GlobalArgs, run_args: RunSpkgArgs) -> Result<(),
         ),
     )]));
 
-    let (supervisor_tasks, mut other_tasks) = create_indexing_tasks(
+    let (supervisor_tasks, other_tasks) = create_indexing_tasks(
         global_args,
         &run_args.substreams_args,
         &[chain],
@@ -550,11 +546,9 @@ async fn run_spkg(global_args: &GlobalArgs, run_args: RunSpkgArgs) -> Result<(),
     )
     .await?;
 
-    let mut all_tasks: Vec<JoinHandle<Result<(), ExtractionError>>> = supervisor_tasks;
-    all_tasks.append(&mut other_tasks);
-
-    let (res, _, _) = select_all(all_tasks).await;
-    res.map_err(|join_err| ExtractionError::Unknown(format!("Task panicked: {join_err}")))??;
+    // Waits for both, or for the first error: a failed extraction must not exit cleanly because
+    // the shutdown it caused ended first.
+    tokio::try_join!(first_end(supervisor_tasks), first_end(other_tasks))?;
     Ok(())
 }
 
@@ -1179,18 +1173,27 @@ enum IndexerTask {
 
 type TaskEnd = (IndexerTask, Result<(), ExtractionError>);
 
-/// How long the main thread waits for the services after the extractors ended cleanly.
+/// How long the main thread waits for the second task after the first one ended cleanly.
 ///
 /// In a shutdown, the extractors end first. The shutdown then releases the leader lock and stops
 /// the server, which waits up to 30 s (the actix default) for the open requests. The services end
 /// with the shutdown task.
-const SERVICES_STOP_TIMEOUT: Duration = Duration::from_secs(40);
+const SECOND_TASK_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// Waits for the first of `tasks` to end, and returns its result.
+async fn first_end(
+    tasks: Vec<JoinHandle<Result<(), ExtractionError>>>,
+) -> Result<(), ExtractionError> {
+    let (result, _, _) = select_all(tasks).await;
+    result.unwrap_or_else(|join_err| {
+        Err(ExtractionError::Unknown(format!("Task panicked: {join_err}")))
+    })
+}
 
 /// Sends the end of `task` to the main thread.
 ///
-/// The main thread returns after the first end it receives, unless that is a clean end of the
-/// extraction. A later end then finds the channel closed while the process exits. It is logged
-/// and dropped, as nothing is left to stop.
+/// The main thread returns after the first failure it receives. A later end then finds the channel
+/// closed while the process exits. It is logged and dropped, as nothing is left to stop.
 fn report_task_end(
     control_tx: &mpsc::Sender<TaskEnd>,
     task: IndexerTask,
@@ -1210,38 +1213,36 @@ fn report_task_end(
 
 /// Blocks until the indexer should exit, and returns why.
 ///
-/// - The first error of either task returns at once.
-/// - A clean end of the services returns at once. In a shutdown they end after the extraction.
-/// - A clean end of the extraction waits up to `services_timeout` for the services, so that a
-///   shutdown releases the leader lock before the process exits. It returns `Ok` when they do not
-///   end in time.
+/// The first error of either task returns at once. After a clean end of one task, it waits up to
+/// `timeout` for the other: a shutdown must release the leader lock before the process exits, and
+/// a failed extraction must not exit cleanly because the shutdown it caused ended first. It
+/// returns `Ok` when the services do not end in time.
 ///
 /// # Errors
 ///
-/// Returns the error a task ended with, or an error when both tasks dropped their sender
-/// without a result.
+/// Returns the error a task ended with. Also returns an error when the extraction does not end in
+/// time, because its result is unknown, and when both tasks dropped their sender without a result.
 fn wait_for_indexer_end(
     control_rx: &mpsc::Receiver<TaskEnd>,
-    services_timeout: Duration,
+    timeout: Duration,
 ) -> Result<(), ExtractionError> {
     let closed = || ExtractionError::Unknown("Control channel unexpectedly closed".to_string());
-    let (task, result) = control_rx
+    let (first, result) = control_rx
         .recv()
         .map_err(|_disconnected| closed())?;
     result?;
-    match task {
-        IndexerTask::Services => Ok(()),
-        IndexerTask::Extraction => match control_rx.recv_timeout(services_timeout) {
-            Ok((_, result)) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                warn!(
-                    timeout = ?services_timeout,
-                    "The services did not end after the extractors; exiting anyway"
-                );
+    match control_rx.recv_timeout(timeout) {
+        Ok((_, result)) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => match first {
+            IndexerTask::Extraction => {
+                warn!(?timeout, "The services did not end after the extractors; exiting anyway");
                 Ok(())
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(closed()),
+            IndexerTask::Services => Err(ExtractionError::Unknown(format!(
+                "The extractors did not end within {timeout:?} after the services"
+            ))),
         },
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(closed()),
     }
 }
 
@@ -1257,40 +1258,68 @@ struct Shutdown {
     release_lead: Option<oneshot::Sender<()>>,
 }
 
+/// Resolves once the supervisor of every extractor in `extractors` has ended without a stop
+/// request: at the extractor's stop block, or on an error that also ends the extraction. Never
+/// resolves without extractors, as in the `rpc` command, which only a signal stops.
+async fn extractors_finished(extractors: &[ExtractorHandle]) {
+    if extractors.is_empty() {
+        std::future::pending::<()>().await;
+    }
+    join_all(
+        extractors
+            .iter()
+            .map(ExtractorHandle::stopped),
+    )
+    .await;
+}
+
 impl Shutdown {
-    /// Waits for SIGINT or SIGTERM, then hands the work to another instance and stops.
+    /// Waits for SIGINT or SIGTERM, or until every extractor has finished (see
+    /// [`extractors_finished`]), then hands the work to another instance and stops.
     ///
     /// The order makes the handover short, because the follower streams and serves already:
     /// 1. Closes the websocket connections, and each HTTP/1 connection after its next response, so
-    ///    clients connect to another instance at once. The server stops accepting connections on
-    ///    the signal itself.
-    /// 2. Stops the extractors, and waits up to [`EXTRACTOR_STOP_TIMEOUT`] until they ended. A
-    ///    leader's extractors commit their final blocks before they end, so the next leader starts
-    ///    from a newer cursor.
+    ///    clients connect to another instance at once. The server stops accepting connections on a
+    ///    signal itself.
+    /// 2. Stops the extractors, unless they finished already, and waits up to
+    ///    [`EXTRACTOR_STOP_TIMEOUT`] until they ended. A leader's extractors commit their final
+    ///    blocks before they end, so the next leader starts from a newer cursor.
     /// 3. Releases the leader lock, so a follower takes over without waiting for this process to
     ///    exit.
     /// 4. Stops the server and the database write executor.
+    ///
+    /// Fails after these steps when the extractors did not stop in time, so the process exits
+    /// without waiting for them.
     async fn run(self) -> Result<(), ExtractionError> {
         let ctrl_c = tokio::signal::ctrl_c();
         let mut sigterm =
             signal(SignalKind::terminate()).map_err(|e| ExtractionError::Unknown(e.to_string()))?;
 
-        tokio::select! {
+        let extractors_ended = tokio::select! {
             _ = ctrl_c => {
                 info!("SIGINT (Ctrl+C) received. Cleaning up...");
+                false
             },
             _ = sigterm.recv() => {
                 info!("SIGTERM received. Cleaning up...");
+                false
             },
-        }
+            () = extractors_finished(&self.extractors) => {
+                info!("Every extractor has finished. Cleaning up...");
+                true
+            },
+        };
 
         let signal_received = tokio::time::Instant::now();
         if let Some(close_connections) = &self.close_connections {
             close_connections.send_replace(true);
         }
-        for e in self.extractors.iter() {
-            if let Err(err) = e.stop().await {
-                warn!(error = %err, "Failed to stop extractor during shutdown");
+        // An ended supervisor reads no stop request, and sending one fails.
+        if !extractors_ended {
+            for e in self.extractors.iter() {
+                if let Err(err) = e.stop().await {
+                    warn!(error = %err, "Failed to stop extractor during shutdown");
+                }
             }
         }
         let all_stopped = join_all(
@@ -1298,10 +1327,10 @@ impl Shutdown {
                 .iter()
                 .map(ExtractorHandle::stopped),
         );
-        if tokio::time::timeout(EXTRACTOR_STOP_TIMEOUT, all_stopped)
+        let stopped = tokio::time::timeout(EXTRACTOR_STOP_TIMEOUT, all_stopped)
             .await
-            .is_ok()
-        {
+            .is_ok();
+        if stopped {
             info!(elapsed = ?signal_received.elapsed(), "ExtractorsStopped");
         } else {
             warn!(
@@ -1317,6 +1346,11 @@ impl Shutdown {
         self.server.stop(true).await;
         if let Some(handle) = self.db_write_executor {
             handle.abort();
+        }
+        if !stopped {
+            return Err(ExtractionError::Unknown(format!(
+                "The extractors did not stop within {EXTRACTOR_STOP_TIMEOUT:?}"
+            )));
         }
         Ok(())
     }
