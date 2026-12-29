@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use diesel::{
+    pg::Pg,
     prelude::*,
-    sql_types::{Nullable, Text},
+    sql_types::{BigInt, Nullable, Text},
 };
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use tracing::{instrument, warn};
@@ -26,6 +27,7 @@ use crate::postgres::{
             entry_point, entry_point_tracing_params, entry_point_tracing_result,
             protocol_component, protocol_component_has_entry_point_tracing_params,
         },
+        InstanceId,
     },
     storage_error_from_diesel,
 };
@@ -88,33 +90,10 @@ impl PostgresGatewayNew {
             )
         };
 
-        let mut component_query = pc::table
-            .filter(pc::instance_id.eq(instance))
-            .select(pc::id)
-            .into_boxed();
-
-        if let Some(component_ids) = &filter.component_ids {
-            component_query = component_query.filter(pc::external_id.eq_any(component_ids));
-        }
-
-        let total = match pagination_params {
-            Some(pagination_params) => {
-                component_query = component_query
-                    .order_by(pc::id)
-                    .limit(pagination_params.page_size)
-                    .offset(pagination_params.offset());
-
-                Some(
-                    pc::table
-                        .filter(pc::instance_id.eq(instance))
-                        .count()
-                        .get_result::<i64>(conn)
-                        .await
-                        .map_err(load_error)?,
-                )
-            }
-            None => None,
-        };
+        let (component_query, total) =
+            component_page(instance, filter.component_ids.as_deref(), pagination_params, conn)
+                .await
+                .map_err(load_error)?;
 
         // Start from the component -> params link table, so that only the params of the requested
         // components are loaded. Entry points can be shared by many components (e.g. one hook
@@ -160,6 +139,68 @@ impl PostgresGatewayNew {
     }
 }
 
+/// The components of `instance` that an entry point read loads, as a subquery of their ids, and
+/// the total number of components of `instance` when paged.
+///
+/// - `component_ids`: only these components. The total ignores it.
+/// - `pagination_params`: the page of components to load, ordered by component id. Without it, the
+///   total is `None`.
+async fn component_page<'a>(
+    instance: InstanceId,
+    component_ids: Option<&'a [String]>,
+    pagination_params: Option<&PaginationParams>,
+    conn: &mut AsyncPgConnection,
+) -> Result<(protocol_component::BoxedQuery<'a, Pg, BigInt>, Option<i64>), diesel::result::Error> {
+    use protocol_component as pc;
+
+    let mut component_query = pc::table
+        .filter(pc::instance_id.eq(instance))
+        .select(pc::id)
+        .into_boxed();
+
+    if let Some(component_ids) = component_ids {
+        component_query = component_query.filter(pc::external_id.eq_any(component_ids));
+    }
+
+    let Some(pagination_params) = pagination_params else {
+        return Ok((component_query, None));
+    };
+    component_query = component_query
+        .order_by(pc::id)
+        .limit(pagination_params.page_size)
+        .offset(pagination_params.offset());
+    let total = pc::table
+        .filter(pc::instance_id.eq(instance))
+        .count()
+        .get_result::<i64>(conn)
+        .await?;
+    Ok((component_query, Some(total)))
+}
+
+/// Decodes the tracing params of `entry_point` from their type and JSON text.
+///
+/// `DecodeError` when the JSON is missing or malformed.
+fn decode_tracing_params(
+    tracing_type: EntryPointTracingType,
+    data: Option<String>,
+    entry_point: &str,
+) -> Result<TracingParams, StorageError> {
+    let Some(data) = data else {
+        return Err(StorageError::DecodeError(format!(
+            "missing tracing params data for entry point {entry_point}"
+        )));
+    };
+    match tracing_type {
+        EntryPointTracingType::RpcTracer => serde_json::from_str::<RPCTracerParams>(&data)
+            .map(TracingParams::RPCTracer)
+            .map_err(|e| {
+                StorageError::DecodeError(format!(
+                    "Failed to deserialize tracing params for entry point {entry_point}: {e}"
+                ))
+            }),
+    }
+}
+
 /// Decode traced entry point rows into the traced entry points of each component.
 ///
 /// Each component maps to the entry points with the tracing params linked to it, and their
@@ -175,22 +216,7 @@ pub fn decode_traced_entry_points(
         let component_traces = traced_entry_points
             .entry(pc_ext_id)
             .or_default();
-        let Some(data) = params else {
-            return Err(StorageError::DecodeError(format!(
-                "missing tracing params data for entry point {}",
-                ep.external_id
-            )));
-        };
-        let params = match tracing_type {
-            EntryPointTracingType::RpcTracer => TracingParams::RPCTracer(
-                serde_json::from_str::<RPCTracerParams>(&data).map_err(|e| {
-                    StorageError::DecodeError(format!(
-                        "Failed to deserialize tracing params for entry point {}: {e}",
-                        ep.external_id
-                    ))
-                })?,
-            ),
-        };
+        let params = decode_tracing_params(tracing_type, params, &ep.external_id)?;
         let entry_point_with_params = EntryPointWithTracingParams::new(ep.into(), params);
         let Some(detection_data) = detection_data else {
             warn!(
