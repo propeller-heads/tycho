@@ -11,7 +11,6 @@ crate-type = ["cdylib"]
 substreams = "0.5.22"
 substreams-ethereum = "0.9.9"
 anyhow = "1.0.75"
-ethabi = "18.0.0"
 substreams-helper = { path = "../crates/substreams-helper" }
 pancakeswap-infinity-substreams = { path = "../crates/pancakeswap-infinity-substreams" }
 tycho-substreams = "0.8.0"
