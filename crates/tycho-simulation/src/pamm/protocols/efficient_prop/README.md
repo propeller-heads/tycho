@@ -119,13 +119,14 @@ and 557,359 behind calls that touched those two and Lido's rate.
 `gas_limit_addition` is what one swap adds to a transaction's gas limit: what the dearest call needs
 in hand, and a tenth more. The needs behind the first three rows are reckoned, with room for what
 reading a lender's account can take: 3,429,373 for one step and 4,761,092 for two, both at Venus,
-where 3,262,683 and 4,572,851 were measured.
+where 3,262,683 and 4,572,851 were measured. These are needs at the door's call. The calls above it
+each keep a 64th of the gas, so over the whole transaction about 7 % is left of the tenth.
 
 | What a swap of the pool can do | Limit |
 |---|---:|
 | One lender step at most, or two at Morpho Blue | 3,790,000 |
 | Two lender steps, one of them at another lender | 5,250,000 |
-| Each lender on a pair beside its cheapest to read | 165,000 at Morpho Blue, 600,000 at Aave V3, 850,000 at Lista and Aave V4, 1,370,000 at Venus and any other |
+| Each lender on a pair beside its cheapest to read, one fenced off or in bad debt too | 165,000 at Morpho Blue, 600,000 at Aave V3, 850,000 at Lista and Aave V4, 1,370,000 at Venus and any other |
 | Safety hooks | 330,000 for the first and 110,000 for each further one |
 | Each token past the second of a pool with safety hooks, for one that reads what the pool holds | 35,000 |
 | Each lender of a pool with safety hooks, for one that reads what the pool holds there | 70,000 at Morpho Blue, 165,000 at Aave V3, 850,000 at Lista and Aave V4, 1,370,000 at Venus and any other |
@@ -133,8 +134,14 @@ where 3,262,683 and 4,572,851 were measured.
 
 With the third row a limit holds, and a tenth more, what a swap needs that takes a loan at each of
 two lenders on one side of a pair with many lenders and a debt cap: 2,502,151 at two of Morpho Blue
-and 3,668,365 at two deployments of Aave V3. At a second account at Venus on one side it holds the
-need, 6,317,989, with 4.8 % to spare in place of a tenth.
+and 3,668,365 at two deployments of Aave V3. With a second account at Venus on a pair the
+limit has next to nothing to spare. It holds two steps with both open, 6,317,989, with 1.5 % left.
+Where one of the two is fenced off, one step in the dearest state reckoned can need up to 1 % more
+than it leaves.
+
+A pair's debt cap counts what is owed at each of its lenders, so a loan at one reads the others too,
+those fenced off or in bad debt among them. A lender that didn't answer is counted as one of a kind
+not known.
 
 A book names the sum of what applies to its pool, the larger of its two sides'. Four hooks and 64
 tokens are counted where the pool didn't answer how many it has. What a stock's checks add, what
@@ -147,7 +154,9 @@ route once more.
 One transaction may have at most 16,777,216 on Ethereum, Base and BNB Chain. On a pool of two tokens
 with a safety hook the figure alone passes that with ten lenders at Venus or of a kind not known,
 nine where a swap can take two steps, and through the fallback router with four and three. It does
-sooner where several are the pair's own, since each of those beside the cheapest adds its read too.
+sooner where several are the pair's own, since each of those beside the cheapest adds its read too,
+one fenced off or that didn't answer included. One that didn't answer counts twice on a pool with a
+safety hook: as the pair's and for the hook.
 If a limit is above what the chain lets one transaction use, leave that route out. Don't lower the
 limit: with less gas the swap can fail.
 
@@ -176,20 +185,42 @@ limit: with less gas the swap can fail.
 ## What a listing that borrows asks of the node
 
 - Each of its quotes runs the pool's lenders, so its calls go out in several HTTP requests at once.
-  A poll that asks the doors makes about 21 for one such listing on BNB Chain, 32 where its quotes
-  carry to the block after, and about 9 elsewhere. Where the node refuses one of them, that listing
-  alone is left out of the poll, on Ethereum and BNB Chain after its calls were asked once more.
-- On BNB Chain a listing beside others is given 225 ms, in which three round trips have to fit. Run
-  the feed near its node there.
-- On a copy of BNB Chain such a poll was measured at 138M gas, for a listing with two lenders at
-  Venus: 42M to find how far each side reaches, and 94M for its sizes at one block. The sizes are
-  asked at two blocks on Base, Arbitrum One and Robinhood Chain, and at four where the price source
-  holds a replaced price for 400 ms and the front's clock steps 200 ms: about 420M, reckoned from
-  those figures. How long that takes depends on the node, and no node's speed was measured. One that
-  ran 300M gas a second, an assumption, would need 1.4 s of computing time for it, shared among the
-  requests it runs side by side.
+  Where the node refuses one of them, that listing alone is left out of the poll, on Ethereum and
+  BNB Chain after its calls were asked once more.
+- What a poll that asks the doors makes, by how many moments it asks each size at:
+
+| Chain and price source | Moments | Requests, one listing | Requests, each further listing of the pool | Gas, one listing |
+|---|---:|---:|---:|---:|
+| BNB Chain | 1 | 21 | | 138M |
+| BNB Chain, where its quotes carry to the block after | 2 | 32 | | 230M |
+| Ethereum | 1 | 9 | | 140M |
+| Base, Arbitrum One and Robinhood Chain, without a price print | 2 | 9 | 8 | 230M |
+| The same with a price print | 2 | 13 | 12 | 230M |
+| The same where the print's source holds a replaced price | 4 | 19 or 20 | 18 or 19 | 420M |
+| That, where the print also lapses within the book's life and the front's clock steps a second | 5 | 22 | 21 | 510M |
+| That, where the clock steps 200 ms | up to 9 | 35 | 34 | 890M |
+
+- Only the 138M was measured, on a copy of BNB Chain, for a listing with two lenders at Venus: 42M
+  to find how far each side reaches and 94M for its sizes at one moment. The rest is reckoned from
+  it, for a source that holds a price for 400 ms, or for 2 s where the front's clock steps a second.
+  Where the clock steps 200 ms, one that holds it for 2 s, or doesn't say how long, is asked at up
+  to 17 moments, about 1.6 billion. With a price print it's about a tenth more. On Ethereum quotes
+  that carry to the block after are asked at two moments too, about 230M. A side whose maker's depth
+  goes past about 950,000 whole tokens is asked up to ten sizes more. The requests were counted on
+  this module's test node.
+- Each further listing of a pool takes the same gas again. A poll that takes longer than
+  `poll_interval` is followed by the next one at once.
+- Beside others a listing is given half of `request_timeout`, a second by default, and all are asked
+  side by side. No node's speed was measured. One that ran 300M gas a second, an assumption, would
+  need 1.4 s of computing time for 420M, shared among the requests it runs at once.
 - So several such listings need a node with that much computing time free at once, or a longer
-  `request_timeout`: a listing is given half of it, though never more than 225 ms on BNB Chain.
+  `request_timeout`. On Base, Arbitrum One and Robinhood Chain don't set more than about 6 s: a poll
+  that ends more than 4 s after its block's second fails as a whole there, and no listing is quoted.
+  A slower poll also quotes fewer sides, since a maker's quote has to outlive it by
+  `landing_allowance` and 200 ms, 2.2 s by default. The builder refuses `request_timeout`,
+  `max_snapshot_age` and `landing_allowance` that come to 30 s or more together.
+- On BNB Chain a listing beside others is given 225 ms, in which three round trips have to fit, and
+  a longer `request_timeout` doesn't lengthen that. Run the feed near its node there.
 
 ## Contact
 
