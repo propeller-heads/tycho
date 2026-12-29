@@ -35,6 +35,11 @@ use crate::{
     Bytes,
 };
 
+/// Response header that names the instance an RPC answer was read from: the package version of the
+/// extractor's spkg, as in [`BlockAggregatedChanges::instance`]. A server that does not know its
+/// instance leaves it out.
+pub const INSTANCE_HEADER: &str = "X-Tycho-Instance";
+
 /// Currently supported Blockchains
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, ToSchema)]
 #[serde(rename_all = "lowercase")]

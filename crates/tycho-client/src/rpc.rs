@@ -6,7 +6,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -30,6 +30,7 @@ use tycho_common::{
         ProtocolStateRequestResponse, ProtocolSystemsRequestBody, ProtocolSystemsRequestResponse,
         StateRequestBody, StateRequestResponse, TokensRequestBody, TokensRequestResponse,
         TracedEntryPointRequestBody, TracedEntryPointRequestResponse, VersionParam,
+        INSTANCE_HEADER,
     },
     models::{
         blockchain::{EntryPointWithTracingParams, TracedEntryPoints, TracingResult},
@@ -67,6 +68,7 @@ impl ProtocolSystems {
 pub struct ComponentsWithPauses {
     components: Vec<ProtocolComponent>,
     paused_component_ids: HashSet<ComponentId>,
+    instance: Option<String>,
 }
 
 impl ComponentsWithPauses {
@@ -74,7 +76,18 @@ impl ComponentsWithPauses {
         components: Vec<ProtocolComponent>,
         paused_component_ids: HashSet<ComponentId>,
     ) -> Self {
-        Self { components, paused_component_ids }
+        Self { components, paused_component_ids, instance: None }
+    }
+
+    /// Sets the instance the components belong to.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
+    }
+
+    /// The instance the components belong to. `None` when the server does not name it.
+    pub fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
     }
 
     /// Every returned component, paused ones included.
@@ -100,10 +113,16 @@ impl ComponentsWithPauses {
             .filter(move |component| !paused_component_ids.contains(&component.id))
     }
 
-    fn extend(&mut self, other: ComponentsWithPauses) {
+    /// Adds the components of `other`. Fails when the two name different instances.
+    fn extend(&mut self, other: ComponentsWithPauses) -> Result<(), RPCError> {
+        if let Some(instance) = other.instance {
+            check_instance(self.instance.as_deref(), &instance)?;
+            self.instance = Some(instance);
+        }
         self.components.extend(other.components);
         self.paused_component_ids
             .extend(other.paused_component_ids);
+        Ok(())
     }
 }
 
@@ -208,6 +227,7 @@ pub const CONTRACT_STATE_CHUNK_SIZE: usize = 100;
 pub struct ContractStateParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     contract_ids: Option<Vec<Bytes>>,
     version: VersionParam,
     page: i64,
@@ -219,11 +239,19 @@ impl ContractStateParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             contract_ids: None,
             version: VersionParam::default(),
             page: 0,
             page_size: StateRequestBody::MAX_PAGE_SIZE_COMPRESSED,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_contract_ids(mut self, ids: Vec<Bytes>) -> Self {
@@ -253,6 +281,7 @@ impl ContractStateParams {
 pub struct ProtocolComponentsParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     component_ids: Option<Vec<ComponentId>>,
     tvl_gt: Option<f64>,
     page: i64,
@@ -264,11 +293,19 @@ impl ProtocolComponentsParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             component_ids: None,
             tvl_gt: None,
             page: 0,
             page_size: ProtocolComponentsRequestBody::MAX_PAGE_SIZE_COMPRESSED,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_component_ids(mut self, ids: Vec<ComponentId>) -> Self {
@@ -291,6 +328,11 @@ impl ProtocolComponentsParams {
     pub(crate) fn component_ids(&self) -> Option<&Vec<ComponentId>> {
         self.component_ids.as_ref()
     }
+
+    #[cfg(test)]
+    pub(crate) fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
+    }
 }
 
 /// Parameters for [`RPCClient::get_protocol_states`].
@@ -298,6 +340,7 @@ impl ProtocolComponentsParams {
 pub struct ProtocolStatesParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     protocol_ids: Option<Vec<String>>,
     include_balances: bool,
     version: VersionParam,
@@ -310,12 +353,20 @@ impl ProtocolStatesParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             protocol_ids: None,
             include_balances: false,
             version: VersionParam::default(),
             page: 0,
             page_size: ProtocolStateRequestBody::MAX_PAGE_SIZE_COMPRESSED,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_protocol_ids(mut self, ids: Vec<String>) -> Self {
@@ -455,6 +506,7 @@ impl ComponentTvlParams {
 pub struct TracedEntryPointsParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     component_ids: Option<Vec<String>>,
     page: i64,
     page_size: i64,
@@ -465,10 +517,18 @@ impl TracedEntryPointsParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             component_ids: None,
             page: 0,
             page_size: TracedEntryPointRequestBody::MAX_PAGE_SIZE_COMPRESSED,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_component_ids(mut self, ids: Vec<String>) -> Self {
@@ -481,6 +541,11 @@ impl TracedEntryPointsParams {
         self.page_size = page_size;
         self
     }
+
+    #[cfg(test)]
+    pub(crate) fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
+    }
 }
 
 /// Parameters for [`RPCClient::get_protocol_components_paginated`].
@@ -488,6 +553,7 @@ impl TracedEntryPointsParams {
 pub struct ProtocolComponentsPaginatedParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     component_ids: Option<Vec<ComponentId>>,
     tvl_gt: Option<f64>,
     chunk_size: Option<usize>,
@@ -499,11 +565,19 @@ impl ProtocolComponentsPaginatedParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             component_ids: None,
             tvl_gt: None,
             chunk_size: None,
             concurrency,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_component_ids(mut self, ids: Vec<ComponentId>) -> Self {
@@ -520,6 +594,11 @@ impl ProtocolComponentsPaginatedParams {
         self.chunk_size = Some(chunk_size);
         self
     }
+
+    #[cfg(test)]
+    pub(crate) fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
+    }
 }
 
 /// Parameters for [`RPCClient::get_traced_entry_points_paginated`].
@@ -527,6 +606,7 @@ impl ProtocolComponentsPaginatedParams {
 pub struct TracedEntryPointsPaginatedParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     component_ids: Vec<String>,
     chunk_size: Option<usize>,
     concurrency: usize,
@@ -542,10 +622,18 @@ impl TracedEntryPointsPaginatedParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             component_ids,
             chunk_size: None,
             concurrency,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
@@ -559,6 +647,7 @@ impl TracedEntryPointsPaginatedParams {
 pub struct ProtocolStatesPaginatedParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     protocol_ids: Vec<String>,
     include_balances: bool,
     version: VersionParam,
@@ -571,12 +660,20 @@ impl ProtocolStatesPaginatedParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             protocol_ids: Vec::new(),
             include_balances: true,
             version: VersionParam::default(),
             chunk_size: None,
             concurrency,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_protocol_ids(mut self, ids: Vec<String>) -> Self {
@@ -672,6 +769,7 @@ impl ComponentTvlPaginatedParams {
 pub struct ContractStatePaginatedParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     contract_ids: Vec<Bytes>,
     version: VersionParam,
     chunk_size: Option<usize>,
@@ -683,11 +781,19 @@ impl ContractStatePaginatedParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             contract_ids: Vec::new(),
             version: VersionParam::default(),
             chunk_size: None,
             concurrency,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_contract_ids(mut self, ids: Vec<Bytes>) -> Self {
@@ -733,6 +839,8 @@ pub struct SnapshotParameters<'a> {
     pub include_balances: bool,
     /// Whether to fetch TVL data
     pub include_tvl: bool,
+    /// The instance to accept states and contract storage from (see [`Self::instance`])
+    pub instance: Option<&'a str>,
 }
 
 impl<'a> SnapshotParameters<'a> {
@@ -752,6 +860,7 @@ impl<'a> SnapshotParameters<'a> {
             block_number,
             include_balances: true,
             include_tvl: true,
+            instance: None,
         }
     }
 
@@ -769,6 +878,16 @@ impl<'a> SnapshotParameters<'a> {
 
     pub fn entrypoints(mut self, entrypoints: &'a TracedEntryPoints) -> Self {
         self.entrypoints = Some(entrypoints);
+        self
+    }
+
+    /// Set the instance to accept answers from (default: any). Use the one of the component list,
+    /// [`ComponentsWithPauses::instance`].
+    ///
+    /// Without it, a snapshot taken while the server switches instances can combine the states of
+    /// one with the storage of another. An answer that names no instance is always accepted.
+    pub fn instance(mut self, instance: Option<&'a str>) -> Self {
+        self.instance = instance;
         self
     }
 }
@@ -791,7 +910,8 @@ pub enum RPCError {
     #[error("Failed to parse response: {0}")]
     ParseResponse(String),
 
-    /// The requested block is outside the server's retention window.
+    /// The server has no state for the requested block: it is outside the retention window, or the
+    /// server has not received it yet.
     #[error("Snapshot block is stale: {0}")]
     StaleBlock(String),
 
@@ -808,20 +928,29 @@ pub enum RPCError {
 
     #[error("Server unreachable: {0}")]
     ServerUnreachable(String),
+
+    /// The server cannot answer the request yet: it says so itself, or it answered from another
+    /// instance than the expected one. The same request can succeed after `retry_after`.
+    #[error("Server not ready, retry in {retry_after:?}: {reason}")]
+    NotReady { reason: String, retry_after: Duration },
 }
 
 impl RPCError {
     /// Converts an HTTP response body parse failure into the correct `RPCError`.
     ///
     /// The tycho server returns plain-text error messages (not JSON) when a requested block falls
-    /// outside its retention window. Detecting these here gives callers a typed signal to retry
-    /// with a more recent block rather than treating it as an unrecoverable parse failure.
+    /// outside its retention window, or when it has not received the block yet. Detecting these
+    /// here gives callers a typed signal to retry with a more recent block rather than treating it
+    /// as an unrecoverable parse failure.
     ///
     /// NOTE: The string matching below is coupled to the server's error message text. If those
     /// messages change server-side this silently regresses to `ParseResponse`. Replace with a
     /// structured error code if the server ever returns typed error responses.
     fn from_parse_error(err: &serde_json::Error, body: &str) -> Self {
-        if body.contains("version is older than") || body.contains("Could not find Block") {
+        if ["version is older than", "Could not find Block", "Could not find Version"]
+            .iter()
+            .any(|message| body.contains(message))
+        {
             RPCError::StaleBlock(body.to_string())
         } else if body.starts_with("Unknown extractor:") {
             RPCError::UnknownExtractor(body.to_string())
@@ -873,6 +1002,7 @@ pub trait RPCClient: Send + Sync {
             let sem = semaphore.clone();
             let base_params =
                 ContractStateParams::new(params.chain, params.protocol_system.as_str())
+                    .with_instance(params.instance.clone())
                     .with_contract_ids(chunk.to_vec())
                     .with_version(params.version.clone())
                     .with_pagination(0, page_size);
@@ -916,6 +1046,7 @@ pub trait RPCClient: Send + Sync {
     ) -> Result<ComponentsWithPauses, RPCError> {
         let chain = params.chain;
         let protocol_system = params.protocol_system;
+        let instance = params.instance;
         let component_ids = params.component_ids;
         let tvl_gt = params.tvl_gt;
         let chunk_size = params.chunk_size;
@@ -939,6 +1070,7 @@ pub trait RPCClient: Send + Sync {
                         let sem = semaphore.clone();
                         let mut base =
                             ProtocolComponentsParams::new(chain, protocol_system.as_str())
+                                .with_instance(instance.clone())
                                 .with_component_ids(chunk.to_vec())
                                 .with_pagination(0, page_size);
                         if let Some(tvl) = tvl_gt {
@@ -956,7 +1088,7 @@ pub trait RPCClient: Send + Sync {
                 let pages = try_join_all(tasks).await?;
                 let mut all = ComponentsWithPauses::default();
                 for page in pages {
-                    all.extend(page.into_data());
+                    all.extend(page.into_data())?;
                 }
                 Ok(all)
             }
@@ -965,6 +1097,7 @@ pub trait RPCClient: Send + Sync {
                 // number of results from the first response.
                 let mut base_params =
                     ProtocolComponentsParams::new(chain, protocol_system.as_str())
+                        .with_instance(instance.clone())
                         .with_pagination(0, page_size);
                 if let Some(tvl) = tvl_gt {
                     base_params = base_params.with_tvl_gt(tvl);
@@ -978,6 +1111,8 @@ pub trait RPCClient: Send + Sync {
                 let total_pages = total_pages(total_items, page_size);
 
                 let mut all = first_page.into_data();
+                // The other pages must come from the instance of the first one.
+                let instance = instance.or_else(|| all.instance.clone());
 
                 let mut page = 1;
                 while page < total_pages {
@@ -989,6 +1124,7 @@ pub trait RPCClient: Send + Sync {
                             let sem = semaphore.clone();
                             let mut p =
                                 ProtocolComponentsParams::new(chain, protocol_system.as_str())
+                                    .with_instance(instance.clone())
                                     .with_pagination(page + iter, page_size);
                             if let Some(tvl) = tvl_gt {
                                 p = p.with_tvl_gt(tvl);
@@ -1005,7 +1141,7 @@ pub trait RPCClient: Send + Sync {
                     let responses = try_join_all(tasks).await?;
 
                     for resp in responses {
-                        all.extend(resp.into_data());
+                        all.extend(resp.into_data())?;
                     }
 
                     page += requests_in_this_iteration;
@@ -1043,6 +1179,7 @@ pub trait RPCClient: Send + Sync {
             .map(|c| {
                 let sem = semaphore.clone();
                 let p = ProtocolStatesParams::new(params.chain, params.protocol_system.as_str())
+                    .with_instance(params.instance.clone())
                     .with_protocol_ids(c.to_vec())
                     .with_include_balances(params.include_balances)
                     .with_version(params.version.clone())
@@ -1251,6 +1388,7 @@ pub trait RPCClient: Send + Sync {
     ) -> Result<TracedEntryPoints, RPCError> {
         let chain = params.chain;
         let protocol_system = params.protocol_system;
+        let instance = params.instance;
         let component_ids = params.component_ids;
         let chunk_size = params.chunk_size;
         let concurrency = params.concurrency;
@@ -1267,6 +1405,7 @@ pub trait RPCClient: Send + Sync {
             .map(|c| {
                 let sem = semaphore.clone();
                 let params = TracedEntryPointsParams::new(chain, protocol_system.as_str())
+                    .with_instance(instance.clone())
                     .with_component_ids(c.to_vec())
                     .with_pagination(0, page_size);
                 async move {
@@ -1338,9 +1477,19 @@ impl HttpRPCClientOptions {
     }
 }
 
+/// The HTTP/2 connection that carries all requests, so behind a load balancer they all reach the
+/// same server.
+#[derive(Debug)]
+struct Connection {
+    client: Client,
+    /// How many connections came before this one.
+    id: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpRPCClient {
-    http_client: Client,
+    connection: Arc<RwLock<Connection>>,
+    headers: header::HeaderMap,
     url: Url,
     retry_after: Arc<RwLock<Option<SystemTime>>>,
     backoff_policy: ExponentialBackoff,
@@ -1389,21 +1538,12 @@ impl HttpRPCClient {
             headers.insert(header::HeaderName::from_static(CLIENT_METADATA_HEADER), value);
         }
 
-        let mut client_builder = ClientBuilder::new()
-            .default_headers(headers)
-            .http2_prior_knowledge();
-
-        // When compression is disabled, turn off all automatic compression
-        if !options.compression {
-            client_builder = client_builder.no_zstd();
-        }
-
-        let client = client_builder
-            .build()
+        let client = build_http_client(headers.clone(), options.compression)
             .map_err(|e| RPCError::HttpClient(e.to_string(), e))?;
 
         Ok(Self {
-            http_client: client,
+            connection: Arc::new(RwLock::new(Connection { client, id: 0 })),
+            headers,
             url: uri,
             retry_after: Arc::new(RwLock::new(None)),
             backoff_policy: ExponentialBackoffBuilder::new()
@@ -1437,7 +1577,8 @@ impl HttpRPCClient {
     ///
     /// Raises an error if the response status code id 429, 502, 503 or 504. In the 429
     /// case it will try to look for a retry-after header an parse it accordingly. The
-    /// parsed value is then passed as part of the error.
+    /// parsed value is then passed as part of the error. A 503 with that header becomes
+    /// [`RPCError::NotReady`].
     async fn error_for_response(
         &self,
         response: reqwest::Response,
@@ -1458,14 +1599,31 @@ impl HttpRPCClient {
 
                 Err(RPCError::RateLimited(retry_after_raw))
             }
-            StatusCode::BAD_GATEWAY |
+            status @ (StatusCode::BAD_GATEWAY |
             StatusCode::SERVICE_UNAVAILABLE |
-            StatusCode::GATEWAY_TIMEOUT => Err(RPCError::ServerUnreachable(
-                response
+            StatusCode::GATEWAY_TIMEOUT) => {
+                let until = response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .filter(|_| status == StatusCode::SERVICE_UNAVAILABLE)
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(parse_retry_value);
+                let reason = response
                     .text()
                     .await
-                    .unwrap_or_else(|_| "Server Unreachable".to_string()),
-            )),
+                    .unwrap_or_else(|_| "Server Unreachable".to_string());
+                Err(match until {
+                    Some(until) => RPCError::NotReady {
+                        reason,
+                        // A date in the past means now.
+                        retry_after: until
+                            .duration_since(SystemTime::now())
+                            .unwrap_or_default()
+                            .max(NOT_READY_RETRY),
+                    },
+                    None => RPCError::ServerUnreachable(reason),
+                })
+            }
             _ => Ok(response),
         }
     }
@@ -1480,6 +1638,7 @@ impl HttpRPCClient {
             RPCError::ServerUnreachable(_) => {
                 backoff::Error::retry_after(e, self.server_restart_duration)
             }
+            RPCError::NotReady { retry_after, .. } => backoff::Error::retry_after(e, retry_after),
             RPCError::RateLimited(Some(until)) => {
                 let mut retry_after_guard = self.retry_after.write().await;
                 *retry_after_guard = Some(
@@ -1520,35 +1679,114 @@ impl HttpRPCClient {
         }
     }
 
+    /// Lets the next requests use a new connection, which a load balancer can give to another
+    /// server. Does nothing when another request has replaced the connection `used` already.
+    async fn reconnect(&self, used: u64) {
+        let mut connection = self.connection.write().await;
+        if connection.id != used {
+            return;
+        }
+        match build_http_client(self.headers.clone(), self.compression) {
+            Ok(client) => *connection = Connection { client, id: used + 1 },
+            Err(error) => warn!(%error, "Cannot open a new connection; keeping the current one"),
+        }
+    }
+
     /// Makes a post request handling transient failures.
     ///
     /// If a retry-after header is received it will be respected. Else the configured
     /// backoff policy is used to deal with transient network or server errors.
+    ///
+    /// An answer that names another instance than `instance` is an [`RPCError::NotReady`]: another
+    /// server, or this one a moment later, can have the right one. The next try then uses a new
+    /// connection.
     async fn make_post_request<T: Serialize + ?Sized>(
         &self,
         request: &T,
         uri: &String,
+        instance: Option<&str>,
     ) -> Result<Response, RPCError> {
         self.wait_until_retry_after().await;
+        let started = Instant::now();
         let response = backoff::future::retry(self.backoff_policy.clone(), || async {
-            let server_response = self
-                .http_client
+            let (client, connection_id) = {
+                let connection = self.connection.read().await;
+                (connection.client.clone(), connection.id)
+            };
+            let server_response = client
                 .post(uri)
                 .json(request)
                 .send()
                 .await
                 .map_err(|e| RPCError::HttpClient(e.to_string(), e))?;
 
-            match self
+            let error = match self
                 .error_for_response(server_response)
                 .await
             {
-                Ok(response) => Ok(response),
-                Err(e) => Err(self.handle_error_for_backoff(e).await),
+                Ok(response) => match named_instance(&response)
+                    .map_or(Ok(()), |named| check_instance(instance, named))
+                {
+                    Ok(()) => return Ok(response),
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            };
+            // The policy's time limit does not count a wait given with the error. Without a limit
+            // the caller would never learn that no server has the instance any more. A wait beyond
+            // the limit ends there without another request: it would be too early, and its error
+            // could be one that the caller does not retry.
+            if let RPCError::NotReady { retry_after, .. } = &error {
+                self.reconnect(connection_id).await;
+                if let Some(limit) = self.backoff_policy.max_elapsed_time {
+                    let left = limit.saturating_sub(started.elapsed());
+                    if *retry_after >= left {
+                        sleep(left).await;
+                        return Err(backoff::Error::permanent(error));
+                    }
+                }
             }
+            Err(self
+                .handle_error_for_backoff(error)
+                .await)
         })
         .await?;
         Ok(response)
+    }
+}
+
+fn build_http_client(headers: header::HeaderMap, compression: bool) -> reqwest::Result<Client> {
+    let mut builder = ClientBuilder::new()
+        .default_headers(headers)
+        .http2_prior_knowledge();
+    // When compression is disabled, turn off all automatic compression
+    if !compression {
+        builder = builder.no_zstd();
+    }
+    builder.build()
+}
+
+/// Wait before the next request when an answer came from another instance than the expected one,
+/// and the shortest wait when a server asks for one.
+const NOT_READY_RETRY: Duration = Duration::from_secs(1);
+
+/// The instance that `response` names, `None` when the server does not name one.
+fn named_instance(response: &Response) -> Option<&str> {
+    response
+        .headers()
+        .get(INSTANCE_HEADER)?
+        .to_str()
+        .ok()
+}
+
+/// Fails with [`RPCError::NotReady`] when an answer named another instance than `expected`.
+fn check_instance(expected: Option<&str>, named: &str) -> Result<(), RPCError> {
+    match expected {
+        Some(expected) if expected != named => Err(RPCError::NotReady {
+            reason: format!("expected instance {expected}, got an answer from {named}"),
+            retry_after: NOT_READY_RETRY,
+        }),
+        Some(_) | None => Ok(()),
     }
 }
 
@@ -1575,9 +1813,10 @@ fn saturating_i64(count: usize) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
 }
 
+/// Parses a `Retry-After` header. A time too far away to represent counts as malformed.
 fn parse_retry_value(val: &str) -> Option<SystemTime> {
     if let Ok(secs) = val.parse::<u64>() {
-        return Some(SystemTime::now() + Duration::from_secs(secs));
+        return SystemTime::now().checked_add(Duration::from_secs(secs));
     }
     if let Ok(date) = OffsetDateTime::parse(val, &Rfc2822) {
         return Some(date.into());
@@ -1622,7 +1861,7 @@ impl RPCClient for HttpRPCClient {
         debug!(%uri, "Sending contract_state request to Tycho server");
         trace!(?request, "Sending request to Tycho server");
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, params.instance.as_deref())
             .await?;
         trace!(?response, "Received response from Tycho server");
 
@@ -1677,11 +1916,12 @@ impl RPCClient for HttpRPCClient {
         trace!(?request, "Sending request to Tycho server");
 
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, params.instance.as_deref())
             .await?;
 
         trace!(?response, "Received response from Tycho server");
 
+        let instance = named_instance(&response).map(str::to_string);
         let body = response
             .text()
             .await
@@ -1700,7 +1940,7 @@ impl RPCClient for HttpRPCClient {
             .into_iter()
             .collect();
         Ok(Page::new(
-            ComponentsWithPauses::new(components, paused_component_ids),
+            ComponentsWithPauses::new(components, paused_component_ids).with_instance(instance),
             dto_response.pagination.total,
             dto_response.pagination.page,
             dto_response.pagination.page_size,
@@ -1739,7 +1979,7 @@ impl RPCClient for HttpRPCClient {
         trace!(?request, "Sending request to Tycho server");
 
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, params.instance.as_deref())
             .await?;
         trace!(?response, "Received response from Tycho server");
 
@@ -1789,7 +2029,7 @@ impl RPCClient for HttpRPCClient {
         debug!(%uri, "Sending tokens request to Tycho server");
 
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, None)
             .await?;
 
         let body = response
@@ -1831,7 +2071,7 @@ impl RPCClient for HttpRPCClient {
         debug!(%uri, "Sending protocol_systems request to Tycho server");
         trace!(?request, "Sending request to Tycho server");
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, None)
             .await?;
         trace!(?response, "Received response from Tycho server");
         let body = response
@@ -1870,7 +2110,7 @@ impl RPCClient for HttpRPCClient {
         debug!(%uri, "Sending get_component_tvl request to Tycho server");
         trace!(?request, "Sending request to Tycho server");
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, None)
             .await?;
         trace!(?response, "Received response from Tycho server");
         let body = response
@@ -1912,7 +2152,7 @@ impl RPCClient for HttpRPCClient {
         trace!(?request, "Sending request to Tycho server");
 
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, params.instance.as_deref())
             .await?;
 
         trace!(?response, "Received response from Tycho server");
@@ -1981,6 +2221,7 @@ impl RPCClient for HttpRPCClient {
                     request.protocol_system,
                     concurrency,
                 )
+                .with_instance(request.instance.map(str::to_string))
                 .with_protocol_ids(component_ids.clone())
                 .with_include_balances(request.include_balances)
                 .with_version(version.clone()),
@@ -2032,6 +2273,7 @@ impl RPCClient for HttpRPCClient {
                 request.protocol_system,
                 concurrency,
             )
+            .with_instance(request.instance.map(str::to_string))
             .with_contract_ids(request.contract_ids.to_vec())
             .with_version(version.clone());
             if let Some(cs) = chunk_size {
@@ -2355,6 +2597,332 @@ mod tests {
             components.paused_component_ids(),
             &HashSet::from(["pool_a".to_string(), "pool_b".to_string()])
         );
+    }
+
+    /// The requests of a snapshot, in the forms that callers use.
+    #[derive(Clone, Copy, Debug)]
+    enum SnapshotRequest {
+        Components,
+        ComponentsById,
+        States,
+        Contracts,
+        EntryPoints,
+    }
+
+    impl SnapshotRequest {
+        async fn send(
+            self,
+            client: &HttpRPCClient,
+            instance: Option<&str>,
+        ) -> Result<(), RPCError> {
+            let system = "uniswap_v2";
+            let owned = instance.map(str::to_string);
+            let components = ProtocolComponentsPaginatedParams::new(Chain::Ethereum, system, 1)
+                .with_instance(owned.clone());
+            let pool = HashMap::from([("pool".to_string(), ProtocolComponent::default())]);
+            let no_pool = HashMap::new();
+            let contract = [Bytes::from("0x01")];
+            let snapshot = |components, contracts| {
+                SnapshotParameters::new(Chain::Ethereum, system, components, contracts, 1)
+                    .include_tvl(false)
+                    .instance(instance)
+            };
+            match self {
+                SnapshotRequest::Components => client
+                    .get_protocol_components_paginated(components)
+                    .await
+                    .map(drop),
+                SnapshotRequest::ComponentsById => client
+                    .get_protocol_components_paginated(
+                        components.with_component_ids(vec!["pool".to_string()]),
+                    )
+                    .await
+                    .map(drop),
+                SnapshotRequest::States => client
+                    .get_snapshots(&snapshot(&pool, &[]), None, 1)
+                    .await
+                    .map(drop),
+                SnapshotRequest::Contracts => client
+                    .get_snapshots(&snapshot(&no_pool, &contract), None, 1)
+                    .await
+                    .map(drop),
+                SnapshotRequest::EntryPoints => client
+                    .get_traced_entry_points_paginated(
+                        TracedEntryPointsPaginatedParams::new(
+                            Chain::Ethereum,
+                            system,
+                            vec!["pool".to_string()],
+                            1,
+                        )
+                        .with_instance(owned),
+                    )
+                    .await
+                    .map(drop),
+            }
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_answer_of_another_instance_is_not_accepted(
+        #[values(
+            SnapshotRequest::Components,
+            SnapshotRequest::ComponentsById,
+            SnapshotRequest::States,
+            SnapshotRequest::Contracts,
+            SnapshotRequest::EntryPoints
+        )]
+        request: SnapshotRequest,
+        #[values(None, Some("v2"))] named: Option<&str>,
+    ) {
+        let mut server = Server::new_async().await;
+        let mut mock = server
+            .mock("POST", mockito::Matcher::Any)
+            .with_body(
+                r#"{"protocol_components": [], "states": [], "accounts": [],
+                    "traced_entry_points": {},
+                    "pagination": {"page": 0, "page_size": 1, "total": 0}}"#,
+            );
+        if let Some(named) = named {
+            mock = mock.with_header(INSTANCE_HEADER, named);
+        }
+        mock.create_async().await;
+        let client = HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default())
+            .expect("create client")
+            .with_test_backoff_policy();
+
+        for expected in [None, Some("v1"), Some("v2")] {
+            let result = request.send(&client, expected).await;
+
+            if expected == Some("v1") && named.is_some() {
+                assert!(matches!(result, Err(RPCError::NotReady { .. })), "{result:?}");
+            } else {
+                assert!(result.is_ok(), "{expected:?}: {result:?}");
+            }
+        }
+    }
+
+    /// The second page first comes from a server that still runs the former instance.
+    #[tokio::test]
+    async fn test_page_of_another_instance_is_requested_again() {
+        let mut server = Server::new_async().await;
+        let mut mocks = Vec::new();
+        for (page, named) in [(0, "v2"), (1, "v1"), (1, "v2")] {
+            mocks.push(
+                server
+                    .mock("POST", "/v1/protocol_components")
+                    .match_body(mockito::Matcher::PartialJson(
+                        serde_json::json!({"pagination": {"page": page}}),
+                    ))
+                    .with_header(INSTANCE_HEADER, named)
+                    .with_body(
+                        r#"{"protocol_components": [],
+                            "pagination": {"page": 0, "page_size": 1, "total": 2}}"#,
+                    )
+                    .expect(1)
+                    .create_async()
+                    .await,
+            );
+        }
+        let client = HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default())
+            .expect("create client");
+
+        let components = client
+            .get_protocol_components_paginated(
+                ProtocolComponentsPaginatedParams::new(Chain::Ethereum, "uniswap_v2", 1)
+                    .with_chunk_size(1),
+            )
+            .await
+            .expect("the last answer is from v2");
+
+        assert_eq!(components.instance(), Some("v2"));
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[rstest]
+    #[case::same("v1", true)]
+    #[case::changed("v2", false)]
+    #[tokio::test]
+    async fn test_component_pages_name_one_instance(
+        #[case] second: &str,
+        #[case] accepted: bool,
+        #[values(false, true)] by_id: bool,
+    ) {
+        let mut server = Server::new_async().await;
+        for (page, named) in [(0, "v1"), (1, second)] {
+            let matcher = if by_id {
+                serde_json::json!({"component_ids": [format!("pool_{page}")]})
+            } else {
+                serde_json::json!({"pagination": {"page": page}})
+            };
+            server
+                .mock("POST", "/v1/protocol_components")
+                .match_body(mockito::Matcher::PartialJson(matcher))
+                .with_header(INSTANCE_HEADER, named)
+                .with_body(
+                    r#"{"protocol_components": [],
+                        "pagination": {"page": 0, "page_size": 1, "total": 2}}"#,
+                )
+                .create_async()
+                .await;
+        }
+        let client = HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default())
+            .expect("create client")
+            .with_test_backoff_policy();
+        let mut params = ProtocolComponentsPaginatedParams::new(Chain::Ethereum, "uniswap_v2", 1)
+            .with_chunk_size(1);
+        if by_id {
+            params = params.with_component_ids(vec!["pool_0".to_string(), "pool_1".to_string()]);
+        }
+
+        let result = client
+            .get_protocol_components_paginated(params)
+            .await;
+
+        if accepted {
+            assert_eq!(result.expect("one instance").instance(), Some("v1"));
+        } else {
+            assert!(matches!(result, Err(RPCError::NotReady { .. })), "{result:?}");
+        }
+    }
+
+    /// Mocks `count` answers with a 503 that asks for a wait.
+    async fn mock_not_ready(server: &mut Server, retry_after: &str, count: usize) -> mockito::Mock {
+        server
+            .mock("POST", "/v1/protocol_components")
+            .with_status(503)
+            .with_header("Retry-After", retry_after)
+            .with_body("not ready")
+            .expect(count)
+            .create_async()
+            .await
+    }
+
+    /// The client waits as long as the server asks, at least a second, and asks again.
+    #[rstest]
+    #[case::no_wait("0", 1_000)]
+    #[case::date_in_the_past("Sat, 01 Jan 2000 12:00:00 +0000", 1_000)]
+    #[case::within_limit("2", 2_000)]
+    #[tokio::test]
+    async fn test_not_ready_server_is_asked_again_after_the_wait(
+        #[case] retry_after: &str,
+        #[case] expected_wait_ms: u64,
+    ) {
+        let mut server = Server::new_async().await;
+        let not_ready = mock_not_ready(&mut server, retry_after, 1).await;
+        let ready = server
+            .mock("POST", "/v1/protocol_components")
+            .with_body(
+                r#"{"protocol_components": [],
+                    "pagination": {"page": 0, "page_size": 1, "total": 0}}"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let client = HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default())
+            .expect("create client");
+        let started = Instant::now();
+
+        let request = client
+            .get_protocol_components(ProtocolComponentsParams::new(Chain::Ethereum, "uniswap_v2"));
+        tokio::time::timeout(Duration::from_secs(20), request)
+            .await
+            .expect("the client does not wait beyond its limit")
+            .expect("the second answer is ready");
+
+        // The wait counts from when the client read the header, so allow a small difference.
+        let waited = started.elapsed() + Duration::from_millis(50);
+        assert!(waited >= Duration::from_millis(expected_wait_ms), "{waited:?}");
+        not_ready.assert();
+        ready.assert();
+    }
+
+    /// A load balancer gives the first connection to a server that is not ready, and the next ones
+    /// to a ready one. Two requests get a 503, and both move to one new connection.
+    #[tokio::test]
+    async fn test_not_ready_server_is_left_for_another_connection() {
+        let mut waiting = Server::new_async().await;
+        let not_ready = mock_not_ready(&mut waiting, "1", 2).await;
+        let mut serving = Server::new_async().await;
+        let ready = serving
+            .mock("POST", "/v1/protocol_components")
+            .with_body(
+                r#"{"protocol_components": [],
+                    "pagination": {"page": 0, "page_size": 1, "total": 0}}"#,
+            )
+            .expect(2)
+            .create_async()
+            .await;
+        let load_balancer = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the load balancer");
+        let url = format!(
+            "http://{}",
+            load_balancer
+                .local_addr()
+                .expect("a local address")
+        );
+        let servers = [waiting.host_with_port(), serving.host_with_port()];
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = load_balancer.accept().await {
+                let connection = accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let server = servers[connection.min(1)].clone();
+                tokio::spawn(async move {
+                    let mut outbound = tokio::net::TcpStream::connect(server)
+                        .await
+                        .expect("connect to the server");
+                    drop(tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await);
+                });
+            }
+        });
+        let client =
+            HttpRPCClient::new(&url, HttpRPCClientOptions::default()).expect("create client");
+        let request = || {
+            client.get_protocol_components(ProtocolComponentsParams::new(
+                Chain::Ethereum,
+                "uniswap_v2",
+            ))
+        };
+
+        let answers = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(request(), request())
+        })
+        .await
+        .expect("the client leaves the server that is not ready");
+
+        assert!(answers.0.is_ok() && answers.1.is_ok(), "{answers:?}");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+        not_ready.assert();
+        ready.assert();
+    }
+
+    /// The server asks for a wait beyond the client's limit. The client waits until the limit and
+    /// does not ask again, and the caller can retry the error.
+    #[tokio::test]
+    async fn test_not_ready_server_ends_at_the_limit() {
+        let mut server = Server::new_async().await;
+        let not_ready = mock_not_ready(&mut server, "180", 1).await;
+        let mut client = HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default())
+            .expect("create client");
+        let limit = Duration::from_millis(500);
+        client.backoff_policy.max_elapsed_time = Some(limit);
+        let started = Instant::now();
+
+        let request = client
+            .get_protocol_components(ProtocolComponentsParams::new(Chain::Ethereum, "uniswap_v2"));
+        let error = tokio::time::timeout(Duration::from_secs(20), request)
+            .await
+            .expect("the client does not wait beyond its limit")
+            .expect_err("the server is never ready");
+
+        assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+        not_ready.assert();
+        assert!(matches!(error, RPCError::NotReady { .. }), "{error:?}");
+        assert!(crate::feed::synchronizer::SynchronizerError::from(error).is_transient());
     }
 
     #[tokio::test]
@@ -2940,6 +3508,8 @@ mod tests {
         assert!(parse_retry_value("invalid").is_none());
         assert!(parse_retry_value("").is_none());
         assert!(parse_retry_value("not_a_number").is_none());
+        assert!(parse_retry_value("-1").is_none());
+        assert!(parse_retry_value(&u64::MAX.to_string()).is_none());
         assert!(parse_retry_value("Mon, 32 Jan 2030 25:00:00 +0000").is_none());
         // Invalid date
     }
@@ -3268,7 +3838,7 @@ mod tests {
         let uri = format!("{}/test", server.url());
 
         let result = http_client
-            .make_post_request(&request_body, &uri)
+            .make_post_request(&request_body, &uri, None)
             .await;
 
         mock.assert();
@@ -3307,7 +3877,7 @@ mod tests {
         let uri = format!("{}/test", server.url());
 
         let result = http_client
-            .make_post_request(&request_body, &uri)
+            .make_post_request(&request_body, &uri, None)
             .await;
 
         error_mock.assert();
@@ -3345,7 +3915,7 @@ mod tests {
 
         let start = std::time::Instant::now();
         let result = http_client
-            .make_post_request(&request_body, &uri)
+            .make_post_request(&request_body, &uri, None)
             .await;
         let elapsed = start.elapsed();
 
@@ -3356,6 +3926,31 @@ mod tests {
         // Should have waited at least 1 second due to retry-after header
         assert!(elapsed >= Duration::from_millis(900)); // Allow some tolerance
         assert!(elapsed <= Duration::from_millis(2000)); // Upper bound for test stability
+    }
+
+    #[rstest]
+    #[case::block_before_the_plan_window("version is older than the 5 minute limit on this plan")]
+    #[case::block_not_stored("Could not find Block with id `Number((Ethereum, 101))`!")]
+    #[case::block_not_received_yet(
+        "Could not find Version with id `Block(Number((Ethereum, 101)))`!"
+    )]
+    #[tokio::test]
+    async fn test_answer_without_the_requested_block_asks_for_a_later_one(#[case] body: &str) {
+        let mut server = Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/v1/protocol_state")
+            .with_status(404)
+            .with_body(body)
+            .create_async()
+            .await;
+        let client =
+            HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default()).unwrap();
+
+        let result = client
+            .get_protocol_states(ProtocolStatesParams::new(Chain::Ethereum, "uniswap_v2"))
+            .await;
+
+        assert!(matches!(result, Err(RPCError::StaleBlock(_))), "{result:?}");
     }
 
     #[tokio::test]
@@ -3378,7 +3973,7 @@ mod tests {
         let uri = format!("{}/test", server.url());
 
         let result = http_client
-            .make_post_request(&request_body, &uri)
+            .make_post_request(&request_body, &uri, None)
             .await;
 
         mock.assert();
@@ -3439,8 +4034,8 @@ mod tests {
         // Start both requests concurrently
         let start = std::time::Instant::now();
         let (result1, result2) = tokio::join!(
-            http_client.make_post_request(&request_body, &uri1),
-            http_client.make_post_request(&request_body, &uri2)
+            http_client.make_post_request(&request_body, &uri1, None),
+            http_client.make_post_request(&request_body, &uri2, None)
         );
         let elapsed = start.elapsed();
 

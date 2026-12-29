@@ -211,6 +211,7 @@ fn map_rpc_error(err: &RPCError, context: &str) -> SimulationError {
         RPCError::UnknownExtractor(_) |
         RPCError::Fatal(_) |
         RPCError::RateLimited(_) |
-        RPCError::ServerUnreachable(_) => SimulationError::FatalError(message),
+        RPCError::ServerUnreachable(_) |
+        RPCError::NotReady { .. } => SimulationError::FatalError(message),
     }
 }
