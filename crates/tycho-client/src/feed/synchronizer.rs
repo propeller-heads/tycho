@@ -1182,7 +1182,7 @@ where
                 .push(current_delta.clone());
         }
 
-        let (tx, rx) = oneshot::channel();
+        let (mut tx, rx) = oneshot::channel();
         let rpc = self.rpc_client.clone();
         let bg_params = FetchSnapshotParams {
             chain: self.extractor_id.chain,
@@ -1203,12 +1203,16 @@ where
             .cloned()
             .collect();
         tokio::spawn(async move {
+            // An instance change drops the receiver: stop asking for the former instance.
+            let result = select! {
+                result = fetch_snapshot_background(rpc, ids, unpaused_by_event, bg_params) => result,
+                () = tx.closed() => return,
+            };
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "the receiver is dropped only when the synchronizer has shut down"
+                reason = "without a receiver nobody needs the result"
             )]
-            let _ =
-                tx.send(fetch_snapshot_background(rpc, ids, unpaused_by_event, bg_params).await);
+            let _ = tx.send(result);
         });
         for id in &component_ids {
             self.snapshot_queue
