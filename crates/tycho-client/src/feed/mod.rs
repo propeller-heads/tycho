@@ -272,6 +272,11 @@ fn blocks_behind_tip(block_history: &BlockHistory, block: &BlockHeader) -> u64 {
         .map_or(0, |tip| tip.number.saturating_sub(block.number))
 }
 
+/// The instance `msg` names.
+fn instance_of(msg: &StateSyncMessage<BlockHeader>) -> Option<&str> {
+    msg.deltas.as_ref()?.instance.as_deref()
+}
+
 pub struct SynchronizerStream {
     extractor_id: ExtractorIdentity,
     state: SynchronizerState,
@@ -281,6 +286,9 @@ pub struct SynchronizerStream {
     /// stream that keeps sending blocks without catching up still goes stale.
     delayed_since: NaiveDateTime,
     rx: Receiver<SyncResult<StateSyncMessage<BlockHeader>>>,
+    /// What a catch-up took from `rx` but left for the next call: the first message of another
+    /// instance, or the error that ends the stream.
+    held_back: Option<SyncResult<StateSyncMessage<BlockHeader>>>,
 }
 
 impl SynchronizerStream {
@@ -296,7 +304,20 @@ impl SynchronizerStream {
             modify_ts: now,
             delayed_since: now,
             rx,
+            held_back: None,
         }
+    }
+
+    /// Receives the next message, waiting at most `max_wait` for it.
+    async fn recv(
+        &mut self,
+        max_wait: std::time::Duration,
+    ) -> Result<Option<SyncResult<StateSyncMessage<BlockHeader>>>, tokio::time::error::Elapsed>
+    {
+        if let Some(held_back) = self.held_back.take() {
+            return Ok(Some(held_back));
+        }
+        timeout(max_wait, self.rx.recv()).await
     }
 
     /// Advance a synchronizer by one step.
@@ -382,7 +403,7 @@ impl SynchronizerStream {
         stale: StaleLimits,
     ) -> BlockSyncResult<Option<StateSyncMessage<BlockHeader>>> {
         let extractor_id = self.extractor_id.clone();
-        match timeout(max_wait, self.rx.recv()).await {
+        match self.recv(max_wait).await {
             Ok(Some(Ok(msg))) => {
                 self.transition(msg.header.clone(), block_history, stale)?;
                 Ok(Some(msg))
@@ -419,6 +440,10 @@ impl SynchronizerStream {
     /// within a timeout. It stops at the first block that is next expected, the next partial, or
     /// advanced. Finally, all update messages are merged into one and returned.
     ///
+    /// It also stops before a message of another instance, which the next call starts with: the
+    /// state of two instances must not be merged. When the stream ends, the messages before the end
+    /// still go out, and the next call reports the end.
+    ///
     /// A zero `max_wait` still consumes the messages already queued; it only skips the wait for
     /// new ones.
     async fn try_catch_up(
@@ -437,13 +462,18 @@ impl SynchronizerStream {
         // queued messages still drain once it has passed. Once tokio's coop budget is spent the
         // drain stops early, and what is left drains next round.
         loop {
-            match timeout(
-                deadline.saturating_duration_since(std::time::Instant::now()),
-                self.rx.recv(),
-            )
-            .await
+            match self
+                .recv(deadline.saturating_duration_since(std::time::Instant::now()))
+                .await
             {
                 Ok(Some(Ok(msg))) => {
+                    if results
+                        .last()
+                        .is_some_and(|last| instance_of(last) != instance_of(&msg))
+                    {
+                        self.held_back = Some(Ok(msg));
+                        break;
+                    }
                     debug!(%extractor_id, block=%msg.header, "Received new message during catch-up");
                     let block_pos = block_history.determine_block_position(&msg.header)?;
                     results.push(msg);
@@ -460,10 +490,18 @@ impl SynchronizerStream {
                 }
                 Ok(Some(Err(e))) => {
                     // Synchronizer errored during catch up
+                    if !results.is_empty() {
+                        self.held_back = Some(Err(e));
+                        break;
+                    }
                     self.mark_errored(e);
                     return Ok(None);
                 }
                 Ok(None) => {
+                    // A closed receiver returns `None` again on the next call.
+                    if !results.is_empty() {
+                        break;
+                    }
                     // This case should not happen, as we shouldn't poll the synchronizer after we
                     // closed it or after it errored.
                     warn!(
@@ -1220,7 +1258,8 @@ where
     /// Returns `Ok` if:
     /// - At least one synchronizer is active (Ready, Delayed, or Advanced), OR
     /// - All synchronizers are stale but none have ended — temporary disconnect (e.g. WS reconnect)
-    ///   where recovery is still possible.
+    ///   where recovery is still possible, OR
+    /// - A stale synchronizer still holds a message back, which may make it active again.
     ///
     /// Returns `Err` if at least one synchronizer has permanently ended while all
     /// remaining ones are stale — no recovery path exists.
@@ -1230,7 +1269,7 @@ where
 
         for stream in sync_streams.iter() {
             // If we have at least one active stream (ready, delayed, or advanced), continue.
-            if !stream.has_ended() && !stream.is_stale() {
+            if (!stream.has_ended() && !stream.is_stale()) || stream.held_back.is_some() {
                 return Ok(());
             }
 
