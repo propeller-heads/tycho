@@ -3810,6 +3810,92 @@ mod test_serial_db {
     }
 
     #[test_log::test(tokio::test)]
+    async fn test_pause_and_unpause_components_skip_the_write_executor() {
+        run_against_db(|connection_pool| async move {
+            // The setup drops the receiver of the write executor, so a batched write would fail.
+            let s = setup_read_gateway(&connection_pool).await;
+            let pause = PauseRecord {
+                component_id: "pool".to_owned(),
+                reason: Some("a reason".to_owned()),
+                actor: Some("operator".to_owned()),
+                evidence_url: None,
+            };
+
+            let paused = s
+                .gateway
+                .pause_components(&Chain::Ethereum, "vm:curve", slice::from_ref(&pause))
+                .await
+                .expect("pausing failed");
+            let pauses = s
+                .gateway
+                .get_component_pauses(&Chain::Ethereum)
+                .await
+                .expect("reading the component pauses failed");
+            let unpaused = s
+                .gateway
+                .unpause_components(
+                    &Chain::Ethereum,
+                    "vm:curve",
+                    &["pool"],
+                    &UnpauseRecord { reason: None, actor: Some("operator".to_owned()) },
+                )
+                .await
+                .expect("unpausing failed");
+            let after_unpause = s
+                .gateway
+                .get_component_pauses(&Chain::Ethereum)
+                .await
+                .expect("reading the component pauses failed");
+
+            assert_eq!(paused, ["pool"]);
+            assert_eq!(pauses.len(), 1);
+            assert_eq!(pauses[0].protocol_system, "vm:curve");
+            assert_eq!(pauses[0].record, pause);
+            assert_eq!(unpaused, ["pool"]);
+            assert!(after_unpause.is_empty());
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_component_protocol_systems_reads_the_active_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            let mut conn = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            for (instance, external_id) in
+                [(s.curve, "a"), (s.curve_inactive, "old"), (s.uniswap_v4, "u")]
+            {
+                db_fixtures::insert_instance_component(
+                    &mut conn,
+                    instance,
+                    external_id,
+                    &[Bytes::from("0x01")],
+                )
+                .await;
+            }
+            drop(conn);
+
+            let systems = s
+                .gateway
+                .get_component_protocol_systems(&Chain::Ethereum, &["a", "old", "u"])
+                .await
+                .expect("reading the protocol systems failed");
+
+            assert_eq!(
+                systems,
+                HashMap::from([
+                    ("a".to_owned(), "vm:curve".to_owned()),
+                    ("u".to_owned(), "uniswap_v4".to_owned()),
+                ])
+            );
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
     async fn test_get_traced_entry_points_by_component_reads_the_active_instance() {
         run_against_db(|connection_pool| async move {
             let s = setup_read_gateway(&connection_pool).await;
