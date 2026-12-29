@@ -61,6 +61,7 @@ const OWN_ENCODER_FALLBACK_PROTOCOL_SYSTEMS: [&str; 4] = [
 const PANCAKESWAP_INFINITY_BIN: &str = "pancakeswap_infinity_bin";
 const PANCAKESWAP_INFINITY_CL: &str = "pancakeswap_infinity_cl";
 const PANCAKESWAP_INFINITY_CL_HOOKS: &str = "pancakeswap_infinity_cl_hooks";
+const PANCAKESWAP_INFINITY_CL_DUAL_YIELD: &str = "pancakeswap_infinity_cl_dual_yield";
 
 /// A chain's entry in `new_executors.json`.
 #[derive(Deserialize)]
@@ -208,10 +209,11 @@ impl SwapEncoderRegistry {
     /// `uniswap_v4_hooks` without an exact entry resolves to the `uniswap_v4` encoder: a hooked
     /// pool swaps through the same PoolManager and the same executor as a core V4 pool.
     ///
-    /// `pancakeswap_infinity_cl_hooks` and `pancakeswap_infinity_bin` resolve to the
-    /// `pancakeswap_infinity_cl` encoder the same way: one Infinity executor serves hooked and
-    /// hookless CL pools and Bin pools, picking the pool type by a byte in the swap data. Bin only
-    /// on the chains whose executor holds a BinPoolManager; the Robinhood one has none and would
+    /// `pancakeswap_infinity_cl_hooks`, `pancakeswap_infinity_cl_dual_yield` and
+    /// `pancakeswap_infinity_bin` resolve to the `pancakeswap_infinity_cl` encoder the same way:
+    /// one Infinity executor serves hooked and hookless CL pools and Bin pools, picking the pool
+    /// type by a byte in the swap data. Bin only on the chains whose executor holds a
+    /// BinPoolManager; the Robinhood one has none and would
     /// revert `PancakeswapInfinityRobinhoodExecutor__UnknownPoolType(1)`. A configured
     /// `pancakeswap_infinity_bin` entry is refused at build on those chains, so an exact entry
     /// never bypasses the check.
@@ -237,7 +239,9 @@ impl SwapEncoderRegistry {
         }
         let family = match protocol_system {
             UNISWAP_V4_HOOKS => "uniswap_v4",
-            PANCAKESWAP_INFINITY_CL_HOOKS => PANCAKESWAP_INFINITY_CL,
+            PANCAKESWAP_INFINITY_CL_HOOKS | PANCAKESWAP_INFINITY_CL_DUAL_YIELD => {
+                PANCAKESWAP_INFINITY_CL
+            }
             PANCAKESWAP_INFINITY_BIN if self.has_bin_pool_manager() => PANCAKESWAP_INFINITY_CL,
             _ if protocol_system.starts_with(PRICE_LEVEL_STREAM_PREFIX) => PRICE_LEVEL_STREAM_KEY,
             _ if protocol_system.starts_with(FALLBACK_PREFIX) &&
@@ -324,7 +328,10 @@ impl SwapEncoderRegistry {
                     self.chain
                 )));
             }
-            PANCAKESWAP_INFINITY_CL | PANCAKESWAP_INFINITY_CL_HOOKS | PANCAKESWAP_INFINITY_BIN => {
+            PANCAKESWAP_INFINITY_CL |
+            PANCAKESWAP_INFINITY_CL_HOOKS |
+            PANCAKESWAP_INFINITY_CL_DUAL_YIELD |
+            PANCAKESWAP_INFINITY_BIN => {
                 Box::new(PancakeswapInfinitySwapEncoder::new(executor_address, self.chain, config)?)
             }
             "ekubo_v2" => Box::new(EkuboSwapEncoder::new(executor_address, self.chain, config)?),
@@ -629,11 +636,34 @@ mod tests {
         assert_eq!(hooked.executor_address(), core.executor_address());
     }
 
+    /// A hooked CL system with an executor entry of its own, as `protocols/testing` configures
+    /// it, builds the Infinity encoder too.
+    #[rstest]
+    #[case::cl_hooks("pancakeswap_infinity_cl_hooks")]
+    #[case::cl_dual_yield("pancakeswap_infinity_cl_dual_yield")]
+    fn test_hooked_cl_systems_build_with_their_own_executor_entry(#[case] protocol_system: &str) {
+        let executor = "0xe54a55121A47451c5727ADBAF9b9FC1643477e25";
+        let executors = format!(r#"{{"bsc": {{"{protocol_system}": "{executor}"}}}}"#);
+
+        let registry = SwapEncoderRegistry::new(Chain::Bsc)
+            .add_default_encoders(Some(executors))
+            .unwrap();
+
+        assert_eq!(
+            registry
+                .get_encoder(protocol_system)
+                .expect("the system resolves to its own entry")
+                .executor_address(),
+            &Bytes::from_str(executor).unwrap()
+        );
+    }
+
     /// One Infinity executor serves hooked CL pools and Bin pools, so the `pancakeswap_infinity_cl`
     /// entry serves them without a deployment of their own. Bin only where the executor holds a
     /// BinPoolManager: the Robinhood one has none.
     #[rstest]
     #[case::cl_hooks_on_bsc(Chain::Bsc, "pancakeswap_infinity_cl_hooks", true)]
+    #[case::cl_dual_yield_on_bsc(Chain::Bsc, "pancakeswap_infinity_cl_dual_yield", true)]
     #[case::bin_on_base(Chain::Base, "pancakeswap_infinity_bin", true)]
     #[case::bin_on_bsc(Chain::Bsc, "pancakeswap_infinity_bin", true)]
     #[case::bin_on_robinhood(Chain::Robinhood, "pancakeswap_infinity_bin", false)]

@@ -515,19 +515,10 @@ impl UniswapV4State {
             });
         }
 
-        // On chain, v4-core's `Pool.swap` has no liquidity check: from a price outside every
-        // position its step loop moves through the empty range to the next initialized tick and
-        // takes up the liquidity there. A pool refuses such a swap unless its hook opts in
-        // (`HookHandler::swaps_from_empty_range`), because `get_limits` reports a zero limit at
-        // zero active liquidity unless the hook bounds the limits itself.
-        let hook_swaps_from_empty_range = self
-            .hook
-            .as_ref()
-            .is_some_and(|hook| hook.swaps_from_empty_range());
-        if self.liquidity == 0 && (!hook_swaps_from_empty_range || self.has_no_initialized_ticks())
-        {
+        if self.lacks_liquidity() {
             return Err(SimulationError::RecoverableError("No liquidity".to_string()));
         }
+        let hook_swaps_from_empty_range = self.hook_swaps_from_empty_range();
         let price_limit = if let Some(limit) = sqrt_price_limit {
             limit
         } else if zero_for_one {
@@ -806,6 +797,40 @@ impl UniswapV4State {
             .calculate_swap_fees_pips(zero_for_one, lp_fee_override)
     }
 
+    /// The swap of the hook's [`HookHandler::max_amount_in`] in the direction given by
+    /// `zero_for_one`, when a price query's `amount_in` reaches it: a hook that bounds what
+    /// settles (a price range it reverts outside) refuses the larger swap on chain, so the query
+    /// stops at the bound. `None` when there is no hook, the hook states no bound, or `amount_in`
+    /// is below it.
+    ///
+    /// Fails with `InvalidInput` when the bound is zero: the hook lets nothing through in that
+    /// direction.
+    fn hook_input_bound(
+        &self,
+        zero_for_one: bool,
+        amount_in: &U256,
+    ) -> Result<Option<(U256, SwapResults)>, SimulationError> {
+        let Some(hook) = &self.hook else { return Ok(None) };
+        let Some(bound) = hook.max_amount_in(self, zero_for_one)? else { return Ok(None) };
+        // At the bound itself the query's own walk can be past the edge too: a swap down from the
+        // lowest edge crosses the empty range below it without using any input, so its price is
+        // not the bounded swap's.
+        if *amount_in < bound {
+            return Ok(None);
+        }
+        if bound.is_zero() {
+            return Err(SimulationError::InvalidInput(
+                format!("hook {} lets no input through in this direction", hook.address()),
+                None,
+            ));
+        }
+        let amount_specified = I256::try_from(bound).map_err(|e| {
+            SimulationError::FatalError(format!("hook bound {bound} does not fit an int256: {e}"))
+        })?;
+        let result = self.swap(zero_for_one, -amount_specified, None, None, None)?;
+        Ok(Some((bound, result)))
+    }
+
     /// The exact input that moves the pool's price from where it is to `sqrt_price_target` in
     /// the direction given by `zero_for_one`, at the LP fee `lp_fee_override` (`None`: the pool's
     /// own), the output of that input before any hook fee, and the active liquidity once the
@@ -896,6 +921,27 @@ impl UniswapV4State {
     /// Helper method to check if there are no initialized ticks in either direction
     fn has_no_initialized_ticks(&self) -> bool {
         !self.ticks.has_initialized_ticks()
+    }
+
+    /// Whether the pool's hook lets a swap start at zero active liquidity
+    /// ([`HookHandler::swaps_from_empty_range`]).
+    fn hook_swaps_from_empty_range(&self) -> bool {
+        self.hook
+            .as_ref()
+            .is_some_and(|hook| hook.swaps_from_empty_range())
+    }
+
+    /// Whether the pool has nothing a swap could take up from its current price.
+    ///
+    /// On chain, v4-core's `Pool.swap` has no liquidity check: from a price outside every
+    /// position its step loop moves through the empty range to the next initialized tick and
+    /// takes up the liquidity there. The simulation treats zero active liquidity as empty unless
+    /// the hook opts in ([`HookHandler::swaps_from_empty_range`]), because `get_limits` reports a
+    /// zero limit at zero active liquidity unless the hook bounds the limits itself. With no
+    /// initialized tick at all the pool is empty either way.
+    fn lacks_liquidity(&self) -> bool {
+        self.liquidity == 0 &&
+            (!self.hook_swaps_from_empty_range() || self.has_no_initialized_ticks())
     }
 
     /// The pool's own spot buy price for `base` in units of `quote`: the amount of `quote` one
@@ -1705,10 +1751,13 @@ impl ProtocolSim for UniswapV4State {
     ///
     /// Note: This implementation does not invoke hooks, as it is a query-only operation meant to
     /// determine available liquidity at a given price without executing an actual swap. It asks
-    /// the hook two things, and returns `InvalidInput` when swaps are not enabled, and when the
+    /// the hook three things. It returns `InvalidInput` when swaps are not enabled, and when the
     /// hook answers [`HookHandler::spot_fees`] for the direction: such a hook sets the swap's LP
     /// fee and charges its own, which the query would leave out. It also fails as `spot_fees`
-    /// fails.
+    /// fails. Otherwise a hook that bounds what settles ([`HookHandler::max_amount_in`]) caps the
+    /// query at that input, as [`ProtocolSim::get_limits`] does, and returns `InvalidInput` when
+    /// that bound is zero. A hook that swaps from an empty range
+    /// ([`HookHandler::swaps_from_empty_range`]) is queried at zero active liquidity too.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         let zero_for_one = params.token_in().address < params.token_out().address;
         if let Some(hook) = &self.hook {
@@ -1728,7 +1777,7 @@ impl ProtocolSim for UniswapV4State {
                 ));
             }
         }
-        if self.liquidity == 0 {
+        if self.lacks_liquidity() {
             return Err(SimulationError::FatalError("No liquidity".to_string()));
         }
 
@@ -1749,10 +1798,6 @@ impl ProtocolSim for UniswapV4State {
                 min_amount_in: _,
                 max_amount_in: _,
             } => {
-                if self.liquidity == 0 {
-                    return Err(SimulationError::FatalError("No liquidity".to_string()));
-                }
-
                 let (amount_in, amount_out, swap_result) = clmm_swap_to_price(
                     self.sqrt_price,
                     &self.ticks,
@@ -1770,6 +1815,16 @@ impl ProtocolSim for UniswapV4State {
                         )
                     },
                 )?;
+
+                let (amount_in, amount_out, swap_result) =
+                    match self.hook_input_bound(zero_for_one, &biguint_to_uint(&amount_in)?)? {
+                        Some((bound, result)) => (
+                            u256_to_biguint(bound),
+                            u256_to_biguint(result.amount_calculated.unsigned_abs()),
+                            result,
+                        ),
+                        None => (amount_in, amount_out, swap_result),
+                    };
 
                 let new_state = self.clone_post_swap(
                     swap_result.sqrt_price,
@@ -1795,7 +1850,7 @@ impl ProtocolSim for UniswapV4State {
                 return Ok(None);
             }
         }
-        if self.liquidity == 0 {
+        if self.lacks_liquidity() {
             return Ok(None);
         }
         let fee_pips = self
@@ -1813,7 +1868,12 @@ impl ProtocolSim for UniswapV4State {
                 self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit), None, None)
             },
         )?;
-        Ok(res.map(|(ai, ao)| (*ai.as_limbs(), *ao.as_limbs())))
+        let Some((amount_in, amount_out)) = res else { return Ok(None) };
+        let (amount_in, amount_out) = match self.hook_input_bound(zero_for_one, &amount_in)? {
+            Some((bound, result)) => (bound, result.amount_calculated.unsigned_abs()),
+            None => (amount_in, amount_out),
+        };
+        Ok(Some((*amount_in.as_limbs(), *amount_out.as_limbs())))
     }
 
     /// Forwards the execution block to the pool's hook, the only part of a V4 pool whose quoting

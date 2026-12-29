@@ -541,6 +541,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "bsc-pancakeswap-infinity-cl-dual-yield"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base-pancakeswap-infinity-cl",
+ "getrandom 0.2.17",
+ "hex",
+ "num-bigint",
+ "pancakeswap-infinity-substreams",
+ "rstest",
+ "serde",
+ "serde_qs 0.13.0",
+ "substreams 0.5.22",
+ "substreams-ethereum 0.9.13",
+ "substreams-helper 0.0.2",
+ "tiny-keccak",
+ "tycho-substreams 0.8.3 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
 name = "bsc-pancakeswap-infinity-cl-hooks"
 version = "0.1.1"
 dependencies = [

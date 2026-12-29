@@ -31,6 +31,10 @@ use crate::{
                         hook_handler::CLALPHA_HOOKS_BSC,
                         hook_handler_creator::PancakeswapClAlphaHookCreator,
                     },
+                    pancakeswap_dual_yield::{
+                        hook_handler::DUAL_YIELD_HOOK_BSC,
+                        hook_handler_creator::PancakeswapDualYieldHookCreator,
+                    },
                     pons_v2::{
                         hook_handler::PONS_V2_HOOK_ROBINHOOD,
                         hook_handler_creator::PonsV2HookCreator,
@@ -227,6 +231,11 @@ pub fn initialize_hook_handlers() -> Result<(), SimulationError> {
     for hook in CLALPHA_HOOKS_BSC {
         register_hook_handler(Chain::Bsc, hook, Box::new(PancakeswapClAlphaHookCreator))?;
     }
+    register_hook_handler(
+        Chain::Bsc,
+        DUAL_YIELD_HOOK_BSC,
+        Box::new(PancakeswapDualYieldHookCreator),
+    )?;
 
     // Montra's LaunchHook is deployed on Elysium alone, and only the Elysium manifest of the
     // with-hooks package emits the `montra_*` attributes its creator reads.

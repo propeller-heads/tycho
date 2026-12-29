@@ -57,6 +57,7 @@ HOOK_SYSTEMS = ("uniswap_v4_hooks", "uniswap_v4")
 EXECUTOR_FAMILIES = {
     "uniswap_v4_hooks": "uniswap_v4",
     "pancakeswap_infinity_cl_hooks": "pancakeswap_infinity_cl",
+    "pancakeswap_infinity_cl_dual_yield": "pancakeswap_infinity_cl",
     "rfq:aqua0": "uniswap_v4",
 }
 BIN_POOL_MANAGER_CHAINS = {"base", "bsc"}  # SwapEncoderRegistry::has_bin_pool_manager

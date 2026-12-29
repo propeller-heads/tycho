@@ -1,0 +1,32 @@
+use super::{
+    decode_paused, hook_handler::PancakeswapDualYieldHookHandler, initialized_ticks,
+    PAUSED_ATTRIBUTE,
+};
+use crate::{
+    evm::protocol::uniswap_v4::hooks::{
+        hook_handler::HookHandler,
+        hook_handler_creator::{HookCreationParams, HookHandlerCreator},
+    },
+    protocol::errors::InvalidSnapshotError,
+};
+
+pub struct PancakeswapDualYieldHookCreator;
+
+impl HookHandlerCreator for PancakeswapDualYieldHookCreator {
+    /// Builds a [`PancakeswapDualYieldHookHandler`] from the pool's ticks (the bucket table's
+    /// edges) and its `paused` attribute, absent while the pool is open.
+    fn instantiate_hook_handler(
+        &self,
+        params: HookCreationParams<'_>,
+    ) -> Result<Box<dyn HookHandler>, InvalidSnapshotError> {
+        let paused = params
+            .attributes
+            .get(PAUSED_ATTRIBUTE)
+            .is_some_and(decode_paused);
+        Ok(Box::new(PancakeswapDualYieldHookHandler::new(
+            params.hook_address(),
+            initialized_ticks(params.attributes.iter()),
+            paused,
+        )))
+    }
+}

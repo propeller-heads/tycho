@@ -101,6 +101,7 @@ static EXECUTOR_MAPPING: LazyLock<HashMap<&'static str, &'static str>> = LazyLoc
     map.insert("up_v3", SLIPSTREAMS_BYTECODE_JSON);
     map.insert("pancakeswap_infinity_cl", PANCAKESWAP_INFINITY_BYTECODE_JSON);
     map.insert("pancakeswap_infinity_cl_hooks", PANCAKESWAP_INFINITY_BYTECODE_JSON);
+    map.insert("pancakeswap_infinity_cl_dual_yield", PANCAKESWAP_INFINITY_BYTECODE_JSON);
     map.insert("pancakeswap_infinity_bin", PANCAKESWAP_INFINITY_BYTECODE_JSON);
     map
 });
