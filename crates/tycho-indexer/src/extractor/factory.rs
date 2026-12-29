@@ -830,6 +830,24 @@ mod tests {
         )
     }
 
+    #[test]
+    fn test_stop_block_leaves_a_block_to_extract() {
+        let checked = |start_block, stop_block, resumes_at| {
+            let config = ExtractorConfig { start_block, stop_block, ..Default::default() };
+            checked_stop_block(&config, resumes_at)
+        };
+
+        assert_eq!(checked(5, None, 5), Ok(None));
+        assert_eq!(checked(5, Some(0), 5), Ok(None), "0 follows the chain head");
+        assert_eq!(checked(5, Some(6), 5), Ok(Some(6)));
+        assert_eq!(checked(5, Some(10), 10), Ok(Some(10)), "an earlier run is complete");
+        assert!(checked(5, Some(10), 11).is_err(), "the database is past the stop block");
+        for (start_block, stop_block) in [(5, 5), (5, 4), (-5, -1)] {
+            let empty = checked(start_block, Some(stop_block), start_block);
+            assert!(empty.is_err(), "{start_block}..{stop_block}");
+        }
+    }
+
     // The node of `test_extractors_starting_at_different_blocks_stamp_the_same` in
     // `protocol_extractor.rs`: there every extractor stamps block 8 at S and block 10 at S + 2 µs.
     #[tokio::test]
