@@ -105,6 +105,24 @@ struct ExtractorConfigs {
 }
 
 impl ExtractorConfigs {
+    /// The protocol system of every extractor. Components carry their extractor's name as protocol
+    /// system, so these are the names, not the keys of the config.
+    ///
+    /// Fails when two extractors have one name: they would run one instance, or compete for which
+    /// version of the protocol is active.
+    fn protocol_systems(&self) -> Result<Vec<String>, ExtractionError> {
+        let mut names = HashSet::with_capacity(self.extractors.len());
+        for config in self.extractors.values() {
+            if !names.insert(config.name.clone()) {
+                return Err(ExtractionError::Setup(format!(
+                    "Two extractors are named {}; a protocol runs one extractor",
+                    config.name
+                )));
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
     fn new(extractors: std::collections::HashMap<String, ExtractorConfig>) -> Self {
         Self { extractors }
     }
@@ -674,17 +692,13 @@ async fn create_indexing_tasks(
 ) -> Result<(ExtractionTasks, ServerTasks), ExtractionError> {
     let rpc_client = global_args.rpc.build_client()?;
 
-    let protocol_systems: Vec<String> = extractors_config
-        .extractors
-        .keys()
-        .cloned()
-        .collect();
+    let protocol_systems = extractors_config.protocol_systems()?;
 
     let dci_protocols: Vec<String> = extractors_config
         .extractors
-        .iter()
-        .filter(|(_, cfg)| cfg.dci_plugin.is_some())
-        .map(|(name, _)| name.clone())
+        .values()
+        .filter(|cfg| cfg.dci_plugin.is_some())
+        .map(|cfg| cfg.name.clone())
         .collect();
 
     let (cached_gw, rpc_gw, gw_writer_handle) = GatewayBuilder::new(&global_args.database_url)
