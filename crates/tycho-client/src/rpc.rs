@@ -1580,9 +1580,10 @@ fn saturating_i64(count: usize) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
 }
 
+/// Parses a `Retry-After` header. A time too far away to represent counts as malformed.
 fn parse_retry_value(val: &str) -> Option<SystemTime> {
     if let Ok(secs) = val.parse::<u64>() {
-        return Some(SystemTime::now() + Duration::from_secs(secs));
+        return SystemTime::now().checked_add(Duration::from_secs(secs));
     }
     if let Ok(date) = OffsetDateTime::parse(val, &Rfc2822) {
         return Some(date.into());
