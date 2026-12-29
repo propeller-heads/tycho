@@ -3352,6 +3352,31 @@ mod tests {
         assert!(elapsed <= Duration::from_millis(2000)); // Upper bound for test stability
     }
 
+    #[rstest]
+    #[case::block_before_the_plan_window("version is older than the 5 minute limit on this plan")]
+    #[case::block_not_stored("Could not find Block with id `Number((Ethereum, 101))`!")]
+    #[case::block_not_received_yet(
+        "Could not find Version with id `Block(Number((Ethereum, 101)))`!"
+    )]
+    #[tokio::test]
+    async fn test_answer_without_the_requested_block_asks_for_a_later_one(#[case] body: &str) {
+        let mut server = Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/v1/protocol_state")
+            .with_status(404)
+            .with_body(body)
+            .create_async()
+            .await;
+        let client =
+            HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default()).unwrap();
+
+        let result = client
+            .get_protocol_states(ProtocolStatesParams::new(Chain::Ethereum, "uniswap_v2"))
+            .await;
+
+        assert!(matches!(result, Err(RPCError::StaleBlock(_))), "{result:?}");
+    }
+
     #[tokio::test]
     async fn test_make_post_request_permanent_error() {
         let mut server = Server::new_async().await;
