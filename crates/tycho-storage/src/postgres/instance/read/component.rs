@@ -1252,6 +1252,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_bound_components_do_not_come_from_the_active_index_unit() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+        db_fixtures::insert_instance_component(&mut conn, s.curve, "a", &[b("0x01")]).await;
+        let indexed = indexed(&mut conn).await;
+        let next = db_fixtures::insert_instance(&mut conn, s.curve_system_id, "0.0.2").await;
+        db_fixtures::insert_instance_component(&mut conn, next, "z", &[b("0x01")]).await;
+        let bound = indexed.bound_to("vm:curve", next);
+
+        for (gateway, expected) in [(&bound, "z"), (&indexed, "a")] {
+            let (found, total) = components(gateway, &mut conn, Some("vm:curve"), None, None, None)
+                .await
+                .expect("reading the components failed");
+
+            assert_eq!(external_ids(&found), vec![expected]);
+            assert_eq!(total, Some(1));
+        }
+    }
+
+    #[tokio::test]
     async fn test_components_by_id_skip_the_index() {
         let mut conn = instance_test_connection().await;
         let s = setup(&mut conn).await;

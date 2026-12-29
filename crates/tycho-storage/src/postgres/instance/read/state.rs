@@ -364,9 +364,7 @@ mod tests {
         Bytes,
     };
 
-    use super::{
-        active_instance_limits, current_state_rows, history_state_rows, resolve_version, ReadAt,
-    };
+    use super::{current_state_rows, history_state_rows, resolve_version, ReadAt};
     use crate::postgres::{
         db_fixtures,
         instance::{
@@ -1370,11 +1368,7 @@ mod tests {
                         async move {
                             // Repeats the statements of `states_of` in its order, to move the row
                             // between them. Keep it in step when `states_of` changes.
-                            let active = active_instance_limits("vm:curve", reader)
-                                .await
-                                .unwrap()
-                                .expect("vm:curve has an active instance");
-                            let read = resolve_version(&active, Some(&at(recent(2))), reader)
+                            let read = resolve_version(s.curve, Some(&at(recent(2))), reader)
                                 .await
                                 .unwrap();
                             let (ts, head) = (recent(2), recent(3));
@@ -1382,14 +1376,14 @@ mod tests {
                             if gap == Gap::BeforeCurrentQuery {
                                 move_x_to_history(writer, s.curve, a).await;
                             }
-                            let mut rows = current_state_rows(active.id, None, Some(ts), reader)
+                            let mut rows = current_state_rows(s.curve, None, Some(ts), reader)
                                 .await
                                 .unwrap();
                             if gap == Gap::BetweenQueries {
                                 move_x_to_history(writer, s.curve, a).await;
                             }
                             rows.extend(
-                                history_state_rows(active.id, None, ts, head, reader)
+                                history_state_rows(s.curve, None, ts, head, reader)
                                     .await
                                     .unwrap(),
                             );

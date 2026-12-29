@@ -172,8 +172,36 @@ impl PostgresGatewayNew {
 
 #[cfg(test)]
 mod tests {
+    use diesel_async::RunQueryDsl;
+
     use super::*;
-    use crate::postgres::{db_fixtures, testing::run_against_db};
+    use crate::postgres::{
+        db_fixtures,
+        testing::{instance_test_connection, run_against_db},
+    };
+
+    #[tokio::test]
+    async fn test_read_instance_of_a_bound_gateway_runs_no_query() {
+        let mut conn = instance_test_connection().await;
+        db_fixtures::insert_protocol_system(&mut conn, "vm:curve".to_string()).await;
+        let unbound = PostgresGatewayNew::from_connection(&mut conn).await;
+        let bound = unbound.bound_to("vm:curve", InstanceId(7));
+        // An error aborts the transaction of the test: every later query fails.
+        diesel::sql_query("SELECT 1 / 0")
+            .execute(&mut conn)
+            .await
+            .expect_err("dividing by zero must fail");
+
+        let read = bound
+            .read_instance("vm:curve", &mut conn)
+            .await;
+        let queried = unbound
+            .read_instance("vm:curve", &mut conn)
+            .await;
+
+        assert_eq!(read, Ok(Some(InstanceId(7))));
+        assert!(queried.is_err(), "{queried:?}");
+    }
 
     #[tokio::test]
     async fn test_serial_db_new_gateway_resolves_known_names() {

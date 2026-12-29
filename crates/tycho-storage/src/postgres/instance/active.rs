@@ -345,49 +345,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_active_instance_limits_has_the_extraction_state() {
+    async fn test_instance_limits_has_the_extraction_state() {
         let mut conn = instance_test_connection().await;
         let setup = setup_protocols(&mut conn).await;
         db_fixtures::set_instance_head(&mut conn, setup.curve, day(2)).await;
         db_fixtures::set_instance_head(&mut conn, setup.uniswap_v4, day(3)).await;
 
-        let found = active_instance_limits("vm:curve", &mut conn)
+        let found = instance_limits(setup.curve, &mut conn)
             .await
             .unwrap();
 
-        assert_eq!(found.map(|i| (i.id, i.head)), Some((setup.curve, Some(day(2)))));
+        assert_eq!(found.head, Some(day(2)));
     }
 
     #[tokio::test]
-    async fn test_active_instance_limits_without_extraction_state() {
+    async fn test_instance_limits_without_extraction_state() {
         let mut conn = instance_test_connection().await;
         let setup = setup_protocols(&mut conn).await;
 
-        let found = active_instance_limits("vm:curve", &mut conn)
+        let found = instance_limits(setup.curve, &mut conn)
             .await
             .unwrap();
 
-        assert_eq!(found.map(|i| (i.id, i.head)), Some((setup.curve, None)));
+        assert_eq!(found.head, None);
     }
 
     #[tokio::test]
-    async fn test_active_instance_limits_of_an_inactive_or_unknown_protocol() {
+    async fn test_instance_limits_of_an_unknown_instance_is_not_found() {
         let mut conn = instance_test_connection().await;
-        setup_protocols(&mut conn).await;
 
-        let inactive = active_instance_limits("vm:old", &mut conn)
-            .await
-            .unwrap();
-        let unknown = active_instance_limits("not-a-protocol", &mut conn)
-            .await
-            .unwrap();
+        let result = instance_limits(InstanceId(-1), &mut conn).await;
 
-        assert_eq!(inactive, None);
-        assert_eq!(unknown, None);
+        assert!(matches!(result, Err(StorageError::NotFound(..))), "{result:?}");
     }
 
     #[tokio::test]
-    async fn test_active_instance_limits_has_the_base_block() {
+    async fn test_instance_limits_has_the_base_block() {
         let mut conn = instance_test_connection().await;
         let setup = setup_protocols(&mut conn).await;
         diesel::update(protocol_instance::table.filter(protocol_instance::id.eq(setup.curve)))
@@ -396,13 +389,11 @@ mod tests {
             .await
             .unwrap();
 
-        let curve = active_instance_limits("vm:curve", &mut conn)
+        let curve = instance_limits(setup.curve, &mut conn)
             .await
-            .unwrap()
             .unwrap();
-        let uniswap_v4 = active_instance_limits("uniswap_v4", &mut conn)
+        let uniswap_v4 = instance_limits(setup.uniswap_v4, &mut conn)
             .await
-            .unwrap()
             .unwrap();
 
         assert_eq!(curve.base, Some(day(1)));
@@ -410,7 +401,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_active_instance_limits_has_the_history_horizon() {
+    async fn test_instance_limits_has_the_history_horizon() {
         let mut conn = instance_test_connection().await;
         let setup = setup_protocols(&mut conn).await;
         diesel::sql_query("UPDATE partition_retention_config SET retention = '7 days'")
@@ -422,12 +413,10 @@ mod tests {
             .await
             .unwrap();
 
-        let found = active_instance_limits("vm:curve", &mut conn)
+        let found = instance_limits(setup.curve, &mut conn)
             .await
-            .unwrap()
             .unwrap();
 
-        assert_eq!(found.id, setup.curve);
         assert_eq!(found.history_horizon, expected);
     }
 }
