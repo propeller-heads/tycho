@@ -1,3 +1,10 @@
+## [0.582.0](https://github.com/propeller-heads/tycho/compare/0.581.1...0.582.0) (2026-12-29)
+
+
+### Features
+
+* **execution:** register the deployed LiquidFi executors ([189a431](https://github.com/propeller-heads/tycho/commit/189a4311f0eff54dd7cddb6dc250feabc6f0efee))
+
 ## [0.581.1](https://github.com/propeller-heads/tycho/compare/0.581.0...0.581.1) (2026-12-28)
 
 
