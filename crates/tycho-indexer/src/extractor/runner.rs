@@ -317,6 +317,8 @@ pub struct ExtractorRunner {
     /// If `None` the default tokio runtime will be used.
     runtime_handle: Option<Handle>,
     partial_blocks: bool,
+    /// The stop block of the stream's request, `None` when the stream follows the chain head.
+    stop_block: Option<u64>,
 }
 
 impl ExtractorRunner {
@@ -327,8 +329,17 @@ impl ExtractorRunner {
         stop_rx: oneshot::Receiver<()>,
         runtime_handle: Option<Handle>,
         partial_blocks: bool,
+        stop_block: Option<u64>,
     ) -> Self {
-        ExtractorRunner { extractor, substreams, state, stop_rx, runtime_handle, partial_blocks }
+        ExtractorRunner {
+            extractor,
+            substreams,
+            state,
+            stop_rx,
+            runtime_handle,
+            partial_blocks,
+            stop_block,
+        }
     }
 
     pub fn run(mut self) -> JoinHandle<Result<(), ExtractionError>> {
@@ -344,7 +355,19 @@ impl ExtractorRunner {
             .unwrap_or_else(|| Handle::current());
 
         runtime.spawn(async move {
-            let result = self.process_stream().await;
+            let mut result = self.process_stream().await;
+            if result.is_err() {
+                // The next run starts at the stored cursor. A write that is still queued could land
+                // after that run's writes and move the cursor back.
+                if let Err(err) = self
+                    .extractor
+                    .join_queued_commit()
+                    .await
+                {
+                    error!(error = %err, "The queued commit of a failed extractor failed too");
+                    result = Err(err);
+                }
+            }
             let ExtractorRunner { extractor, substreams, .. } = self;
             // Close the substreams connection now, so a restart never holds two of them.
             drop(substreams);
@@ -357,7 +380,8 @@ impl ExtractorRunner {
     }
 
     /// Feeds the stream's blocks to the extractor until a stop signal, the end of the stream or
-    /// an error. Shuts the extractor down on a stop signal.
+    /// an error. Shuts the extractor down on a stop signal, and finishes it when the stream ends
+    /// at its stop block (see [`Self::finish_at_stop_block`]).
     async fn process_stream(&mut self) -> Result<(), ExtractionError> {
         let id = self.extractor.get_id();
         let slow_client_removals = slow_client_removals(&id);
@@ -479,6 +503,13 @@ impl ExtractorRunner {
                                 }
                             }
                             Some(Ok(BlockResponse::Ended)) => {
+                                let finish =
+                                    Self::finish_at_stop_block(extractor.as_ref(), self.stop_block);
+                                if let Err(err) = finish.await {
+                                    error!(error = %err, "Failed to finish at the stream end");
+                                    tracing::Span::current().record("otel.status_code", "error");
+                                    return Err(err);
+                                }
                                 tracing::Span::current().record("otel.status_code", "ok");
                                 return Ok(false);
                             }
@@ -501,6 +532,39 @@ impl ExtractorRunner {
                 break Ok(());
             }
         }
+    }
+
+    /// Finishes `extractor` after its stream ended, or fails when the stream did not end at
+    /// `stop_block`.
+    ///
+    /// Substreams ends a stream on its own only at the stop block of the request, which is
+    /// exclusive: the last block it sends is `stop_block - 1`. The stream reached its stop block
+    /// when that is the last block the extractor processed, in this run or in the run whose
+    /// cursor it resumed from. Any other end, and every end without a stop block, is an error,
+    /// so the supervisor restarts the extractor from its cursor.
+    async fn finish_at_stop_block(
+        extractor: &dyn Extractor,
+        stop_block: Option<u64>,
+    ) -> Result<(), ExtractionError> {
+        let id = extractor.get_id();
+        let Some(last_requested) = stop_block.and_then(|stop_block| stop_block.checked_sub(1))
+        else {
+            return Err(ExtractionError::SubstreamsError(format!(
+                "{id}: stream ended without a stop block"
+            )));
+        };
+        let last_block = extractor
+            .get_last_processed_block()
+            .await
+            .map(|block| block.number);
+        if last_block != Some(last_requested) {
+            return Err(ExtractionError::SubstreamsError(format!(
+                "{id}: stream ended after block {last_block:?}, not after block {last_requested}, \
+                 the last one before the stop block"
+            )));
+        }
+        info!(last_block = last_requested, "ExtractorReachedStopBlock");
+        extractor.finish_at_stop_block().await
     }
 
     /// Processes block-scoped data from the stream: always sends the input to the extractor,
@@ -746,6 +810,7 @@ mod test {
             stop_rx,
             None,
             false,
+            None,
         );
 
         let run_handle = runner.run();
@@ -761,6 +826,123 @@ mod test {
         extractor_dropped_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the extractor is freed in the background");
+    }
+
+    /// An extractor whose last processed block is `last_block`, and that expects `finishes`
+    /// calls to `finish_at_stop_block`, each answered with `finish`.
+    fn extractor_at(
+        last_block: Option<u64>,
+        finishes: usize,
+        finish: fn() -> Result<(), ExtractionError>,
+    ) -> MockExtractor {
+        let mut mock = MockExtractor::new();
+        mock.expect_get_id()
+            .returning(|| ExtractorIdentity::new(Chain::Ethereum, "test"));
+        mock.expect_wait_for_capacity()
+            .returning(|| ());
+        mock.expect_handle_tick_scoped_data()
+            .returning(|_| Ok(None));
+        mock.expect_get_last_processed_block()
+            .returning(move || last_block.map(crate::testing::block));
+        mock.expect_finish_at_stop_block()
+            .times(finishes)
+            .returning(finish);
+        mock
+    }
+
+    /// Runs `extractor` over a stream of one block that then ends, as Substreams ends a stream
+    /// at its stop block, and returns the runner's result.
+    async fn run_until_stream_end(
+        extractor: MockExtractor,
+        stop_block: Option<u64>,
+    ) -> Result<(), ExtractionError> {
+        let stream = SubstreamsStream::from_stream(futures03::stream::iter([
+            Ok(BlockResponse::New(make_block_scoped_data(false, None, None))),
+            Ok(BlockResponse::Ended),
+        ]));
+        let (_stop_tx, stop_rx) = oneshot::channel();
+        let runner = ExtractorRunner::new(
+            Arc::new(extractor),
+            stream,
+            RunnerState::default(),
+            stop_rx,
+            None,
+            false,
+            stop_block,
+        );
+        tokio::time::timeout(Duration::from_secs(5), runner.run())
+            .await
+            .expect("the runner ends with its stream")
+            .expect("the runner does not panic")
+    }
+
+    #[tokio::test]
+    async fn test_stream_end_at_the_stop_block_finishes_the_extractor() {
+        // The stop block is exclusive, so a stream that stops at block 10 ends after block 9.
+        let extractor = extractor_at(Some(9), 1, || Ok(()));
+
+        let result = run_until_stream_end(extractor, Some(10)).await;
+
+        assert_eq!(result, Ok(()));
+    }
+
+    #[rstest::rstest]
+    #[case::before_the_stop_block(Some(8), Some(10))]
+    #[case::past_the_stop_block(Some(10), Some(10))]
+    #[case::without_a_processed_block(None, Some(10))]
+    #[case::without_a_stop_block(Some(9), None)]
+    #[case::at_a_stop_block_of_zero(None, Some(0))]
+    #[tokio::test]
+    async fn test_stream_end_anywhere_else_fails_without_finishing(
+        #[case] last_block: Option<u64>,
+        #[case] stop_block: Option<u64>,
+    ) {
+        let mut extractor = extractor_at(last_block, 0, || Ok(()));
+        extractor
+            .expect_join_queued_commit()
+            .returning(|| Ok(()));
+
+        let result = run_until_stream_end(extractor, stop_block).await;
+
+        let Err(ExtractionError::SubstreamsError(message)) = &result else {
+            panic!("unexpected result: {result:?}");
+        };
+        assert!(message.contains("stream ended"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_failed_finish_at_the_stop_block_fails_the_runner() {
+        let not_final = || Err(ExtractionError::ReorgBufferError("block 9 is not final".into()));
+        let mut extractor = extractor_at(Some(9), 1, not_final);
+        extractor
+            .expect_join_queued_commit()
+            .returning(|| Ok(()));
+
+        let result = run_until_stream_end(extractor, Some(10)).await;
+
+        assert_eq!(
+            result,
+            Err(ExtractionError::ReorgBufferError("block 9 is not final".into())),
+            "the supervisor restarts the extractor"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_failed_runner_reports_its_failed_queued_commit() {
+        let fenced = || {
+            ExtractionError::Storage(tycho_common::storage::StorageError::Fenced {
+                claimed: 1,
+                current: 2,
+            })
+        };
+        let mut extractor = extractor_at(Some(8), 0, || Ok(()));
+        extractor
+            .expect_join_queued_commit()
+            .returning(move || Err(fenced()));
+
+        let result = run_until_stream_end(extractor, Some(10)).await;
+
+        assert_eq!(result, Err(fenced()), "the supervisor must see that the writer was fenced");
     }
 
     #[tokio::test]

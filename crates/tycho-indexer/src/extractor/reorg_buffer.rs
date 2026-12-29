@@ -182,14 +182,25 @@ where
         &mut self,
         drain_upto_block_height: u64,
     ) -> Result<Vec<Arc<B>>, StorageError> {
-        let drained: Vec<Arc<B>> = self
-            .drain_blocks_until(drain_upto_block_height)?
+        let drained = self.drain_blocks_until(drain_upto_block_height)?;
+        Ok(self.move_into_committing(drained))
+    }
+
+    /// Moves every buffered block into the committing section, like
+    /// [`ReorgBuffer::drain_into_committing`], and returns them oldest first.
+    pub fn drain_all_into_committing(&mut self) -> Vec<Arc<B>> {
+        let drained = std::mem::take(&mut self.block_messages);
+        self.move_into_committing(drained)
+    }
+
+    fn move_into_committing(&mut self, drained: impl IntoIterator<Item = B>) -> Vec<Arc<B>> {
+        let drained: Vec<Arc<B>> = drained
             .into_iter()
             .map(Arc::new)
             .collect();
         self.committing_blocks
             .extend(drained.iter().cloned());
-        Ok(drained)
+        drained
     }
 
     /// Drops every retained block at or below `flushed_block_height` and returns them, oldest

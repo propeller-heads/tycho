@@ -206,6 +206,23 @@ pub trait Extractor: Send + Sync {
     /// Returns an [`ExtractionError`] if part of that work fails. The stream cursor in the
     /// database then still marks where the next process resumes.
     async fn shutdown(&self) -> Result<(), ExtractionError>;
+
+    /// Waits until the last queued commit ended. A failed extractor calls it before the next one
+    /// reads the cursor. Writes nothing new.
+    ///
+    /// # Errors
+    /// Returns the [`ExtractionError`] the commit failed with.
+    async fn join_queued_commit(&self) -> Result<(), ExtractionError>;
+
+    /// Writes every block the extractor holds, once its stream reached the stop block and sends
+    /// no more, and returns once the database holds them. Writes nothing while the extractor
+    /// follows a leader, which writes those blocks.
+    ///
+    /// # Errors
+    /// Returns [`ExtractionError::ReorgBufferError`] and writes nothing when a held block is not
+    /// final yet, or when the leader has not committed the last block yet. Returns another
+    /// [`ExtractionError`] when a write fails.
+    async fn finish_at_stop_block(&self) -> Result<(), ExtractionError>;
 }
 
 #[automock]

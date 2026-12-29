@@ -575,19 +575,15 @@ impl ExtractorFactory {
             }
         }
 
+        let stop_block = checked_stop_block(&self.config, start_block)?;
         let stream = SubstreamsStream::new(
             endpoint,
             None, // No cursor on fresh start.
             Some(spkg),
             self.config.module_name.clone(),
             start_block,
-            u64::try_from(self.config.stop_block.unwrap_or(0)).map_err(|_overflow| {
-                ExtractionError::Setup(format!(
-                    "stop block {:?} must not be negative",
-                    self.config.stop_block
-                ))
-            })?,
-            false, // final_block_only: not exposed in config, always false.
+            stop_block.unwrap_or(0), // Substreams follows the chain head on a stop block of 0.
+            false,                   // final_block_only: not exposed in config, always false.
             extractor.get_id().to_string(),
             self.partial_blocks,
         );
@@ -599,6 +595,7 @@ impl ExtractorFactory {
             stop_rx,
             self.runtime_handle.clone(),
             self.partial_blocks,
+            stop_block,
         ))
     }
 
@@ -724,6 +721,31 @@ pub async fn check_stored_block(
     }
 }
 
+/// Returns the exclusive stop block of `config`, or `None` when the extractor follows the chain
+/// head: without a stop block or with 0, as in Substreams.
+///
+/// Fails when the configured range holds no block, and when `start_block`, where this run starts,
+/// is past the stop block, because the database then holds a later range.
+fn checked_stop_block(
+    config: &ExtractorConfig,
+    start_block: i64,
+) -> Result<Option<u64>, ExtractionError> {
+    let stop_block = config.stop_block.unwrap_or(0);
+    if stop_block == 0 {
+        return Ok(None);
+    }
+    match u64::try_from(stop_block) {
+        Ok(checked) if stop_block > config.start_block && stop_block >= start_block => {
+            Ok(Some(checked))
+        }
+        _ => Err(ExtractionError::Setup(format!(
+            "Extractor {} has no block to extract before stop block {stop_block}: it is configured \
+             to start at block {} and resumes at block {start_block}",
+            config.name, config.start_block
+        ))),
+    }
+}
+
 async fn ensure_spkg(spkg_path: &str, s3_bucket: Option<&str>) -> Result<(), ExtractionError> {
     if !Path::new(spkg_path).exists() {
         download_file_from_s3(
@@ -806,6 +828,24 @@ mod tests {
             Bytes::from(number.saturating_sub(1)).lpad(32, 0),
             ts,
         )
+    }
+
+    #[test]
+    fn test_stop_block_leaves_a_block_to_extract() {
+        let checked = |start_block, stop_block, resumes_at| {
+            let config = ExtractorConfig { start_block, stop_block, ..Default::default() };
+            checked_stop_block(&config, resumes_at)
+        };
+
+        assert_eq!(checked(5, None, 5), Ok(None));
+        assert_eq!(checked(5, Some(0), 5), Ok(None), "0 follows the chain head");
+        assert_eq!(checked(5, Some(6), 5), Ok(Some(6)));
+        assert_eq!(checked(5, Some(10), 10), Ok(Some(10)), "an earlier run is complete");
+        assert!(checked(5, Some(10), 11).is_err(), "the database is past the stop block");
+        for (start_block, stop_block) in [(5, 5), (5, 4), (-5, -1)] {
+            let empty = checked(start_block, Some(stop_block), start_block);
+            assert!(empty.is_err(), "{start_block}..{stop_block}");
+        }
     }
 
     // The node of `test_extractors_starting_at_different_blocks_stamp_the_same` in
