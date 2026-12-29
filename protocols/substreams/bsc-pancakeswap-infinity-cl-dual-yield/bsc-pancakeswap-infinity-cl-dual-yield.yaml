@@ -1,0 +1,83 @@
+specVersion: v0.1.0
+package:
+  name: "bsc_pancakeswap_infinity_cl_dual_yield"
+  version: v0.1.0
+  url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/bsc-pancakeswap-infinity-cl-dual-yield"
+
+protobuf:
+  files:
+    - tycho/evm/v1/entity.proto
+    - tycho/evm/v1/common.proto
+    - tycho/evm/v1/utils.proto
+  importPaths:
+    - ../../../proto
+  excludePaths:
+    - sf/substreams
+    - sf/firehose
+    - google
+    - tycho
+
+binaries:
+  default:
+    type: wasm/rust-v1
+    file: ../target/wasm32-unknown-unknown/release/bsc_pancakeswap_infinity_cl_dual_yield.wasm
+
+# initialBlock 138486170 is the BNB block the DualYieldHook was deployed in; no DualYieldHook pool
+# can be older.
+modules:
+  - name: map_dual_yield_pools_created
+    kind: map
+    initialBlock: 138486170
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:tycho.evm.v1.BlockEntityChanges
+
+  - name: store_dual_yield_pools
+    kind: store
+    initialBlock: 138486170
+    updatePolicy: append
+    valueType: string
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+
+  - name: store_dual_yield_state
+    kind: store
+    initialBlock: 138486170
+    updatePolicy: set
+    valueType: bytes
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_dual_yield_pools
+
+  - name: map_dual_yield_changes
+    kind: map
+    initialBlock: 138486170
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_dual_yield_pools
+      - store: store_dual_yield_state
+    output:
+      type: proto:tycho.evm.v1.BlockEntityChanges
+
+  - name: map_dual_yield_protocol_changes
+    kind: map
+    initialBlock: 138486170
+    inputs:
+      - source: sf.ethereum.type.v2.Block
+      - map: map_dual_yield_pools_created
+      - map: map_dual_yield_changes
+    output:
+      type: proto:tycho.evm.v1.BlockChanges
+
+params:
+  # DualYieldHook on BNB, verified on BscScan, with the CLPoolManager and Vault it serves, without
+  # 0x prefix like the CL manifests. Every module takes the same deployment.
+  map_dual_yield_pools_created: "pool_manager=a0FfB9c1CE1Fe56963B0321B32E7A0302114058b&vault=238a358808379702088667322f80aC48bAd5e6c4&hook=8BE8c1eE2a0A401e89d681c4Db05DA60e49F2BAC"
+  store_dual_yield_pools: "pool_manager=a0FfB9c1CE1Fe56963B0321B32E7A0302114058b&vault=238a358808379702088667322f80aC48bAd5e6c4&hook=8BE8c1eE2a0A401e89d681c4Db05DA60e49F2BAC"
+  store_dual_yield_state: "pool_manager=a0FfB9c1CE1Fe56963B0321B32E7A0302114058b&vault=238a358808379702088667322f80aC48bAd5e6c4&hook=8BE8c1eE2a0A401e89d681c4Db05DA60e49F2BAC"
+  map_dual_yield_changes: "pool_manager=a0FfB9c1CE1Fe56963B0321B32E7A0302114058b&vault=238a358808379702088667322f80aC48bAd5e6c4&hook=8BE8c1eE2a0A401e89d681c4Db05DA60e49F2BAC"

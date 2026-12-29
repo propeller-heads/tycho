@@ -9,7 +9,7 @@ use substreams_helper::hex::Hexable;
 use tycho_substreams::prelude::*;
 
 use super::dual_yield::{
-    pool_key, read_pool, tokens_key, tx_writes, Addresses, PoolView, Scope, POOLS_KEY,
+    pool_key, read_pool, tokens_key, tx_writes, HookDeployment, PoolView, Scope, POOLS_KEY,
 };
 
 /// The state changes of every `DualYieldHook` pool a transaction touched, the `ticks`,
@@ -32,26 +32,24 @@ pub fn map_dual_yield_changes(
     pools: StoreGetArray<String>,
     state: StoreGetRaw,
 ) -> Result<BlockEntityChanges, substreams::errors::Error> {
-    let addresses = Addresses::from_params("map_dual_yield_changes", &params)?;
+    let deployment = HookDeployment::parse("map_dual_yield_changes", &params)?;
     let changes = block
         .transaction_traces
         .iter()
         .filter(|tx| tx.status == 1)
-        .filter_map(|tx| tx_changes(tx, &addresses, &pools, &state))
+        .filter_map(|tx| tx_changes(tx, &deployment, &pools, &state))
         .collect();
     Ok(BlockEntityChanges { block: None, changes })
 }
 
 fn tx_changes<P: StoreGet<Vec<String>>, S: StoreGet<Vec<u8>>>(
     tx: &eth::TransactionTrace,
-    addresses: &Addresses,
+    deployment: &HookDeployment,
     pools: &P,
     state: &S,
 ) -> Option<TransactionEntityChanges> {
-    let mut builder = TransactionChangesBuilder::new(&tx.into());
-
     let mut touched = BTreeSet::new();
-    for write in tx_writes(tx, addresses, pools) {
+    for write in tx_writes(tx, deployment, pools) {
         match write.scope {
             Scope::Pool(pool_id) => {
                 touched.insert(pool_id);
@@ -63,14 +61,25 @@ fn tx_changes<P: StoreGet<Vec<String>>, S: StoreGet<Vec<u8>>>(
             ),
         }
     }
+    let fee_changes = protocol_fee_changes(tx, &deployment.pool_manager, pools);
+    if touched.is_empty() && fee_changes.is_empty() {
+        return None;
+    }
+
+    let mut builder = TransactionChangesBuilder::new(&tx.into());
     for pool_id in &touched {
         let before = read_pool(state, tx.begin_ordinal, pool_id);
         let after = read_pool(state, tx.end_ordinal, pool_id);
-        let tokens = state.get_at(tx.end_ordinal, tokens_key(pool_id));
-        add_pool_changes(&mut builder, pool_id, &before, &after, tokens.as_deref());
+        add_pool_changes(&mut builder, pool_id, &before, &after, || {
+            let key = tokens_key(pool_id);
+            state
+                .get_at(tx.end_ordinal, &key)
+                .unwrap_or_else(|| panic!("no {key} for a pool with buckets"))
+        });
     }
-
-    add_protocol_fee_changes(&mut builder, tx, &addresses.pool_manager, pools);
+    for change in &fee_changes {
+        builder.add_entity_change(change);
+    }
 
     let built = builder.build()?;
     Some(TransactionEntityChanges {
@@ -81,13 +90,14 @@ fn tx_changes<P: StoreGet<Vec<String>>, S: StoreGet<Vec<u8>>>(
     })
 }
 
-/// What changed in a pool between two views of it.
+/// What changed in a pool between two views of it. `tokens` is read only when the balances
+/// changed, which needs a price, written together with the tokens at `Initialize`.
 fn add_pool_changes(
     builder: &mut TransactionChangesBuilder,
     pool_id: &str,
     before: &PoolView,
     after: &PoolView,
-    tokens: Option<&[u8]>,
+    tokens: impl FnOnce() -> Vec<u8>,
 ) {
     let mut attributes = vec![];
 
@@ -126,7 +136,8 @@ fn add_pool_changes(
     }
 
     let (reserves_before, reserves_after) = (before.reserves(), after.reserves());
-    if let Some(tokens) = tokens.filter(|_| reserves_before != reserves_after) {
+    if reserves_before != reserves_after {
+        let tokens = tokens();
         for (token, balance) in
             [(&tokens[..20], reserves_after.0), (&tokens[20..], reserves_after.1)]
         {
@@ -145,13 +156,13 @@ fn add_pool_changes(
 
 /// `protocol_fees/*` of every `DualYieldHook` pool whose fee the pool manager's owner changed.
 /// The CL package does the same for the pools in its own store.
-fn add_protocol_fee_changes<P: StoreGet<Vec<String>>>(
-    builder: &mut TransactionChangesBuilder,
+fn protocol_fee_changes<P: StoreGet<Vec<String>>>(
     tx: &eth::TransactionTrace,
     pool_manager: &[u8],
     pools: &P,
-) {
-    let Some(receipt) = tx.receipt.as_ref() else { return };
+) -> Vec<EntityChanges> {
+    let mut changes = vec![];
+    let Some(receipt) = tx.receipt.as_ref() else { return changes };
     for log in receipt
         .logs
         .iter()
@@ -159,15 +170,11 @@ fn add_protocol_fee_changes<P: StoreGet<Vec<String>>>(
     {
         let Some(event) = ProtocolFeeUpdated::match_and_decode(log) else { continue };
         let pool_id = event.id.to_vec().to_hex();
-        if pools
-            .get_last(pool_key(&pool_id))
-            .is_none()
-        {
+        if !pools.has_last(pool_key(&pool_id)) {
             continue;
         }
-        let protocol_fee = u32::try_from(event.protocol_fee.to_u64()).unwrap_or(u32::MAX);
-        let (zero2one, one2zero) = split_protocol_fee(protocol_fee);
-        builder.add_entity_change(&EntityChanges {
+        let (zero2one, one2zero) = split_protocol_fee(event.protocol_fee.into());
+        changes.push(EntityChanges {
             component_id: pool_id,
             attributes: vec![
                 attribute("protocol_fees/zero2one".into(), &zero2one.into(), ChangeType::Update),
@@ -175,6 +182,7 @@ fn add_protocol_fee_changes<P: StoreGet<Vec<String>>>(
             ],
         });
     }
+    changes
 }
 
 fn attribute(name: String, value: &BigInt, change: ChangeType) -> Attribute {
@@ -184,39 +192,24 @@ fn attribute(name: String, value: &BigInt, change: ChangeType) -> Attribute {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::variant_modules::{
+    use crate::modules::{
         dual_yield::{
-            bucket_count_key, bucket_key, inflow_paused_key, price_key, vault_key, Bucket,
+            bucket_count_key, bucket_key, inflow_paused_key, price_key, vault_key,
             GLOBAL_INFLOW_PAUSED_KEY, HOOK_PAUSE_SLOT,
         },
-        test_store::FakeStore,
+        test_support::{
+            bucket_word, price, state_store as store, view, FakeStore, DEPLOYMENT, HOOK,
+            POOL_MANAGER, TOKEN0, TOKEN1,
+        },
     };
 
     const POOL: &str = "0xaa";
-    const TOKEN0: [u8; 20] = [0x11; 20];
-    const TOKEN1: [u8; 20] = [0x22; 20];
-
-    fn view(tick: i32, paused: bool, buckets: &[(i32, i32, u128)]) -> PoolView {
-        PoolView {
-            sqrt_price: BigInt::from(1u8) << 96,
-            tick,
-            paused,
-            buckets: buckets
-                .iter()
-                .map(|&(tick_lower, tick_upper, liquidity)| Bucket {
-                    tick_lower,
-                    tick_upper,
-                    liquidity,
-                })
-                .collect(),
-        }
-    }
 
     fn changes(before: &PoolView, after: &PoolView) -> TransactionChanges {
         let tx = eth::TransactionTrace { hash: vec![1; 32], ..Default::default() };
         let mut builder = TransactionChangesBuilder::new(&(&tx).into());
         let tokens = [TOKEN0, TOKEN1].concat();
-        add_pool_changes(&mut builder, POOL, before, after, Some(&tokens));
+        add_pool_changes(&mut builder, POOL, before, after, || tokens);
         builder.build().unwrap_or_default()
     }
 
@@ -331,13 +324,6 @@ mod tests {
         );
     }
 
-    const HOOK: [u8; 20] = [0x8b; 20];
-    const POOL_MANAGER: [u8; 20] = [0xa0; 20];
-
-    fn addresses() -> Addresses {
-        Addresses { pool_manager: POOL_MANAGER.to_vec(), hook: HOOK.to_vec() }
-    }
-
     /// `(key, ordinal, value)` writes to `store_dual_yield_state`.
     type StateWrites = Vec<(String, u64, Vec<u8>)>;
 
@@ -349,44 +335,36 @@ mod tests {
             (POOLS_KEY, 1, vec!["0xaa".to_string(), "0xbb".to_string()]),
             (&vault_key(&[0xda; 20]), 1, vec!["0xaa".to_string()]),
         ]);
-        let mut price = 0i32.to_be_bytes().to_vec();
-        price.extend([1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         let mut count = vec![0u8; 32];
         count[31] = 1;
-        let mut bucket = vec![0u8; 32];
-        bucket[10..26].copy_from_slice(&1_000u128.to_be_bytes());
-        bucket[26..29].copy_from_slice(&10i32.to_be_bytes()[1..]);
-        bucket[29..32].copy_from_slice(&(-10i32).to_be_bytes()[1..]);
         let mut state = vec![];
         for pool in ["0xaa", "0xbb"] {
-            state.push((price_key(pool), 1, price.clone()));
+            state.push((price_key(pool), 1, price(0)));
             state.push((bucket_count_key(pool), 1, count.clone()));
-            state.push((bucket_key(pool, 0), 1, bucket.clone()));
+            state.push((bucket_key(pool, 0), 1, bucket_word(-10, 10, 1_000)));
             state.push((inflow_paused_key(pool), 1, vec![0]));
         }
         (pools, state)
     }
 
-    fn store(writes: &[(String, u64, Vec<u8>)]) -> FakeStore<Vec<u8>> {
-        FakeStore::with(
-            writes
-                .iter()
-                .map(|(key, ordinal, value)| (key.as_str(), *ordinal, value.clone()))
-                .collect(),
-        )
-    }
-
-    fn paused_pools(changes: &TransactionEntityChanges) -> Vec<String> {
-        let mut out: Vec<String> = changes
+    /// `(component, change type, value)` of every `paused` attribute, sorted by component.
+    fn paused_pools(changes: &TransactionEntityChanges) -> Vec<(String, ChangeType, Vec<u8>)> {
+        let mut out: Vec<_> = changes
             .entity_changes
             .iter()
-            .filter(|entity| {
+            .flat_map(|entity| {
                 entity
                     .attributes
                     .iter()
-                    .any(|a| a.name == "paused")
+                    .filter(|a| a.name == "paused")
+                    .map(|a| {
+                        (
+                            entity.component_id.clone(),
+                            ChangeType::from_i32(a.change).unwrap(),
+                            a.value.clone(),
+                        )
+                    })
             })
-            .map(|entity| entity.component_id.clone())
             .collect();
         out.sort();
         out
@@ -416,8 +394,14 @@ mod tests {
             }],
             ..Default::default()
         };
-        let changes = tx_changes(&tx, &addresses(), &pools, &store(&state)).unwrap();
-        assert_eq!(paused_pools(&changes), vec!["0xaa".to_string(), "0xbb".to_string()]);
+        let changes = tx_changes(&tx, &DEPLOYMENT, &pools, &store(&state)).unwrap();
+        assert_eq!(
+            paused_pools(&changes),
+            vec![
+                ("0xaa".to_string(), ChangeType::Creation, vec![1]),
+                ("0xbb".to_string(), ChangeType::Creation, vec![1]),
+            ]
+        );
     }
 
     /// `keccak256("ProtocolFeeUpdated(bytes32,uint24)")`.
@@ -447,13 +431,13 @@ mod tests {
         let tx = eth::TransactionTrace {
             status: 1,
             receipt: Some(eth::TransactionReceipt {
-                // zero2one 49, one2zero 1229, as on pool 0x5682…
+                // A different fee per direction, so a swapped split fails.
                 logs: vec![fee_log(pool_id, 49 | 1229 << 12), fee_log([0xdd; 32], 7)],
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let changes = tx_changes(&tx, &addresses(), &pools, &store(&[])).unwrap();
+        let changes = tx_changes(&tx, &DEPLOYMENT, &pools, &store(&[])).unwrap();
         assert_eq!(changes.entity_changes.len(), 1);
         assert_eq!(changes.entity_changes[0].component_id, pool_id.to_vec().to_hex());
         let mut values: Vec<(String, BigInt)> = changes.entity_changes[0]
