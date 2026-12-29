@@ -2238,6 +2238,7 @@ mod tests {
                     panic!("Expected failures to be raised")
                 }
                 assert_eq!(res.states.len(), 0);
+                assert!(res.new_pairs.is_empty());
             }
         }
     }

@@ -90,6 +90,8 @@ static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| 
         ("elysium-kleos-v3", "ethereum-uniswap-v3-logs-only"),
         ("elysium-elyspump-v3", "ethereum-uniswap-v3-logs-only"),
         ("elysium-stockiumswap-v3", "ethereum-uniswap-v3-logs-only"),
+        ("bsc-lista-v3", "ethereum-uniswap-v3-logs-only"),
+        ("ethereum-lista-v3", "ethereum-uniswap-v3-logs-only"),
         ("unichain-curve", "ethereum-curve"),
         ("base-curve", "ethereum-curve"),
         ("arbitrum-ramses-v3", "polygon-ramses-v3"),

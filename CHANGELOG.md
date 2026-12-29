@@ -1,3 +1,26 @@
+## [0.582.0](https://github.com/propeller-heads/tycho/compare/0.581.1...0.582.0) (2026-12-29)
+
+
+### Features
+
+* **execution:** register the deployed LiquidFi executors ([189a431](https://github.com/propeller-heads/tycho/commit/189a4311f0eff54dd7cddb6dc250feabc6f0efee))
+
+## [0.581.1](https://github.com/propeller-heads/tycho/compare/0.581.0...0.581.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **indexer:** revert giving new DCI params to every component ([18df2e5](https://github.com/propeller-heads/tycho/commit/18df2e558f6c6a8ba1ea7b4f0a787da67a8e34a7))
+
+## [0.581.0](https://github.com/propeller-heads/tycho/compare/0.580.0...0.581.0) (2026-12-28)
+
+
+### Features
+
+* **execution:** route lista_v3 through the deployed UniswapV3Executor ([dbd5fd0](https://github.com/propeller-heads/tycho/commit/dbd5fd0806b1290d138b01ab77d421a9bee08fec))
+* **simulation:** decode lista_v3 pools as UniswapV3State ([33c307c](https://github.com/propeller-heads/tycho/commit/33c307c015846f091968e875f3b219ec557b2e04))
+* **substreams:** index Lista V3 on BSC and Ethereum ([96af222](https://github.com/propeller-heads/tycho/commit/96af222d9cf53c518d2824113b5714cd62c90b68))
+
 ## [0.580.0](https://github.com/propeller-heads/tycho/compare/0.579.0...0.580.0) (2026-12-24)
 
 
