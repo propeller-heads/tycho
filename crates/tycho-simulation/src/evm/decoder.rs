@@ -507,7 +507,12 @@ where
                                 ),
                             )))
                         } else {
-                            Ok(None)
+                            // The removal can name a token the decoder skipped. The pool goes all
+                            // the same, as the consumer knows it.
+                            Ok(state_guard
+                                .components
+                                .get(id)
+                                .map(|held| (id.clone(), held.clone())))
                         }
                     })
                     .collect::<Result<Vec<Option<(String, ProtocolComponent)>>, StreamDecodeError>>(
