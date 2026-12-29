@@ -36,9 +36,9 @@ use crate::{
         reader::{
             clockCall, complianceConfigCall, deskCellOfCall, doorOfCall, doorViewCall,
             laneStateOfCall, poolCodeVersionCall, quoteCall, quoteFillableCall, quoteFromCall,
-            venueCountCall, venueInfoCall, BASECall, CELL_CODEHASHCall, DOOR_CODEHASHCall,
-            DoorView, FRONTCall, LANE_KINDCall, LISTINGCall, Timing, IMPLEMENTATION_SLOT,
-            POOL_VERSION,
+            safetyHooksCall, venueCountCall, venueInfoCall, BASECall, CELL_CODEHASHCall,
+            DOOR_CODEHASHCall, DoorView, FRONTCall, LANE_KINDCall, LISTINGCall, Timing,
+            IMPLEMENTATION_SLOT, POOL_VERSION,
         },
         state::EfficientPropState,
         steps::{
@@ -600,6 +600,7 @@ pub(super) fn record_word_slot(id: u32, word: u64) -> U256 {
 pub(super) enum PoolView {
     CodeVersion,
     ComplianceConfig,
+    SafetyHooks,
     LenderCount,
     /// The lender of this id.
     Lender(u8),
@@ -615,6 +616,7 @@ impl PoolView {
         match <[u8; 4]>::try_from(data.get(..4)?).ok()? {
             poolCodeVersionCall::SELECTOR => Some(Self::CodeVersion),
             complianceConfigCall::SELECTOR => Some(Self::ComplianceConfig),
+            safetyHooksCall::SELECTOR => Some(Self::SafetyHooks),
             venueCountCall::SELECTOR => Some(Self::LenderCount),
             venueInfoCall::SELECTOR => venueInfoCall::abi_decode(data)
                 .ok()
@@ -878,6 +880,8 @@ pub(super) struct FakeListing {
     /// actions the hook screens (bit 1 a swap's caller, bit 2 its recipient) and the hook's type
     /// (0 a list of depositors, 1 the full hook, which a swap asks). No hook by default.
     pub compliance: (Address, u8, u8),
+    /// How many hooks the pool answers to `safetyHooks()`.
+    pub safety_hooks: usize,
     /// The pool's lenders by their ids, which `venueCount()` counts and `venueInfo(uint8)`
     /// answers, reverting for an id past them: one of kind 0 to its hook pair by default.
     pub lenders: Vec<FakeLender>,
@@ -1021,6 +1025,7 @@ impl FakeListing {
             pool: own_pool(id),
             pool_code_version: Some(POOL_VERSION),
             compliance: (Address::ZERO, 0, 0),
+            safety_hooks: 0,
             lenders: vec![FakeLender::of(0)],
             pool_answers: Vec::new(),
             base_index: 0,
@@ -1159,7 +1164,8 @@ impl FakeListing {
                 .unwrap_or(if self.base_index == 0 { 1 } else { 0 }),
             word: word | self.quoted.word,
             depth: [self.quoted.high, U256::ZERO, U256::ZERO, U256::ZERO],
-            stepPpm: self.quoted.step_ppm,
+            // Every listing the front holds names one.
+            stepPpm: if self.quoted.step_ppm == 0 { 10 } else { self.quoted.step_ppm },
             creditMode: self.credit_mode,
             tipCap: self.tip_cap,
             confMul: self.conf_mul,
@@ -2779,6 +2785,9 @@ impl FakeNode {
                     let (hook, mask, hook_type) = listing.compliance;
                     Some((hook, U256::from(mask), U256::from(hook_type)).abi_encode())
                 }
+                PoolView::SafetyHooks => {
+                    Some(vec![Address::repeat_byte(0x5a); listing.safety_hooks].abi_encode())
+                }
                 PoolView::LaneState(side_pair) => self
                     .listings
                     .iter()
@@ -2978,33 +2987,4 @@ fn base_time_override(state: &Value) -> u64 {
         "BaseTime stores whole 200 ms of a second, not {sub}"
     );
     sub
-}
-
-/// Why a poll on Ethereum serves no such listing, whatever its maker's update writes, if it does
-/// not: one of credit mode 3, one reading a print (fence kind PRINT or SESSION, the settings word's
-/// bits 228-229) from no primary source, or from a primary or a backup source (the sources word's
-/// bits 0-31 and 32-63) not among `approved` where that names any, or a tied listing (the settings
-/// word's bits 228-231 equal to 8). `None` where the poll must serve it once one answer writes
-/// what its fill reads and both its tokens are configured, unless it is a SESSION listing whose
-/// phases may meet, which its session word tells.
-pub(super) fn left_out_of_a_poll(
-    credit_mode: u8,
-    settings: U256,
-    sources: U256,
-    approved: &[u32],
-) -> Option<&'static str> {
-    let fence = ((settings >> 228usize) & U256::from(3u8)).to::<u64>();
-    let source = |shift: usize| ((sources >> shift) & U256::from(u32::MAX)).to::<u32>();
-    let (primary, backup) = (source(0), source(32));
-    let approves = |id: u32| approved.is_empty() || approved.contains(&id);
-    let prints = fence == FENCE_PRINT || fence == FENCE_SESSION;
-    if credit_mode > 2 {
-        Some("it has credit mode 3")
-    } else if prints && !(primary != 0 && approves(primary) && (backup == 0 || approves(backup))) {
-        Some("it reads a print from a source not approved")
-    } else if prints && (settings >> 228usize) & U256::from(15u8) == U256::from(8u8) {
-        Some("it is tied")
-    } else {
-        None
-    }
 }

@@ -10,27 +10,103 @@ name its lender by the original venue ID and kind. Two loans in one swap, from t
 one pair, require bit 254 in that direction. Without it such a pool gives each loan from one of
 the two, and each size is quoted at the lender its plan names.
 
-## One lender step
+## What a swap is charged
 
-| Operation | Morpho Blue | Venus | Lista | Aave V3 |
+A charge is the least gas a first fill of its kind in a fresh block, alone in its transaction, was
+measured to cost, on that chain or, where it says so, on any, rounded down to 5,000. It counts the
+whole transaction, net of its refund, less 44,000 for the transaction's base and what surrounds the
+front's call. A fill whose lender's market or tokens were already touched, in its block or by hops
+of its route, can cost less. The fill behind each figure, with its chain, its block or fork and its
+pool, stands beside the constant in `steps.rs` and `state.rs`. A charge ranks a route. Nothing in
+this repository takes a gas limit from it: see [The gas limit](#the-gas-limit).
+
+| Paid from the pool's own tokens | Ethereum | Base | BNB Chain, Arbitrum, Robinhood |
+|---|---:|---:|---:|
+| By the direct lane, on a listing without a credit mode | 91,000 | 91,000 | 91,000 |
+| By the direct lane, on a listing with one | 110,000 | 160,000 | 105,000 |
+| By way of the pool's own swap | 255,000 | 210,000 | 210,000 |
+
+| One lender step | Morpho Blue, Ethereum | Morpho Blue, other chains | Aave V3 | Lista | Venus |
+|---|---:|---:|---:|---:|---:|
+| Repay part of a loan | 470,000 | 420,000 | 725,000 | 710,000 | 1,315,000 |
+| Repay in full and release collateral | 475,000 | 420,000 | 690,000 | 670,000 | 1,250,000 |
+| Release collateral with no debt | 420,000 | 390,000 | 695,000 | 655,000 | 1,260,000 |
+| Take a first loan | 540,000 | 455,000 | 755,000 | 780,000 | 1,700,000 |
+| Add to a loan | 550,000 | 455,000 | 675,000 | 730,000 | 1,475,000 |
+
+Aave V4's steps are charged as Aave V3's and those of a lender this module doesn't know as Morpho
+Blue's: neither was measured, and each reads at least as much. A pool that doesn't answer
+`swapSteps` doesn't say which step a size takes, so a size its lender pays is charged the least of
+that lender's column, and the least of theirs where several are open for the pair.
+
+| Two lender steps, in the order made | Morpho Blue, Ethereum | Morpho Blue, other chains | Aave V3 | Venus |
 |---|---:|---:|---:|---:|
-| Repay part of a loan | 470,000 | 1,240,000 | 685,000 | 630,000 |
-| Repay in full and release collateral | 495,000 | 1,300,000 | 650,000 | 630,000 |
-| Release collateral with no debt | 420,000 | 1,240,000 | 630,000 | 420,000 |
-| Take a first loan | 535,000 | 1,680,000 | 755,000 | 670,000 |
-| Add to a loan | 545,000 | 1,480,000 | 705,000 | 670,000 |
+| Repay in full, first loan | 770,000 | 775,000 | 1,175,000 | 2,410,000 |
+| Release collateral, first loan | 785,000 | 815,000 | 1,320,000 | 2,555,000 |
+| Release collateral, add to a loan | 795,000 | | | 2,445,000 |
+| Repay in full, add to a loan | 725,000 | | | 2,100,000 |
+| Repay in full, repay in part | 650,000 | | | |
+| Repay in full, repay in full | 660,000 | | | |
+| Repay in full, release collateral | 615,000 | | | |
+| Release collateral, release collateral | 595,000 | | | |
+| First loan, first loan | 900,000 | | | |
+| Add to a loan, add to a loan | 900,000 | | | |
+| First loan, add to a loan | 920,000 | | | |
+| Add to a loan, first loan | 875,000 | | | |
 
-Any other eligible lender's step is charged 420,000. The charge ranks a route, and nothing in this
-repository takes a gas limit from it. `gas_limit_addition` is stated apart, 3,500,000 or 4,500,000
-whatever the lender (twice that through the fallback router), and is what a transaction's limit
-needs for the swap.
+Two steps without a figure, among them any two at lenders of different kinds, are charged the
+dearer step's own figure and 115,000. Every pair measured costs more than that.
 
-Morpho Blue's figures stand under the least first fill measured of their kind on Ethereum. Venus's
-are estimates from fewer fills on BNB Chain. Lista's come from swaps at a new BTCB pool on a copy
-of BNB Chain and Aave V3's from swaps at the pool on Base's state, both without the front, plus
-what the front adds. On Base's live pool the first loan at Morpho Blue cost about 528,000, 1% less
-than its charge, and in simulations there a later first loan and a full repayment cost 13 to 15%
-less.
+On top of these:
+
+- Safety hooks of the pool: 150,000 for the first by the direct lane and 60,000 through the pool's
+  swap, 20,000 for each further one, measured with one hook and with three on a fork of Ethereum.
+  Hooks the pool didn't answer are charged nothing.
+- The fallback router: 150,000 where a lender step pays the fill, since the router asks the door
+  for its quote ahead of it. A fill that only reads the lender isn't charged the quote's own read,
+  which wasn't measured. By simulation on Base it added 173,262 more to a first loan at
+  Morpho Blue than `tycho-execution`'s estimator counts. A payback and the other lenders weren't
+  measured through it.
+- A tokenized stock's checks aren't charged. None was measured in a pool.
+
+Where a swap's output at the upper edge of the pool's price band would pass the pool's own tokens,
+the pool reads its lender and then pays from its own tokens. `swapSteps` says so for each size
+(path 2), so the feed holds no width of the band. Such a swap is charged 780,000 at Venus, 410,000
+at Aave V3 and 420,000 at Lista, and at any other lender like every swap from the pool's own tokens.
+The pool doesn't name the lender it read, so a pair of several is charged the dearest of theirs.
+Where a pair has two markets of one lender the pool can read both, which may cost more than one such
+charge: no such pair was measured. Where the pool can use no lender on that side (`maxPoolSteps` 0)
+it reads none, and is charged as if by its own swap alone. After a loan was paid back and new loans
+were shut the pool can name path 2 with a lender it doesn't read, and the fill then costs less than
+its charge.
+
+Morpho Blue's figures come from Ethereum's state and from Base's, Aave V3's from Base's, Venus's and
+Lista's from copies of BNB Chain. Nothing was measured on Robinhood Chain: a swap there is charged
+the least of the other chains'. A live fill that borrowed used 572,200 in all in Base's block
+76,335,538. In Ethereum's block 26,730,221 one used 561,368 in the front's own call,
+before refunds, behind a flash loan at the same Morpho Blue and a trade of the same wstETH. On a
+copy of block 26,726,603, before the pool's upgrade in block 26,736,166, the same loan's front call
+used 602,759 alone, a transaction of 585,795 after refunds, and 557,359 behind calls that touched
+those two and Lido's rate.
+
+## The gas limit
+
+`gas_limit_addition` is what one swap adds to a transaction's gas limit: what the dearest call
+measured needed in hand, and a tenth more.
+
+| What a swap of the pool can do | Limit |
+|---|---:|
+| One lender step at most, or two at Morpho Blue | 3,600,000 |
+| Two lender steps, one of them at another lender | 5,050,000 |
+| Each lender on a pair beside its cheapest to read | 90,000 at Morpho Blue, 380,000 at Aave V3, 1,370,000 at Venus, 850,000 at any other |
+| Safety hooks | 330,000 for the first, 1,100,000 at a pool with a Venus lender, and 110,000 for each further one |
+| A tokenized stock | 160,000 |
+
+A book names the sum of what applies to its pool, the larger of its two sides'. Four hooks are
+counted where the pool didn't answer how many it has. What hooks add at a Venus pool, what a stock's
+checks add and what a lender beside the first three adds are reckoned, not measured. A listing with
+a credit mode names twice its figure through the fallback router, whose quote runs the listing's
+route once more.
 
 ## Between two sampled sizes
 
@@ -54,29 +130,7 @@ less.
   the door names no such size. On Ethereum and BNB Chain a poll asks the doors once a block, and
   again when a maker updates.
 
-## Two Morpho Blue steps
+## Contact
 
-Read the operations in execution order.
-
-| First step | Second step | Net gas |
-|---|---|---:|
-| Repay in full | Repay in part | 645,000 |
-| Repay in full | Repay in full | 650,000 |
-| Repay in full | Release collateral | 610,000 |
-| Release collateral | Release collateral | 585,000 |
-| First loan | First loan | 890,000 |
-| Add to a loan | Add to a loan | 890,000 |
-| First loan | Add to a loan | 915,000 |
-| Add to a loan | First loan | 870,000 |
-| Repay in full | First loan | 760,000 |
-| Release collateral | First loan | 775,000 |
-| Release collateral | Add to a loan | 785,000 |
-| Repay in full | Add to a loan | 715,000 |
-
-A full repayment followed by a first loan on Venus is charged 2,410,000. No other two steps were
-measured together, among them a release followed by a repayment on Morpho Blue. They are charged the
-larger of the two steps' own figures, which a swap that does both costs at least.
-
-The gas limit addition is 3,500,000 for two Morpho Blue steps. A two-step combination involving
-Venus or an unmeasured lender takes 4,500,000. The shared limit takes the larger of the two
-directions' limits.
+integrators@efficientdex.com, also where the protocol's API answers a feed with 429 for minutes on
+end.

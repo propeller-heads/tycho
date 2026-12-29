@@ -15,15 +15,16 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
 use alloy::primitives::{Address, B256, U256, U64};
 use futures::{stream::FuturesUnordered, StreamExt};
-use reqwest::{Client, Url};
+use reqwest::{header::RETRY_AFTER, Client, Url};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::time::Instant;
 use tracing::{debug, warn, Instrument};
 
 use crate::{
@@ -109,6 +110,52 @@ impl Cadence {
 
 /// The largest `/state` answer read, bytes.
 pub(super) const MAX_STATE_BODY: usize = 4 * 1024 * 1024;
+
+/// The longest a URL that answers errors naming no time to wait is left alone between two requests,
+/// after a second for the first and twice as long for each one more.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// The longest an error's `Retry-After` is waited for, so that a wrong one does not take a URL off
+/// for good.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
+
+/// How many errors in a row a URL answered that named no time to wait.
+#[derive(Debug, Default)]
+pub(super) struct Backoff(u32);
+
+impl Backoff {
+    /// How long the URL is left alone after `refusal`, an answer with an error status: as long as
+    /// its `Retry-After` says, in whole seconds, else by [`MAX_BACKOFF`]'s rule.
+    pub(super) fn wait_after(&mut self, refusal: &reqwest::Response) -> Duration {
+        let named = refusal
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|seconds| {
+                seconds
+                    .to_str()
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .map(Duration::from_secs);
+        named.map_or_else(
+            || {
+                let wait = Duration::from_secs(1 << self.0.min(5));
+                self.0 += 1;
+                wait.min(MAX_BACKOFF)
+            },
+            |wait| wait.min(MAX_RETRY_AFTER),
+        )
+    }
+}
+
+/// A state URL's errors, and until when it is not asked for them.
+#[derive(Debug, Default)]
+struct Waiting {
+    backoff: Backoff,
+    until: Option<Instant>,
+}
 
 /// The body of `response`, read up to `cap` bytes: an answer announcing or sending more fails.
 pub(super) async fn capped_body(
@@ -706,6 +753,8 @@ pub(super) struct NextBlockReader {
     pub(super) client: Client,
     #[debug(skip)]
     urls: Arc<[Url]>,
+    /// By URL.
+    waiting: Arc<[Mutex<Waiting>]>,
     /// How the chain spaces its blocks.
     pub(super) cadence: Cadence,
     warned: Arc<Warned>,
@@ -716,26 +765,33 @@ impl NextBlockReader {
     /// so that one URL that hangs does not fail the poll.
     #[cfg(test)]
     pub(super) fn new(urls: Vec<Url>, timeout: Duration) -> Result<Self, FeedError> {
-        Self::new_in(urls, timeout, Cadence::Slots)
+        Self::new_in(urls, timeout, Cadence::Slots, "test")
     }
 
     /// The same on a chain spacing its blocks at `cadence`, where [`Cadence::Blocks`] gives a
-    /// request no longer than [`BLOCKS_REQUEST_TIMEOUT`].
+    /// request no longer than [`BLOCKS_REQUEST_TIMEOUT`], naming itself `user_agent` to each URL.
     pub(super) fn new_in(
         urls: Vec<Url>,
         timeout: Duration,
         cadence: Cadence,
+        user_agent: &str,
     ) -> Result<Self, FeedError> {
         // A redirect is not followed: a URL answers for itself, or the read of it fails.
         let client = Client::builder()
             .timeout(cadence.request_timeout(timeout))
+            .user_agent(user_agent)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| FeedError::InvalidInput(format!("Efficient PropAMM state client: {e}")))?;
-        Ok(Self { client, urls: urls.into(), cadence, warned: Arc::default() })
+        let waiting = urls
+            .iter()
+            .map(|_| Mutex::default())
+            .collect();
+        Ok(Self { client, urls: urls.into(), waiting, cadence, warned: Arc::default() })
     }
 
     /// Asks every URL for its map at once, and keeps each map in the configured order of its URL.
+    /// One that answered an error is asked again once the time it named is over ([`Backoff`]).
     /// Once one URL has answered with a map carrying an entry, the others have the cadence's merge
     /// window ([`Cadence::merge_window`]) more to answer: a map with no entry it read, or with one
     /// that may write any account ([`Unread::Any`]), does not start the window, so it does not cut
@@ -746,11 +802,20 @@ impl NextBlockReader {
     pub(super) async fn read(&self) -> Result<StateMaps, FeedError> {
         // Each request runs in a task of its own: one the window cuts off still ends, so that its
         // connection is kept for the next read's.
-        let mut pending: FuturesUnordered<_> = (0..self.urls.len())
-            .map(|i| {
+        let now = Instant::now();
+        let asked: Vec<usize> = (0..self.urls.len())
+            .filter(|&i| {
+                self.waiting(i)
+                    .until
+                    .is_none_or(|until| until <= now)
+            })
+            .collect();
+        let mut pending: FuturesUnordered<_> = asked
+            .iter()
+            .map(|&i| {
                 let reader = self.clone();
                 let read = async move {
-                    let answer = reader.read_one(&reader.urls[i]).await;
+                    let answer = reader.read_one(i).await;
                     reader.log_answer(i, &answer);
                     answer
                 };
@@ -775,13 +840,14 @@ impl NextBlockReader {
                 Err(FeedError::Connection(format!("Efficient PropAMM state map: {e}")))
             });
             if matches!(&answer, Ok(map) if map.unread != Unread::Any && !map.accounts.is_empty()) {
-                window.get_or_insert_with(|| {
-                    tokio::time::Instant::now() + self.cadence.merge_window()
-                });
+                window.get_or_insert_with(|| Instant::now() + self.cadence.merge_window());
             }
             answers.insert(i, answer);
         }
-        for i in (0..self.urls.len()).filter(|i| !answers.contains_key(i)) {
+        for i in asked
+            .iter()
+            .filter(|&i| !answers.contains_key(i))
+        {
             debug!(url = i + 1, "state map not waited for past the merge window");
         }
         let (mut maps, mut failure) = (Vec::new(), None);
@@ -809,7 +875,10 @@ impl NextBlockReader {
             )),
             None => FeedError::Connection(format!(
                 "Efficient PropAMM: no state URL answered with a map: {}",
-                failure.map_or_else(|| "none is given".to_string(), |error| error.to_string())
+                failure.map_or_else(
+                    || "each is left alone for the time its last error named".to_string(),
+                    |error| error.to_string()
+                )
             )),
         })
     }
@@ -831,8 +900,16 @@ impl NextBlockReader {
         }
     }
 
-    /// One URL's map.
-    async fn read_one(&self, url: &Url) -> Result<Map, FeedError> {
+    fn waiting(&self, i: usize) -> MutexGuard<'_, Waiting> {
+        self.waiting[i]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The map of URL `i`.
+    async fn read_one(&self, i: usize) -> Result<Map, FeedError> {
+        let url = &self.urls[i];
+        let asked = Instant::now();
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -850,10 +927,21 @@ impl NextBlockReader {
             })?;
         let status = response.status();
         if !status.is_success() {
+            let mut waiting = self.waiting(i);
+            // An error to a request sent before the wait began is of the same bad moment, and does
+            // not lengthen it.
+            if waiting
+                .until
+                .is_none_or(|until| until <= asked)
+            {
+                let wait = waiting.backoff.wait_after(&response);
+                waiting.until = Some(Instant::now() + wait);
+            }
             return Err(FeedError::Connection(format!(
                 "Efficient PropAMM state map: HTTP {status}"
             )));
         }
+        *self.waiting(i) = Waiting::default();
         let body = capped_body(response, MAX_STATE_BODY, "Efficient PropAMM state map").await?;
         let answer: Answer = serde_json::from_slice(&body).map_err(|e| {
             FeedError::Parsing(format!(
@@ -1486,6 +1574,70 @@ mod tests {
         assert_eq!(target.request_count(), 0);
     }
 
+    /// A URL that answered an error is asked again once the time its `Retry-After` names is over,
+    /// and where it names none after a second, then after twice as long for each error more, up to
+    /// 30 s. The other URLs are asked meanwhile, and an answer ends the count.
+    #[rstest::rstest]
+    #[case::the_time_named("429 Too Many Requests\r\nRetry-After: 7", [7, 7, 7, 7, 7, 7, 7])]
+    #[case::a_time_past_the_longest("503 Service Unavailable\r\nRetry-After: 86400", [300; 7])]
+    #[case::no_time("503 Service Unavailable", [1, 2, 4, 8, 16, 30, 30])]
+    #[case::a_date("429 Too Many Requests\r\nRetry-After: Fri, 1 Jan 2027 00:00:00 GMT", [1, 2, 4, 8, 16, 30, 30])]
+    #[tokio::test]
+    async fn a_url_that_answers_an_error_is_left_alone_for_the_time_it_names(
+        #[case] status: &'static str,
+        #[case] waits: [u64; 7],
+    ) {
+        let map = map(NEXT, &[("desk", DESK, 1)]);
+        let good = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": map }).to_string();
+        let well = Arc::new(AtomicBool::new(false));
+        let served = Arc::clone(&well);
+        let refusing = spawn_http_server(move |_| {
+            Some(if served.load(Ordering::Relaxed) {
+                ("200 OK", good.clone())
+            } else {
+                (status, String::new())
+            })
+        })
+        .await;
+        let other = state_server(&map, Duration::ZERO).await;
+        let reader = reader_of(&[&refusing, &other]);
+        let left = || {
+            let until = reader.waiting(0).until.unwrap();
+            until.saturating_duration_since(Instant::now())
+        };
+
+        for (error, wait) in waits.into_iter().enumerate() {
+            assert_eq!(reader.read().await.unwrap().0.len(), 1);
+            let wait = Duration::from_secs(wait);
+            assert!(left() <= wait && left() > wait - Duration::from_secs(1), "{:?}", left());
+            // Not asked again before that.
+            assert_eq!(reader.read().await.unwrap().0.len(), 1);
+            assert_eq!(refusing.request_count(), error + 1);
+            reader.waiting(0).until = Some(Instant::now());
+        }
+        assert_eq!(other.request_count(), 2 * waits.len());
+
+        well.store(true, Ordering::Relaxed);
+        assert_eq!(reader.read().await.unwrap().0.len(), 2);
+        assert!(reader.waiting(0).until.is_none());
+        assert_eq!(reader.waiting(0).backoff.0, 0);
+    }
+
+    /// Several requests under way at once that a URL answers with errors make one wait of it.
+    #[tokio::test]
+    async fn errors_to_requests_under_way_together_are_one_wait() {
+        let refusing =
+            spawn_http_server(|_| Some(("503 Service Unavailable", String::new()))).await;
+        let reader = reader_of(&[&refusing]);
+
+        let (one, two, three) =
+            tokio::join!(reader.read_one(0), reader.read_one(0), reader.read_one(0));
+
+        assert!(one.is_err() && two.is_err() && three.is_err());
+        assert_eq!(refusing.request_count(), 3);
+        assert_eq!(reader.waiting(0).backoff.0, 1);
+    }
+
     /// An answer that announces no length is read no further than the cap.
     #[tokio::test]
     async fn an_answer_that_streams_past_the_cap_is_not_read() {
@@ -1604,6 +1756,7 @@ mod tests {
             fails.store(true, Ordering::SeqCst);
             for _ in 0..2 {
                 reader.read().await.unwrap_err();
+                reader.waiting(0).until = None;
             }
             fails.store(false, Ordering::SeqCst);
             reader.read().await.unwrap();
@@ -1763,7 +1916,7 @@ mod tests {
         if beside {
             urls.push(Url::parse(&good.url()).unwrap());
         }
-        let reader = NextBlockReader::new_in(urls, timeout, cadence).unwrap();
+        let reader = NextBlockReader::new_in(urls, timeout, cadence, "test").unwrap();
 
         let started = std::time::Instant::now();
         let maps = reader.read().await;

@@ -289,48 +289,47 @@
 //! # Gas
 //!
 //! A pool that answers `swapSteps` says which lender steps a size takes. The feed asks it beside
-//! every sample, at the same block, and charges each size by them: 91,000 where the pool pays it
-//! from its own tokens by its direct lane, 210,000 where it pays by way of its own swap, and the
-//! figures of this module's `README.md` for one or two lender steps. The front plans what a fill
-//! pays before its pool picks the lender's operation, so between two samples charged differently
-//! the door pays along the same line, and a size there is charged the lower of the two. Nothing is
-//! quoted between two samples where the number of lender steps changes, where a size between them
-//! was left out, or, on a pair with a Lista lender or with two lenders that lend, where one takes
-//! another step.
+//! every sample, at the same block, and charges each size by them, with the figures of this
+//! module's `README.md`. The front plans what a fill pays before its pool picks the lender's
+//! operation, so between two samples charged differently the door pays along the same line, and a
+//! size there is charged the lower of the two. Nothing is quoted between two samples where the
+//! number of lender steps changes, where a size between them was left out, or, on a pair with a
+//! Lista lender or with two lenders that lend, where one takes another step.
 //!
-//! On a pool without `swapSteps` a swap sent direct is charged one of four fixed figures, the same
-//! on every pool, chain, price source and side: 91,000 where the listing's pool pays the fill from
-//! its own tokens by its direct lane; 210,000 where the front routes it through the pool's own swap
-//! and the pool's own tokens cover what it pays; and for a larger routed fill 1,100,000 at a cToken
-//! market (Venus) and 420,000 at any other lender, the least of them where the pool has several
-//! open for the pair. Each figure is set under the least first fill in a fresh block measured of
-//! its kind, so a slightly cheaper build of the front or the pool needs no change here. The fills
-//! are measured through `PropAMMExecutor` on Ethereum and BNB Chain, net of their refund. One may
-//! cost more: from a pool's own tokens up to about 76,000 above its figure was measured by the
-//! direct lane and about 142,000 through the pool's swap, through Morpho Blue about 213,000 and
-//! through Venus about 1,119,000. Three kinds of fill cost far more than the 210,000 they are
-//! charged: one within the pool's price band (1 % on the pools measured) of all it holds reads the
-//! pool's lender though it borrows nothing, 1,200,072 beside Venus; one a little past all it holds,
-//! which pays more than that while its quote, drawn between two samples, does not, borrows,
-//! 1,765,284 to 2,219,235 at Venus; and a pool that owes has its lender pay while it is paused or a
-//! safety hook of its caps what it pays. A pool with no price band, or with a price feed cheaper to
-//! read than two plain ones, was not measured: a fill charged 210,000 can cost less there. A pool's
-//! safety hooks add their own. A tokenized stock's fills are charged the same figures, and its
-//! asset module's checks add their own too. A swap through the fallback router is charged the same
-//! (see [On Ethereum](#on-ethereum)).
+//! A charge is the least gas a first fill of its kind was measured to cost in a fresh block, alone
+//! in its transaction, on the listing's chain or on any, so a swap may cost more and no such fill
+//! measured cost less. One whose lender's market or tokens were already touched, in its block or by
+//! hops of its route, can. The fill behind each figure is written beside its constant, in
+//! `steps.rs` and `state.rs`. By the direct lane a swap paid from the pool's own tokens is charged
+//! 91,000, and on a listing with a credit mode 110,000 on Ethereum, 160,000 on Base and 105,000 on
+//! the other chains. Through the pool's own swap it is charged 255,000 on Ethereum and 210,000 on
+//! the others. A pool without `swapSteps` doesn't say which step a size takes: one its lender pays
+//! is charged that lender's least step, the least of them where the pool has several open for the
+//! pair. The pool's safety hooks are charged on top.
+//!
+//! Three kinds of fill cost far more than a swap from the pool's own tokens is charged: one within
+//! the pool's price band (1 % on the pools measured) of all it holds reads the pool's lender though
+//! it borrows nothing, which a pool with `swapSteps` says and is charged for; one a little past all
+//! it holds, which pays more than that while its quote, drawn between two samples, does not,
+//! borrows; and a pool that owes has its lender pay while it is paused or a safety hook of its caps
+//! what it pays. A pool with no price band, or with a price feed cheaper to read than two plain
+//! ones, was not measured, and its fills through the pool's own swap can cost less than they are
+//! charged. A tokenized stock's fills are charged the same figures, and its asset module's checks
+//! add their own.
 //!
 //! Each book carries two more figures, as static attributes. [`GAS_LIMIT_ADDITION_ATTRIBUTE`] is
-//! what one swap's call adds to a transaction's gas limit: 3,500,000, the dearest call with one
-//! lender step measured (2,305,335 before refunds, a first borrow through Venus) and half of it,
-//! rounded up to 50,000. It is 4,500,000 where a swap can take two lender steps, unless the lenders
-//! it can reach are known and all Morpho Blue's. Size no limit from a charge: it is net of a
-//! refund, each nested call holds back a 64th of the gas it is given, and on a listing with a
-//! credit mode the front routes a fill wherever the pool's custody falls short when it lands,
-//! whatever its book quoted. A listing with a credit mode names twice its figure through the
-//! fallback router, whose quote runs the listing's route once more. The limit does not count the
-//! pool a solver names to fall back on. [`EXPECTED_GAS_ATTRIBUTE`] is under the least a fill the
-//! pool pays from its own tokens costs, in a charge's terms: the charge itself. A listing with a
-//! credit mode carries none, since its routed fills cost several times that.
+//! what one swap's call adds to a transaction's gas limit: what the dearest call measured of the
+//! kinds the pool can make needed in hand, and a tenth more. It is 3,600,000 where a swap takes one
+//! lender step at most or two at Morpho Blue, and 5,050,000 where it can take two with another
+//! lender's among them; a second lender on a pair, safety hooks and a tokenized stock add to it.
+//! Size no limit from a charge: it is net of a refund, each nested call holds back a 64th of the
+//! gas it is given, and on a listing with a credit mode the front routes a fill wherever the pool's
+//! custody falls short when it lands, whatever its book quoted. A listing with a credit mode names
+//! twice its figure through the fallback router, whose quote runs the listing's route once more.
+//! The limit does not count the pool a solver names to fall back on. [`EXPECTED_GAS_ATTRIBUTE`] is
+//! under the least a fill the pool pays from its own tokens costs, in a charge's terms, any safety
+//! hooks of the pool apart. A listing with a credit mode carries none, since its routed fills cost
+//! several times that.
 //!
 //! # The tip cap: a limit no book can enforce
 //!
@@ -404,12 +403,13 @@
 //! in, fills there unless the pool the solver names in the swap's `user_data` quotes more, and
 //! swaps on that pool where the door quotes nothing. tycho-execution encodes it where its config
 //! names a `fallback` executor, on Ethereum and Base today. A swap of such a component is charged
-//! its fill at the door, as one sent direct, and tycho-execution adds 40,000 for the router and its
-//! budget for the router's quote of the fallback pool, 8,000 on a Uniswap V2 pair and 30,000 on a
-//! V3 pool. On Base (simulated on 28 December 2026) the router added 50,484 beside a V2 pair and
-//! 69,664 beside a V3 pool to a fill from the pool's own tokens. The router's quote runs a routed
-//! fill once more: beside a V3 pool it added 243,262 to a first loan at Morpho Blue, 173,262 more
-//! than the estimate counts, and a loan at Venus was not measured. A swap the fallback pool takes
+//! its fill at the door, as one sent direct, and 150,000 more where a lender step pays it, since
+//! the router's quote runs that step once more. A fill that only reads the lender isn't charged the
+//! quote's own read, which was not measured. tycho-execution adds 40,000 for the
+//! router and its budget for the router's quote of the fallback pool, 8,000 on a Uniswap V2 pair
+//! and 30,000 on a V3 pool. On Base (simulated on 28 December 2026) the router added 50,484 beside
+//! a V2 pair and 69,664 beside a V3 pool to a fill from the pool's own tokens, and 243,262 to a
+//! first loan at Morpho Blue. A loan at Venus was not measured. A swap the fallback pool takes
 //! costs what that pool costs, whatever it was charged: 150,386 for the whole call on a V3 pool, in
 //! a block without the maker's update.
 //!
@@ -586,16 +586,19 @@
 //! # The makers served
 //!
 //! Anyone can reserve a listing and post quotes to it, so a listing is served only where its
-//! maker's desk contract is approved: one of the list at the protocol's URL for the chain, or at
-//! [`EfficientPropFeedBuilder::with_approved_desks_url`], read every 15 s, or of
-//! [`EfficientPropFeedBuilder::with_approved_desks`]: whoever serves that list decides whose
-//! listings are quoted. The last list read rules until no
-//! read has succeeded for a day ([`EfficientPropFeedBuilder::with_approved_desks_max_age`],
-//! 30 s at the least); then the builder's desks rule, less those that list left out. Before this
-//! process has read a list, after a restart too, the builder's desks rule alone, one the list had
-//! dropped included. Without a list URL
-//! ([`EfficientPropFeedBuilder::without_approved_desks_url`]), the desks given to the builder are
-//! the whole set, and with neither nothing is served. An approved desk's listings are
+//! maker's desk contract is approved: the list at the protocol's URL for the chain (or at
+//! [`EfficientPropFeedBuilder::with_approved_desks_url`], read every 15 s) where no caller set is
+//! given, or only desks in both [`EfficientPropFeedBuilder::with_approved_desks`] and that list
+//! where a caller set is given (the list can drop a desk, never add one; before any list is read,
+//! after a restart too, the caller's set rules alone). Adding a desk the list does not name needs
+//! [`EfficientPropFeedBuilder::without_approved_desks_url`] as well. The last list read rules
+//! until no read has succeeded for a day
+//! ([`EfficientPropFeedBuilder::with_approved_desks_max_age`], 30 s at the least; this only counts
+//! through an outage of the list's URL); on expiry, polls log a rate-limited warning and serve an
+//! empty snapshot (or the caller's desks that list kept) rather than failing, whereas a feed that
+//! has never read a list and has no caller desk fails its polls until one is read. Without a list
+//! URL ([`EfficientPropFeedBuilder::without_approved_desks_url`]), the desks given to the builder
+//! are the whole set, and with neither nothing is served. An approved desk's listings are
 //! found from the front's slot map, whatever ids others reserve: a feed serves from its third poll
 //! after a start, and from the second poll after a listing is bound or a desk approved later. A
 //! poll reads the words of eight desks at most, in turn, so with more approved a new listing waits
@@ -811,13 +814,15 @@ pub const ASK_VALID_UNTIL_MS_ATTRIBUTE: &str = "ask_valid_until_ms";
 
 /// Static attribute holding a figure under the least a fill the listing's pool pays from its own
 /// tokens costs its transaction, big-endian, in the terms of a swap's charge (beside what
-/// tycho-execution's gas estimator adds): 91,000, the charge itself. Absent on a listing with a
+/// tycho-execution's gas estimator adds): 91,000, without the pool's safety hooks, which a swap's
+/// charge counts. Absent on a listing with a
 /// credit mode, whose routed fills cost several times that. See the module doc, Gas.
 pub const EXPECTED_GAS_ATTRIBUTE: &str = "expected_gas";
 
 /// Static attribute holding what one swap's call adds to a transaction's gas limit, big-endian:
-/// 3,500,000, or 4,500,000 where a swap can take two lender steps and a lender it can reach is not
-/// Morpho Blue's, and twice that for a listing with a credit mode sent through the fallback router.
+/// 3,600,000, or 5,050,000 where a swap can take two lender steps and a lender it can reach is not
+/// Morpho Blue's, with more for a second lender on a pair, safety hooks and a tokenized stock, and
+/// twice that for a listing with a credit mode sent through the fallback router.
 /// An addition for the swap's call, not the transaction's limit, and it never covers the pool a
 /// solver falls back on. See the module doc, Gas.
 pub const GAS_LIMIT_ADDITION_ATTRIBUTE: &str = "gas_limit_addition";
@@ -942,6 +947,128 @@ mod tests {
         assert!(
             router <= BigUint::from(LEAST_ADDED),
             "the estimator adds {router} for the router, over the {LEAST_ADDED} it was measured at"
+        );
+    }
+
+    /// Parses `uint256 constant <name> = <value>;` from a Solidity test file, stripping `_`
+    /// digit separators.
+    fn solidity_u64(source: &str, file: &str, name: &str) -> u64 {
+        let mut values = source.lines().filter_map(|line| {
+            let code = line.split("//").next()?.trim();
+            let rest = code.strip_prefix("uint256 constant ")?;
+            let (ident, value) = rest.split_once('=')?;
+            (ident.trim() == name).then(|| {
+                value
+                    .trim()
+                    .trim_end_matches(';')
+                    .replace('_', "")
+                    .parse::<u64>()
+                    .unwrap_or_else(|e| panic!("{file}: {name} is not a u64 ({value:?}): {e}"))
+            })
+        });
+        let value = values
+            .next()
+            .unwrap_or_else(|| panic!("{file}: missing `uint256 constant {name}`"));
+        assert!(values.next().is_none(), "{file}: duplicate `uint256 constant {name}`");
+        value
+    }
+
+    /// Holds the gas constants copied into the Solidity fork tests to the Rust constants they
+    /// mirror, by name, so a change on either side fails here.
+    #[test]
+    fn solidity_fork_tests_match_rust_gas_constants() {
+        let contracts = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tycho-execution/contracts/test/protocols");
+        let direct_path = contracts.join("EfficientPropEthereum.t.sol");
+        let fallback_path = contracts.join("EfficientPropFallbackEthereum.t.sol");
+        let direct = std::fs::read_to_string(&direct_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", direct_path.display()));
+        let fallback = std::fs::read_to_string(&fallback_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", fallback_path.display()));
+
+        assert_eq!(
+            solidity_u64(&direct, "EfficientPropEthereum.t.sol", "OWN_TOKENS_GAS"),
+            super::state::OWN_TOKENS_GAS,
+            "EfficientPropEthereum.t.sol OWN_TOKENS_GAS drifted from state::OWN_TOKENS_GAS"
+        );
+        assert_eq!(
+            solidity_u64(&fallback, "EfficientPropFallbackEthereum.t.sol", "OWN_TOKENS_GAS"),
+            super::state::OWN_TOKENS_GAS,
+            "EfficientPropFallbackEthereum.t.sol OWN_TOKENS_GAS drifted from state::OWN_TOKENS_GAS"
+        );
+        assert_eq!(
+            solidity_u64(
+                &fallback,
+                "EfficientPropFallbackEthereum.t.sol",
+                "FALLBACK_ROUTER_OVERHEAD_GAS",
+            ),
+            gas_estimator::FALLBACK_ROUTER_OVERHEAD_GAS,
+            "EfficientPropFallbackEthereum.t.sol FALLBACK_ROUTER_OVERHEAD_GAS drifted"
+        );
+
+        let token = |address: Bytes, symbol: &str, decimals: u32| {
+            Token::new(&address, symbol, decimals, 0, &[Some(10_000)], Chain::Ethereum, 100)
+        };
+        let (weth, usdc) = (
+            token(
+                Bytes::from(address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2").as_slice()),
+                "WETH",
+                18,
+            ),
+            token(
+                Bytes::from(address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48").as_slice()),
+                "USDC",
+                6,
+            ),
+        );
+        let fallback_quote = |user_data: &str| {
+            let estimate = |protocol_system: &str| {
+                let swap = Swap::new(
+                    ProtocolComponent {
+                        protocol_system: protocol_system.to_string(),
+                        ..Default::default()
+                    },
+                    weth.clone(),
+                    usdc.clone(),
+                    BigUint::from(super::state::OWN_TOKENS_GAS),
+                )
+                .with_user_data(Bytes::from(user_data.as_bytes()));
+                let solution = Solution::new(
+                    Bytes::from([0x00; 20]),
+                    Bytes::from([0x00; 20]),
+                    weth.address.clone(),
+                    usdc.address.clone(),
+                    BigUint::from(1u8),
+                    BigUint::ZERO,
+                    BigUint::ZERO,
+                    vec![swap],
+                );
+                gas_estimator::estimate_gas_usage(&solution, Strategy::Single)
+            };
+            estimate(&format!("{FALLBACK_PREFIX}test")) -
+                estimate("test") -
+                BigUint::from(gas_estimator::FALLBACK_ROUTER_OVERHEAD_GAS)
+        };
+        let v2_data = r#"{"fallback_protocol":"uniswap_v2","pair":"0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc","fee_bps":30}"#;
+        let v3_data = r#"{"fallback_protocol":"uniswap_v3","pool":"0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"}"#;
+
+        assert_eq!(
+            BigUint::from(solidity_u64(
+                &fallback,
+                "EfficientPropFallbackEthereum.t.sol",
+                "FALLBACK_V2_QUOTE_GAS",
+            )),
+            fallback_quote(v2_data),
+            "EfficientPropFallbackEthereum.t.sol FALLBACK_V2_QUOTE_GAS drifted from gas_estimator"
+        );
+        assert_eq!(
+            BigUint::from(solidity_u64(
+                &fallback,
+                "EfficientPropFallbackEthereum.t.sol",
+                "FALLBACK_V3_QUOTE_GAS",
+            )),
+            fallback_quote(v3_data),
+            "EfficientPropFallbackEthereum.t.sol FALLBACK_V3_QUOTE_GAS drifted from gas_estimator"
         );
     }
 }

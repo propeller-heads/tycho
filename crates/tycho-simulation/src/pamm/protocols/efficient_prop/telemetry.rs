@@ -124,6 +124,8 @@ pub(super) enum NotCovered {
     /// Its maker's desk contract is not approved: it was bound to another desk since the approved
     /// one whose word names it, or that desk was dropped from the approved ones.
     DeskNotApproved,
+    /// The front's view of it holds no step base where this build reads one.
+    ViewMoved,
     /// Its credit mode is 3, which sends every size through the pool's credit route, or one past
     /// the three the front knows.
     CreditMode,
@@ -184,6 +186,7 @@ impl NotCovered {
     pub(super) fn why(self) -> &'static str {
         match self {
             Self::DeskNotApproved => "its desk contract is not approved",
+            Self::ViewMoved => "the front's view of it is not one this build reads",
             Self::CreditMode => "its credit mode is not served",
             Self::TipCapUnderFloor => "it caps the tip under the floor",
             Self::UnknownToken => "one of its tokens is not in the feed's",
@@ -243,6 +246,14 @@ pub(super) enum Fault {
     NoStateMap,
     /// This listing is left out for [`NotCovered::TipCapUnderFloor`].
     TipCapUnderFloor(u32),
+    /// The front's view of the listing of this id holds other fields than this build reads.
+    ViewMoved(u32),
+    /// The approved-desk list could not be read or was refused.
+    DeskListNotRead,
+    /// The held approved-desk list has expired.
+    DeskListExpired,
+    /// The approved-desk list's URL holds none for the chain.
+    NoDeskList,
 }
 
 /// The least time between two warnings of one fault.

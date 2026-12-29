@@ -8,7 +8,7 @@ use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use tycho_common::{
     dto::ProtocolStateDelta,
-    models::token::Token,
+    models::{token::Token, Chain},
     simulation::{
         errors::{SimulationError, TransitionError},
         protocol_sim::{
@@ -28,56 +28,88 @@ use crate::{
     pamm::protocols::efficient_prop::ladder::{FillPath, Ladder, Refusal},
 };
 
-/// What a swap sent direct is charged where the pool's direct lane pays it from its own tokens,
-/// the same on every pool, chain, price source and side. Each figure is set under the least first
-/// fill in a fresh block measured of its kind, so a slightly cheaper build of the front or the pool
-/// needs no change here. The fills are measured through `PropAMMExecutor`, net of their refund.
-/// This kind's least is 91,944, measured in December 2026 on a fork of Ethereum at block 26,685,400
-/// with a test pool: a fill that takes all its pool holds of the output, on a listing that reads no
-/// price and has no credit mode, on a pool with no safety hook. One that leaves some costs 4,800
-/// more. The receiver already held some of the token: one that holds none pays 17,100 more. Measure
-/// each figure again when the front's or the pool's code changes.
+/// What a swap is charged whose cheapest fill measured cost `least`: that, rounded down to 5,000.
+/// So no charge written this way is above a fill measured, and the fill stands beside it.
+///
+/// A fill's cost is a first fill's in a fresh block, alone in its transaction: its whole gas, net
+/// of its refund, less 44,000 for the transaction's base and what surrounds the front's call.
+pub(super) const fn charge(least: u64) -> u64 {
+    least - least % 5_000
+}
+
+/// What a swap sent direct is charged where the pool's direct lane pays it from its own tokens, on
+/// a listing with no credit mode, on every chain. The least such fill measured is 91,944, on a fork
+/// of Ethereum at block 26,685,400 with a test pool: it takes all its pool holds of the output, on
+/// a listing that reads no price, on a pool with no safety hook. One that leaves some costs 4,800
+/// more, one that reads a price print 10,713 more again. The receiver already held some of the
+/// token: one that holds none pays 17,100 more.
 pub(super) const OWN_TOKENS_GAS: u64 = 91_000;
+
+/// The same on a listing with a credit mode, whose front reads more before it pays. Each is the
+/// least fill measured on its chain, less the 4,800 that one saves which takes all the pool holds
+/// and, where the receiver held none of the token, less 17,100: 117,667 on the same fork of
+/// Ethereum, 110,950 on a fork of BNB Chain, and a buy on Base's live pool that used 226,969 in
+/// all. The other chains take the least of these: on Arbitrum One's live pool a buy used 191,615 in
+/// all, what that chain charges for a transaction's data among it, and on Robinhood none was
+/// measured.
+pub(super) fn credit_direct_gas(chain: Chain) -> u64 {
+    charge(if chain == Chain::Ethereum {
+        112_867
+    } else if chain == Chain::Base {
+        161_069
+    } else {
+        106_150
+    })
+}
 
 /// What a swap sent direct is charged where the front routes its fill through the pool's own swap
 /// and the pool pays it from its own tokens, whatever its lenders: a routed size whose output is at
 /// most what the pool holds of that token over the floor it keeps idle. Where the pool's operator
-/// or guardian has shut its direct lane, the front routes those sizes too. The least is 212,249,
-/// measured in December 2026 by simulation on BNB Chain's USDC/USDT pool, its direct lane shut and
-/// its credit route opened for the run, with no cap on a swap and no proxy in front of USDC; as
-/// that pool stands it is 218,938. On the same fork of Ethereum as [`OWN_TOKENS_GAS`]'s it is
-/// 255,788, since wstETH's price feed costs more to read than a plain one, and a fill that takes
-/// all the pool holds of the output costs 334,822. A pool with no price band, or with a price feed
-/// cheaper to read than two plain ones, was not measured: such a fill can cost less there than it
-/// is charged. Three kinds of fill cost far more than they are charged here. One within the pool's
-/// price band (1 % on the pools measured) of all it holds reads its lender, though it borrows
-/// nothing: 1,200,072 beside Venus. One a little past all it holds, which pays more than that while
-/// its quote, drawn between two samples, does not, borrows: 1,765,284 to 2,219,235 at Venus. And a
-/// pool that owes has its lender pay, whatever it holds, while it is paused or a safety hook of its
-/// caps what it pays.
-pub(super) const OWN_TOKENS_ROUTE_GAS: u64 = 210_000;
+/// or guardian has shut its direct lane, the front routes those sizes too. The least on Ethereum is
+/// 255,788, on the same fork as [`OWN_TOKENS_GAS`]'s with a wstETH/WETH pool, where one that takes
+/// all the pool holds costs 334,822; a pool there whose tokens' prices cost less to read wasn't
+/// measured and can cost less. Elsewhere it is 212,249, by simulation on BNB Chain's USDC/USDT
+/// pool with no cap on a swap and no proxy in front of USDC; as that pool stands it is 218,938.
+///
+/// Three kinds of fill cost far more. One within the pool's price band (1 % on the pools measured)
+/// of all it holds reads its lender, though it borrows nothing: a pool that answers `swapSteps`
+/// says so, and it is charged for that. One a little past all it holds, which pays more than that
+/// while its quote, drawn between two samples, does not, borrows. And a pool that owes has its
+/// lender pay, whatever it holds, while it is paused or a safety hook of its caps what it pays.
+pub(super) fn own_tokens_route_gas(chain: Chain) -> u64 {
+    charge(if chain == Chain::Ethereum { 255_788 } else { 212_249 })
+}
 
-/// What a swap sent direct is charged where its fill takes the pool's credit route and the pool's
-/// own tokens do not cover it, the same on every pool, chain, side and lender but a cToken market
-/// ([`CTOKEN_ROUTE_GAS`]). The least is 422,673, measured on the same fork as [`OWN_TOKENS_GAS`]'s:
-/// a fill that takes back all the pool's collateral at Morpho Blue, where it owes nothing any more.
-/// A route there was measured up to about 213,000 above the figure. A route after its lender's
-/// market was already touched in the same block can cost less, 392,805 measured at Morpho Blue and
-/// 1,257,258 at Venus: no figure counts on it.
-pub(super) const ROUTE_GAS: u64 = 420_000;
+/// The least that a fill which draws on a lender is charged on any chain, and what a state is that
+/// names no lender: a pledge freed at Morpho Blue, see [`super::steps`].
+pub(super) const ROUTE_GAS: u64 = charge(390_859);
 
-/// The same where the lender is a cToken market, such as Venus's. The least measured there is
-/// 1,328,500, the same kind of fill on a fork of BNB Chain at block 140,838,285 with a test pool,
-/// and the most 2,219,235. The figure is under every Venus fill measured, with room for a cheaper
-/// build of the pool.
-pub(super) const CTOKEN_ROUTE_GAS: u64 = 1_100_000;
+/// What a pool's safety hooks add to a fill: the first 154,500 by the direct lane and about 63,800
+/// through the pool's swap, each further one 23,129 or more. Measured with one hook and with three
+/// on the same fork as [`OWN_TOKENS_GAS`]'s.
+pub(super) const fn hooks_gas(hooks: u64, routed: bool) -> u64 {
+    match hooks {
+        0 => 0,
+        _ => charge(if routed { 63_769 } else { 154_500 }) + (hooks - 1) * charge(23_129),
+    }
+}
+
+/// What the fallback router adds to a fill that a lender step pays, beside what tycho-execution's
+/// estimator counts for it: it asks the door for its quote ahead of the fill, which runs the step
+/// once more. 173,262 was measured, by simulation on Base, at a first loan at Morpho
+/// Blue, the lender that costs least; the figure leaves room for a payback's cheaper quote. A fill
+/// from the pool's own tokens that reads no lender stays within what the estimator counts. One that
+/// reads a lender and takes no step is charged nothing for the quote's read, which wasn't measured.
+pub(super) const FALLBACK_LENDER_QUOTE_GAS: u64 = 150_000;
 
 /// What one swap's call adds to a transaction's gas limit, named by every book
-/// (`gas_limit_addition`): the dearest call measured on any route, 2,305,335 before refunds for a
-/// first borrow through Venus on BNB Chain, and half of it, rounded up to 50,000. The half covers
-/// what each nested call holds back of the gas it is given and a pool's safety hooks, and on a
-/// listing with no credit mode the fallback router's quotes.
-pub(super) const GAS_LIMIT_ADDITION: u64 = 3_500_000;
+/// (`gas_limit_addition`), where a swap takes at most one lender step: the dearest call measured
+/// needed 3,262,683 in all through the listing's door, a pledge freed at Venus on a copy of BNB
+/// Chain with that market's first price source late, and a tenth more. What was measured is the
+/// least limit the call fills under, so what each nested call holds back of the gas it is given is
+/// in it. See [`super::steps`] for what a second step, a second lender on a pair, safety hooks and
+/// a tokenized stock's checks add.
+pub(super) const GAS_LIMIT_ADDITION: u64 = 3_600_000;
 
 /// The moment a side stops quoting: on this process's monotonic clock, and the wall clock's Unix
 /// milliseconds it was set from. Two deadlines are equal where they name the same millisecond:
@@ -198,11 +230,17 @@ pub struct EfficientPropState {
     /// serialized state where it does not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) through_fallback: bool,
-    /// What a fill through the pool's credit route is charged where the pool's own tokens do not
-    /// cover it, by the lenders it may draw on: [`ROUTE_GAS`] or [`CTOKEN_ROUTE_GAS`].
+    /// What a fill by the pool's direct lane is charged: [`OWN_TOKENS_GAS`], or on a listing with
+    /// a credit mode [`credit_direct_gas`], and the pool's safety hooks.
+    pub(super) direct_gas: u64,
+    /// What a fill through the pool's swap is charged where the pool's own tokens cover it:
+    /// [`own_tokens_route_gas`] and the pool's safety hooks.
+    pub(super) own_route_gas: u64,
+    /// The same where they don't, by the lenders it may draw on, on a pool that doesn't say which
+    /// steps a size takes.
     pub(super) route_gas: u64,
     /// What the pool holds of the token the bid pays, over the floor it keeps idle: a fill through
-    /// its credit route that pays no more is charged [`OWN_TOKENS_ROUTE_GAS`]. Absent from the
+    /// its credit route that pays no more is charged [`Self::own_route_gas`]. Absent from the
     /// serialized state where it is zero.
     #[serde(default, skip_serializing_if = "U256::is_zero")]
     pub(super) bid_held: U256,
@@ -236,13 +274,15 @@ impl EfficientPropState {
         ask: Ladder,
     ) -> Self {
         Self {
+            direct_gas: OWN_TOKENS_GAS,
+            own_route_gas: own_tokens_route_gas(base_token.chain),
+            route_gas: ROUTE_GAS,
             base_token,
             quote_token,
             door,
             bid,
             ask,
             through_fallback: false,
-            route_gas: ROUTE_GAS,
             bid_held: U256::ZERO,
             ask_held: U256::ZERO,
             bid_until: None,
@@ -271,10 +311,12 @@ impl EfficientPropState {
         self
     }
 
-    /// This state, a fill through its pool's credit route charged `route_gas` where the pool's own
-    /// tokens do not cover it.
-    pub(super) fn with_route_gas(mut self, route_gas: u64) -> Self {
-        self.route_gas = route_gas;
+    /// This state, its fills charged `direct` by the pool's direct lane, `own_route` through its
+    /// swap from its own tokens, and `route` where those do not cover it.
+    pub(super) fn with_charges(mut self, direct: u64, own_route: u64, route: u64) -> Self {
+        self.direct_gas = direct;
+        self.own_route_gas = own_route;
+        self.route_gas = route;
         self
     }
 
@@ -345,18 +387,16 @@ impl EfficientPropState {
         bid + ask
     }
 
-    /// The gas charged for a swap in `direction` whose fill pays `output` by `path`:
-    /// [`OWN_TOKENS_GAS`], and through the credit route [`OWN_TOKENS_ROUTE_GAS`] where the pool's
-    /// own tokens cover it, else [`Self::route_gas`]. The same through Tycho's fallback router,
-    /// whose own work tycho-execution's estimator adds.
+    /// The gas charged for a swap in `direction` whose fill pays `output` by `path`. What Tycho's
+    /// fallback router adds to any fill tycho-execution's estimator counts.
     fn gas(&self, direction: SwapDirection, output: U256, path: FillPath) -> BigUint {
         let held = match direction {
             SwapDirection::BaseToQuote => self.bid_held,
             SwapDirection::QuoteToBase => self.ask_held,
         };
         BigUint::from(match path {
-            FillPath::Custody => OWN_TOKENS_GAS,
-            FillPath::Route if output <= held => OWN_TOKENS_ROUTE_GAS,
+            FillPath::Custody => self.direct_gas,
+            FillPath::Route if output <= held => self.own_route_gas,
             FillPath::Route => self.route_gas,
             FillPath::StepGas(gas) => gas,
         })
@@ -399,6 +439,8 @@ impl EfficientPropState {
             bid: empty(),
             ask: empty(),
             through_fallback: self.through_fallback,
+            direct_gas: self.direct_gas,
+            own_route_gas: self.own_route_gas,
             route_gas: self.route_gas,
             bid_held: self.bid_held,
             ask_held: self.ask_held,
@@ -802,47 +844,40 @@ mod tests {
         assert_eq!(result.gas, amount(91_000));
     }
 
-    /// The fills measured through `PropAMMExecutor`, each the first of its block and its own
-    /// transaction, by its class, the figure it is charged: the least, net of its refund. No class
-    /// is charged above it.
+    /// The first fills of a block measured through `PropAMMExecutor`, each its own transaction, net
+    /// of its refund, beside what a fill of its kind is charged on its chain.
     #[rstest]
     #[case::of_all_the_pool_holds_on_ethereum(OWN_TOKENS_GAS, 91_944)]
     #[case::reading_no_price_on_ethereum(OWN_TOKENS_GAS, 96_744)]
     #[case::reading_a_price_print_on_ethereum(OWN_TOKENS_GAS, 107_457)]
-    #[case::of_a_credit_mode_on_ethereum(OWN_TOKENS_GAS, 117_667)]
-    #[case::of_three_safety_hooks_on_ethereum(OWN_TOKENS_GAS, 321_137)]
-    #[case::of_a_credit_mode_on_bnb_chain(OWN_TOKENS_GAS, 110_950)]
-    #[case::through_the_pools_swap_on_ethereum(OWN_TOKENS_ROUTE_GAS, 255_788)]
-    #[case::another_through_the_pools_swap_on_ethereum(OWN_TOKENS_ROUTE_GAS, 256_816)]
-    #[case::of_all_the_pool_holds_through_its_swap_on_ethereum(OWN_TOKENS_ROUTE_GAS, 334_822)]
-    #[case::through_the_pools_swap_on_bnb_chain(OWN_TOKENS_ROUTE_GAS, 218_938)]
-    #[case::through_the_pools_swap_with_no_caps(OWN_TOKENS_ROUTE_GAS, 214_543)]
-    #[case::through_the_pools_swap_with_no_caps_and_no_proxy(OWN_TOKENS_ROUTE_GAS, 212_249)]
-    #[case::of_all_collateral_at_morpho_blue(ROUTE_GAS, 424_453)]
-    #[case::of_all_collateral_at_morpho_blue_paid_to_the_taker(ROUTE_GAS, 422_673)]
-    #[case::of_some_collateral_at_morpho_blue(ROUTE_GAS, 433_951)]
-    #[case::of_some_collateral_at_morpho_blue_paid_to_the_taker(ROUTE_GAS, 432_171)]
-    #[case::repaying_all_at_morpho_blue(ROUTE_GAS, 477_872)]
-    #[case::through_morpho_blue_with_three_safety_hooks(ROUTE_GAS, 587_899)]
-    #[case::of_all_collateral_at_venus(CTOKEN_ROUTE_GAS, 1_328_500)]
-    #[case::repaying_at_venus(CTOKEN_ROUTE_GAS, 1_384_647)]
-    #[case::borrowing_at_venus(CTOKEN_ROUTE_GAS, 1_765_284)]
+    #[case::of_a_credit_mode_on_ethereum(credit_direct_gas(Chain::Ethereum), 117_667)]
+    #[case::of_three_safety_hooks_on_ethereum(
+        credit_direct_gas(Chain::Ethereum) + hooks_gas(3, false),
+        321_137
+    )]
+    #[case::of_a_credit_mode_on_bnb_chain(credit_direct_gas(Chain::Bsc), 110_950)]
+    #[case::of_a_credit_mode_on_base(credit_direct_gas(Chain::Base), 182_969)]
+    #[case::of_a_credit_mode_on_arbitrum(credit_direct_gas(Chain::Arbitrum), 147_615)]
+    #[case::through_the_pools_swap_on_ethereum(own_tokens_route_gas(Chain::Ethereum), 255_788)]
+    #[case::of_all_the_pool_holds_through_its_swap(own_tokens_route_gas(Chain::Ethereum), 334_822)]
+    #[case::through_the_pools_swap_on_bnb_chain(own_tokens_route_gas(Chain::Bsc), 218_938)]
+    #[case::through_the_pools_swap_with_no_caps(own_tokens_route_gas(Chain::Bsc), 212_249)]
+    #[case::of_all_collateral_at_morpho_blue(ROUTE_GAS, 390_859)]
+    #[case::with_three_safety_hooks_at_morpho_blue(475_000 + hooks_gas(3, true), 587_899)]
     fn no_first_fill_measured_is_charged_more_than_it_costs(
-        #[case] class: u64,
+        #[case] charge: u64,
         #[case] least: u64,
     ) {
-        assert!(class <= least);
+        assert!(charge <= least);
     }
 
-    /// The figures of own tokens, by the direct lane and through the pool's swap, and of the
-    /// default lender are at most 2 % under the least fill measured of their class.
+    /// A charge is its fill rounded down, and a hook's is added for each.
     #[test]
-    fn three_figures_are_within_2_percent_of_the_least_fill_of_their_class() {
-        for (class, least) in
-            [(OWN_TOKENS_GAS, 91_944), (OWN_TOKENS_ROUTE_GAS, 212_249), (ROUTE_GAS, 422_673)]
-        {
-            assert!((least * 98..=least * 100).contains(&(class * 100)), "{class}");
-        }
+    fn a_charge_is_the_least_fill_rounded_down() {
+        assert_eq!([charge(4_999), charge(5_000), charge(212_249)], [0, 5_000, 210_000]);
+        assert!((OWN_TOKENS_GAS..OWN_TOKENS_GAS + 5_000).contains(&91_944));
+        assert_eq!([0, 1, 4].map(|hooks| hooks_gas(hooks, false)), [0, 150_000, 210_000]);
+        assert_eq!([0, 1, 4].map(|hooks| hooks_gas(hooks, true)), [0, 60_000, 120_000]);
     }
 
     /// The dearest call measured of each class, before refunds: the one gas limit covers each and
@@ -859,6 +894,7 @@ mod tests {
     }
 
     /// A swap through the fallback router is charged its fill's own figure, as one sent direct.
+    /// What a fill that reads a lender takes more there comes with its rungs (see `feed.rs`).
     #[test]
     fn a_swap_through_the_fallback_router_is_charged_as_one_sent_direct() {
         let charged = |state: EfficientPropState| {
@@ -1257,9 +1293,9 @@ mod tests {
     #[case::a_custody_chord(75_000_000_000_000_000, true, Some(91_000))]
     #[case::the_custody_bid_handed_back(99_990_000_000_000_000, true, Some(91_000))]
     #[case::the_largest_custody_bid(100_000_000_000_000_000, true, Some(91_000))]
-    #[case::a_routed_bid(250_000_000_000_000_000, true, Some(420_000))]
-    #[case::a_routed_chord(500_000_000_000_000_000, true, Some(420_000))]
-    #[case::the_largest_routed_bid(1_000_000_000_000_000_000, true, Some(420_000))]
+    #[case::a_routed_bid(250_000_000_000_000_000, true, Some(390_000))]
+    #[case::a_routed_chord(500_000_000_000_000_000, true, Some(390_000))]
+    #[case::the_largest_routed_bid(1_000_000_000_000_000_000, true, Some(390_000))]
     #[case::a_custody_ask(1_505_000_000, false, Some(91_000))]
     #[case::the_largest_custody_ask(3_010_000_000, false, Some(91_000))]
     // 0.1 WETH is the most custody fills, 0.25 WETH the least the route was sampled at.
@@ -1306,8 +1342,8 @@ mod tests {
             panic!("expected the most the listing fills, got {most:?}");
         };
         assert_eq!(partial.amount, amount(2_699_729_999));
-        assert_eq!(partial.gas, amount(420_000));
-        assert_eq!(smallest.gas, amount(420_000));
+        assert_eq!(partial.gas, amount(390_000));
+        assert_eq!(smallest.gas, amount(390_000));
     }
 
     /// A routed size, and the most a routed side hands back, is charged the route's own-token
@@ -1316,9 +1352,9 @@ mod tests {
     /// the custody's figure whatever the pool holds.
     #[rstest]
     #[case::of_the_last_unit_held(250_000_000_000_000_000, 675_000_000, 210_000)]
-    #[case::of_a_unit_more_than_is_held(250_000_000_000_000_000, 674_999_999, 420_000)]
+    #[case::of_a_unit_more_than_is_held(250_000_000_000_000_000, 674_999_999, 390_000)]
     #[case::past_the_most_with_that_held(2_000_000_000_000_000_000, 2_699_729_999, 210_000)]
-    #[case::past_the_most_with_a_unit_less(2_000_000_000_000_000_000, 2_699_729_998, 420_000)]
+    #[case::past_the_most_with_a_unit_less(2_000_000_000_000_000_000, 2_699_729_998, 390_000)]
     #[case::inside_custody(100_000_000_000_000_000, 2_700_000_000, 91_000)]
     fn a_routed_size_is_charged_by_what_the_pool_holds_of_its_output(
         #[case] amount_in: u64,

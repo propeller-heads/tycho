@@ -4,16 +4,19 @@
 //! All bit offsets of the packed 256-bit response live in one block of constants at the top of
 //! this module so any layout adjustment is a single-site edit.
 
-use std::collections::BTreeMap;
-
 use alloy::{
     primitives::U256, providers::bindings::IMulticall3::Result as Call3Result, sol,
     sol_types::SolCall,
 };
+use strum_macros::FromRepr;
+use tycho_common::models::Chain;
 
 use crate::pamm::protocols::efficient_prop::{
     ladder::FillPath,
-    state::{GAS_LIMIT_ADDITION, OWN_TOKENS_GAS, OWN_TOKENS_ROUTE_GAS, ROUTE_GAS},
+    state::{
+        charge, credit_direct_gas, own_tokens_route_gas, FALLBACK_LENDER_QUOTE_GAS,
+        GAS_LIMIT_ADDITION,
+    },
 };
 
 sol! {
@@ -56,59 +59,105 @@ pub(super) const STEP_EMPTY_WORD: u32 = 0x00ff_ff00;
 /// Maximum lender operations a single swap may execute.
 const MAX_STEPS: u8 = 2;
 
-/// One-step Morpho Blue (`kind = 0`) lower-bound gas charges for `op = 1..=5`.
-pub(super) const MORPHO_ONE_STEP_REPAY_PARTIAL_GAS: u64 = 470_000;
-pub(super) const MORPHO_ONE_STEP_REPAY_FULL_AND_FREE_GAS: u64 = 495_000;
-pub(super) const MORPHO_ONE_STEP_FREE_ZERO_DEBT_PLEDGE_GAS: u64 = ROUTE_GAS;
-pub(super) const MORPHO_ONE_STEP_BORROW_FIRST_GAS: u64 = 535_000;
-pub(super) const MORPHO_ONE_STEP_BORROW_OWING_GAS: u64 = 545_000;
+/// The least gas a fill with one lender step was measured to cost, by lender, in the order of
+/// [`StepOp`]: a part of a loan paid back, a whole one with its pledge, a pledge with no loan
+/// on it, a first loan, a further loan. A size is charged the figure rounded down to 5,000
+/// ([`charge`]), so never more than a fill measured of its kind cost.
+///
+/// Each is a whole transaction's gas, net of its refund, less 44,000 for the transaction's base and
+/// what surrounds the front's call. One measured at the pool itself counts with the 38,087 gas that
+/// the front adds.
+type Steps = [u64; 5];
 
-/// One-step Aave V3 (`kind = 1`) lower-bound gas charges, for a payback (`op = 1, 2`) and a loan
-/// (`op = 4, 5`). Freeing a pledge alone (`op = 3`) isn't measured.
-pub(super) const AAVE_ONE_STEP_REPAY_GAS: u64 = 630_000;
-pub(super) const AAVE_ONE_STEP_BORROW_GAS: u64 = 670_000;
+/// Two lender steps in the order they are made, and the least gas a fill with both was measured to
+/// cost, in the terms of [`Steps`].
+type Pairs = &'static [(StepOp, StepOp, u64)];
 
-/// One-step Venus Core (`kind = 2`) lower-bound gas charges for `op = 1..=5`.
-pub(super) const VENUS_ONE_STEP_REPAY_PARTIAL_GAS: u64 = 1_240_000;
-pub(super) const VENUS_ONE_STEP_REPAY_FULL_AND_FREE_GAS: u64 = 1_300_000;
-pub(super) const VENUS_ONE_STEP_FREE_ZERO_DEBT_PLEDGE_GAS: u64 = 1_240_000;
-pub(super) const VENUS_ONE_STEP_BORROW_FIRST_GAS: u64 = 1_680_000;
-pub(super) const VENUS_ONE_STEP_BORROW_OWING_GAS: u64 = 1_480_000;
+/// Morpho Blue on Ethereum, its wstETH/WETH pool: three transactions of 518,596, 587,193 and
+/// 598,001 on the chain's state at block 26,716,742; the whole loan and the bare pledge on a fork
+/// at block 26,685,400.
+///
+/// The live fill in block 26,730,221 was cheaper: the front's own call used 561,368, before
+/// refunds, for a first loan inside a route that had taken a flash loan at the same Morpho Blue and
+/// traded the same wstETH. On a copy of block 26,726,603, before the pool's upgrade in block
+/// 26,736,166, the front's call for that loan used 602,759 alone, a transaction of 585,795 after
+/// refunds, and 557,359 behind calls that touched those two and Lido's rate.
+const MORPHO_ON_ETHEREUM: Steps = [474_596, 477_872, 422_673, 543_193, 554_001];
 
-/// One-step Lista (`kind = 3`) lower-bound gas charges for `op = 1..=5`.
-pub(super) const LISTA_ONE_STEP_REPAY_PARTIAL_GAS: u64 = 685_000;
-pub(super) const LISTA_ONE_STEP_REPAY_FULL_AND_FREE_GAS: u64 = 650_000;
-pub(super) const LISTA_ONE_STEP_FREE_ZERO_DEBT_PLEDGE_GAS: u64 = 630_000;
-pub(super) const LISTA_ONE_STEP_BORROW_FIRST_GAS: u64 = 755_000;
-pub(super) const LISTA_ONE_STEP_BORROW_OWING_GAS: u64 = 705_000;
+/// Morpho Blue elsewhere, the WETH/USDC pool on Base's state near block 76,335,538, at the pool
+/// itself. The first loan of that pool's life, a transaction of 572,200 in that block, cost
+/// 528,200.
+const MORPHO: Steps = [422_435, 421_374, 390_859, 459_857, 458_862];
 
-/// Lower-bound gas charge for a two-step crossing (`RepayFullAndFree -> BorrowFirst`) at Venus
-/// Core on BNB Chain.
-pub(super) const VENUS_TWO_STEP_CROSS_GAS: u64 = 2_410_000;
+/// Aave V3, the WETH/USDC and WETH/cbBTC pools on Base's state, at the pool itself.
+const AAVE: Steps = [727_533, 692_421, 696_611, 759_338, 678_060];
 
-/// `gas_limit_addition` for a Venus Core pool capable of two-step trades. On a copy of BNB Chain
-/// the dearest crossing needed 3,835,000 where Venus's first price source was late, and 3,385,863
-/// with 50,000 blocks of interest to book. The two together, about 3,942,000, were not measured.
-pub(super) const VENUS_TWO_STEP_GAS_LIMIT: u64 = 4_500_000;
+/// Venus's core pool, the USDC/USDT pool on copies of BNB Chain (from block 140,838,285 on):
+/// 1,384,647, 1,318,914, 1,328,500, 1,765,284 and 1,539,578, less the 65,105 that a cheaper build
+/// of the pool's lender adapter saves on a payback or a release and the 62,000 on a loan.
+const VENUS: Steps = [1_319_542, 1_253_809, 1_263_395, 1_703_284, 1_477_578];
 
-/// Full repayment followed by a first loan.
-pub(super) const MORPHO_TWO_STEP_CROSS_GAS: u64 = 760_000;
-/// Two first loans or two additions to existing loans.
-pub(super) const MORPHO_TWO_STEP_BORROW_GAS: u64 = 890_000;
-/// Two full repayments.
-pub(super) const MORPHO_TWO_STEP_REPAY_GAS: u64 = 650_000;
+/// Lista's Moolah, a new BTCB pool on a copy of BNB Chain at block 141,268,331, at the pool itself,
+/// with a test price that costs it about 21,600 to read.
+const LISTA: Steps = [710_883, 672_972, 655_301, 782_312, 732_096];
 
-/// Escalation-safe `gas_limit_addition` for a Morpho Blue pool capable of two-step trades: covers
-/// every measured two-step Morpho limit (up to `1,061,644` for two-lender borrow and `931,296`
-/// for crossing) at the standard `GAS_LIMIT_ADDITION` (`3,500,000`).
-pub(super) const MORPHO_TWO_STEP_GAS_LIMIT: u64 = GAS_LIMIT_ADDITION;
+/// Two steps at Morpho Blue on Ethereum, transactions at the wstETH/WETH pool on the chain's state
+/// at block 26,716,742.
+const MORPHO_PAIRS_ON_ETHEREUM: Pairs = &[
+    (StepOp::RepayFullAndFree, StepOp::RepayPartial, 653_059),
+    (StepOp::RepayFullAndFree, StepOp::RepayFullAndFree, 660_592),
+    (StepOp::RepayFullAndFree, StepOp::FreeZeroDebtPledge, 616_470),
+    (StepOp::FreeZeroDebtPledge, StepOp::FreeZeroDebtPledge, 595_011),
+    (StepOp::BorrowFirst, StepOp::BorrowFirst, 902_667),
+    (StepOp::BorrowOwing, StepOp::BorrowOwing, 900_832),
+    (StepOp::BorrowFirst, StepOp::BorrowOwing, 924_415),
+    (StepOp::BorrowOwing, StepOp::BorrowFirst, 879_403),
+    (StepOp::RepayFullAndFree, StepOp::BorrowFirst, 770_198),
+    (StepOp::FreeZeroDebtPledge, StepOp::BorrowFirst, 787_216),
+    (StepOp::FreeZeroDebtPledge, StepOp::BorrowOwing, 797_180),
+    (StepOp::RepayFullAndFree, StepOp::BorrowOwing, 726_468),
+];
 
-// unmeasured: falls back to dearest measured row (not measured yet)
-/// `gas_limit_addition` for any two-step pool with an unmeasured 2-step kind pair: takes the
-/// dearest measured limit ([`VENUS_TWO_STEP_GAS_LIMIT`]), never the cheapest, so an unmeasured row
-/// does not close the pool. Unmeasured 1-step pools keep today's [`GAS_LIMIT_ADDITION`]
-/// (`3,500,000`).
-pub(super) const UNMEASURED_STEP_GAS_LIMIT: u64 = VENUS_TWO_STEP_GAS_LIMIT;
+/// Two steps at Morpho Blue elsewhere and at Aave V3, at pools that lend both ways on Base's state
+/// at block 76,782,911, at the pool itself.
+const MORPHO_PAIRS: Pairs = &[
+    (StepOp::RepayFullAndFree, StepOp::BorrowFirst, 775_131),
+    (StepOp::FreeZeroDebtPledge, StepOp::BorrowFirst, 819_751),
+];
+const AAVE_PAIRS: Pairs = &[
+    (StepOp::RepayFullAndFree, StepOp::BorrowFirst, 1_178_592),
+    (StepOp::FreeZeroDebtPledge, StepOp::BorrowFirst, 1_321_441),
+];
+
+/// Two steps at Venus, the USDC/USDT pool on a copy of BNB Chain: 2,520,168, 2,661,706, 2,550,505
+/// and 2,205,964, each less the 105,198 that a cheaper build of the lender adapter saves on both.
+const VENUS_PAIRS: Pairs = &[
+    (StepOp::RepayFullAndFree, StepOp::BorrowFirst, 2_414_970),
+    (StepOp::FreeZeroDebtPledge, StepOp::BorrowFirst, 2_556_508),
+    (StepOp::FreeZeroDebtPledge, StepOp::BorrowOwing, 2_445_307),
+    (StepOp::RepayFullAndFree, StepOp::BorrowOwing, 2_100_766),
+];
+
+/// What a second step adds at least to the dearer of the two, where the two weren't measured
+/// together. Every pair measured costs more than that.
+const SECOND_STEP_GAS: u64 = 115_000;
+
+/// A swap that the pool pays from its own tokens after it read its lender (`path == 2`), as near
+/// the end of those tokens. The least such fill cost 794,376 at Venus, on a copy of BNB Chain with
+/// new loans shut, 441,428 at Aave V3, for WETH/cbBTC on Base's state, and 421,188 at Lista, on a
+/// copy of BNB Chain. The first two leave room for a cheaper build of the adapter and a cheaper
+/// pair of tokens. At Morpho Blue it is charged as if no lender were read. Once a loan is paid back
+/// and new loans are shut the pool can name this path with a lender it doesn't read, and the fill
+/// then costs less than it is charged.
+const VENUS_READ_GAS: u64 = 780_000;
+const AAVE_READ_GAS: u64 = 410_000;
+const LISTA_READ_GAS: u64 = 420_000;
+
+/// `gas_limit_addition` where a swap can take two lender steps and a lender it can reach isn't
+/// Morpho Blue's: the dearest one, a pledge freed and a first loan at Venus with its first price
+/// source late, needed 4,572,851 in all through the listing's door, on a copy of BNB Chain, and a
+/// tenth more. Two steps at Morpho Blue needed less than 1,200,000 and take [`GAS_LIMIT_ADDITION`].
+pub(super) const TWO_STEP_GAS_LIMIT: u64 = 5_050_000;
 
 /// Mask of every defined non-zero bit in the 256-bit `swapSteps` word.
 /// Trailing zero bytes of `step1` (`56..63`) and `step2` (`88..95`) plus reserved bits
@@ -128,7 +177,8 @@ fn defined_mask() -> U256 {
 }
 
 /// Status byte (`bits 0..7`) of a `swapSteps` answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromRepr)]
 pub(super) enum StepStatus {
     /// `0`: does not fill.
     Unfillable,
@@ -138,28 +188,9 @@ pub(super) enum StepStatus {
     CapabilityOnly,
 }
 
-impl StepStatus {
-    fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Unfillable),
-            1 => Some(Self::Fillable),
-            2 => Some(Self::CapabilityOnly),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    const fn to_u8(self) -> u8 {
-        match self {
-            Self::Unfillable => 0,
-            Self::Fillable => 1,
-            Self::CapabilityOnly => 2,
-        }
-    }
-}
-
 /// Execution path (`bits 24..31`) reported by `swapSteps`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromRepr)]
 pub(super) enum PoolPath {
     /// `0`: own coins without reading the lender (cheap fill on).
     OwnCoinsCheapFill,
@@ -171,33 +202,14 @@ pub(super) enum PoolPath {
     LenderSteps,
 }
 
-impl PoolPath {
-    fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::OwnCoinsCheapFill),
-            1 => Some(Self::OwnCoinsNoLenderRead),
-            2 => Some(Self::OwnCoinsAfterLenderRead),
-            3 => Some(Self::LenderSteps),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    const fn to_u8(self) -> u8 {
-        match self {
-            Self::OwnCoinsCheapFill => 0,
-            Self::OwnCoinsNoLenderRead => 1,
-            Self::OwnCoinsAfterLenderRead => 2,
-            Self::LenderSteps => 3,
-        }
-    }
-}
-
-/// Lender operation kind for one step of a credit swap (`bits 32..39` and `64..71`; `0` = none).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Lender operation kind for one step of a credit swap (`bits 32..39` and `64..71`; `0` = none), in
+/// the order of a [`Steps`] row.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, FromRepr)]
+#[cfg_attr(test, derive(strum_macros::EnumIter))]
 pub(super) enum StepOp {
     /// `1`: pays a part of the loan back; the pledge that the swap pays out comes free with it.
-    RepayPartial,
+    RepayPartial = 1,
     /// `2`: pays the loan back whole and frees its whole pledge.
     RepayFullAndFree,
     /// `3`: frees a pledge that has no loan on it.
@@ -206,38 +218,6 @@ pub(super) enum StepOp {
     BorrowFirst,
     /// `5`: further loan — borrows where something is owed already.
     BorrowOwing,
-}
-
-impl StepOp {
-    pub(super) const ALL: [Self; 5] = [
-        Self::RepayPartial,
-        Self::RepayFullAndFree,
-        Self::FreeZeroDebtPledge,
-        Self::BorrowFirst,
-        Self::BorrowOwing,
-    ];
-
-    fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            1 => Some(Self::RepayPartial),
-            2 => Some(Self::RepayFullAndFree),
-            3 => Some(Self::FreeZeroDebtPledge),
-            4 => Some(Self::BorrowFirst),
-            5 => Some(Self::BorrowOwing),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) const fn to_u8(self) -> u8 {
-        match self {
-            Self::RepayPartial => 1,
-            Self::RepayFullAndFree => 2,
-            Self::FreeZeroDebtPledge => 3,
-            Self::BorrowFirst => 4,
-            Self::BorrowOwing => 5,
-        }
-    }
 }
 
 /// Check the direction bit for crossing to a loan or using two lenders.
@@ -269,7 +249,11 @@ pub(super) enum VenueKind {
     VenusCore,
     /// `3`: Lista (Moolah), which gives no loan under a least size.
     ListaMoolah,
-    /// `4..=254`: any other lender kind code.
+    /// `4`: Morpho Blue through the adapter that takes its proofs.
+    MorphoProof,
+    /// `16..=23`: a spoke of Aave V4.
+    AaveV4(u8),
+    /// Any other lender kind code up to `254`.
     Unknown(u8),
 }
 
@@ -280,6 +264,8 @@ impl VenueKind {
             1 => Some(Self::AaveV3),
             2 => Some(Self::VenusCore),
             3 => Some(Self::ListaMoolah),
+            4 => Some(Self::MorphoProof),
+            16..=23 => Some(Self::AaveV4(raw)),
             STEP_NONE_SENTINEL => None,
             other => Some(Self::Unknown(other)),
         }
@@ -292,9 +278,96 @@ impl VenueKind {
             Self::AaveV3 => 1,
             Self::VenusCore => 2,
             Self::ListaMoolah => 3,
-            Self::Unknown(other) => other,
+            Self::MorphoProof => 4,
+            Self::AaveV4(other) | Self::Unknown(other) => other,
         }
     }
+
+    /// One lender step here ([`Steps`]) and two ([`Pairs`]) on `chain`. Aave V4 wasn't measured and
+    /// is charged as Aave V3, which costs less. A lender this build doesn't know is charged as
+    /// Morpho Blue, the cheapest measured.
+    fn rows(self, chain: Chain) -> (&'static Steps, Pairs) {
+        match self {
+            Self::MorphoBlue | Self::MorphoProof | Self::Unknown(_) => {
+                if chain == Chain::Ethereum {
+                    (&MORPHO_ON_ETHEREUM, MORPHO_PAIRS_ON_ETHEREUM)
+                } else {
+                    (&MORPHO, MORPHO_PAIRS)
+                }
+            }
+            Self::AaveV3 | Self::AaveV4(_) => (&AAVE, AAVE_PAIRS),
+            Self::VenusCore => (&VENUS, VENUS_PAIRS),
+            Self::ListaMoolah => (&LISTA, &[]),
+        }
+    }
+
+    /// What reading a second lender of this kind on a pair adds to a swap's gas limit.
+    pub(super) const fn read_gas_limit(self) -> u64 {
+        match self {
+            Self::MorphoBlue | Self::MorphoProof => 90_000,
+            Self::AaveV3 => 380_000,
+            Self::VenusCore => 1_370_000,
+            Self::ListaMoolah | Self::AaveV4(_) | Self::Unknown(_) => 850_000,
+        }
+    }
+
+    /// The least that a swap which takes one step here is charged on `chain`: the charge on a pool
+    /// that doesn't say which step a size takes.
+    pub(super) fn least_step_gas(self, chain: Chain) -> u64 {
+        let (steps, _) = self.rows(chain);
+        charge(
+            steps
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or_default(),
+        )
+    }
+}
+
+/// What a fill with one lender step is charged on `chain`.
+fn one_step_gas(chain: Chain, step: StepDesc) -> u64 {
+    let (steps, _) = step.kind.rows(chain);
+    charge(steps[step.op as usize - 1])
+}
+
+/// What a fill with two lender steps is charged on `chain`: by the fill measured with both, at two
+/// lenders of one kind, or the dearer of the two alone and [`SECOND_STEP_GAS`].
+fn two_step_gas(chain: Chain, first: StepDesc, second: StepDesc) -> u64 {
+    let (_, pairs) = first.kind.rows(chain);
+    pairs
+        .iter()
+        .find(|&&(one, two, _)| first.kind == second.kind && (one, two) == (first.op, second.op))
+        .map_or_else(
+            || one_step_gas(chain, first).max(one_step_gas(chain, second)) + SECOND_STEP_GAS,
+            |&(_, _, least)| charge(least),
+        )
+}
+
+/// What one swap adds to a transaction's gas limit on a pool that takes at most `max_steps` lender
+/// steps, at lenders of `kinds`. No kind known is any kind.
+pub(super) fn gas_limit_addition(max_steps: u8, kinds: &[VenueKind]) -> u64 {
+    let cheap = !kinds.is_empty() &&
+        kinds
+            .iter()
+            .all(|&kind| kind == VenueKind::MorphoBlue);
+    if max_steps < MAX_STEPS || cheap {
+        GAS_LIMIT_ADDITION
+    } else {
+        TWO_STEP_GAS_LIMIT
+    }
+}
+
+/// What a pool's `hooks` safety hooks and a tokenized stock's checks add to that limit. Hooks were
+/// measured on pools without a lender: a call to one needed 211,309 more and to three 342,433. At a
+/// pool with a Venus lender a hook that reads what the pool holds reads that market again.
+pub(super) fn checks_gas_limit(hooks: u64, stock: bool, kinds: &[VenueKind]) -> u64 {
+    let hooks = match hooks {
+        0 => 0,
+        _ if kinds.contains(&VenueKind::VenusCore) => 1_100_000 + (hooks - 1) * 110_000,
+        _ => 330_000 + (hooks - 1) * 110_000,
+    };
+    hooks + if stock { 160_000 } else { 0 }
 }
 
 /// One lender step descriptor `(op, kind, venueId)` decoded from its 32-bit slot.
@@ -303,19 +376,6 @@ pub(super) struct StepDesc {
     pub op: StepOp,
     pub kind: VenueKind,
     pub venue_id: u8,
-}
-
-impl StepDesc {
-    pub(super) const fn key(self) -> StepKey {
-        StepKey { op: self.op, kind: self.kind }
-    }
-}
-
-/// Gas-relevant key of one lender operation: `(op, kind)` independent of `venue_id`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(super) struct StepKey {
-    pub op: StepOp,
-    pub kind: VenueKind,
 }
 
 /// Capability header returned by `swapSteps(tokenIn, tokenOut, 0)` (and echoed on sized plans).
@@ -420,7 +480,7 @@ impl SwapStepPlan {
     /// `fill_path` (whether the front took the direct custody lane or routed through `pool.swap`).
     ///
     /// Direct custody fills (`FillPath::Custody`, `!ROUTED`) settle without entering `pool.swap`
-    /// and always map to [`StepGasClass::OwnCoinsCheapFill`] (`91,000`).
+    /// and always map to [`StepGasClass::OwnCoinsCheapFill`].
     pub(super) fn gas_class(&self, fill_path: FillPath) -> Option<StepGasClass> {
         if fill_path == FillPath::Custody {
             return Some(StepGasClass::OwnCoinsCheapFill);
@@ -436,8 +496,13 @@ impl SwapStepPlan {
                 None,
                 None,
             ) => Some(StepGasClass::OwnCoinsNoLenderRead),
+            // Where this side can use no lender, none is read.
             (FillPath::Route, PoolPath::OwnCoinsAfterLenderRead, None, None) => {
-                Some(StepGasClass::OwnCoinsAfterLenderRead)
+                Some(if self.capability.max_pool_steps == 0 {
+                    StepGasClass::OwnCoinsNoLenderRead
+                } else {
+                    StepGasClass::OwnCoinsAfterLenderRead
+                })
             }
             (FillPath::Route, PoolPath::LenderSteps, Some(s1), None) => {
                 Some(StepGasClass::OneStep(s1))
@@ -459,13 +524,14 @@ impl SwapStepPlan {
 }
 
 /// Per-rung gas class selected from `path` (`0`/`1`/`2`/`3`) and `(step1, step2)`, used to look
-/// up fork-measured gas, by each step's [`StepDesc::key`], and to tell one lender step from
-/// another, which of two lenders of one kind included.
+/// up its charge ([`Self::gas`]) and to tell one lender step from another, which of two lenders of
+/// one kind included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum StepGasClass {
-    /// `path == 0`: own coins without reading the lender, cheap fill on (`OWN_TOKENS_GAS`).
+    /// `path == 0`: own coins without reading the lender, cheap fill on ([`credit_direct_gas`]).
     OwnCoinsCheapFill,
-    /// `path == 1`: own coins without reading the lender, cheap fill off (`OWN_TOKENS_ROUTE_GAS`).
+    /// `path == 1`: own coins without reading the lender, cheap fill off
+    /// ([`own_tokens_route_gas`]).
     OwnCoinsNoLenderRead,
     /// `path == 2`: own coins after reading the lender.
     OwnCoinsAfterLenderRead,
@@ -487,18 +553,36 @@ impl StepGasClass {
         }
     }
 
+    /// What a fill of this class is charged on `chain`, where the pool can reach lenders of
+    /// `kinds`.
+    pub(super) fn gas(self, chain: Chain, kinds: &[VenueKind]) -> u64 {
+        match self {
+            Self::OwnCoinsCheapFill => credit_direct_gas(chain),
+            Self::OwnCoinsNoLenderRead => own_tokens_route_gas(chain),
+            // The plan doesn't name the lender read, and the pool can read each of them.
+            Self::OwnCoinsAfterLenderRead => kinds
+                .iter()
+                .map(|kind| match kind {
+                    VenueKind::VenusCore => VENUS_READ_GAS,
+                    VenueKind::AaveV3 | VenueKind::AaveV4(_) => AAVE_READ_GAS,
+                    VenueKind::ListaMoolah => LISTA_READ_GAS,
+                    VenueKind::MorphoBlue | VenueKind::MorphoProof | VenueKind::Unknown(_) => 0,
+                })
+                .fold(own_tokens_route_gas(chain), u64::max),
+            Self::OneStep(step) => one_step_gas(chain, step),
+            Self::TwoStep(first, second) => two_step_gas(chain, first, second),
+        }
+    }
+
     /// Stability key for comparing a sample's `swapSteps` plan across moments of a book's window:
-    /// `(path_bucket, step_count, resolved_gas)`.
+    /// `(path_bucket, step_count, gas)`.
     ///
-    /// Two classes in the same bucket that resolve to the same gas (such as routed own-coins
-    /// `path 1` vs `path 2`, or two 1-step ops sharing one gas row) share one stability key so
-    /// interest accrual across the window does not drop an otherwise-stable rung.
-    pub(super) fn window_key(
-        self,
-        credit_gas: &CreditGas,
-        reachable_kinds: &[VenueKind],
-    ) -> (u8, u8, Option<u64>) {
-        let gas = credit_gas.rung_gas(self, reachable_kinds);
+    /// Two classes in the same bucket that are charged the same (such as routed own-coins `path 1`
+    /// vs `path 2` at a lender whose read has no charge of its own, or two 1-step ops sharing one
+    /// charge) share one stability key so interest accrual across the window does not drop an
+    /// otherwise-stable rung.
+    pub(super) fn window_key(self, chain: Chain, kinds: &[VenueKind]) -> (u8, u8, u64) {
+        let gas = self.gas(chain, kinds);
         match self {
             Self::OwnCoinsCheapFill => (0, 0, gas),
             Self::OwnCoinsNoLenderRead | Self::OwnCoinsAfterLenderRead => (1, 0, gas),
@@ -520,252 +604,15 @@ pub(super) enum RungGas {
     UnstableBoundary,
 }
 
-/// Fork-measured gas figures for credit-route step classes and pool-worst-case gas-limit
-/// additions.
-///
-/// [`CreditGas::measured`] stores every measured row verbatim; any other valid lender kind
-/// or two-step pair with no measured row yet falls back to a charge no fill costs less than
-/// ([`CreditGas::rung_gas`]) and to the dearest measured limit ([`UNMEASURED_STEP_GAS_LIMIT`])
-/// rather than closing the pool.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CreditGas {
-    /// `path == 0`: own coins without reading the lender, cheap fill on (`OWN_TOKENS_GAS`).
-    pub own_coins_cheap_fill: u64,
-    /// `path == 1`: own coins without reading the lender, cheap fill off (`OWN_TOKENS_ROUTE_GAS`).
-    pub own_coins_no_lender_read: u64,
-    /// `path == 2`: own coins after reading the lender, per venue kind.
-    pub own_coins_after_lender_read: BTreeMap<VenueKind, u64>,
-    /// Existing lower-bound floor for `path == 2` when no per-kind figure is stored.
-    pub own_coins_after_lender_read_default: Option<u64>,
-    /// `path == 3`, measured 1-step lender operations, keyed by `(StepOp, VenueKind)`.
-    pub one_step: BTreeMap<StepKey, u64>,
-    /// `path == 3`, measured 2-step lender operations, keyed by `(step1, step2)`.
-    pub two_step: BTreeMap<(StepKey, StepKey), u64>,
-    /// Pool-worst-case `gas_limit_addition` when `maxPoolSteps == 0` and all reachable lenders
-    /// are measured.
-    pub limit_zero_step: u64,
-    /// Pool-worst-case `gas_limit_addition` when `maxPoolSteps == 1`, per measured venue kind.
-    pub limit_one_step: BTreeMap<VenueKind, u64>,
-    /// Fallback 1-step `gas_limit_addition` (`GAS_LIMIT_ADDITION`).
-    pub limit_one_step_default: u64,
-    /// Pool-worst-case `gas_limit_addition` when `maxPoolSteps == 2`, keyed by ordered
-    /// `(step1_kind, step2_kind)` pair.
-    pub limit_two_step: BTreeMap<(VenueKind, VenueKind), u64>,
-    /// Fallback `gas_limit_addition` for any unmeasured 2-step kind pair
-    /// (`UNMEASURED_STEP_GAS_LIMIT`). Unmeasured 1-step pools keep [`GAS_LIMIT_ADDITION`].
-    pub unmeasured_step_gas_limit: u64,
-}
-
-impl CreditGas {
-    /// The production gas table holding per-op 1-step rows and measured 2-step rows, with
-    /// unmeasured 1-step kinds keeping today's [`ROUTE_GAS`] (`420,000`) /
-    /// [`GAS_LIMIT_ADDITION`] (`3,500,000`) and unmeasured 2-step pairs taking the larger charge
-    /// of their two steps and [`UNMEASURED_STEP_GAS_LIMIT`].
-    ///
-    /// Measured 1-step lenders: Morpho Blue (`0`), Aave V3 (`1`, its loans and paybacks), Venus
-    /// (`2`) and Lista (`3`).
-    /// Measured 2-step pairs:
-    /// - Venus Core crossing (`RepayFullAndFree -> BorrowFirst`): `2,410,000` (limit `4,500,000`);
-    /// - Morpho Blue uses ordered pairs and a 3,500,000 gas limit.
-    pub(super) fn measured() -> Self {
-        let mut one_step = BTreeMap::new();
-        for op in StepOp::ALL {
-            let morpho_gas = match op {
-                StepOp::RepayPartial => MORPHO_ONE_STEP_REPAY_PARTIAL_GAS,
-                StepOp::RepayFullAndFree => MORPHO_ONE_STEP_REPAY_FULL_AND_FREE_GAS,
-                StepOp::FreeZeroDebtPledge => MORPHO_ONE_STEP_FREE_ZERO_DEBT_PLEDGE_GAS,
-                StepOp::BorrowFirst => MORPHO_ONE_STEP_BORROW_FIRST_GAS,
-                StepOp::BorrowOwing => MORPHO_ONE_STEP_BORROW_OWING_GAS,
-            };
-            let venus_gas = match op {
-                StepOp::RepayPartial => VENUS_ONE_STEP_REPAY_PARTIAL_GAS,
-                StepOp::RepayFullAndFree => VENUS_ONE_STEP_REPAY_FULL_AND_FREE_GAS,
-                StepOp::FreeZeroDebtPledge => VENUS_ONE_STEP_FREE_ZERO_DEBT_PLEDGE_GAS,
-                StepOp::BorrowFirst => VENUS_ONE_STEP_BORROW_FIRST_GAS,
-                StepOp::BorrowOwing => VENUS_ONE_STEP_BORROW_OWING_GAS,
-            };
-            let lista_gas = match op {
-                StepOp::RepayPartial => LISTA_ONE_STEP_REPAY_PARTIAL_GAS,
-                StepOp::RepayFullAndFree => LISTA_ONE_STEP_REPAY_FULL_AND_FREE_GAS,
-                StepOp::FreeZeroDebtPledge => LISTA_ONE_STEP_FREE_ZERO_DEBT_PLEDGE_GAS,
-                StepOp::BorrowFirst => LISTA_ONE_STEP_BORROW_FIRST_GAS,
-                StepOp::BorrowOwing => LISTA_ONE_STEP_BORROW_OWING_GAS,
-            };
-            one_step.insert(StepKey { op, kind: VenueKind::MorphoBlue }, morpho_gas);
-            one_step.insert(StepKey { op, kind: VenueKind::VenusCore }, venus_gas);
-            one_step.insert(StepKey { op, kind: VenueKind::ListaMoolah }, lista_gas);
-        }
-        for (op, gas) in [
-            (StepOp::RepayPartial, AAVE_ONE_STEP_REPAY_GAS),
-            (StepOp::RepayFullAndFree, AAVE_ONE_STEP_REPAY_GAS),
-            (StepOp::BorrowFirst, AAVE_ONE_STEP_BORROW_GAS),
-            (StepOp::BorrowOwing, AAVE_ONE_STEP_BORROW_GAS),
-        ] {
-            one_step.insert(StepKey { op, kind: VenueKind::AaveV3 }, gas);
-        }
-        let mut two_step = BTreeMap::new();
-        two_step.insert(
-            (
-                StepKey { op: StepOp::RepayFullAndFree, kind: VenueKind::VenusCore },
-                StepKey { op: StepOp::BorrowFirst, kind: VenueKind::VenusCore },
-            ),
-            VENUS_TWO_STEP_CROSS_GAS,
-        );
-        let morpho = |op| StepKey { op, kind: VenueKind::MorphoBlue };
-        for (first, second, gas) in [
-            (StepOp::RepayFullAndFree, StepOp::RepayPartial, 645_000),
-            (StepOp::RepayFullAndFree, StepOp::RepayFullAndFree, MORPHO_TWO_STEP_REPAY_GAS),
-            (StepOp::RepayFullAndFree, StepOp::FreeZeroDebtPledge, 610_000),
-            (StepOp::FreeZeroDebtPledge, StepOp::FreeZeroDebtPledge, 585_000),
-            (StepOp::BorrowFirst, StepOp::BorrowFirst, MORPHO_TWO_STEP_BORROW_GAS),
-            (StepOp::BorrowOwing, StepOp::BorrowOwing, MORPHO_TWO_STEP_BORROW_GAS),
-            (StepOp::BorrowFirst, StepOp::BorrowOwing, 915_000),
-            (StepOp::BorrowOwing, StepOp::BorrowFirst, 870_000),
-            (StepOp::RepayFullAndFree, StepOp::BorrowFirst, MORPHO_TWO_STEP_CROSS_GAS),
-            (StepOp::FreeZeroDebtPledge, StepOp::BorrowFirst, 775_000),
-            (StepOp::FreeZeroDebtPledge, StepOp::BorrowOwing, 785_000),
-            (StepOp::RepayFullAndFree, StepOp::BorrowOwing, 715_000),
-        ] {
-            two_step.insert((morpho(first), morpho(second)), gas);
-        }
-        let mut limit_two_step = BTreeMap::new();
-        limit_two_step
-            .insert((VenueKind::VenusCore, VenueKind::VenusCore), VENUS_TWO_STEP_GAS_LIMIT);
-        limit_two_step
-            .insert((VenueKind::MorphoBlue, VenueKind::MorphoBlue), MORPHO_TWO_STEP_GAS_LIMIT);
-        Self {
-            own_coins_cheap_fill: OWN_TOKENS_GAS,
-            own_coins_no_lender_read: OWN_TOKENS_ROUTE_GAS,
-            own_coins_after_lender_read: BTreeMap::new(),
-            own_coins_after_lender_read_default: Some(OWN_TOKENS_ROUTE_GAS),
-            one_step,
-            two_step,
-            limit_zero_step: GAS_LIMIT_ADDITION,
-            limit_one_step: BTreeMap::new(),
-            limit_one_step_default: GAS_LIMIT_ADDITION,
-            limit_two_step,
-            // unmeasured: falls back to dearest measured row (not measured yet)
-            unmeasured_step_gas_limit: UNMEASURED_STEP_GAS_LIMIT,
-        }
-    }
-
-    /// Whether this table holds a measured 1-step gas row for `kind`.
-    pub(super) fn has_measured_one_step(&self, kind: VenueKind) -> bool {
-        self.one_step
-            .keys()
-            .any(|key| key.kind == kind)
-    }
-
-    /// Lower-bound gas charge for one rung of `class`, given the pool's `reachable_kinds`.
-    /// Unmeasured 1-step lender kinds keep today's [`ROUTE_GAS`] (`420,000`); an unmeasured 2-step
-    /// pair takes the larger charge of its two steps, which a swap that does both costs at least.
-    pub(super) fn rung_gas(
-        &self,
-        class: StepGasClass,
-        reachable_kinds: &[VenueKind],
-    ) -> Option<u64> {
-        let one_step = |step: StepDesc| {
-            self.one_step
-                .get(&step.key())
-                .copied()
-                .unwrap_or(ROUTE_GAS)
-        };
-        match class {
-            StepGasClass::OwnCoinsCheapFill => Some(self.own_coins_cheap_fill),
-            StepGasClass::OwnCoinsNoLenderRead => Some(self.own_coins_no_lender_read),
-            StepGasClass::OwnCoinsAfterLenderRead => {
-                if reachable_kinds.is_empty() {
-                    return self.own_coins_after_lender_read_default;
-                }
-                reachable_kinds
-                    .iter()
-                    .map(|kind| {
-                        self.own_coins_after_lender_read
-                            .get(kind)
-                            .copied()
-                            .or(self.own_coins_after_lender_read_default)
-                    })
-                    .collect::<Option<Vec<u64>>>()?
-                    .into_iter()
-                    .min()
+impl RungGas {
+    /// This rung sent through the fallback router, whose own quote of the door runs its lender
+    /// steps once more.
+    pub(super) fn through_fallback(self) -> Self {
+        match self {
+            Self::Stable { gas, class } if class.step_count() > 0 => {
+                Self::Stable { gas: gas + FALLBACK_LENDER_QUOTE_GAS, class }
             }
-            StepGasClass::OneStep(step) => Some(one_step(step)),
-            StepGasClass::TwoStep(step1, step2) => Some(
-                self.two_step
-                    .get(&(step1.key(), step2.key()))
-                    .copied()
-                    .unwrap_or_else(|| one_step(step1).max(one_step(step2))),
-            ),
-        }
-    }
-
-    /// Escalation-safe pool-worst-case `gas_limit_addition` for a pool whose directions reach at
-    /// most `max_pool_steps` lender steps across `reachable_kinds`.
-    ///
-    /// - `max_pool_steps == 0`: `limit_zero_step` (or `limit_one_step_default` when an unmeasured
-    ///   lender kind is reachable).
-    /// - `max_pool_steps == 1`: worst 1-step limit across `reachable_kinds`, keeping
-    ///   `limit_one_step_default` (`3,500,000`) for any unmeasured kind.
-    /// - `max_pool_steps == 2`: worst 2-step limit across all `(k1, k2)` pairs in
-    ///   `reachable_kinds`, falling back to `unmeasured_step_gas_limit` (`4,500,000`) for any
-    ///   unmeasured pair (or empty `reachable_kinds`) rather than closing the pool.
-    /// - `max_pool_steps > 2`: `None` (invalid).
-    pub(super) fn gas_limit_addition(
-        &self,
-        max_pool_steps: u8,
-        reachable_kinds: &[VenueKind],
-    ) -> Option<u64> {
-        let has_unmeasured_kind = reachable_kinds
-            .iter()
-            .any(|&kind| !self.has_measured_one_step(kind));
-        match max_pool_steps {
-            0 => {
-                if has_unmeasured_kind {
-                    Some(
-                        self.limit_zero_step
-                            .max(self.limit_one_step_default),
-                    )
-                } else {
-                    Some(self.limit_zero_step)
-                }
-            }
-            1 => {
-                let worst = reachable_kinds
-                    .iter()
-                    .map(|kind| {
-                        self.limit_one_step
-                            .get(kind)
-                            .copied()
-                            .unwrap_or(self.limit_one_step_default)
-                    })
-                    .max()
-                    .unwrap_or(self.limit_one_step_default);
-                Some(worst.max(self.limit_zero_step))
-            }
-            2 => {
-                let one_step_floor = self.gas_limit_addition(1, reachable_kinds)?;
-                if reachable_kinds.is_empty() {
-                    // unmeasured: falls back to dearest measured row (not measured yet)
-                    return Some(
-                        self.unmeasured_step_gas_limit
-                            .max(one_step_floor),
-                    );
-                }
-                let mut worst = 0u64;
-                for &k1 in reachable_kinds {
-                    for &k2 in reachable_kinds {
-                        // unmeasured: falls back to dearest measured row (not measured yet)
-                        let limit = self
-                            .limit_two_step
-                            .get(&(k1, k2))
-                            .copied()
-                            .unwrap_or(self.unmeasured_step_gas_limit);
-                        worst = worst.max(limit);
-                    }
-                }
-                Some(worst.max(one_step_floor))
-            }
-            _ => None,
+            rung @ (Self::Stable { .. } | Self::UnstableBoundary) => rung,
         }
     }
 }
@@ -900,7 +747,7 @@ fn decode_step_slot(word: U256, shift: usize, expected_active: bool) -> Option<D
     let op_raw = byte_at(word, shift + STEP_OP_SHIFT);
     let kind_raw = byte_at(word, shift + STEP_KIND_SHIFT);
     let venue_id = byte_at(word, shift + STEP_VENUE_ID_SHIFT);
-    let op = StepOp::from_u8(op_raw)?;
+    let op = StepOp::from_repr(op_raw)?;
     let kind = VenueKind::from_u8(kind_raw)?;
     if venue_id == STEP_NONE_SENTINEL {
         return None;
@@ -915,13 +762,13 @@ fn parse_word(word: U256) -> Option<ParsedWord> {
     if !(word & !defined_mask()).is_zero() {
         return None;
     }
-    let status = StepStatus::from_u8(byte_at(word, STATUS_SHIFT))?;
+    let status = StepStatus::from_repr(byte_at(word, STATUS_SHIFT))?;
     let step_count = byte_at(word, STEP_COUNT_SHIFT);
     let max_pool_steps = byte_at(word, MAX_POOL_STEPS_SHIFT);
     if step_count > MAX_STEPS || max_pool_steps > MAX_STEPS {
         return None;
     }
-    let pool_path = PoolPath::from_u8(byte_at(word, POOL_PATH_SHIFT))?;
+    let pool_path = PoolPath::from_repr(byte_at(word, POOL_PATH_SHIFT))?;
     let step1 = match decode_step_slot(word, STEP1_SHIFT, step_count >= 1)? {
         DecodedStepSlot::Empty => None,
         DecodedStepSlot::Active(desc) => Some(desc),
@@ -950,7 +797,7 @@ pub(super) fn encode_capability(cap: StepCapability) -> U256 {
     if cap.two_way_cross {
         word |= U256::from(1u8) << CAP_TWO_WAY_CROSS_BIT;
     }
-    word |= U256::from(StepStatus::CapabilityOnly.to_u8()) << STATUS_SHIFT;
+    word |= U256::from(StepStatus::CapabilityOnly as u8) << STATUS_SHIFT;
     word |= U256::from(cap.max_pool_steps) << MAX_POOL_STEPS_SHIFT;
     word |= U256::from(STEP_EMPTY_WORD) << STEP1_SHIFT;
     word |= U256::from(STEP_EMPTY_WORD) << STEP2_SHIFT;
@@ -968,15 +815,15 @@ pub(super) fn encode_plan(plan: SwapStepPlan) -> U256 {
     if plan.capability.two_way_cross {
         word |= U256::from(1u8) << CAP_TWO_WAY_CROSS_BIT;
     }
-    word |= U256::from(plan.status.to_u8()) << STATUS_SHIFT;
+    word |= U256::from(plan.status as u8) << STATUS_SHIFT;
     word |= U256::from(plan.step_count()) << STEP_COUNT_SHIFT;
     word |= U256::from(plan.capability.max_pool_steps) << MAX_POOL_STEPS_SHIFT;
-    word |= U256::from(plan.pool_path.to_u8()) << POOL_PATH_SHIFT;
+    word |= U256::from(plan.pool_path as u8) << POOL_PATH_SHIFT;
     let pack_step = |step: Option<StepDesc>, shift: usize| -> U256 {
         match step {
             None => U256::from(STEP_EMPTY_WORD) << shift,
             Some(step) => {
-                (U256::from(step.op.to_u8()) << (shift + STEP_OP_SHIFT)) |
+                (U256::from(step.op as u8) << (shift + STEP_OP_SHIFT)) |
                     (U256::from(step.kind.to_u8()) << (shift + STEP_KIND_SHIFT)) |
                     (U256::from(step.venue_id) << (shift + STEP_VENUE_ID_SHIFT))
             }
@@ -992,6 +839,7 @@ pub(super) fn encode_plan(plan: SwapStepPlan) -> U256 {
 mod tests {
     use alloy::primitives::Bytes as AlloyBytes;
     use rstest::rstest;
+    use strum::IntoEnumIterator;
 
     use super::*;
 
@@ -1213,7 +1061,7 @@ mod tests {
                 }),
                 step2: Some(StepDesc {
                     op: StepOp::BorrowOwing,
-                    kind: VenueKind::Unknown(17),
+                    kind: VenueKind::AaveV4(17),
                     venue_id: 3,
                 }),
                 step1_bound_in: 123_456_789,
@@ -1466,7 +1314,7 @@ mod tests {
     /// measured gas row and pool gas limit, including a non-zero `step1BoundIn` in bytes 4..20.
     #[test]
     fn golden_venus_swap_steps_vectors_decode_verbatim() {
-        let gas = CreditGas::measured();
+        let chain = Chain::Bsc;
         let venus = &[VenueKind::VenusCore];
 
         // 1. amountIn == 0, second step on (`two_way_cross = 1`, `maxPoolSteps = 2`, `status = 2`).
@@ -1494,7 +1342,7 @@ mod tests {
         assert_eq!(encode_plan(own), own_word);
         let own_class = own.gas_class(FillPath::Route).unwrap();
         assert_eq!(own_class, StepGasClass::OwnCoinsNoLenderRead);
-        assert_eq!(gas.rung_gas(own_class, venus), Some(OWN_TOKENS_ROUTE_GAS));
+        assert_eq!(own_class.gas(chain, venus), 210_000);
         assert_eq!(own.gas_class(FillPath::Custody), Some(StepGasClass::OwnCoinsCheapFill));
 
         // 3. Loan paid back whole (`step1 = (op=2 RepayFullAndFree, kind=2 Venus, id=0)`).
@@ -1523,7 +1371,7 @@ mod tests {
         let repay_class = repay
             .gas_class(FillPath::Route)
             .unwrap();
-        assert_eq!(gas.rung_gas(repay_class, venus), Some(VENUS_ONE_STEP_REPAY_FULL_AND_FREE_GAS));
+        assert_eq!(repay_class.gas(chain, venus), 1_250_000);
         assert_eq!(repay.gas_class(FillPath::Custody), Some(StepGasClass::OwnCoinsCheapFill));
 
         // 4. Further loan, second step on (`step1 = (op=5 BorrowOwing, kind=2 Venus, id=0)`).
@@ -1544,7 +1392,7 @@ mod tests {
         let borrow_on_class = borrow_on
             .gas_class(FillPath::Route)
             .unwrap();
-        assert_eq!(gas.rung_gas(borrow_on_class, venus), Some(VENUS_ONE_STEP_BORROW_OWING_GAS));
+        assert_eq!(borrow_on_class.gas(chain, venus), 1_475_000);
 
         // 5. Further loan, second step off (`0x80000000`, `maxPoolSteps = 1`, bits 253 & 254 = 0).
         let borrow_off_word =
@@ -1567,7 +1415,7 @@ mod tests {
         assert_eq!(borrow_off.step2, None);
         assert_eq!(borrow_off.step1_bound_in, 0);
         assert_eq!(encode_plan(borrow_off), borrow_off_word);
-        assert_eq!(gas.gas_limit_addition(1, venus), Some(GAS_LIMIT_ADDITION));
+        assert_eq!(gas_limit_addition(1, venus), GAS_LIMIT_ADDITION);
 
         // 6. Crossing: loan paid whole (`id = 0`), first loan of other coin (`id = 1`), tested both
         //    with zero and with a realistic non-zero `step1BoundIn` in the middle 16 bytes.
@@ -1603,8 +1451,8 @@ mod tests {
             let cross_class = cross
                 .gas_class(FillPath::Route)
                 .unwrap();
-            assert_eq!(gas.rung_gas(cross_class, venus), Some(VENUS_TWO_STEP_CROSS_GAS));
-            assert_eq!(gas.gas_limit_addition(2, venus), Some(VENUS_TWO_STEP_GAS_LIMIT));
+            assert_eq!(cross_class.gas(chain, venus), 2_410_000);
+            assert_eq!(gas_limit_addition(2, venus), TWO_STEP_GAS_LIMIT);
         }
     }
 
@@ -1615,8 +1463,13 @@ mod tests {
         assert_eq!(VenueKind::from_u8(1), Some(VenueKind::AaveV3));
         assert_eq!(VenueKind::from_u8(2), Some(VenueKind::VenusCore));
         assert_eq!(VenueKind::from_u8(3), Some(VenueKind::ListaMoolah));
-        for code in 4u8..=254 {
-            assert_eq!(VenueKind::from_u8(code), Some(VenueKind::Unknown(code)));
+        assert_eq!(VenueKind::from_u8(4), Some(VenueKind::MorphoProof));
+        for code in 5u8..=254 {
+            let kind = match code {
+                16..=23 => VenueKind::AaveV4(code),
+                _ => VenueKind::Unknown(code),
+            };
+            assert_eq!(VenueKind::from_u8(code), Some(kind));
         }
         assert_eq!(VenueKind::from_u8(255), None);
         for code in 0u8..=254 {
@@ -1629,27 +1482,42 @@ mod tests {
         }
     }
 
-    /// Routed own-coins classes (`path 1` and `path 2`) share a window key whenever their
-    /// resolved gas matches, and split when a per-kind `own_coins_after_lender_read` override
-    /// assigns a different charge.
+    /// The pool names path 2 near the end of its own coins though the side can use no lender: it
+    /// reads none, and the size is charged like path 1.
+    #[test]
+    fn own_coins_of_a_side_without_a_lender_are_charged_no_read() {
+        for (max_pool_steps, class) in [
+            (0, StepGasClass::OwnCoinsNoLenderRead),
+            (1, StepGasClass::OwnCoinsAfterLenderRead),
+            (2, StepGasClass::OwnCoinsAfterLenderRead),
+        ] {
+            let plan = SwapStepPlan {
+                capability: StepCapability {
+                    multi_lender_pair: false,
+                    two_way_cross: false,
+                    max_pool_steps,
+                },
+                status: StepStatus::Fillable,
+                pool_path: PoolPath::OwnCoinsAfterLenderRead,
+                step1: None,
+                step2: None,
+                step1_bound_in: 0,
+            };
+            assert_eq!(decode_plan(&ok_word(encode_plan(plan))), Some(plan));
+            assert_eq!(plan.gas_class(FillPath::Route), Some(class), "{max_pool_steps} steps");
+        }
+    }
+
+    /// Routed own-coins classes (`path 1` and `path 2`) share a window key where they are charged
+    /// the same, and split beside a lender whose read has a charge of its own.
     #[test]
     fn window_key_groups_same_gas_routed_own_coins_and_respects_reachable_kinds() {
-        let mut gas = CreditGas::measured();
-        let morpho = &[VenueKind::MorphoBlue];
-        assert_eq!(
-            StepGasClass::OwnCoinsNoLenderRead.window_key(&gas, morpho),
-            StepGasClass::OwnCoinsAfterLenderRead.window_key(&gas, morpho),
-        );
-        gas.own_coins_after_lender_read
-            .insert(VenueKind::MorphoBlue, 250_000);
-        assert_ne!(
-            StepGasClass::OwnCoinsNoLenderRead.window_key(&gas, morpho),
-            StepGasClass::OwnCoinsAfterLenderRead.window_key(&gas, morpho),
-        );
-        assert_eq!(
-            StepGasClass::OwnCoinsAfterLenderRead.window_key(&gas, morpho),
-            (1, 0, Some(250_000)),
-        );
+        let keys = |kinds: &[VenueKind]| {
+            [StepGasClass::OwnCoinsNoLenderRead, StepGasClass::OwnCoinsAfterLenderRead]
+                .map(|class| class.window_key(Chain::Ethereum, kinds))
+        };
+        assert_eq!(keys(&[VenueKind::MorphoBlue]), [(1, 0, 255_000); 2]);
+        assert_eq!(keys(&[VenueKind::AaveV3]), [(1, 0, 255_000), (1, 0, 410_000)]);
     }
 
     /// Venue pairs containing Venus use the following capability rules.
@@ -1666,8 +1534,8 @@ mod tests {
             StepCapability { multi_lender_pair: true, two_way_cross: true, max_pool_steps: 2 },
         ];
         for cap in caps {
-            for op1 in StepOp::ALL {
-                for op2 in StepOp::ALL {
+            for op1 in StepOp::iter() {
+                for op2 in StepOp::iter() {
                     let plan = SwapStepPlan {
                         capability: cap,
                         status: StepStatus::Fillable,
@@ -1717,298 +1585,183 @@ mod tests {
         }
     }
 
-    /// Production `CreditGas::measured()` holds per-op 1-step rows for Morpho Blue, Aave V3, Venus
-    /// Core and Lista, keeps today's `ROUTE_GAS` / `GAS_LIMIT_ADDITION` for unmeasured 1-step
-    /// lenders, and charges unmeasured 2-step pairs the larger charge of their two steps, at the
-    /// largest limit (`4,500,000`).
+    const CHAINS: [Chain; 5] =
+        [Chain::Ethereum, Chain::Base, Chain::Bsc, Chain::Arbitrum, Chain::Robinhood];
+
+    fn step(op: StepOp, kind: VenueKind) -> StepDesc {
+        StepDesc { op, kind, venue_id: 0 }
+    }
+
+    /// What one step of each kind of operation is charged, in [`StepOp`]'s order.
+    #[rstest]
+    #[case::morpho_blue_on_ethereum(Chain::Ethereum, 0, [470, 475, 420, 540, 550])]
+    #[case::morpho_blue(Chain::Base, 0, [420, 420, 390, 455, 455])]
+    #[case::aave_v3(Chain::Base, 1, [725, 690, 695, 755, 675])]
+    #[case::venus(Chain::Bsc, 2, [1_315, 1_250, 1_260, 1_700, 1_475])]
+    #[case::lista(Chain::Bsc, 3, [710, 670, 655, 780, 730])]
+    #[case::morpho_blue_with_proofs(Chain::Arbitrum, 4, [420, 420, 390, 455, 455])]
+    #[case::unknown(Chain::Robinhood, 5, [420, 420, 390, 455, 455])]
+    #[case::aave_v4(Chain::Ethereum, 16, [725, 690, 695, 755, 675])]
+    #[case::the_last_aave_v4(Chain::Base, 23, [725, 690, 695, 755, 675])]
+    #[case::unknown_on_ethereum(Chain::Ethereum, 24, [470, 475, 420, 540, 550])]
+    fn one_step_is_charged_by_its_lender_and_chain(
+        #[case] chain: Chain,
+        #[case] kind: u8,
+        #[case] thousands: [u64; 5],
+    ) {
+        let kind = VenueKind::from_u8(kind).unwrap();
+        let charged: Vec<_> = StepOp::iter()
+            .map(|op| StepGasClass::OneStep(step(op, kind)).gas(chain, &[kind]))
+            .collect();
+
+        assert_eq!(charged, thousands.map(|gas| gas * 1_000));
+        assert_eq!(Some(&kind.least_step_gas(chain)), charged.iter().min());
+    }
+
+    /// No row is charged more than the fill measured beside it cost, nor 5,000 less; two steps are
+    /// charged more than the dearer of them and [`SECOND_STEP_GAS`], which is what two not measured
+    /// together are charged.
     #[test]
-    fn measured_credit_gas_preserves_measured_rows_and_charges_unmeasured_pairs_their_dearer_step()
-    {
-        let gas = CreditGas::measured();
-
-        assert_eq!(gas.rung_gas(StepGasClass::OwnCoinsCheapFill, &[]), Some(OWN_TOKENS_GAS));
-        assert_eq!(
-            gas.rung_gas(StepGasClass::OwnCoinsNoLenderRead, &[]),
-            Some(OWN_TOKENS_ROUTE_GAS)
-        );
-        assert_eq!(
-            gas.rung_gas(StepGasClass::OwnCoinsAfterLenderRead, &[VenueKind::MorphoBlue]),
-            Some(OWN_TOKENS_ROUTE_GAS)
-        );
-        let expected_morpho = |op: StepOp| match op {
-            StepOp::RepayPartial => 470_000,
-            StepOp::RepayFullAndFree => 495_000,
-            StepOp::FreeZeroDebtPledge => 420_000,
-            StepOp::BorrowFirst => 535_000,
-            StepOp::BorrowOwing => 545_000,
-        };
-        let expected_venus = |op: StepOp| match op {
-            StepOp::RepayPartial => 1_240_000,
-            StepOp::RepayFullAndFree => 1_300_000,
-            StepOp::FreeZeroDebtPledge => 1_240_000,
-            StepOp::BorrowFirst => 1_680_000,
-            StepOp::BorrowOwing => 1_480_000,
-        };
-        let expected_lista = |op: StepOp| match op {
-            StepOp::RepayPartial => 685_000,
-            StepOp::RepayFullAndFree => 650_000,
-            StepOp::FreeZeroDebtPledge => 630_000,
-            StepOp::BorrowFirst => 755_000,
-            StepOp::BorrowOwing => 705_000,
-        };
-        let expected_aave = |op: StepOp| match op {
-            StepOp::RepayPartial | StepOp::RepayFullAndFree => 630_000,
-            StepOp::FreeZeroDebtPledge => ROUTE_GAS,
-            StepOp::BorrowFirst | StepOp::BorrowOwing => 670_000,
-        };
-        // Real BNB Chain least Venus 1-step loan row: 1,765,284 gas.
-        let venus_real_chain_least_loan: u64 = 1_765_284;
-        assert!(VENUS_ONE_STEP_BORROW_FIRST_GAS < venus_real_chain_least_loan);
-        assert!(VENUS_ONE_STEP_BORROW_OWING_GAS < venus_real_chain_least_loan);
-        for op in StepOp::ALL {
-            assert_eq!(
-                gas.rung_gas(
-                    StepGasClass::OneStep(StepDesc {
-                        op,
-                        kind: VenueKind::MorphoBlue,
-                        venue_id: 0
-                    }),
-                    &[VenueKind::MorphoBlue]
-                ),
-                Some(expected_morpho(op))
-            );
-            assert_eq!(
-                gas.rung_gas(
-                    StepGasClass::OneStep(StepDesc { op, kind: VenueKind::VenusCore, venue_id: 0 }),
-                    &[VenueKind::VenusCore]
-                ),
-                Some(expected_venus(op))
-            );
-            for (kind, expected) in [
-                (VenueKind::ListaMoolah, expected_lista(op)),
-                (VenueKind::AaveV3, expected_aave(op)),
-            ] {
-                assert!(gas.has_measured_one_step(kind));
-                assert_eq!(
-                    gas.rung_gas(
-                        StepGasClass::OneStep(StepDesc { op, kind, venue_id: 0 }),
-                        &[kind]
-                    ),
-                    Some(expected),
-                    "{kind:?} {op:?}"
-                );
-            }
-            // Unmeasured 1-step lender kinds keep today's ROUTE_GAS (420,000), never None.
-            for unmeasured_kind in [
-                VenueKind::Unknown(4),
-                VenueKind::Unknown(5),
-                VenueKind::Unknown(6),
-                VenueKind::Unknown(16),
-                VenueKind::Unknown(23),
-                VenueKind::Unknown(7),
-                VenueKind::Unknown(99),
-            ] {
-                assert!(!gas.has_measured_one_step(unmeasured_kind));
-                assert_eq!(
-                    gas.rung_gas(
-                        StepGasClass::OneStep(StepDesc { op, kind: unmeasured_kind, venue_id: 0 }),
-                        &[unmeasured_kind]
-                    ),
-                    Some(ROUTE_GAS)
-                );
-            }
-        }
-
-        // One Venus crossing and twelve ordered Morpho rows.
-        let venus_cross = (
-            StepDesc { op: StepOp::RepayFullAndFree, kind: VenueKind::VenusCore, venue_id: 0 },
-            StepDesc { op: StepOp::BorrowFirst, kind: VenueKind::VenusCore, venue_id: 0 },
-        );
-        assert_eq!(gas.two_step.len(), 13);
-        assert_eq!(gas.limit_two_step.len(), 2);
-        let cross_gas = gas
-            .rung_gas(StepGasClass::TwoStep(venus_cross.0, venus_cross.1), &[VenueKind::VenusCore])
-            .unwrap();
-        let venus_limit = gas
-            .gas_limit_addition(2, &[VenueKind::VenusCore])
-            .unwrap();
-        assert_eq!(cross_gas, VENUS_TWO_STEP_CROSS_GAS);
-        assert_eq!(venus_limit, VENUS_TWO_STEP_GAS_LIMIT);
-        // Lower-bound and gas-limit checks against measured BNB Chain Venus two-step crossing.
-        assert_eq!(cross_gas, 2_410_000);
-        assert!(cross_gas <= 2_414_970);
-        assert!(cross_gas * 100 >= 2_414_970 * 98);
-        assert_eq!(venus_limit, 4_500_000);
-        // A crossing with interest to book, and what a late price source adds to one. The limit
-        // holds their sum with a tenth to spare, for the calls a router adds around the door's.
-        assert!(venus_limit * 10 >= (3_385_863 + 3_835_000 - 3_278_368) * 11);
-
-        let all_sample_kinds = [
-            VenueKind::MorphoBlue,
-            VenueKind::AaveV3,
-            VenueKind::VenusCore,
-            VenueKind::ListaMoolah,
-            VenueKind::Unknown(4),
-            VenueKind::Unknown(5),
-            VenueKind::Unknown(6),
-            VenueKind::Unknown(16),
-        ];
-        let one_step = |op, kind| match kind {
-            VenueKind::MorphoBlue => expected_morpho(op),
-            VenueKind::AaveV3 => expected_aave(op),
-            VenueKind::VenusCore => expected_venus(op),
-            VenueKind::ListaMoolah => expected_lista(op),
-            VenueKind::Unknown(_) => ROUTE_GAS,
-        };
-        for op1 in StepOp::ALL {
-            for op2 in StepOp::ALL {
-                for k1 in all_sample_kinds {
-                    for k2 in all_sample_kinds {
-                        let pair = (
-                            StepDesc { op: op1, kind: k1, venue_id: 0 },
-                            StepDesc { op: op2, kind: k2, venue_id: 0 },
-                        );
-                        let expected = if pair == venus_cross {
-                            Some(VENUS_TWO_STEP_CROSS_GAS)
-                        } else if k1 == VenueKind::MorphoBlue && k2 == VenueKind::MorphoBlue {
-                            Some(match (op1.to_u8(), op2.to_u8()) {
-                                (2, 1) => 645_000,
-                                (2, 2) => 650_000,
-                                (2, 3) => 610_000,
-                                (3, 3) => 585_000,
-                                (4, 4) | (5, 5) => 890_000,
-                                (4, 5) => 915_000,
-                                (5, 4) => 870_000,
-                                (2, 4) => 760_000,
-                                (3, 4) => 775_000,
-                                (3, 5) => 785_000,
-                                (2, 5) => 715_000,
-                                _ => one_step(op1, k1).max(one_step(op2, k2)),
-                            })
-                        } else {
-                            Some(one_step(op1, k1).max(one_step(op2, k2)))
-                        };
-                        assert_eq!(
-                            gas.rung_gas(StepGasClass::TwoStep(pair.0, pair.1), &[k1, k2]),
-                            expected,
-                            "unexpected 2-step gas for {pair:?}"
-                        );
+    fn no_step_is_charged_more_than_a_fill_measured_with_it() {
+        let holds = |charge: u64, least: u64| charge <= least && least - charge < 5_000;
+        for chain in CHAINS {
+            for kind in (0..=254).filter_map(VenueKind::from_u8) {
+                let (steps, pairs) = kind.rows(chain);
+                for (op, &least) in StepOp::iter().zip(steps) {
+                    let charge = StepGasClass::OneStep(step(op, kind)).gas(chain, &[kind]);
+                    assert!(holds(charge, least), "{kind:?} {op:?} on {chain:?}");
+                }
+                for first in StepOp::iter() {
+                    for second in StepOp::iter() {
+                        let (first, second) = (step(first, kind), step(second, kind));
+                        let charge = StepGasClass::TwoStep(first, second).gas(chain, &[kind]);
+                        let dearer =
+                            one_step_gas(chain, first).max(one_step_gas(chain, second)) + 115_000;
+                        let measured = pairs
+                            .iter()
+                            .find(|&&(one, two, _)| (one, two) == (first.op, second.op));
+                        match measured {
+                            Some(&(_, _, least)) => {
+                                assert!(holds(charge, least), "{first:?} {second:?} on {chain:?}");
+                                assert!(charge > dearer, "{first:?} {second:?} on {chain:?}");
+                            }
+                            None => assert_eq!(charge, dearer),
+                        }
                     }
                 }
             }
         }
-        // No measured pair costs less than the dearer of its steps alone.
-        for (&(step1, step2), &charge) in &gas.two_step {
-            assert!(one_step(step1.op, step1.kind).max(one_step(step2.op, step2.kind)) <= charge);
-        }
-        assert_eq!(gas.gas_limit_addition(0, &[]), Some(GAS_LIMIT_ADDITION));
-        assert_eq!(gas.gas_limit_addition(1, &[VenueKind::MorphoBlue]), Some(GAS_LIMIT_ADDITION));
-        assert_eq!(gas.gas_limit_addition(1, &[VenueKind::AaveV3]), Some(GAS_LIMIT_ADDITION));
-        assert_eq!(gas.gas_limit_addition(1, &[VenueKind::VenusCore]), Some(GAS_LIMIT_ADDITION));
-        assert_eq!(gas.gas_limit_addition(1, &[VenueKind::ListaMoolah]), Some(GAS_LIMIT_ADDITION));
-        // Unmeasured 1-step lender kinds keep today's GAS_LIMIT_ADDITION (3,500,000).
-        for unmeasured_kind in [
-            VenueKind::Unknown(4),
-            VenueKind::Unknown(5),
-            VenueKind::Unknown(6),
-            VenueKind::Unknown(16),
-            VenueKind::Unknown(99),
-        ] {
-            assert_eq!(gas.gas_limit_addition(1, &[unmeasured_kind]), Some(GAS_LIMIT_ADDITION));
-            assert_eq!(
-                gas.gas_limit_addition(1, &[VenueKind::MorphoBlue, unmeasured_kind]),
-                Some(GAS_LIMIT_ADDITION)
-            );
-        }
-        // Measured 2-step limits: Venus -> 4,500,000, Morpho -> 3,500,000; every unmeasured 2-step
-        // kind pair falls back to 4,500,000, never closing the pool.
-        assert_eq!(
-            gas.gas_limit_addition(2, &[VenueKind::VenusCore]),
-            Some(VENUS_TWO_STEP_GAS_LIMIT)
-        );
-        assert_eq!(
-            gas.gas_limit_addition(2, &[VenueKind::MorphoBlue]),
-            Some(MORPHO_TWO_STEP_GAS_LIMIT)
-        );
-        assert_eq!(
-            gas.gas_limit_addition(2, &[VenueKind::AaveV3]),
-            Some(UNMEASURED_STEP_GAS_LIMIT)
-        );
-        assert_eq!(
-            gas.gas_limit_addition(2, &[VenueKind::VenusCore, VenueKind::MorphoBlue]),
-            Some(UNMEASURED_STEP_GAS_LIMIT)
-        );
-        assert_eq!(gas.gas_limit_addition(2, &[]), Some(UNMEASURED_STEP_GAS_LIMIT));
-        // Only out-of-range `maxPoolSteps > 2` returns `None`.
-        assert_eq!(gas.gas_limit_addition(3, &[VenueKind::VenusCore]), None);
     }
 
-    /// `gas_limit_addition` stays at the worst reachable 2-step limit when `maxPoolSteps == 2`,
-    /// falls back to the dearest measured limit (`4,500,000`) for any unmeasured kind or pair
-    /// instead of closing the pool, and lowers only when `maxPoolSteps <= 1` on measured kinds.
+    /// Two steps at lenders of different kinds were not measured together, not even where one table
+    /// charges both kinds.
     #[test]
-    fn gas_limit_addition_is_escalation_safe_and_lowers_only_when_max_steps_at_most_one() {
-        let mut gas = CreditGas::measured();
-        gas.limit_one_step
-            .insert(VenueKind::MorphoBlue, 1_500_000);
-        gas.limit_one_step
-            .insert(VenueKind::VenusCore, 3_500_000);
-        gas.limit_zero_step = 500_000;
-        gas.limit_two_step
-            .insert((VenueKind::MorphoBlue, VenueKind::MorphoBlue), 2_200_000);
-        gas.limit_two_step
-            .insert((VenueKind::MorphoBlue, VenueKind::VenusCore), 4_500_000);
-        gas.limit_two_step
-            .insert((VenueKind::VenusCore, VenueKind::MorphoBlue), 4_500_000);
-        gas.limit_two_step
-            .insert((VenueKind::VenusCore, VenueKind::VenusCore), 4_500_000);
-
-        assert_eq!(gas.gas_limit_addition(0, &[]), Some(500_000));
-        assert_eq!(gas.gas_limit_addition(1, &[VenueKind::MorphoBlue]), Some(1_500_000));
-        assert_eq!(gas.gas_limit_addition(2, &[VenueKind::MorphoBlue]), Some(2_200_000));
-        assert_eq!(
-            gas.gas_limit_addition(2, &[VenueKind::MorphoBlue, VenueKind::VenusCore]),
-            Some(4_500_000)
-        );
-        // An unmeasured kind pair falls back to `UNMEASURED_STEP_GAS_LIMIT` (4,500,000).
-        assert_eq!(
-            gas.gas_limit_addition(2, &[VenueKind::MorphoBlue, VenueKind::AaveV3]),
-            Some(UNMEASURED_STEP_GAS_LIMIT)
-        );
-        // An unmeasured 1-step lender kind keeps `limit_one_step_default` (3,500,000).
-        assert_eq!(
-            gas.gas_limit_addition(1, &[VenueKind::MorphoBlue, VenueKind::Unknown(4)]),
-            Some(GAS_LIMIT_ADDITION)
-        );
+    fn two_steps_at_lenders_of_different_kinds_are_charged_the_dearer_and_a_second_step() {
+        let kinds = [0, 1, 2, 3, 4, 5, 6, 16, 17].map(|code| VenueKind::from_u8(code).unwrap());
+        for chain in CHAINS {
+            for (one, two) in kinds
+                .into_iter()
+                .flat_map(|one| kinds.map(|two| (one, two)))
+            {
+                for (first, second) in
+                    StepOp::iter().flat_map(|first| StepOp::iter().map(move |op| (first, op)))
+                {
+                    let (first, second) = (step(first, one), step(second, two));
+                    let dearer =
+                        one_step_gas(chain, first).max(one_step_gas(chain, second)) + 115_000;
+                    let charge = StepGasClass::TwoStep(first, second).gas(chain, &[one, two]);
+                    if one != two {
+                        assert_eq!(charge, dearer, "{first:?} {second:?} on {chain:?}");
+                    }
+                }
+            }
+        }
+        // Repaid in full, then borrowed first.
+        for (one, two, charge) in [(0, 2, 1_815_000), (0, 5, 570_000), (1, 16, 870_000)] {
+            let [one, two] = [one, two].map(|code| VenueKind::from_u8(code).unwrap());
+            let steps = StepGasClass::TwoStep(
+                step(StepOp::RepayFullAndFree, one),
+                step(StepOp::BorrowFirst, two),
+            );
+            assert_eq!(steps.gas(Chain::Bsc, &[]), charge, "{one:?} {two:?}");
+        }
     }
 
+    /// The pool's own tokens: by its direct lane, through its swap, and there after a lender was
+    /// read, which the plan doesn't name: the dearest of those in reach.
+    #[test]
+    fn own_tokens_are_charged_by_chain_and_by_the_lender_read() {
+        let direct = CHAINS.map(|chain| StepGasClass::OwnCoinsCheapFill.gas(chain, &[]));
+        assert_eq!(direct, [110_000, 160_000, 105_000, 105_000, 105_000]);
+        for (kinds, elsewhere) in [
+            (vec![VenueKind::VenusCore], 780_000),
+            (vec![VenueKind::AaveV3], 410_000),
+            (vec![VenueKind::AaveV4(16)], 410_000),
+            (vec![VenueKind::ListaMoolah], 420_000),
+            (vec![VenueKind::VenusCore, VenueKind::ListaMoolah], 780_000),
+            (vec![VenueKind::MorphoBlue, VenueKind::AaveV3], 410_000),
+            (vec![VenueKind::MorphoBlue, VenueKind::MorphoProof], 210_000),
+            (vec![VenueKind::Unknown(5)], 210_000),
+            (vec![], 210_000),
+        ] {
+            for chain in CHAINS {
+                let own = if chain == Chain::Ethereum { 255_000 } else { 210_000 };
+                assert_eq!(StepGasClass::OwnCoinsNoLenderRead.gas(chain, &kinds), own);
+                assert_eq!(
+                    StepGasClass::OwnCoinsAfterLenderRead.gas(chain, &kinds),
+                    elsewhere.max(own),
+                    "{kinds:?} on {chain:?}"
+                );
+            }
+        }
+    }
+
+    /// A pool that takes two steps at a lender that isn't Morpho Blue, or at one not known, has the
+    /// limit of the dearest two steps measured, with a tenth to spare. Safety hooks, a stock's
+    /// checks and a second lender to read come on top.
+    #[test]
+    fn a_gas_limit_covers_the_dearest_swap_a_pool_can_make() {
+        let (morpho, venus) = (VenueKind::MorphoBlue, VenueKind::VenusCore);
+        for kind in (0..=254).filter_map(VenueKind::from_u8) {
+            let two = if kind == morpho { GAS_LIMIT_ADDITION } else { TWO_STEP_GAS_LIMIT };
+            assert_eq!(gas_limit_addition(0, &[kind]), GAS_LIMIT_ADDITION);
+            assert_eq!(gas_limit_addition(1, &[kind]), GAS_LIMIT_ADDITION);
+            assert_eq!(gas_limit_addition(2, &[kind]), two);
+            assert_eq!(gas_limit_addition(2, &[morpho, kind]), two);
+        }
+        assert_eq!(gas_limit_addition(2, &[]), TWO_STEP_GAS_LIMIT);
+        assert_eq!((GAS_LIMIT_ADDITION, TWO_STEP_GAS_LIMIT), (3_600_000, 5_050_000));
+        // The least limits measured, at Venus with one step and two, and at Morpho Blue with two.
+        const { assert!(GAS_LIMIT_ADDITION * 10 >= 3_262_683 * 11) };
+        const { assert!(TWO_STEP_GAS_LIMIT * 10 >= 4_572_851 * 11) };
+        const { assert!(GAS_LIMIT_ADDITION * 10 >= 1_200_000 * 11) };
+
+        assert_eq!(checks_gas_limit(0, false, &[venus]), 0);
+        assert_eq!(checks_gas_limit(1, false, &[morpho]), 330_000);
+        assert_eq!(checks_gas_limit(4, true, &[morpho]), 820_000);
+        assert_eq!(checks_gas_limit(3, false, &[morpho, venus]), 1_320_000);
+    }
+
+    /// Two steps at Morpho Blue on Ethereum, as the pool answers them.
     #[rstest]
-    #[case(2, 1, 645_000)]
-    #[case(2, 2, 650_000)]
-    #[case(2, 3, 610_000)]
-    #[case(3, 3, 585_000)]
-    #[case(4, 4, 890_000)]
-    #[case(5, 5, 890_000)]
-    #[case(4, 5, 915_000)]
-    #[case(5, 4, 870_000)]
-    #[case(2, 4, 760_000)]
-    #[case(3, 4, 775_000)]
-    #[case(3, 5, 785_000)]
-    #[case(2, 5, 715_000)]
-    #[case(3, 1, 470_000)]
-    #[case(3, 2, 495_000)]
-    #[case(1, 1, 470_000)]
-    #[case(1, 2, 495_000)]
-    #[case(1, 3, 470_000)]
-    #[case(1, 4, 535_000)]
-    #[case(1, 5, 545_000)]
+    #[case(2, 1, 650_000)]
+    #[case(2, 2, 660_000)]
+    #[case(2, 3, 615_000)]
+    #[case(3, 3, 595_000)]
+    #[case(4, 4, 900_000)]
+    #[case(5, 5, 900_000)]
+    #[case(4, 5, 920_000)]
+    #[case(5, 4, 875_000)]
+    #[case(2, 4, 770_000)]
+    #[case(3, 4, 785_000)]
+    #[case(3, 5, 795_000)]
+    #[case(2, 5, 725_000)]
+    #[case::not_measured(3, 1, 585_000)]
     fn ordered_morpho_steps(#[case] first: u8, #[case] second: u8, #[case] charge: u64) {
-        let gas = CreditGas::measured();
-        let morpho = &[VenueKind::MorphoBlue];
         let cross = first <= 3 && second >= 4;
         let step = |op, venue_id| {
             Some(StepDesc {
-                op: StepOp::from_u8(op).unwrap(),
+                op: StepOp::from_repr(op).unwrap(),
                 kind: VenueKind::MorphoBlue,
                 venue_id,
             })
@@ -2025,34 +1778,13 @@ mod tests {
             step2: step(second, 1),
             step1_bound_in: 1000,
         };
-        let decoded = decode_plan(&ok_word(encode_plan(plan))).unwrap();
-        let class = decoded
+        let class = decode_plan(&ok_word(encode_plan(plan)))
+            .unwrap()
             .gas_class(FillPath::Route)
             .unwrap();
-        let actual = gas.rung_gas(class, morpho).unwrap();
-        assert_eq!(gas.gas_limit_addition(2, morpho), Some(3_500_000));
+        assert_eq!(class.gas(Chain::Ethereum, &[VenueKind::MorphoBlue]), charge);
         plan.capability.multi_lender_pair = cross;
         plan.capability.two_way_cross = !cross;
         assert!(decode_plan(&ok_word(encode_plan(plan))).is_none());
-        // Net charges exclude the transaction and route overhead. The passing limit
-        // covers the whole transaction, including the higher of the two crossing limits.
-        const OVERHEAD: u64 = 44_000;
-        let measured = match (first, second) {
-            (2, 4) => Some((816_128 - OVERHEAD, 931_296)),
-            (4, 4) => Some((946_667 - OVERHEAD, 1_061_644)),
-            (5, 5) => Some((944_832 - OVERHEAD, 1_059_465)),
-            (2, 2) => Some((704_592 - OVERHEAD, 797_265)),
-            _ => None,
-        };
-        if let Some((net, upper)) = measured {
-            assert!(actual <= net, "{first} then {second}: charge {actual} above net gas {net}");
-            assert!(actual * 100 >= net * 98);
-            assert!(
-                gas.gas_limit_addition(2, morpho)
-                    .unwrap() >=
-                    upper
-            );
-        }
-        assert_eq!(actual, charge);
     }
 }

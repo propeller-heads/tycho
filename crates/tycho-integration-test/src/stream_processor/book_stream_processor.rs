@@ -490,7 +490,7 @@ impl BookStreamProcessor {
         let mut is_first_update = true;
         let sample_size = self.sample_size;
         let skip_messages_duration = self.skip_messages_duration;
-        let mut next_stream_times: HashMap<String, tokio::time::Instant> = HashMap::new();
+        let mut next_stream_times: HashMap<String, SnapshotSchedule> = HashMap::new();
 
         let handle = tokio::spawn(async move {
             info!("book stream processor started");
@@ -524,11 +524,11 @@ impl BookStreamProcessor {
                 };
 
                 // Handle throttling for the update's protocol
-                let next_stream_time = next_stream_times
-                    .entry(protocol_system.clone())
-                    .or_insert_with(tokio::time::Instant::now);
                 let now = tokio::time::Instant::now();
-                if !samples_snapshot(books.len(), next_stream_time, now, skip_messages_duration) {
+                let schedule = next_stream_times
+                    .entry(protocol_system.clone())
+                    .or_insert_with(|| SnapshotSchedule::at(now));
+                if !samples_snapshot(books.len(), schedule, now, skip_messages_duration) {
                     continue;
                 }
 
@@ -583,21 +583,47 @@ impl BookStreamProcessor {
     }
 }
 
-/// Whether the harness samples a provider's snapshot of `books` books received at `now`. A
-/// sampled one starts the provider's next wait of `skip_messages_duration`, until
-/// `next_stream_time`. An empty one is not sampled and starts none: a feed's first snapshots can
-/// be empty.
+/// Next eligible sampling times for one provider: empty and non-empty snapshots are throttled
+/// separately so an empty snapshot is still forwarded to be logged without starting a wait for the
+/// next non-empty snapshot.
+#[derive(Clone, Copy, Debug)]
+struct SnapshotSchedule {
+    non_empty: tokio::time::Instant,
+    empty: tokio::time::Instant,
+}
+
+impl SnapshotSchedule {
+    fn at(now: tokio::time::Instant) -> Self {
+        Self { non_empty: now, empty: now }
+    }
+}
+
+/// Whether the harness forwards a provider's snapshot of `books` books received at `now`.
+///
+/// A non-empty snapshot starts a wait of `skip_messages_duration` for both non-empty and empty
+/// snapshots. An empty snapshot starts no wait for non-empty snapshots, and is still forwarded
+/// (throttled on its own `skip_messages_duration` interval) so the consumer logs the 0-book update.
 fn samples_snapshot(
     books: usize,
-    next_stream_time: &mut tokio::time::Instant,
+    schedule: &mut SnapshotSchedule,
     now: tokio::time::Instant,
     skip_messages_duration: Duration,
 ) -> bool {
-    let samples = books > 0 && now >= *next_stream_time;
-    if samples {
-        *next_stream_time = now + skip_messages_duration;
+    if books > 0 {
+        if now < schedule.non_empty {
+            return false;
+        }
+        let next = now + skip_messages_duration;
+        schedule.non_empty = next;
+        schedule.empty = next;
+        true
+    } else {
+        if now < schedule.empty {
+            return false;
+        }
+        schedule.empty = now + skip_messages_duration;
+        true
     }
-    samples
 }
 
 /// Adds the feed a builder `built` under `venue`'s name: `Ok(false)` when that name is taken.
@@ -856,12 +882,17 @@ mod tests {
     fn an_empty_snapshot_starts_no_wait() {
         let start = tokio::time::Instant::now();
         let skip = Duration::from_secs(600);
-        let mut next = start;
+        let mut schedule = SnapshotSchedule::at(start);
 
-        assert!(!samples_snapshot(0, &mut next, start, skip));
-        assert!(samples_snapshot(1, &mut next, start, skip));
-        assert!(!samples_snapshot(1, &mut next, start + skip / 2, skip));
-        assert!(samples_snapshot(1, &mut next, start + skip, skip));
+        // An empty snapshot is forwarded (so it is logged), throttled
+        // against repeated empties, and starts no wait for a non-empty snapshot.
+        assert!(samples_snapshot(0, &mut schedule, start, skip));
+        assert!(!samples_snapshot(0, &mut schedule, start + skip / 2, skip));
+        assert!(samples_snapshot(1, &mut schedule, start, skip));
+        assert!(!samples_snapshot(1, &mut schedule, start + skip / 2, skip));
+        assert!(!samples_snapshot(0, &mut schedule, start + skip / 2, skip));
+        assert!(samples_snapshot(1, &mut schedule, start + skip, skip));
+        assert!(samples_snapshot(0, &mut schedule, start + 2 * skip, skip));
     }
 
     #[tokio::test]

@@ -82,10 +82,13 @@ use crate::{
             ladder::{FillPath, Ladder, LIMIT_MARGIN},
             overrides::{endpoint_text, Cadence, NextBlock, NextBlockReader, Wanted, SLOT_SECS},
             slots::{HeadWords, ListingSlots, SLOT_RULE},
-            state::{PricedBlock, CTOKEN_ROUTE_GAS, GAS_LIMIT_ADDITION, ROUTE_GAS},
+            state::{
+                credit_direct_gas, hooks_gas, own_tokens_route_gas, PricedBlock,
+                GAS_LIMIT_ADDITION, OWN_TOKENS_GAS,
+            },
             steps::{
-                decode_plan, swapStepsCall, CreditGas, RungGas, StepCapability, StepDesc,
-                StepGasClass, StepStatus, SwapStepsMode, VenueKind,
+                checks_gas_limit, decode_plan, gas_limit_addition, swapStepsCall, RungGas,
+                StepCapability, StepDesc, StepGasClass, StepStatus, SwapStepsMode, VenueKind,
             },
             telemetry::{self, Fault, NotCovered, NotKept, PollOutcome, Warned},
             walk::{Quote, SideWalk},
@@ -295,6 +298,8 @@ sol! {
     /// A pool's compliance hook, the actions it screens and its type, as a pool of code version 5
     /// answers them: three words.
     function complianceConfig() external view returns (address hook, uint8 mask, uint8 hookType);
+    /// The hooks a pool runs behind each of its fills, four at most.
+    function safetyHooks() external view returns (address[] memory hooks);
     /// How many lenders a pool of code version 5 has: their ids run from 0.
     function venueCount() external view returns (uint256);
     /// One of them: ten words. Its collateral and what it lends are indices of the pool's
@@ -363,8 +368,10 @@ pub(super) struct CreditRead {
     pub bid_route_from: Option<U256>,
     /// The same for the ask.
     pub ask_route_from: Option<U256>,
-    /// What a fill through it is charged by the lenders it may draw on ([`routable`]). `None`
-    /// where none is quoted.
+    /// What a fill through it is charged where the pool's own tokens cover it.
+    pub own_route_gas: u64,
+    /// The same where they don't, by the lenders it may draw on ([`routable`]). `None` where none
+    /// is quoted.
     pub route_gas: Option<u64>,
     /// What the pool holds of the quote token, which the bid pays, over its idle floor ([`held`]).
     pub bid_held: U256,
@@ -408,6 +415,8 @@ pub(super) struct DoorRead {
     pub ask_until_ms: u64,
     /// The listing's taker tip cap, wei per gas above the base fee; `None` where it has none.
     pub tip_cap_wei: Option<U256>,
+    /// What a fill by the pool's direct lane is charged.
+    pub direct_gas: u64,
     /// On a listing with a credit mode, which sizes its credit route fills; `None` on any other
     /// listing.
     pub credit: Option<CreditRead>,
@@ -528,6 +537,7 @@ struct Reach {
 }
 
 /// A door that answered as one of the front's, with the most each side fills.
+#[expect(clippy::struct_excessive_bools, reason = "one flag per fact read of its listing")]
 #[derive(Debug, Clone, Copy)]
 struct OpenDoor {
     listing: u32,
@@ -557,6 +567,8 @@ struct OpenDoor {
     /// Whether it has a credit mode: its sizes are then classified by the path the front's plan
     /// takes.
     credit: bool,
+    /// Whether a token of its pair is a tokenized stock ([`PAIR_ASSET_BIT`]).
+    stock: bool,
     /// How this credit listing's pool answered `swapSteps(tokenIn, tokenOut, 0)`.
     step_mode: SwapStepsMode,
     /// The pool whose custody pays its fills: its views are asked beside the door's samples
@@ -1481,10 +1493,6 @@ pub(super) struct DoorsReader {
     slow: Arc<Mutex<BTreeMap<Address, Option<Instant>>>>,
     /// Where in their order the next read of several pools begins: see [`Self::by_pool`].
     first_pool: Arc<AtomicUsize>,
-    /// Credit step gas and pool-worst-case gas-limit table ([`CreditGas::measured`] in production,
-    /// keeping `ROUTE_GAS`/`GAS_LIMIT_ADDITION` for unmeasured 1-step lenders, and the dearer
-    /// step's charge at the largest limit for unmeasured 2-step pairs).
-    pub(super) credit_gas: CreditGas,
 }
 
 impl DoorsReader {
@@ -1531,7 +1539,6 @@ impl DoorsReader {
             pools_within: Duration::from_secs(2),
             slow: Arc::default(),
             first_pool: Arc::default(),
-            credit_gas: CreditGas::measured(),
         })
     }
 
@@ -1562,10 +1569,11 @@ impl DoorsReader {
     ///
     /// Fails fatally when the front runs an implementation the caller's list leaves out, or keeps
     /// its makers' updates otherwise than its chain's fronts do, when the node serves another chain
-    /// the front stands on, when the factory serves another front, or when the front's or the
-    /// factory's views revert, since no later read will differ. A front or a factory with no code
-    /// yet fails only the read, a node of a chain without the front among those: their addresses
-    /// are known before they are deployed. So does a node lagging the poll's start by more than
+    /// the front stands on, or when the factory serves another front, since no later read will
+    /// differ. A reverting view on the front or factory fails only the read with a retryable
+    /// [`FeedError::Parsing`] error, and a front or a factory with no code yet fails only the read
+    /// too, a node of a chain without the front among those: their addresses are known before they
+    /// are deployed. So does a node lagging the poll's start by more than
     /// `hold.max_lag_secs`, at the first request, before any door is asked: the asks of a print's
     /// life run from the block to the book's end, one more for each second the node lags.
     pub(super) async fn read(
@@ -2789,6 +2797,18 @@ impl DoorsReader {
                 left_out(NotCovered::DeskNotApproved);
                 continue;
             }
+            if !view_holds(&view) {
+                if self.warned.due(Fault::ViewMoved(id)) {
+                    warn!(
+                        listing = id,
+                        step_ppm = view.stepPpm,
+                        "serving no quote of a listing whose view this build cannot read: the \
+                         front answers other fields"
+                    );
+                }
+                left_out(NotCovered::ViewMoved);
+                continue;
+            }
             // A credit listing fills an input past its pool's custody whole through the pool's own
             // preview, which may pay less than a smaller input and costs other gas: each of its
             // sizes is tagged by the path the front's own plan gives it at every moment sampled.
@@ -3009,7 +3029,11 @@ impl DoorsReader {
             // An unread board word leaves its side sampled as it would be with no post: its
             // boundaries move sizes only, so the read is whole without them.
             let (bid_board, ask_board) = (bid_board.ok(), ask_board.ok());
-            let settings = settings?;
+            let Ok(settings) = settings else {
+                answered = Answered::InPart;
+                debug!(listing = listing.id, "skipping listing whose settings word is unread");
+                continue;
+            };
             if session.is_err() || sources.is_err() || price.is_err() {
                 answered = Answered::InPart;
             }
@@ -3174,6 +3198,7 @@ impl DoorsReader {
                 tip_cap_wei: listing.tip_cap_wei,
                 carries: listing_carries(settings),
                 credit: listing.credit,
+                stock: listing.pair_word.bit(PAIR_ASSET_BIT),
                 step_mode,
                 pool: listing.pool,
             });
@@ -3675,7 +3700,7 @@ impl DoorsReader {
                                     Some(over_both(
                                         least,
                                         there.get(k)?.1?,
-                                        &self.credit_gas,
+                                        self.chain,
                                         &pool_plan.lenders.reachable_kinds,
                                     ))
                                 })
@@ -3728,9 +3753,9 @@ impl DoorsReader {
             let (bid_raw, bid_holds, bid_until_ms) = take(2 * d, true);
             let (ask_raw, ask_holds, ask_until_ms) = take(2 * d + 1, false);
             let (bid, bid_route_from, bid_rung_gas) =
-                finalize_side_samples(bid_raw, &pool_plan, door.step_mode, &self.credit_gas);
+                finalize_side_samples(bid_raw, &pool_plan, door.step_mode, self.chain);
             let (ask, ask_route_from, ask_rung_gas) =
-                finalize_side_samples(ask_raw, &pool_plan, door.step_mode, &self.credit_gas);
+                finalize_side_samples(ask_raw, &pool_plan, door.step_mode, self.chain);
             reads.push(DoorRead {
                 listing: door.listing,
                 door: door.door,
@@ -3744,10 +3769,16 @@ impl DoorsReader {
                 bid_until_ms,
                 ask_until_ms,
                 tip_cap_wei: door.tip_cap_wei,
+                direct_gas: pool_plan.direct_gas,
                 credit: door.credit.then_some(CreditRead {
                     bid_route_from,
                     ask_route_from,
-                    route_gas: pool_plan.lenders.route_gas,
+                    own_route_gas: own_tokens_route_gas(self.chain) +
+                        hooks_gas(pool_plan.hooks, true),
+                    route_gas: pool_plan
+                        .lenders
+                        .route_gas
+                        .map(|gas| gas + hooks_gas(pool_plan.hooks, true)),
                     bid_held,
                     ask_held,
                     bid_rung_gas,
@@ -3951,9 +3982,9 @@ impl DoorsReader {
                     .iter_mut()
                     .zip(classified(&answers[offset..offset + count]))
                 {
-                    *here = here.zip(there).map(|(here, there)| {
-                        over_both(here, there, &self.credit_gas, reachable_kinds)
-                    });
+                    *here = here
+                        .zip(there)
+                        .map(|(here, there)| over_both(here, there, self.chain, reachable_kinds));
                 }
             }
             offset += count;
@@ -3976,12 +4007,7 @@ impl DoorsReader {
                             Some(here) => there
                                 .iter()
                                 .try_fold(*here, |least, there| {
-                                    Some(over_both(
-                                        least,
-                                        there[k].1?,
-                                        &self.credit_gas,
-                                        reachable_kinds,
-                                    ))
+                                    Some(over_both(least, there[k].1?, self.chain, reachable_kinds))
                                 })
                                 .map(Some),
                         })
@@ -4018,9 +4044,9 @@ impl DoorsReader {
             };
             let [bid_held, ask_held] = held(views);
             let (bid, bid_route_from, bid_rung_gas) =
-                finalize_side_samples(bid_raw, &pool_plan, door.step_mode, &self.credit_gas);
+                finalize_side_samples(bid_raw, &pool_plan, door.step_mode, self.chain);
             let (ask, ask_route_from, ask_rung_gas) =
-                finalize_side_samples(ask_raw, &pool_plan, door.step_mode, &self.credit_gas);
+                finalize_side_samples(ask_raw, &pool_plan, door.step_mode, self.chain);
             reads.push(DoorRead {
                 listing: door.listing,
                 door: door.door,
@@ -4034,10 +4060,16 @@ impl DoorsReader {
                 bid_until_ms,
                 ask_until_ms,
                 tip_cap_wei: door.tip_cap_wei,
+                direct_gas: pool_plan.direct_gas,
                 credit: door.credit.then_some(CreditRead {
                     bid_route_from,
                     ask_route_from,
-                    route_gas: pool_plan.lenders.route_gas,
+                    own_route_gas: own_tokens_route_gas(self.chain) +
+                        hooks_gas(pool_plan.hooks, true),
+                    route_gas: pool_plan
+                        .lenders
+                        .route_gas
+                        .map(|gas| gas + hooks_gas(pool_plan.hooks, true)),
                     bid_held,
                     ask_held,
                     bid_rung_gas,
@@ -4063,19 +4095,37 @@ impl DoorsReader {
         quotable_pool(views, &self.pool_versions).inspect_err(|reason| {
             debug!(listing = door.listing, pool = %door.pool, reason, "skipping listing");
         })?;
-        let (lenders, gas_limit_addition) = match door.step_mode {
+        let hooks = views
+            .get(POOL_VIEWS - 1)
+            .and_then(whole::<safetyHooksCall>)
+            .map(|hooks| hooks.len().min(MAX_HOOKS) as u64);
+        let scan = routable_with_steps(views, door.indices, self.chain);
+        // Hooks the pool didn't show are charged nothing, and the limit counts the most.
+        let checks =
+            checks_gas_limit(hooks.unwrap_or(MAX_HOOKS as u64), door.stock, &scan.reachable_kinds);
+        let (lenders, limit) = match door.step_mode {
             SwapStepsMode::Legacy => {
-                let route_gas = if door.credit { routable(views, door.indices) } else { None };
-                (StepsLenderScan { route_gas, ..Default::default() }, GAS_LIMIT_ADDITION)
+                let route_gas = door
+                    .credit
+                    .then(|| routable(views, door.indices, self.chain))
+                    .flatten();
+                let limit = GAS_LIMIT_ADDITION + scan.more_reads;
+                (StepsLenderScan { route_gas, ..Default::default() }, limit)
             }
             SwapStepsMode::Enabled { bid, ask } => {
-                let scan = routable_with_steps(views, door.indices);
-                let limit = |cap| scan.limit(cap, &self.credit_gas);
-                let gas_limit_addition = limit(bid).max(limit(ask));
-                (scan, gas_limit_addition)
+                let limit = scan.limit(bid).max(scan.limit(ask));
+                (scan, limit)
             }
         };
-        Ok(PoolQuotePlan { lenders, gas_limit_addition, held: held(views) })
+        let hooks = hooks.unwrap_or_default();
+        let direct_gas = if door.credit { credit_direct_gas(self.chain) } else { OWN_TOKENS_GAS };
+        Ok(PoolQuotePlan {
+            lenders,
+            gas_limit_addition: limit + checks,
+            held: held(views),
+            hooks,
+            direct_gas: direct_gas + hooks_gas(hooks, false),
+        })
     }
 
     /// The front's plan for each of `sizes` on one side of a credit listing's `door`, the bid
@@ -5065,7 +5115,14 @@ fn quoted(answer: &Call3Result) -> Option<U256> {
 }
 
 /// How many views every listing's pool is asked beside its door's samples: see [`pool_views`].
-const POOL_VIEWS: usize = 2;
+const POOL_VIEWS: usize = 3;
+
+/// The most safety hooks a pool runs (`SAFETY_MAX_HOOKS`).
+const MAX_HOOKS: usize = 4;
+
+/// The bit of a pair's word that says a token of it is a tokenized stock, whose checks the front
+/// runs ahead of each fill (`PAIR_ASSET`).
+const PAIR_ASSET_BIT: usize = 15;
 
 /// The most lenders a pool is read with, its ids 0 to 7. A pool may have more: which its route may
 /// draw on is then not known, and a credit listing is quoted what the pool's custody pays alone.
@@ -5087,13 +5144,18 @@ const SWAP_RECIPIENT_BIT: usize = 2;
 /// 0 is a list of depositors, which no swap asks, and there is no other.
 const COMPLIANCE_HOOK_FULL: u8 = 1;
 
-/// The views `door`'s pool is asked beside its samples: the [`POOL_VIEWS`] that [`quotable_pool`]
-/// reads, its code version and its compliance hook, then on a credit listing the two [`held`]
+/// The views `door`'s pool is asked beside its samples: the [`POOL_VIEWS`] of every pool, its code
+/// version and its compliance hook, which [`quotable_pool`] reads, and its safety hooks, which its
+/// fills' gas counts, then on a credit listing the two [`held`]
 /// reads, what it holds of the quote and of the base, and those [`routable`] reads, how many
 /// lenders it has and each by its id. One contract's calls, side by side: a read that splits its
 /// calls by contract (see [`DoorsReader::chunk_answers`]) asks a pool's together.
 fn pool_views(door: &OpenDoor) -> Vec<Call3> {
-    let mut views = vec![poolCodeVersionCall {}.abi_encode(), complianceConfigCall {}.abi_encode()];
+    let mut views = vec![
+        poolCodeVersionCall {}.abi_encode(),
+        complianceConfigCall {}.abi_encode(),
+        safetyHooksCall {}.abi_encode(),
+    ];
     if door.credit {
         let (base, quote) = door.indices;
         views.extend([quote, base].map(|token| custodyOfCall { token }.abi_encode()));
@@ -5152,9 +5214,6 @@ const LENDER_LENDS: u8 = 1 << 2;
 /// not answer `swapSteps` may quote such a loan and then revert.
 const LENDER_MOOLAH: u8 = 3;
 
-/// The kind of a cToken market, such as Venus's, whose routes cost more: see [`CTOKEN_ROUTE_GAS`].
-const LENDER_CTOKEN: u8 = 2;
-
 /// What a credit listing's pool holds of the quote token, which its bid pays, and of the base
 /// token, which its ask pays, each over the floor the pool keeps idle, from its answers to its
 /// views ([`pool_views`]): its swap pays a fill from that before it asks a lender. Zero where an
@@ -5182,7 +5241,7 @@ fn held(views: &[Call3Result]) -> [U256; 2] {
 /// borrows from one of the two by the size, and the door may refuse a size between two it fills),
 /// and where they are not known: the pool has more than [`MAX_LENDERS`], or its count or a lender
 /// it counts did not answer whole. An id past the count reverts, so its answer is not read.
-fn routable(views: &[Call3Result], (base, quote): (u8, u8)) -> Option<u64> {
+fn routable(views: &[Call3Result], (base, quote): (u8, u8), chain: Chain) -> Option<u64> {
     let [_, _, count, lenders @ ..] = views.get(POOL_VIEWS..)? else {
         return None;
     };
@@ -5211,7 +5270,11 @@ fn routable(views: &[Call3Result], (base, quote): (u8, u8)) -> Option<u64> {
         return None;
     }
     open.iter()
-        .map(|lender| if lender.kind == LENDER_CTOKEN { CTOKEN_ROUTE_GAS } else { ROUTE_GAS })
+        .map(|lender| {
+            VenueKind::from_u8(lender.kind)
+                .unwrap_or(VenueKind::Unknown(lender.kind))
+                .least_step_gas(chain)
+        })
         .min()
 }
 
@@ -5259,6 +5322,9 @@ struct PoolQuotePlan {
     lenders: StepsLenderScan,
     gas_limit_addition: u64,
     held: [U256; 2],
+    /// How many safety hooks the pool named.
+    hooks: u64,
+    direct_gas: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -5269,6 +5335,8 @@ struct StepsLenderScan {
     venues: Vec<Option<VenueKind>>,
     // Two lenders of one pair lend.
     two_lend: bool,
+    // What a swap's limit needs for the lenders it reads beside one of each pair.
+    more_reads: u64,
     incomplete: bool,
 }
 
@@ -5288,21 +5356,30 @@ impl StepsLenderScan {
                 .contains(&VenueKind::ListaMoolah)
     }
 
-    fn limit(&self, cap: Option<StepCapability>, gas: &CreditGas) -> u64 {
-        let steps = cap.map_or(2, |c| c.max_pool_steps);
-        // An unread slot can conceal a more expensive kind. A complete empty list cannot.
-        if steps == 2 && self.incomplete {
-            return gas.unmeasured_step_gas_limit;
-        }
-        let ceiling = if steps == 2 && self.reachable_kinds.is_empty() { 1 } else { steps };
-        gas.gas_limit_addition(ceiling, &self.reachable_kinds)
-            .unwrap_or(gas.unmeasured_step_gas_limit)
+    /// What one swap adds to a transaction's gas limit on a side whose pool answers `cap`. A
+    /// lender not read can be of any kind, and where all were read and none is open no swap takes a
+    /// step.
+    fn limit(&self, cap: Option<StepCapability>) -> u64 {
+        let steps = cap.map_or(2, |cap| cap.max_pool_steps);
+        let kinds = &self.reachable_kinds[..];
+        let limit = if self.incomplete {
+            gas_limit_addition(steps, &[])
+        } else if kinds.is_empty() {
+            GAS_LIMIT_ADDITION
+        } else {
+            gas_limit_addition(steps, kinds)
+        };
+        limit + self.more_reads
     }
 }
 
 /// Loans and repayments use only live, unfenced lenders without bad debt.
 /// A refused or unreadable slot cannot back either step of a size.
-fn routable_with_steps(views: &[Call3Result], (base, quote): (u8, u8)) -> StepsLenderScan {
+fn routable_with_steps(
+    views: &[Call3Result],
+    (base, quote): (u8, u8),
+    chain: Chain,
+) -> StepsLenderScan {
     let mut scan = StepsLenderScan { incomplete: true, ..Default::default() };
     let Some([_, _, count, lenders @ ..]) = views.get(POOL_VIEWS..) else {
         return scan;
@@ -5317,6 +5394,7 @@ fn routable_with_steps(views: &[Call3Result], (base, quote): (u8, u8)) -> StepsL
     scan.venues
         .resize(usize::from(count), None);
     let mut pairs = BTreeSet::new();
+    let mut reads: BTreeMap<u8, Vec<u64>> = BTreeMap::new();
     for (id, slot) in scan.venues.iter_mut().enumerate() {
         let Some(lender) = lenders
             .get(id)
@@ -5340,18 +5418,28 @@ fn routable_with_steps(views: &[Call3Result], (base, quote): (u8, u8)) -> StepsL
         if !scan.reachable_kinds.contains(&kind) {
             scan.reachable_kinds.push(kind);
         }
-        let gas = match kind {
-            VenueKind::VenusCore => CTOKEN_ROUTE_GAS,
-            VenueKind::MorphoBlue |
-            VenueKind::AaveV3 |
-            VenueKind::ListaMoolah |
-            VenueKind::Unknown(_) => ROUTE_GAS,
-        };
+        reads
+            .entry(lender.pairId)
+            .or_default()
+            .push(kind.read_gas_limit());
+        let gas = kind.least_step_gas(chain);
         scan.route_gas = Some(
             scan.route_gas
                 .map_or(gas, |prior| prior.min(gas)),
         );
     }
+    // A swap reads every lender of a pair ahead of its steps, and a step counts one read.
+    scan.more_reads = reads
+        .values()
+        .map(|of_pair| {
+            of_pair.iter().sum::<u64>() -
+                of_pair
+                    .iter()
+                    .min()
+                    .copied()
+                    .unwrap_or(0)
+        })
+        .sum();
     scan
 }
 
@@ -5402,8 +5490,8 @@ fn classify(
                 }
                 (Some((output, FillPath::Custody)), Some(_)) => {
                     // Direct custody fills (`!ROUTED`) settle at the door without entering
-                    // `pool.swap`, so they always charge `OWN_TOKENS_GAS` (91,000) regardless of
-                    // `pool.swapSteps`.
+                    // `pool.swap`, so they are charged the direct lane's figure whatever
+                    // `pool.swapSteps` says.
                     Some(ClassifiedSample {
                         output,
                         path: FillPath::Custody,
@@ -5461,7 +5549,7 @@ fn classify(
 fn over_both(
     here: ClassifiedSample,
     there: ClassifiedSample,
-    credit_gas: &CreditGas,
+    chain: Chain,
     reachable_kinds: &[VenueKind],
 ) -> ClassifiedSample {
     let any_routed = here.path == FillPath::Route || there.path == FillPath::Route;
@@ -5476,7 +5564,7 @@ fn over_both(
     let same_step = match (here.step_class, there.step_class) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            a.window_key(credit_gas, reachable_kinds) == b.window_key(credit_gas, reachable_kinds)
+            a.window_key(chain, reachable_kinds) == b.window_key(chain, reachable_kinds)
         }
         (Some(_), None) | (None, Some(_)) => false,
     };
@@ -5506,15 +5594,15 @@ fn over_both(
 
 /// Resolves classified samples for one side into `(samples, route_from, optional per-rung gas)`.
 /// On legacy pools this runs [`stepped`] and [`custody_run`] identically to before; when
-/// `swapSteps` is active, each sample's gas is looked up in `credit_gas`, a step class without a
-/// charge closes that size as `None`, and any window-unstable
-/// boundary point is recorded as [`RungGas::UnstableBoundary`] so the ladder skips it with a step
-/// break instead of amputating higher-size liquidity.
+/// `swapSteps` is active, each sample is charged by its step class on `chain` and by the pool's
+/// safety hooks, and any window-unstable boundary point is recorded as
+/// [`RungGas::UnstableBoundary`] so the ladder skips it with a step break instead of amputating
+/// higher-size liquidity.
 fn finalize_side_samples(
     samples: Vec<(U256, Option<ClassifiedSample>)>,
     pool_plan: &PoolQuotePlan,
     step_mode: SwapStepsMode,
-    credit_gas: &CreditGas,
+    chain: Chain,
 ) -> (Samples, Option<U256>, Option<RungGasMap>) {
     if !step_mode.uses_step_plans() {
         let plain: Vec<_> = samples
@@ -5547,10 +5635,8 @@ fn finalize_side_samples(
                     let Some(class) = sample.step_class else {
                         return (size, None);
                     };
-                    let Some(gas) = credit_gas.rung_gas(class, &pool_plan.lenders.reachable_kinds)
-                    else {
-                        return (size, None);
-                    };
+                    let gas = class.gas(chain, &pool_plan.lenders.reachable_kinds) +
+                        hooks_gas(pool_plan.hooks, sample.path == FillPath::Route);
                     rung_gas.insert(size, RungGas::Stable { gas, class });
                     (size, Some(sample.output))
                 }
@@ -5653,6 +5739,15 @@ fn written_quote(state: &serde_json::Value, account: Address, slot: U256) -> Opt
         .parse::<U256>()
         .ok()?;
     Some(Quote::of_desk_word(B256::from(word)))
+}
+
+/// Whether `view` holds what the front writes in the fields a quote is read from: two tokens, their
+/// places in the pool, and in its last word a step base. A build of the front that added a field
+/// ahead of those would answer other words there.
+fn view_holds(view: &DoorView) -> bool {
+    view.token0 != view.token1 &&
+        view.baseIndex != view.quoteIndex &&
+        matches!(view.stepPpm, 1 | 2 | 5 | 10)
 }
 
 /// The front's `doorView` answer: its first [`VIEW_WORDS`] words, the last the listing's step
@@ -6451,6 +6546,14 @@ mod tests {
             assert_eq!((read.depth, read.word, read.stepPpm), (view.depth, view.word, 10));
         }
         assert!(matches!(door_view(&answer(&data[..24 * 32])), Err(FeedError::Parsing(_))));
+        // One field more ahead of the last puts another word in the step base's place.
+        let moved = [&data[..24 * 32], &[0; 31][..], &[7][..], &data[24 * 32..]].concat();
+        let holds = |data: &[u8]| {
+            let read = door_view(&answer(data)).unwrap();
+            view_holds(&DoorView { token1: Address::repeat_byte(1), quoteIndex: 1, ..read })
+        };
+        assert!(holds(&data));
+        assert!(!holds(&moved));
     }
 
     /// A side is sampled at each level end of its walk, read from the view: the tier and eight
@@ -6521,6 +6624,7 @@ mod tests {
             tip_cap_wei: None,
             carries: false,
             credit,
+            stock: false,
             step_mode: SwapStepsMode::Legacy,
             pool: Address::ZERO,
         };
@@ -6697,6 +6801,7 @@ mod tests {
                 Chain::Base.id(),
                 Duration::from_secs(60),
                 Duration::from_secs(5),
+                "test",
             )
             .unwrap(),
             None,
@@ -6854,7 +6959,7 @@ mod tests {
         let one = |lender: &AlloyBytes| views(1, vec![lender.clone()]);
         let two = |a: &AlloyBytes, b: &AlloyBytes| views(2, vec![a.clone(), b.clone()]);
 
-        let (default, venus) = (Some(420_000), Some(1_100_000));
+        let (default, venus) = (Some(420_000), Some(1_250_000));
         for (case, views, pair, gas) in [
             ("Morpho Blue's pair", one(&morpho), (0, 1), default),
             ("that pair the other way round", one(&morpho), (1, 0), default),
@@ -6873,7 +6978,7 @@ mod tests {
             ("one a word short", one(&morpho.slice(..9 * 32)), (0, 1), None),
             ("more than are read", views(MAX_LENDERS + 1, vec![morpho; 8]), (0, 1), None),
         ] {
-            assert_eq!(routable(&views, pair), gas, "{case}");
+            assert_eq!(routable(&views, pair, Chain::Ethereum), gas, "{case}");
         }
     }
 
@@ -6914,13 +7019,13 @@ mod tests {
             FakeLender { flags: LENDER_LIVE | LENDER_LENDS, pair: 0, tokens: (0, 1), kind: 1 },
         ];
         let views = views_of_lenders(&lenders);
-        let gas = CreditGas::measured();
+        let scan_of = |views: &[Call3Result]| routable_with_steps(views, (0, 1), Chain::Ethereum);
         let no_multi =
             StepCapability { multi_lender_pair: false, two_way_cross: true, max_pool_steps: 2 };
         let multi =
             StepCapability { multi_lender_pair: true, two_way_cross: false, max_pool_steps: 2 };
 
-        let scan = routable_with_steps(&views, (0, 1));
+        let scan = scan_of(&views);
         let step = StepDesc {
             op: crate::pamm::protocols::efficient_prop::steps::StepOp::BorrowFirst,
             venue_id: 0,
@@ -6931,20 +7036,21 @@ mod tests {
         assert!(!scan.accepts(StepDesc { venue_id: 1, ..step }));
         assert!(!scan.accepts(StepDesc { venue_id: 2, ..step }));
         assert!(scan.holes());
-        assert_eq!(scan.limit(Some(no_multi), &gas), 4_500_000);
-        assert_eq!(scan.route_gas, Some(ROUTE_GAS));
+        // A swap can read Aave V3's market beside the one it takes.
+        assert_eq!(scan.limit(Some(no_multi)), 5_050_000 + 380_000);
+        assert_eq!(scan.route_gas, Some(420_000));
         assert!(!scan.incomplete);
         assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue, VenueKind::AaveV3]);
 
-        for kind_code in [1u8, 4, 5, 6, 16] {
+        for (kind_code, least) in [(1u8, 675_000), (4, 420_000), (5, 420_000), (16, 675_000)] {
             let unmeasured = [FakeLender {
                 flags: LENDER_LIVE | LENDER_LENDS,
                 pair: 0,
                 tokens: (0, 1),
                 kind: kind_code,
             }];
-            let scan = routable_with_steps(&views_of_lenders(&unmeasured), (0, 1));
-            assert_eq!(scan.route_gas, Some(ROUTE_GAS));
+            let scan = scan_of(&views_of_lenders(&unmeasured));
+            assert_eq!(scan.route_gas, Some(least));
             assert!(!scan.incomplete);
             assert_eq!(scan.reachable_kinds, vec![VenueKind::from_u8(kind_code).unwrap()]);
         }
@@ -6953,12 +7059,11 @@ mod tests {
             for kind in [0, 2, 3] {
                 let shut =
                     FakeLender { flags: excluded | LENDER_LENDS, pair: 0, tokens: (0, 1), kind };
-                let sole =
-                    routable_with_steps(&views_of_lenders(std::slice::from_ref(&shut)), (0, 1));
+                let sole = scan_of(&views_of_lenders(std::slice::from_ref(&shut)));
                 assert_eq!(sole.route_gas, None);
                 assert!(!sole.incomplete);
                 assert!(sole.reachable_kinds.is_empty());
-                assert_eq!(sole.limit(Some(no_multi), &gas), 3_500_000);
+                assert_eq!(sole.limit(Some(no_multi)), 3_600_000);
 
                 let mixed = [
                     shut,
@@ -6969,14 +7074,14 @@ mod tests {
                         kind: 0,
                     },
                 ];
-                let scan = routable_with_steps(&views_of_lenders(&mixed), (0, 1));
-                assert_eq!(scan.route_gas, Some(ROUTE_GAS));
+                let scan = scan_of(&views_of_lenders(&mixed));
+                assert_eq!(scan.route_gas, Some(420_000));
                 assert!(!scan.incomplete);
                 assert!(scan.accepts(StepDesc { venue_id: 1, ..step }));
                 assert!(!scan.holes());
                 assert_eq!(scan.venues, vec![None, Some(VenueKind::MorphoBlue)]);
                 assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue]);
-                assert_eq!(scan.limit(Some(multi), &gas), 3_500_000);
+                assert_eq!(scan.limit(Some(multi)), 3_600_000);
             }
         }
         let mixed = [
@@ -6986,12 +7091,12 @@ mod tests {
         let mut views = views_of_lenders(&mixed);
         for success in [true, false] {
             views[POOL_VIEWS + 3].success = success;
-            let scan = routable_with_steps(&views, (0, 1));
+            let scan = scan_of(&views);
             let lista = success.then_some(VenueKind::ListaMoolah);
             assert_eq!(scan.venues, vec![lista, Some(VenueKind::MorphoBlue)]);
             assert_eq!(scan.incomplete, !success);
-            assert_eq!(scan.limit(Some(no_multi), &gas), 4_500_000);
-            assert_eq!(scan.limit(None, &gas), 4_500_000);
+            assert_eq!(scan.limit(Some(no_multi)), 5_050_000);
+            assert_eq!(scan.limit(None), 5_050_000);
         }
     }
 }

@@ -152,6 +152,11 @@ pub fn default_served_pamms() -> Vec<PriceLevelStreamConfig> {
 /// would advertise liquidity every routed swap reverts on, or the same liquidity twice. An
 /// [`add_pamm`](super::stream::PriceLevelStreamBuilder::add_pamm) entry for one of these
 /// addresses overrides the denial.
+///
+/// Further Efficient PropAMM maker desks come from its approved-desks list at runtime rather than
+/// a hand-kept list here. When running `EfficientPropFeed` beside the price-level stream, keep a
+/// clone of the feed before running it, read `EfficientPropFeed::approved_desks`, and pass each
+/// address to [`deny_pamm`](super::stream::PriceLevelStreamBuilder::deny_pamm).
 pub fn default_denied_pamms() -> Vec<Bytes> {
     let pamms = [
         // Unnamed venue that settles only for callers on its own allowlist, which Tycho's routers
@@ -166,8 +171,10 @@ pub fn default_denied_pamms() -> Vec<Bytes> {
         // Unnamed venue whose simulation overrides include Metric's streamed state; every swap
         // reverts `Dispatcher__SwapReverted` (7,920 of 7,920 integration test swaps, 2026-11-22).
         "0x38e6f145586043a030d02f1aa32eb55c65183a1d",
-        // The Efficient PropAMM's desk contract on Ethereum. It holds a maker's quotes and takes
-        // no swap: one sent to it reverts.
+        // An Efficient PropAMM desk contract on Ethereum. It holds a maker's quotes and takes no
+        // swap: one sent to it reverts. Further desks come from
+        // `EfficientPropFeed::approved_desks` and are passed to `deny_pamm` rather than listed
+        // here by hand.
         "0x7b5e145257ecb84aa35c748b9941df564750a1d0",
         // The Efficient PropAMM's pair door on Ethereum. Its listings are served by an integration
         // of their own, `EfficientPropFeedBuilder`: its streamed books would offer them twice.
