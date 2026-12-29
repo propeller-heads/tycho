@@ -516,10 +516,12 @@ where
                     .flatten()
                     .collect();
 
-                // Remove components from state and add to removed_pairs
+                // Remove components from state and add to removed_pairs. Another protocol of this
+                // message may have staged an update of the pool already.
                 for (id, component) in removed_components {
                     state_guard.components.remove(&id);
                     state_guard.states.remove(&id);
+                    updated_states.remove(&id);
                     removed_pairs.insert(id, component);
                 }
 
