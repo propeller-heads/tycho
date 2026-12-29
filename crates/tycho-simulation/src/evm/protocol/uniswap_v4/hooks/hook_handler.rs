@@ -201,7 +201,9 @@ pub trait HookHandler: Debug + Send + Sync + 'static {
     /// returns, and does not derive limits from the pool's liquidity or from
     /// [`HookHandler::get_amount_ranges`]. `get_limits` asks only while
     /// [`HookHandler::swaps_enabled`] holds. `query_pool_swap` and `query_supply_to_price` cap a
-    /// target-price query at the same input. A hook whose
+    /// target-price query at the same input, for a hook that answers `None` to
+    /// [`HookHandler::spot_fees`] in that direction: both refuse every other direction before
+    /// they ask. A hook whose
     /// [`HookHandler::swaps_from_empty_range`] is `true` must answer `Some` here. The default
     /// returns `Ok(None)`.
     fn max_amount_in(

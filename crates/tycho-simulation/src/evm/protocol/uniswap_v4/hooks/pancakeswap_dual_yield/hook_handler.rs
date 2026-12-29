@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeSet, HashMap},
 };
 
-use alloy::primitives::{address, aliases::U24, Address, I128, I256, U256, U512};
+use alloy::primitives::{address, aliases::U24, Address, I128, I256, U256};
 use tycho_common::{
     dto::ProtocolStateDelta,
     models::token::Token,
@@ -21,17 +21,14 @@ use crate::evm::protocol::{
             hook_handler::HookHandler,
             launchpad::INT128_MAX,
             models::{
-                AfterSwapDelta, AfterSwapParameters, AmountRanges, BeforeSwapDelta,
-                BeforeSwapOutput, BeforeSwapParameters, SwapOutcome, SwapParams, WithGasEstimate,
+                AfterSwapDelta, AfterSwapParameters, BeforeSwapDelta, BeforeSwapOutput,
+                BeforeSwapParameters, SwapOutcome, SwapParams, WithGasEstimate,
             },
             utils::HookOptions,
         },
         state::UniswapV4State,
     },
-    utils::{
-        solidity_math::truncate_to_u256,
-        uniswap::{tick_math::get_sqrt_ratio_at_tick, FEE_PIPS_DENOMINATOR},
-    },
+    utils::uniswap::{tick_math::get_sqrt_ratio_at_tick, FEE_PIPS_DENOMINATOR},
 };
 
 /// The `DualYieldHook` deployment on BSC, verified on BscScan.
@@ -40,6 +37,11 @@ pub const DUAL_YIELD_HOOK_BSC: Address = address!("8BE8c1eE2a0A401e89d681c4Db05D
 /// Gas the hook's `beforeSwap` adds to a swap: reading the bucket table and adding the bucket to
 /// the pool. Measured on the USDT/USDC pool (one bucket) as the `beforeSwap` frame of a
 /// `CLQuoter.quoteExactInputSingle` trace on a BSC fork around block 140993500: 257_710.
+///
+/// Both callbacks loop over every bucket a swap can reach, which with the executor's extreme price
+/// limit is every bucket on the swap's side of the price. Both estimates are for one bucket: each
+/// further bucket costs about 108k to 139k gas more in all (measured with the table overridden on
+/// chain), so a 48-bucket table costs about 5.7M more. Every open pool has one bucket today.
 pub const DUAL_YIELD_BEFORE_SWAP_GAS: u64 = 258_000;
 
 /// Gas the hook's `afterSwap` adds to a swap: removing the bucket, settling with the pool vault
@@ -51,7 +53,8 @@ pub const DUAL_YIELD_BEFORE_SWAP_GAS: u64 = 258_000;
 /// = 3_913_852 selling USDT, 4_226_752 - 85_029 - 257_710 = 3_884_013 selling USDC. The yield move
 /// depends on the vault's yield caps and on Venus's state, so re-measure when either changes. A
 /// swap also needs more gas left than it uses: the vault reverts `InsufficientYieldMoveGas` unless
-/// `yieldMoveGas * 64 / 63 + 5_000` is left before each move.
+/// `yieldMoveGas * 64 / 63 + 5_000` is left before each move. Like
+/// [`DUAL_YIELD_BEFORE_SWAP_GAS`], measured with one bucket.
 pub const DUAL_YIELD_AFTER_SWAP_GAS: u64 = 3_900_000;
 
 /// A PancakeSwap Infinity `DualYieldHook`: just-in-time liquidity from a per-pool vault.
@@ -65,15 +68,14 @@ pub const DUAL_YIELD_AFTER_SWAP_GAS: u64 = 3_900_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PancakeswapDualYieldHookHandler {
     address: Address,
-    tick_spacing: i32,
     /// The pool's ticks with non-zero net liquidity, the ones the decoder keeps.
     ticks: BTreeSet<i32>,
     paused: bool,
 }
 
 impl PancakeswapDualYieldHookHandler {
-    pub fn new(address: Address, tick_spacing: i32, ticks: BTreeSet<i32>, paused: bool) -> Self {
-        Self { address, tick_spacing, ticks, paused }
+    pub fn new(address: Address, ticks: BTreeSet<i32>, paused: bool) -> Self {
+        Self { address, ticks, paused }
     }
 
     fn refuse(&self, reason: &str) -> SimulationError {
@@ -85,58 +87,18 @@ impl PancakeswapDualYieldHookHandler {
         Some((*self.ticks.first()?, *self.ticks.last()?))
     }
 
-    /// The tick the last step of a swap up to `upper` starts from, unless the price is already
-    /// past it.
-    ///
-    /// A v4 swap step ends at the next initialized tick or at the last tick of the current
-    /// tick-bitmap word, `(256k + 255) * tickSpacing`, whichever comes first. So the last step
-    /// towards `upper` starts at the highest of the initialized ticks below it and the word ends
-    /// below it.
-    fn last_step_start(&self, upper: i32) -> i32 {
-        let compressed = upper.div_euclid(self.tick_spacing);
-        let word_end = ((compressed - 256).div_euclid(256) * 256 + 255) * self.tick_spacing;
-        let below = self
-            .ticks
-            .range(..upper)
-            .next_back()
-            .copied()
-            .unwrap_or(i32::MIN);
-        below.max(word_end)
-    }
-
-    /// The largest input of a swap up (token1 in) that ends below `sqrtPrice(upper)`.
-    ///
-    /// The swap reaches the last step's start with the input [`UniswapV4State::amount_in_to_price`]
-    /// returns. From there, at active liquidity `L` and swap fee `f`, v4's
-    /// `computeSwapStep` swaps `less = floor(input * (1e6 - f) / 1e6)` and moves the price to
-    /// `start + floor(less * 2^96 / L)` (`getNextSqrtPriceFromAmount1RoundingDown`). That stays
-    /// below `upper`'s price `P` while `less <= floor(((P - start) * L - 1) / 2^96)`, and the
-    /// largest input whose `less` is at most that is
-    /// `floor(((less_max + 1) * 1e6 - 1) / (1e6 - f))`.
-    fn max_input_up(&self, state: &UniswapV4State, upper: i32) -> Result<U256, SimulationError> {
-        let (price, _) = state.price_and_tick();
-        let upper_price = get_sqrt_ratio_at_tick(upper)?;
-        if price >= upper_price {
-            return Ok(U256::ZERO);
+    /// The swap fee in pips of a swap in the direction given by `zero_for_one`, refused at 100%:
+    /// such a swap keeps all of its input and never moves the price.
+    fn swap_fee_pips(
+        &self,
+        state: &UniswapV4State,
+        zero_for_one: bool,
+    ) -> Result<u32, SimulationError> {
+        let fee = state.swap_fee_pips(zero_for_one, None)?;
+        if fee >= FEE_PIPS_DENOMINATOR {
+            return Err(self.refuse(&format!("a swap fee of {fee} pips leaves nothing")));
         }
-        let start_price = get_sqrt_ratio_at_tick(self.last_step_start(upper))?.max(price);
-        let walk = state.amount_in_to_price(false, start_price, None)?;
-        let fee = state.swap_fee_pips(false, None)?;
-        let kept = FEE_PIPS_DENOMINATOR
-            .checked_sub(fee)
-            .filter(|kept| *kept > 0)
-            .ok_or_else(|| self.refuse(&format!("a swap fee of {fee} pips leaves nothing")))?;
-
-        let span = U512::from(upper_price - start_price) * U512::from(walk.liquidity);
-        if span.is_zero() {
-            return Ok(walk.amount_in);
-        }
-        let less_max: U512 = (span - U512::from(1)) >> 96usize;
-        let last_step: U512 = ((less_max + U512::from(1)) * U512::from(FEE_PIPS_DENOMINATOR) -
-            U512::from(1)) /
-            U512::from(kept);
-        let total = U512::from(walk.amount_in) + last_step;
-        truncate_to_u256(total)
+        Ok(fee)
     }
 }
 
@@ -168,10 +130,17 @@ impl HookHandler for PancakeswapDualYieldHookHandler {
 
     fn before_swap(
         &self,
-        _params: BeforeSwapParameters,
+        params: BeforeSwapParameters,
         _overwrites: Option<HashMap<Address, HashMap<U256, U256>>>,
         _transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
     ) -> Result<WithGasEstimate<BeforeSwapOutput>, SimulationError> {
+        if params
+            .swap_params
+            .amount_specified
+            .is_zero()
+        {
+            return Err(self.refuse("SwapAmountCannotBeZero"));
+        }
         if self.paused {
             return Err(self.refuse("InflowPaused"));
         }
@@ -227,8 +196,14 @@ impl HookHandler for PancakeswapDualYieldHookHandler {
     }
 
     /// The input that takes the price to the table's edge: exactly to the lowest edge for a swap
-    /// down, which `_afterSwap` accepts, and to just below the highest edge for a swap up, which
-    /// it must stay under ([`Self::max_input_up`]).
+    /// down, which `_afterSwap` accepts, and one unit less than the input to the highest edge for
+    /// a swap up, which it must stay under. That input reaches the edge's price only through its
+    /// last unit, as [`UniswapV4State::amount_in_to_price`] rounds each step's input and fee up.
+    ///
+    /// The limits are exact for the table the indexer publishes. Where two adjacent buckets have
+    /// the same `L`, their shared tick nets to zero and is left out, so the simulated swap takes
+    /// one step fewer than the chain's: quotes across it can run a few base units high, and the
+    /// limit stays at or below the chain's.
     fn max_amount_in(
         &self,
         state: &UniswapV4State,
@@ -237,12 +212,16 @@ impl HookHandler for PancakeswapDualYieldHookHandler {
         let Some((lower, upper)) = self.edges() else {
             return Ok(Some(U256::ZERO));
         };
+        self.swap_fee_pips(state, zero_for_one)?;
         let limit = if zero_for_one {
             state
                 .amount_in_to_price(true, get_sqrt_ratio_at_tick(lower)?, None)?
                 .amount_in
         } else {
-            self.max_input_up(state, upper)?
+            state
+                .amount_in_to_price(false, get_sqrt_ratio_at_tick(upper)?, None)?
+                .amount_in
+                .saturating_sub(U256::from(1))
         };
         Ok(Some(limit.min(INT128_MAX)))
     }
@@ -252,14 +231,6 @@ impl HookHandler for PancakeswapDualYieldHookHandler {
         Ok(0.0)
     }
 
-    /// Never consulted: [`Self::unspecified_fee_amount`] always answers, so the pool prices
-    /// itself.
-    fn spot_price(&self, _base: &Token, _quote: &Token) -> Result<f64, SimulationError> {
-        Err(SimulationError::RecoverableError(
-            "spot_price is not implemented for PancakeswapDualYieldHookHandler".into(),
-        ))
-    }
-
     /// The hook keeps nothing of a swap.
     fn unspecified_fee_amount(
         &self,
@@ -267,17 +238,6 @@ impl HookHandler for PancakeswapDualYieldHookHandler {
         _zero_for_one: bool,
     ) -> Result<Option<U256>, SimulationError> {
         Ok(Some(U256::ZERO))
-    }
-
-    /// Never consulted: [`Self::max_amount_in`] always answers.
-    fn get_amount_ranges(
-        &self,
-        _token_in: Bytes,
-        _token_out: Bytes,
-    ) -> Result<AmountRanges, SimulationError> {
-        Err(SimulationError::RecoverableError(
-            "get_amount_ranges is not implemented for PancakeswapDualYieldHookHandler".into(),
-        ))
     }
 
     /// Follows the table's edges through the pool's ticks and the pause flag through `paused`,

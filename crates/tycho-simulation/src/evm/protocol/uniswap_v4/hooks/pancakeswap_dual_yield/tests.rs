@@ -4,8 +4,9 @@
 //! block 140993439. The bucket table, `[-16, 4)` at `L = 2.14e26`, is the same at both.
 use std::{collections::HashMap, str::FromStr};
 
+use alloy::primitives::U256;
 use chrono::DateTime;
-use num_bigint::BigUint;
+use num_bigint::{BigInt, BigUint};
 use rstest::rstest;
 use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader};
 use tycho_common::{
@@ -23,12 +24,15 @@ use tycho_common::{
 };
 
 use crate::{
-    evm::protocol::uniswap_v4::{
-        hooks::{
-            hook_handler_creator::initialize_hook_handlers,
-            pancakeswap_dual_yield::hook_handler::DUAL_YIELD_HOOK_BSC,
+    evm::protocol::{
+        uniswap_v4::{
+            hooks::{
+                hook_handler_creator::initialize_hook_handlers,
+                pancakeswap_dual_yield::hook_handler::DUAL_YIELD_HOOK_BSC,
+            },
+            state::UniswapV4State,
         },
-        state::UniswapV4State,
+        utils::uniswap::tick_math::get_sqrt_ratio_at_tick,
     },
     protocol::models::{DecoderContext, TryFromWithBlock},
 };
@@ -53,24 +57,62 @@ fn usdc() -> Token {
     token(USDC, "USDC")
 }
 
+/// A signed integer as the indexer writes it, minimal two's complement (`to_signed_bytes_be`).
+fn signed(value: i128) -> Bytes {
+    Bytes::from(BigInt::from(value).to_signed_bytes_be())
+}
+
+/// A pool as the indexer publishes it, at `sqrt_price` and `tick` with `liquidity` in range, a
+/// bucket table of `(tickLower, tickUpper, L)` buckets and `hook` as its hook.
+struct Table<'a> {
+    sqrt_price: U256,
+    tick: i32,
+    liquidity: u128,
+    buckets: &'a [(i32, i32, u128)],
+    lp_fee: u32,
+}
+
+/// The USDT/USDC table, `[-16, 4)` at `L = 2.14e26`, at `sqrt_price` (tick -11).
+fn usdt_usdc_table(sqrt_price: u128) -> Table<'static> {
+    Table {
+        sqrt_price: U256::from(sqrt_price),
+        tick: -11,
+        liquidity: BUCKET_L,
+        buckets: &[(-16, 4, BUCKET_L)],
+        lp_fee: 1,
+    }
+}
+
 /// The pool as the indexer publishes it at `sqrt_price` (tick -11), with `hook` as its hook.
 fn snapshot(sqrt_price: u128, hook: Bytes, paused: bool) -> ComponentWithState {
+    table_snapshot(&usdt_usdc_table(sqrt_price), hook, paused)
+}
+
+fn table_snapshot(table: &Table, hook: Bytes, paused: bool) -> ComponentWithState {
     let static_attributes = HashMap::from([
-        ("key_lp_fee".to_string(), Bytes::from(vec![0x01])),
+        ("key_lp_fee".to_string(), Bytes::from(table.lp_fee.to_be_bytes()[1..].to_vec())),
         ("tick_spacing".to_string(), Bytes::from(vec![0x01])),
         ("hooks".to_string(), hook),
     ]);
-    let liquidity = i128::try_from(BUCKET_L).unwrap();
     let mut attributes = HashMap::from([
-        ("liquidity".to_string(), Bytes::from(BUCKET_L.to_be_bytes().to_vec())),
-        // Minimal two's complement, as the indexer writes it with `to_signed_bytes_be`.
-        ("tick".to_string(), Bytes::from(vec![0xf5])),
-        ("sqrt_price_x96".to_string(), Bytes::from(sqrt_price.to_be_bytes().to_vec())),
+        ("liquidity".to_string(), Bytes::from(table.liquidity.to_be_bytes().to_vec())),
+        ("tick".to_string(), signed(table.tick.into())),
+        ("sqrt_price_x96".to_string(), Bytes::from(table.sqrt_price.to_be_bytes_vec())),
         ("protocol_fees/zero2one".to_string(), Bytes::from(vec![0x00])),
         ("protocol_fees/one2zero".to_string(), Bytes::from(vec![0x00])),
-        ("ticks/-16/net-liquidity".to_string(), Bytes::from(liquidity.to_be_bytes().to_vec())),
-        ("ticks/4/net-liquidity".to_string(), Bytes::from((-liquidity).to_be_bytes().to_vec())),
     ]);
+    let mut net: HashMap<i32, i128> = HashMap::new();
+    for &(lower, upper, liquidity) in table.buckets {
+        let liquidity = i128::try_from(liquidity).unwrap();
+        *net.entry(lower).or_default() += liquidity;
+        *net.entry(upper).or_default() -= liquidity;
+    }
+    for (tick, net) in net
+        .into_iter()
+        .filter(|(_, net)| *net != 0)
+    {
+        attributes.insert(format!("ticks/{tick}/net-liquidity"), signed(net));
+    }
     if paused {
         attributes.insert("paused".to_string(), Bytes::from(vec![0x01]));
     }
@@ -83,7 +125,7 @@ fn snapshot(sqrt_price: u128, hook: Bytes, paused: bool) -> ComponentWithState {
         },
         component: ProtocolComponent {
             id: id.to_string(),
-            protocol_system: "pancakeswap_infinity_cl_hooks".to_string(),
+            protocol_system: "pancakeswap_infinity_cl_dual_yield".to_string(),
             protocol_type_name: "pancakeswap_infinity_cl_pool".to_string(),
             chain: Chain::Bsc,
             tokens: vec![usdt().address, usdc().address],
@@ -301,4 +343,173 @@ async fn test_target_query_past_the_edge_stops_at_the_limit() {
     let amount_in =
         target_query(&state, Price::new(BigUint::from(1u32), BigUint::from(2u32))).unwrap();
     assert_eq!(amount_in, BigUint::from_str("154572580345732999851506").unwrap());
+}
+
+fn target(numerator: u32, denominator: u32) -> SwapConstraint {
+    SwapConstraint::PoolTargetPrice {
+        target: Price::new(BigUint::from(numerator), BigUint::from(denominator)),
+        tolerance: 0f64,
+        min_amount_in: None,
+        max_amount_in: None,
+    }
+}
+
+fn price_of(state: &dyn ProtocolSim) -> U256 {
+    state
+        .as_any()
+        .downcast_ref::<UniswapV4State>()
+        .expect("a DualYield pool is a UniswapV4State")
+        .price_and_tick()
+        .0
+}
+
+/// Selling USDT to a target below the table: the pool's own walk crosses the lower edge into the
+/// empty range below without using more input, so the query stops at the limit and leaves the
+/// pool on the edge, where `afterSwap` accepts it.
+#[tokio::test]
+async fn test_target_query_below_the_table_leaves_the_pool_on_the_lower_edge() {
+    let state = decode_at(LIMIT_BLOCK_SQRT_PRICE, false).await;
+    let swap = state
+        .query_pool_swap(&QueryPoolSwapParams::new(usdt(), usdc(), target(1, 2)))
+        .unwrap();
+    assert_eq!(swap.amount_in(), &BigUint::from_str("59431298517648768963899").unwrap());
+    assert_eq!(price_of(swap.new_state()), get_sqrt_ratio_at_tick(-16).unwrap());
+}
+
+/// `query_supply_to_price` stops at the same limit as `query_pool_swap` and `get_limits`.
+#[tokio::test]
+async fn test_supply_query_past_the_edge_stops_at_the_limit() {
+    let state = decode_at(LIMIT_BLOCK_SQRT_PRICE, false).await;
+    let (amount_in, amount_out) = state
+        .query_supply_to_price(
+            &usdc(),
+            &usdt(),
+            U256::from(1u8).into_limbs(),
+            U256::from(2u8).into_limbs(),
+        )
+        .unwrap()
+        .expect("the table pays more than half a USDT per USDC up to its edge");
+    assert_eq!(
+        (U256::from_limbs(amount_in), U256::from_limbs(amount_out)),
+        (
+            U256::from_str("154572580345732999851506").unwrap(),
+            U256::from_str("154622273755040881369364").unwrap()
+        )
+    );
+}
+
+/// On the lower edge, where selling the whole USDT limit leaves the pool, the active liquidity
+/// is zero: USDT can go no further, while USDC is still quoted and target queries still answer.
+#[tokio::test]
+async fn test_pool_on_the_lower_edge_quotes_upwards_only() {
+    let state = decode_at(LIMIT_BLOCK_SQRT_PRICE, false).await;
+    let limit = state
+        .get_limits(usdt().address, usdc().address)
+        .unwrap()
+        .0;
+    let on_edge = state
+        .get_amount_out(limit, &usdt(), &usdc())
+        .unwrap()
+        .new_state;
+    assert_eq!(price_of(on_edge.as_ref()), get_sqrt_ratio_at_tick(-16).unwrap());
+
+    assert_eq!(
+        on_edge
+            .get_limits(usdt().address, usdc().address)
+            .unwrap(),
+        (BigUint::ZERO, BigUint::ZERO)
+    );
+    let (usdc_limit, usdc_limit_out) = on_edge
+        .get_limits(usdc().address, usdt().address)
+        .unwrap();
+    assert!(usdc_limit > BigUint::ZERO);
+    let swap = on_edge
+        .query_pool_swap(&QueryPoolSwapParams::new(usdc(), usdt(), target(1, 2)))
+        .unwrap();
+    assert_eq!((swap.amount_in(), swap.amount_out()), (&usdc_limit, &usdc_limit_out));
+    assert!(on_edge
+        .query_supply_to_price(
+            &usdc(),
+            &usdt(),
+            U256::from(1u8).into_limbs(),
+            U256::from(2u8).into_limbs()
+        )
+        .unwrap()
+        .is_some());
+}
+
+/// Two buckets with a gap between them, the price in the gap: the active liquidity is zero, but
+/// a swap crosses the gap into the next bucket, as v4's swap loop does. Each limit settles and one
+/// unit more is refused, and a target query answers.
+#[rstest]
+#[case::usdt_in(true)]
+#[case::usdc_in(false)]
+#[tokio::test]
+async fn test_price_in_a_gap_between_buckets_still_quotes(#[case] zero_for_one: bool) {
+    let table = Table {
+        sqrt_price: get_sqrt_ratio_at_tick(-8).unwrap(),
+        tick: -8,
+        liquidity: 0,
+        buckets: &[(-16, -10, BUCKET_L), (-4, 4, BUCKET_L / 2)],
+        lp_fee: 1,
+    };
+    let state =
+        decode_snapshot(table_snapshot(&table, Bytes::from(DUAL_YIELD_HOOK_BSC.to_vec()), false))
+            .await;
+    let (sell, buy) = if zero_for_one { (usdt(), usdc()) } else { (usdc(), usdt()) };
+    let (limit, limit_out) = state
+        .get_limits(sell.address.clone(), buy.address.clone())
+        .unwrap();
+    assert!(limit > BigUint::ZERO);
+    assert_eq!(amount_out(&state, limit.clone(), zero_for_one).unwrap(), limit_out);
+    assert!(is_refused(&amount_out(&state, limit.clone() + 1u32, zero_for_one)));
+
+    let swap = state
+        .query_pool_swap(&QueryPoolSwapParams::new(sell, buy, target(1, 2)))
+        .unwrap();
+    assert_eq!(swap.amount_in(), &limit);
+}
+
+/// With no bucket the pool has nothing to swap, as `beforeSwap` reverts `NoBucketReached`.
+#[tokio::test]
+async fn test_empty_table_has_no_limits_and_refuses_quotes() {
+    let table = Table {
+        sqrt_price: U256::from(LIMIT_BLOCK_SQRT_PRICE),
+        tick: -11,
+        liquidity: 0,
+        buckets: &[],
+        lp_fee: 1,
+    };
+    let state =
+        decode_snapshot(table_snapshot(&table, Bytes::from(DUAL_YIELD_HOOK_BSC.to_vec()), false))
+            .await;
+    for (sell, buy) in [(usdt(), usdc()), (usdc(), usdt())] {
+        assert_eq!(
+            state
+                .get_limits(sell.address.clone(), buy.address.clone())
+                .unwrap(),
+            (BigUint::ZERO, BigUint::ZERO)
+        );
+        assert!(state
+            .get_amount_out(units(1), &sell, &buy)
+            .is_err());
+    }
+}
+
+/// `CLPoolManager.swap` reverts `SwapAmountCannotBeZero`.
+#[tokio::test]
+async fn test_zero_amount_is_refused() {
+    let state = decode_at(QUOTE_BLOCK_SQRT_PRICE, false).await;
+    assert!(is_refused(&amount_out(&state, BigUint::ZERO, true)));
+}
+
+/// A 100% swap fee keeps every input and never moves the price, so the hook has no limit to give.
+#[tokio::test]
+async fn test_full_swap_fee_is_refused() {
+    let mut table = usdt_usdc_table(LIMIT_BLOCK_SQRT_PRICE);
+    table.lp_fee = 1_000_000;
+    let state =
+        decode_snapshot(table_snapshot(&table, Bytes::from(DUAL_YIELD_HOOK_BSC.to_vec()), false))
+            .await;
+    assert!(is_refused(&state.get_limits(usdt().address, usdc().address)));
 }
