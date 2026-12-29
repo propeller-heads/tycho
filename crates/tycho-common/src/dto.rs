@@ -368,6 +368,10 @@ pub struct BlockAggregatedChanges {
     /// Components unpaused in this block. Clients may track them again.
     #[serde(default)]
     pub unpaused_components: HashSet<ComponentId>,
+    /// Label of the instance this data belongs to: the package version of the extractor's spkg.
+    /// None when the sender does not know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
 }
 
 impl BlockAggregatedChanges {
@@ -410,6 +414,7 @@ impl BlockAggregatedChanges {
             partial_block_index: None,
             paused_components: HashSet::new(),
             unpaused_components: HashSet::new(),
+            instance: None,
         }
     }
 
@@ -473,6 +478,7 @@ impl BlockAggregatedChanges {
         }
         self.revert = other.revert;
         self.block = other.block;
+        self.instance = other.instance.or(self.instance);
 
         self
     }
@@ -524,6 +530,7 @@ impl BlockAggregatedChanges {
             partial_block_index: self.partial_block_index,
             paused_components: self.paused_components.clone(),
             unpaused_components: self.unpaused_components.clone(),
+            instance: self.instance.clone(),
         }
     }
 
@@ -628,6 +635,7 @@ impl From<models::blockchain::BlockAggregatedChanges> for BlockAggregatedChanges
             partial_block_index: value.partial_block_index,
             paused_components: value.paused_components,
             unpaused_components: value.unpaused_components,
+            instance: value.instance,
         }
     }
 }
