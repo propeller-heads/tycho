@@ -2592,20 +2592,11 @@ tests:
     }
 
     #[test]
-    fn snapshot_block_reads_at_the_last_committed_block() {
-        assert_eq!(snapshot_block(Some(51_696_284), 51_696_283).unwrap(), 51_696_284);
-        assert_eq!(snapshot_block(Some(51_696_283), 51_696_283).unwrap(), 51_696_283);
-    }
-
-    #[test]
-    fn snapshot_block_rejects_a_database_short_of_the_stop_block() {
-        assert!(snapshot_block(Some(51_696_282), 51_696_283).is_err());
-        assert!(snapshot_block(None, 51_696_283).is_err());
-    }
-
-    #[test]
-    fn snapshot_block_rejects_a_database_past_the_stop_block() {
-        assert!(snapshot_block(Some(51_696_285), 51_696_283).is_err());
+    fn test_only_a_database_indexed_up_to_the_stop_block_is_accepted() {
+        assert!(check_indexed_range(Some(51_696_283), 51_696_283).is_ok());
+        assert!(check_indexed_range(Some(51_696_282), 51_696_283).is_err());
+        assert!(check_indexed_range(Some(51_696_284), 51_696_283).is_err());
+        assert!(check_indexed_range(None, 51_696_283).is_err());
     }
 
     #[test]
