@@ -227,7 +227,7 @@ Deltas include the following few special attributes:
 - `new_tokens`: Token metadata of all newly created components.
 - `component_balances`: Balances changes are emitted for every tracked protocol component.
 - `component_tvl`: If there was a balance change in a tracked component, the new tvl for the component is emitted.
-- `instance`: Label of the instance the data belongs to: the version of the extractor's Substreams package. When it changes, or first appears after a message without it, the client sends a new snapshot of the tracked components (not with `--no-state`). The removed components then list the ones it tracked before and dropped, including those whose new state is missing. Servers that do not support it leave it out.
+- `instance`: Label of the instance the data belongs to: the version of the extractor's Substreams package. When it changes, or first appears after a message without it, the client sends a new snapshot of the tracked components (not with `--no-state`). The removed components then list the ones it tracked before and dropped, including those whose new state is missing. Servers that do not support it leave it out. The client also checks the `X-Tycho-Instance` header of the server's answers: it asks again when a snapshot comes from another instance than the messages.
 
 Note: exact byte encoding might differ depending on the protocol, but as a general guideline integers are big-endian encoded.
 
