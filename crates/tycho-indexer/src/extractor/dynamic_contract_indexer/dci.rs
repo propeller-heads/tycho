@@ -146,15 +146,17 @@ where
         // to keep track of the transaction related to any possible updates.
 
         // Get the new tracing params from the block changes
-        let mut new_entrypoint_params: HashMap<EntryPointId, Vec<(Transaction, TracingParams)>> =
-            HashMap::new();
+        let mut new_entrypoint_params: HashMap<
+            EntryPointId,
+            Vec<(Transaction, TracingParams, ComponentId)>,
+        > = HashMap::new();
         for tx in block_changes.txs_with_update.iter() {
             for (entrypoint_id, params) in tx.entrypoint_params.iter() {
-                for (p, _) in params.iter() {
+                for (p, component_id) in params.iter() {
                     new_entrypoint_params
                         .entry(entrypoint_id.clone())
                         .or_default()
-                        .push((tx.tx.clone(), p.clone()));
+                        .push((tx.tx.clone(), p.clone(), component_id.clone()));
                 }
             }
         }
@@ -165,7 +167,7 @@ where
 
         if !new_entrypoint_params.is_empty() {
             debug!(entrypoints_params = ?new_entrypoint_params.iter().map(|(id, txs_and_params)| {
-                let (tx, params) = &txs_and_params[0];
+                let (tx, params, _) = &txs_and_params[0];
                 match params {TracingParams::RPCTracer(p) => {
                     format!("{id} [({0} {1}),..]({2})", tx.hash, p.calldata, txs_and_params.len())
                 }}
@@ -187,7 +189,7 @@ where
 
         // Process new params: update component_id_to_entrypoint_params cache + build trace list
         for (entrypoint_id, tracing_params) in new_entrypoint_params.iter() {
-            for (tx, param) in tracing_params.iter() {
+            for (tx, param, component_id) in tracing_params.iter() {
                 let entrypoint = new_entrypoints
                     .get(entrypoint_id)
                     .or_else(|| {
@@ -214,20 +216,13 @@ where
                     continue;
                 }
 
-                // Update the component_id_to_entrypoint_params cache (new params only)
-                if let Some(component_ids) = self
-                    .cache
-                    .ep_id_to_component_id
-                    .get(entrypoint_id)
-                {
-                    for component_id in component_ids {
-                        self.cache
-                            .component_id_to_entrypoint_params
-                            .pending_entry(&block_changes.block, component_id)?
-                            .or_default()
-                            .insert(entrypoint_with_params.clone());
-                    }
-                }
+                // Only the emitting component: a failed param is retried when that component
+                // changes, as after a restart, which loads each component's own params.
+                self.cache
+                    .component_id_to_entrypoint_params
+                    .pending_entry(&block_changes.block, component_id)?
+                    .or_default()
+                    .insert(entrypoint_with_params.clone());
 
                 entrypoints_to_analyze
                     .entry(entrypoint_with_params)
