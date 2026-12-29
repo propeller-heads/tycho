@@ -44,6 +44,15 @@ pub struct TracedEntryPointRows {
     pub rows: Vec<TracedEntryPointRow>,
 }
 
+/// A component id, an entry point, its tracing type and its tracing params JSON.
+pub type EntryPointTracingParamsRow = (String, EntryPoint, EntryPointTracingType, Option<String>);
+
+/// Entry point tracing params rows as loaded from the database, with unparsed JSON.
+pub struct EntryPointTracingParamsRows {
+    pub total: Option<i64>,
+    pub rows: Vec<EntryPointTracingParamsRow>,
+}
+
 impl PostgresGatewayNew {
     /// Loads the traced entry point rows of the components of the active instance of
     /// `filter.protocol_system`.
@@ -205,6 +214,80 @@ impl PostgresGatewayNew {
         Ok(WithTotal { entity: entry_points, total })
     }
 
+    /// Loads the entry points with their tracing params of the components of `instance`.
+    ///
+    /// Each row holds a component and an entry point with tracing params linked to the component.
+    /// The params JSON is loaded as text: use [`decode_entry_point_tracing_params`] to parse it,
+    /// after the connection is back in the pool.
+    ///
+    /// - `filter.protocol_system`: the protocol system of `instance`.
+    /// - `filter.component_ids`: only these components. The total ignores it.
+    /// - `pagination_params`: the page of components to load, ordered by component id. Without it,
+    ///   the total is `None`.
+    ///
+    /// `NotFound` for an unknown protocol system or instance, `Unexpected` when `instance` is not
+    /// an instance of `filter.protocol_system`.
+    #[instrument(skip_all, fields(%instance))]
+    pub(crate) async fn load_entry_point_tracing_params_rows(
+        &self,
+        instance: InstanceId,
+        filter: EntryPointFilter,
+        pagination_params: Option<&PaginationParams>,
+        conn: &mut AsyncPgConnection,
+    ) -> Result<EntryPointTracingParamsRows, StorageError> {
+        use entry_point as ep;
+        use entry_point_tracing_params as eptp;
+        use protocol_component as pc;
+        use protocol_component_has_entry_point_tracing_params as pcheptp;
+
+        self.check_instance_protocol(instance, &filter.protocol_system, conn)
+            .await?;
+        let load_error = |err| {
+            storage_error_from_diesel(
+                err,
+                "EntryPointWithTracingParams",
+                "None",
+                Some(format!("protocol: {:?}", filter.protocol_system)),
+            )
+        };
+        let (component_query, total) =
+            component_page(instance, filter.component_ids.as_deref(), pagination_params, conn)
+                .await
+                .map_err(load_error)?;
+
+        // Start from the component -> params link table: the DCI needs the params each component
+        // generated, not every params of an entry point that many components share.
+        let rows = pcheptp::table
+            .inner_join(
+                pc::table.on(pcheptp::instance_id
+                    .eq(pc::instance_id)
+                    .and(pcheptp::protocol_component_id.eq(pc::id))),
+            )
+            .inner_join(
+                eptp::table.on(pcheptp::instance_id
+                    .eq(eptp::instance_id)
+                    .and(pcheptp::entry_point_tracing_params_id.eq(eptp::id))),
+            )
+            .inner_join(
+                ep::table.on(eptp::instance_id
+                    .eq(ep::instance_id)
+                    .and(eptp::entry_point_id.eq(ep::id))),
+            )
+            .filter(pcheptp::instance_id.eq(instance))
+            .filter(pc::id.eq_any(component_query))
+            .select((
+                pc::external_id,
+                EntryPoint::as_select(),
+                eptp::tracing_type,
+                eptp::data.cast::<Nullable<Text>>(),
+            ))
+            .load::<EntryPointTracingParamsRow>(conn)
+            .await
+            .map_err(load_error)?;
+
+        Ok(EntryPointTracingParamsRows { total, rows })
+    }
+
     /// Checks that `instance` is an instance of `protocol_system`.
     ///
     /// `NotFound` for an unknown protocol system or instance, `Unexpected` when `instance` belongs
@@ -293,6 +376,26 @@ fn decode_tracing_params(
                 ))
             }),
     }
+}
+
+/// Decodes entry point tracing params rows into the entry points with tracing params of each
+/// component.
+///
+/// Missing or malformed params return `StorageError::DecodeError`.
+#[instrument(skip_all)]
+pub fn decode_entry_point_tracing_params(
+    rows: EntryPointTracingParamsRows,
+) -> Result<WithTotal<HashMap<ComponentId, HashSet<EntryPointWithTracingParams>>>, StorageError> {
+    let mut entry_points: HashMap<ComponentId, HashSet<EntryPointWithTracingParams>> =
+        HashMap::new();
+    for (component_id, entry_point, tracing_type, params) in rows.rows {
+        let params = decode_tracing_params(tracing_type, params, &entry_point.external_id)?;
+        entry_points
+            .entry(component_id)
+            .or_default()
+            .insert(EntryPointWithTracingParams::new(entry_point.into(), params));
+    }
+    Ok(WithTotal { entity: entry_points, total: rows.total })
 }
 
 /// Decode traced entry point rows into the traced entry points of each component.
