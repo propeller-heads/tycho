@@ -1256,7 +1256,11 @@ impl ProtocolGateway for CachedGateway {
         chain: &Chain,
         ids: &[&str],
     ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError> {
-        Err(old_gateway_off("get_component_protocol_systems"))
+        self.read(|gw, conn| {
+            gw.get_component_protocol_systems(chain, ids, conn)
+                .scope_boxed()
+        })
+        .await
     }
 
     #[instrument(skip_all)]
@@ -1473,7 +1477,6 @@ impl ProtocolGateway for CachedGateway {
     }
 }
 
-#[expect(unused_variables, reason = "the old gateway that served these methods is off")]
 #[async_trait]
 impl ComponentPauseGateway for CachedGateway {
     // Pause writes skip `DBCacheWriteExecutor` and use their own connection, because they are
@@ -1486,7 +1489,10 @@ impl ComponentPauseGateway for CachedGateway {
         system: &str,
         pauses: &[PauseRecord],
     ) -> Result<Vec<ComponentId>, StorageError> {
-        Err(old_gateway_off("pause_components"))
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        self.instance_gateway
+            .pause_components(chain, system, pauses, &mut conn)
+            .await
     }
 
     #[instrument(skip_all)]
@@ -1497,7 +1503,10 @@ impl ComponentPauseGateway for CachedGateway {
         component_ids: &[&str],
         unpause: &UnpauseRecord,
     ) -> Result<Vec<ComponentId>, StorageError> {
-        Err(old_gateway_off("unpause_components"))
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        self.instance_gateway
+            .unpause_components(chain, system, component_ids, unpause, &mut conn)
+            .await
     }
 
     #[instrument(skip_all)]
@@ -3796,6 +3805,92 @@ mod test_serial_db {
             assert_eq!(pauses[0].protocol_system, "ambient");
             assert_eq!(pauses[0].record.component_id, "open");
             assert_eq!(pauses[0].paused_at, paused_at);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_pause_and_unpause_components_skip_the_write_executor() {
+        run_against_db(|connection_pool| async move {
+            // The setup drops the receiver of the write executor, so a batched write would fail.
+            let s = setup_read_gateway(&connection_pool).await;
+            let pause = PauseRecord {
+                component_id: "pool".to_owned(),
+                reason: Some("a reason".to_owned()),
+                actor: Some("operator".to_owned()),
+                evidence_url: None,
+            };
+
+            let paused = s
+                .gateway
+                .pause_components(&Chain::Ethereum, "vm:curve", slice::from_ref(&pause))
+                .await
+                .expect("pausing failed");
+            let pauses = s
+                .gateway
+                .get_component_pauses(&Chain::Ethereum)
+                .await
+                .expect("reading the component pauses failed");
+            let unpaused = s
+                .gateway
+                .unpause_components(
+                    &Chain::Ethereum,
+                    "vm:curve",
+                    &["pool"],
+                    &UnpauseRecord { reason: None, actor: Some("operator".to_owned()) },
+                )
+                .await
+                .expect("unpausing failed");
+            let after_unpause = s
+                .gateway
+                .get_component_pauses(&Chain::Ethereum)
+                .await
+                .expect("reading the component pauses failed");
+
+            assert_eq!(paused, ["pool"]);
+            assert_eq!(pauses.len(), 1);
+            assert_eq!(pauses[0].protocol_system, "vm:curve");
+            assert_eq!(pauses[0].record, pause);
+            assert_eq!(unpaused, ["pool"]);
+            assert!(after_unpause.is_empty());
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_component_protocol_systems_reads_the_active_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            let mut conn = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            for (instance, external_id) in
+                [(s.curve, "a"), (s.curve_inactive, "old"), (s.uniswap_v4, "u")]
+            {
+                db_fixtures::insert_instance_component(
+                    &mut conn,
+                    instance,
+                    external_id,
+                    &[Bytes::from("0x01")],
+                )
+                .await;
+            }
+            drop(conn);
+
+            let systems = s
+                .gateway
+                .get_component_protocol_systems(&Chain::Ethereum, &["a", "old", "u"])
+                .await
+                .expect("reading the protocol systems failed");
+
+            assert_eq!(
+                systems,
+                HashMap::from([
+                    ("a".to_owned(), "vm:curve".to_owned()),
+                    ("u".to_owned(), "uniswap_v4".to_owned()),
+                ])
+            );
         })
         .await;
     }

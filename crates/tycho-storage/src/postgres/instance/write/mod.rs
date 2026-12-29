@@ -13,6 +13,7 @@ mod contract_code;
 mod contract_storage;
 mod entry_point;
 mod extraction_state;
+mod pause;
 mod state;
 mod token;
 mod versioning;
