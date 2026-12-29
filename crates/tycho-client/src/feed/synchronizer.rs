@@ -1930,6 +1930,7 @@ mod test {
             uses_dci: false,
             retrieve_balances: true,
             include_tvl: false,
+            instance: None,
         };
         let (snapshot, _, _) =
             fetch_snapshot(&state_sync.rpc_client, components, contract_ids, &params)
@@ -2022,6 +2023,7 @@ mod test {
             uses_dci: false,
             retrieve_balances: true,
             include_tvl: true,
+            instance: None,
         };
         let (snapshot, _, _) =
             fetch_snapshot(&state_sync.rpc_client, components, contract_ids, &params)
@@ -2202,6 +2204,7 @@ mod test {
             uses_dci: false,
             retrieve_balances: false,
             include_tvl: false,
+            instance: None,
         };
         let (snapshot, _, _) =
             fetch_snapshot(&state_sync.rpc_client, components, contract_ids, &params)
@@ -2307,6 +2310,7 @@ mod test {
             uses_dci: false,
             retrieve_balances: false,
             include_tvl: true,
+            instance: None,
         };
         let (snapshot, _, _) =
             fetch_snapshot(&state_sync.rpc_client, components, contract_ids, &params)
@@ -2410,6 +2414,7 @@ mod test {
             uses_dci: false,
             retrieve_balances: true,
             include_tvl: false,
+            instance: None,
         };
         let (snapshot, _, _) =
             fetch_snapshot(&state_sync.rpc_client, components, contract_ids, &params)
@@ -4718,6 +4723,7 @@ mod test {
             uses_dci: false,
             retrieve_balances: true,
             include_tvl: false,
+            instance: None,
         };
         let (snapshot, _, _) =
             fetch_snapshot(&state_sync.rpc_client, components, contract_ids, &params)
@@ -4790,6 +4796,7 @@ mod test {
             uses_dci: true,
             retrieve_balances: true,
             include_tvl: false,
+            instance: None,
         };
         let (snapshot, _, _) =
             fetch_snapshot(&state_sync.rpc_client, components, contract_ids, &params)
@@ -5839,7 +5846,7 @@ mod test {
         let deltas_client = mock_deltas_emitting_messages(vec![instance_block(6, incoming)]);
         let mut state_sync = sync_with_former_components(mock_rpc_of_v2(), deltas_client);
         state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
-        state_sync.instance = synced.map(str::to_string);
+        state_sync.component_tracker.instance = synced.map(str::to_string);
 
         let msg = first_message(state_sync).await;
 
@@ -5917,7 +5924,7 @@ mod test {
             .returning(|_| Ok(()));
         let mut state_sync = sync_with_former_components(mock_rpc_of_v2(), deltas_client);
         state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
-        state_sync.instance = Some("v1".to_string());
+        state_sync.component_tracker.instance = Some("v1".to_string());
 
         let (handle, mut block_rx) = state_sync.start().await;
         let (join_handle, close_tx) = handle.split();
@@ -5979,6 +5986,104 @@ mod test {
         assert!(msg.removed_components.is_empty());
     }
 
+    /// The first component list, read before any message, can name an instance. Only a first
+    /// message of another one makes the client ask for the components again, and accept no other
+    /// answer.
+    #[rstest::rstest]
+    #[case::same(Some("v1"), Some("v1"), &[None])]
+    #[case::changed(Some("v1"), Some("v2"), &[None, Some("v2")])]
+    #[case::list_without_instance(None, Some("v2"), &[None])]
+    #[case::message_without_instance(Some("v1"), None, &[None])]
+    #[tokio::test]
+    async fn test_first_message_after_component_list(
+        #[case] listed: Option<&str>,
+        #[case] incoming: Option<&str>,
+        #[case] expected_lists: &[Option<&str>],
+    ) {
+        let mut rpc_client = make_mock_client();
+        let lists = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = lists.clone();
+        let first_list = listed.map(str::to_string);
+        rpc_client
+            .expect_get_protocol_components()
+            .returning(move |request| {
+                let requested = request.instance().map(str::to_string);
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(requested.clone());
+                let list = none_paused(vec![component_of("pool", "any")])
+                    .with_instance(requested.or_else(|| first_list.clone()));
+                Ok(Page::new(list, 1, 0, 100))
+            });
+        let expected = incoming.or(listed).map(str::to_string);
+        rpc_client
+            .expect_get_snapshots()
+            .times(1)
+            .withf(move |request, _, _| request.instance == expected.as_deref())
+            .returning(|request, _, _| Ok(snapshot_of(request.components.values())));
+        let deltas_client = mock_deltas_emitting_messages(vec![instance_block(6, incoming)]);
+        let mut state_sync =
+            with_mocked_clients(true, false, Some(rpc_client), Some(deltas_client));
+
+        state_sync
+            .initialize()
+            .await
+            .expect("the list is available");
+        let msg = first_message(state_sync).await;
+
+        assert!(msg
+            .snapshots
+            .states
+            .contains_key("pool"));
+        let expected_lists: Vec<_> = expected_lists
+            .iter()
+            .map(|instance| instance.map(str::to_string))
+            .collect();
+        assert_eq!(*lists.lock().unwrap(), expected_lists);
+    }
+
+    #[tokio::test]
+    async fn test_background_snapshot_accepts_one_instance() {
+        let mut rpc_client = make_mock_client();
+        rpc_client
+            .expect_get_protocol_components()
+            .times(1)
+            .withf(|request| request.instance() == Some("v1"))
+            .returning(|_| Ok(components_page(vec![component_of("pool", "v1")])));
+        rpc_client
+            .expect_get_traced_entry_points()
+            .times(1)
+            .withf(|request| request.instance() == Some("v1"))
+            .returning(|_| Ok(Page::new(HashMap::new(), 0, 0, 100)));
+        rpc_client
+            .expect_get_snapshots()
+            .times(1)
+            .withf(|request, _, _| request.instance == Some("v1"))
+            .returning(|request, _, _| Ok(snapshot_of(request.components.values())));
+        // The default of the paginated request, which the mock would replace.
+        let rpc_client = ArcRPCClient(Arc::new(rpc_client));
+        let params = FetchSnapshotParams {
+            chain: Chain::Ethereum,
+            protocol_system: "uniswap-v2".to_string(),
+            block_number: 1,
+            uses_dci: true,
+            retrieve_balances: true,
+            include_tvl: false,
+            instance: Some("v1".to_string()),
+        };
+
+        let result =
+            fetch_snapshot_background(rpc_client, vec!["pool".to_string()], HashSet::new(), params)
+                .await
+                .expect("fetch snapshot");
+
+        assert!(result
+            .snapshot
+            .states
+            .contains_key("pool"));
+    }
+
     /// The first snapshot request after the change fails, and the server lists other components
     /// when the next block retries. The removed components are the ones the consumer holds, not
     /// the ones of the failed attempt.
@@ -6009,7 +6114,7 @@ mod test {
         ]);
         let mut state_sync = sync_with_former_components(rpc_client, deltas_client);
         state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
-        state_sync.instance = Some("v1".to_string());
+        state_sync.component_tracker.instance = Some("v1".to_string());
 
         let msg = first_message(state_sync).await;
 
@@ -6036,6 +6141,7 @@ mod test {
         rpc_client
             .expect_get_protocol_components()
             .returning(|request| {
+                assert_eq!(request.instance(), Some("v2"));
                 let components = [component_of("kept", "v2"), component_of("new", "v2")]
                     .into_iter()
                     .filter(|component| {
@@ -6051,6 +6157,7 @@ mod test {
         rpc_client
             .expect_get_snapshots()
             .returning(move |request, _, _| {
+                assert_eq!(request.instance, Some("v2"));
                 let mut recorded = recorded.lock().unwrap();
                 let mut ids: Vec<_> = request
                     .components
@@ -6077,7 +6184,7 @@ mod test {
         let mut state_sync =
             sync_with_former_components(rpc_client, mock_deltas_emitting_messages(blocks));
         state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
-        state_sync.instance = Some("v1".to_string());
+        state_sync.component_tracker.instance = Some("v1".to_string());
 
         let msgs = first_messages(state_sync, 5).await;
 
@@ -6130,7 +6237,7 @@ mod test {
         let mut state_sync = sync_with_former_components(rpc_client, deltas_client);
         state_sync.include_snapshots = false;
         state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
-        state_sync.instance = Some("v1".to_string());
+        state_sync.component_tracker.instance = Some("v1".to_string());
 
         let msg = first_message(state_sync).await;
 
@@ -6165,7 +6272,7 @@ mod test {
         ]);
         let mut state_sync = sync_with_former_components(mock_rpc_of_v2(), deltas_client);
         state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
-        state_sync.instance = Some("v1".to_string());
+        state_sync.component_tracker.instance = Some("v1".to_string());
         let (task, result_tx) = snapshot_task_in_flight("late");
         state_sync.snapshot_tasks.push(task);
         assert!(
@@ -6586,6 +6693,7 @@ mod test {
             uses_dci: false,
             retrieve_balances: true,
             include_tvl: false,
+            instance: None,
         };
 
         let unpaused =

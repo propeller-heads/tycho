@@ -328,6 +328,11 @@ impl ProtocolComponentsParams {
     pub(crate) fn component_ids(&self) -> Option<&Vec<ComponentId>> {
         self.component_ids.as_ref()
     }
+
+    #[cfg(test)]
+    pub(crate) fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
+    }
 }
 
 /// Parameters for [`RPCClient::get_protocol_states`].
@@ -536,6 +541,11 @@ impl TracedEntryPointsParams {
         self.page_size = page_size;
         self
     }
+
+    #[cfg(test)]
+    pub(crate) fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
+    }
 }
 
 /// Parameters for [`RPCClient::get_protocol_components_paginated`].
@@ -583,6 +593,11 @@ impl ProtocolComponentsPaginatedParams {
     pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
         self.chunk_size = Some(chunk_size);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
     }
 }
 

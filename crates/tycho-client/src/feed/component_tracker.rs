@@ -719,6 +719,45 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_requests_accept_the_instance_of_the_tracker_only() {
+        let mut tracker = with_mocked_rpc();
+        tracker.instance = Some("v1".to_string());
+        tracker
+            .components
+            .insert("tracked".to_string(), ProtocolComponent::default());
+        tracker
+            .rpc_client
+            .expect_get_protocol_components_paginated()
+            .times(3)
+            .withf(|request| request.instance() == Some("v1"))
+            .returning(|_| Ok(none_paused(vec![])));
+        tracker
+            .rpc_client
+            .expect_get_protocol_components()
+            .times(1)
+            .withf(|request| request.instance() == Some("v1"))
+            .returning(|_| Ok(crate::rpc::Page::new(none_paused(vec![]), 0, 0, 100)));
+        let pool = "pool".to_string();
+
+        tracker
+            .refresh_paused()
+            .await
+            .expect("refreshing the pauses");
+        tracker
+            .unpaused_to_track(&HashSet::from([pool.clone()]))
+            .await
+            .expect("checking the unpaused components");
+        tracker
+            .start_tracking(&[&pool])
+            .await
+            .expect("tracking a component");
+        tracker
+            .initialise_components()
+            .await
+            .expect("listing the components");
+    }
+
+    #[tokio::test]
     async fn test_initialise_components() {
         let mut tracker = with_mocked_rpc();
         let (contract_ids, model_component) = components_response();
