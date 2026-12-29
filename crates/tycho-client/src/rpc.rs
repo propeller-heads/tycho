@@ -2405,6 +2405,82 @@ mod tests {
         );
     }
 
+    /// Mocks `count` answers with a 503 that asks for a wait.
+    async fn mock_not_ready(server: &mut Server, retry_after: &str, count: usize) -> mockito::Mock {
+        server
+            .mock("POST", "/v1/protocol_components")
+            .with_status(503)
+            .with_header("Retry-After", retry_after)
+            .with_body("not ready")
+            .expect(count)
+            .create_async()
+            .await
+    }
+
+    /// The client waits as long as the server asks, at least a second, and asks again.
+    #[rstest]
+    #[case::no_wait("0", 1_000)]
+    #[case::date_in_the_past("Sat, 01 Jan 2000 12:00:00 +0000", 1_000)]
+    #[case::within_limit("2", 2_000)]
+    #[tokio::test]
+    async fn test_not_ready_server_is_asked_again_after_the_wait(
+        #[case] retry_after: &str,
+        #[case] expected_wait_ms: u64,
+    ) {
+        let mut server = Server::new_async().await;
+        let not_ready = mock_not_ready(&mut server, retry_after, 1).await;
+        let ready = server
+            .mock("POST", "/v1/protocol_components")
+            .with_body(
+                r#"{"protocol_components": [],
+                    "pagination": {"page": 0, "page_size": 1, "total": 0}}"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let client = HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default())
+            .expect("create client");
+        let started = Instant::now();
+
+        let request = client
+            .get_protocol_components(ProtocolComponentsParams::new(Chain::Ethereum, "uniswap_v2"));
+        tokio::time::timeout(Duration::from_secs(20), request)
+            .await
+            .expect("the client does not wait beyond its limit")
+            .expect("the second answer is ready");
+
+        // The wait counts from when the client read the header, so allow a small difference.
+        let waited = started.elapsed() + Duration::from_millis(50);
+        assert!(waited >= Duration::from_millis(expected_wait_ms), "{waited:?}");
+        not_ready.assert();
+        ready.assert();
+    }
+
+    /// The server asks for a wait beyond the client's limit. The client waits until the limit and
+    /// does not ask again, and the caller can retry the error.
+    #[tokio::test]
+    async fn test_not_ready_server_ends_at_the_limit() {
+        let mut server = Server::new_async().await;
+        let not_ready = mock_not_ready(&mut server, "180", 1).await;
+        let mut client = HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default())
+            .expect("create client");
+        let limit = Duration::from_millis(500);
+        client.backoff_policy.max_elapsed_time = Some(limit);
+        let started = Instant::now();
+
+        let request = client
+            .get_protocol_components(ProtocolComponentsParams::new(Chain::Ethereum, "uniswap_v2"));
+        let error = tokio::time::timeout(Duration::from_secs(20), request)
+            .await
+            .expect("the client does not wait beyond its limit")
+            .expect_err("the server is never ready");
+
+        assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+        not_ready.assert();
+        assert!(matches!(error, RPCError::NotReady { .. }), "{error:?}");
+        assert!(crate::feed::synchronizer::SynchronizerError::from(error).is_transient());
+    }
+
     #[tokio::test]
     async fn test_get_component_tvl_paginated_requests_every_id_chunk_as_page_zero() {
         let mut server = Server::new_async().await;
