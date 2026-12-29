@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use chrono::{Local, NaiveDateTime};
@@ -58,7 +61,71 @@ pub trait ProtocolDataCache: Send + Sync {
 /// Longest time a background price refresh may take before it is abandoned.
 const PRICE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-type ProtocolComponentStore = HashMap<String, HashMap<ComponentId, ProtocolComponent>>;
+/// The components of the active instance of each protocol.
+#[derive(Default)]
+struct ProtocolComponentStore {
+    by_system: HashMap<String, HashMap<ComponentId, ProtocolComponent>>,
+    /// The protocol system and the id of each component whose id has an uppercase letter, by the
+    /// lowercase id. Most ids have none, so `by_system` finds them without a second copy of every
+    /// id. An entry can outlive its component, so check it with `holds`.
+    mixed_case: HashMap<String, (String, ComponentId)>,
+}
+
+impl ProtocolComponentStore {
+    fn insert(&mut self, component: ProtocolComponent) {
+        let lowercase = component.id.to_ascii_lowercase();
+        if lowercase != component.id {
+            let live = self
+                .mixed_case
+                .get(&lowercase)
+                .is_some_and(|(system, id)| self.holds(system, id));
+            if !live {
+                self.mixed_case
+                    .insert(lowercase, (component.protocol_system.clone(), component.id.clone()));
+            }
+        }
+        self.by_system
+            .entry(component.protocol_system.clone())
+            .or_default()
+            .insert(component.id.clone(), component);
+    }
+
+    /// The `ids` that a protocol other than `system` has, with that protocol. Without the ids that
+    /// `system` has itself.
+    fn held_by_others<'a>(
+        &self,
+        system: &str,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<ComponentId, String> {
+        ids.into_iter()
+            .filter(|id| !self.holds(system, id))
+            .filter_map(|id| {
+                let holder = self.other_holder(system, id)?;
+                Some((id.to_string(), holder.to_string()))
+            })
+            .collect()
+    }
+
+    fn holds(&self, system: &str, id: &str) -> bool {
+        self.by_system
+            .get(system)
+            .is_some_and(|components| components.contains_key(id))
+    }
+
+    /// The protocol other than `system` that has a component with `id`, ignoring case.
+    fn other_holder(&self, system: &str, id: &str) -> Option<&str> {
+        let id = id.to_ascii_lowercase();
+        self.by_system
+            .iter()
+            .find(|(other, components)| *other != system && components.contains_key(&id))
+            .map(|(other, _)| other)
+            .or_else(|| {
+                let (other, id) = self.mixed_case.get(&id)?;
+                (other != system && self.holds(other, id)).then_some(other)
+            })
+            .map(String::as_str)
+    }
+}
 
 #[derive(Clone)]
 pub struct ProtocolMemoryCache {
@@ -94,7 +161,7 @@ impl ProtocolMemoryCache {
             max_price_age,
             gateway,
             tokens: Arc::new(RwLock::new(HashMap::new())),
-            components: Arc::new(RwLock::new(HashMap::new())),
+            components: Arc::new(RwLock::new(ProtocolComponentStore::default())),
             instances,
             token_prices: Arc::new(RwLock::new(TokenPrices::default())),
             price_refresh: Arc::new(Mutex::new(())),
@@ -126,10 +193,7 @@ impl ProtocolMemoryCache {
                 .into_iter()
                 .for_each(|pc| {
                     n_components += 1;
-                    cached_components
-                        .entry(pc.protocol_system.clone())
-                        .or_default()
-                        .insert(pc.id.clone(), pc);
+                    cached_components.insert(pc);
                 });
         }
         let n_prices = self.update_prices_cache().await?;
@@ -209,9 +273,63 @@ impl ProtocolMemoryCache {
         self.components
             .read()
             .await
+            .by_system
             .values()
             .map(HashMap::len)
             .sum()
+    }
+
+    /// Adds the `new` components of `system`, and returns the `changed` ids that another protocol
+    /// has, with that protocol. Those are not added. Ignores case. An id that `system` has already
+    /// is never returned. `changed` includes the ids of `new`.
+    ///
+    /// The check and the add are one step, so of two extractors that send one id at the same time
+    /// only the first gets it.
+    ///
+    /// shortcut: a process sees only what it loaded at startup and streamed itself. Two processes
+    /// can pick a different first extractor, and a follower misses the components a leader stores
+    /// while the follower does not stream them. Reload the components when a follower opens such a
+    /// stream or takes over, once a second process can start on the instance tables.
+    pub async fn claim_components(
+        &self,
+        system: &str,
+        changed: &HashSet<&str>,
+        new: Vec<ProtocolComponent>,
+    ) -> HashMap<ComponentId, String> {
+        if changed.is_empty() {
+            return HashMap::new();
+        }
+        let ids = changed.iter().copied();
+        // Most blocks bring no new component. See `add_tokens` for the write lock.
+        if new.is_empty() {
+            return self
+                .components
+                .read()
+                .await
+                .held_by_others(system, ids);
+        }
+        let mut cached = self.components.write().await;
+        let taken = cached.held_by_others(system, ids);
+        for component in new {
+            if !taken.contains_key(&component.id) {
+                cached.insert(component);
+            }
+        }
+        taken
+    }
+
+    /// Removes the components `ids` of `system`, whose creations a revert undid, so that another
+    /// protocol can have the ids.
+    pub async fn release_components<'a>(
+        &self,
+        system: &str,
+        ids: impl IntoIterator<Item = &'a ComponentId>,
+    ) {
+        let mut cached = self.components.write().await;
+        let Some(components) = cached.by_system.get_mut(system) else { return };
+        for id in ids {
+            components.remove(id);
+        }
     }
 }
 
@@ -306,7 +424,10 @@ impl ProtocolDataCache for ProtocolMemoryCache {
         let empty = HashMap::new();
         let missing = {
             let guard = self.components.read().await;
-            let cached_components = guard.get(system).unwrap_or(&empty);
+            let cached_components = guard
+                .by_system
+                .get(system)
+                .unwrap_or(&empty);
             component_ids
                 .iter()
                 .filter(|&id| !cached_components.contains_key(id))
@@ -314,9 +435,6 @@ impl ProtocolDataCache for ProtocolMemoryCache {
         };
         if !missing.is_empty() {
             let mut guard = self.components.write().await;
-            let cached_components = guard
-                .entry(system.to_string())
-                .or_default();
             let mut n_fetched = 0;
             self.gateway
                 .get_protocol_components(
@@ -336,12 +454,15 @@ impl ProtocolDataCache for ProtocolMemoryCache {
                 .into_iter()
                 .for_each(|c| {
                     n_fetched += 1;
-                    cached_components.insert(c.id.clone(), c);
+                    guard.insert(c);
                 });
             debug!(n_missing = missing.len(), n_fetched, resource = "component", "CacheMiss");
         }
         let guard = self.components.read().await;
-        let cached_components = guard.get(system).unwrap_or(&empty);
+        let cached_components = guard
+            .by_system
+            .get(system)
+            .unwrap_or(&empty);
         Ok(component_ids
             .iter()
             .filter_map(|id| cached_components.get(id).cloned())
@@ -362,12 +483,9 @@ impl ProtocolDataCache for ProtocolMemoryCache {
             return Ok(());
         }
         let mut guard = self.components.write().await;
-        components.into_iter().for_each(|pc| {
-            let components = guard
-                .entry(pc.protocol_system.clone())
-                .or_default();
-            components.insert(pc.id.clone(), pc);
-        });
+        components
+            .into_iter()
+            .for_each(|pc| guard.insert(pc));
         Ok(())
     }
 
@@ -393,10 +511,7 @@ impl ProtocolDataCache for ProtocolMemoryCache {
         let mut n_skipped = 0;
         components.into_iter().for_each(|pc| {
             if self.instances.get(&pc.protocol_system) == Some(&instance) {
-                guard
-                    .entry(pc.protocol_system.clone())
-                    .or_default()
-                    .insert(pc.id.clone(), pc);
+                guard.insert(pc);
             } else {
                 n_skipped += 1;
             }
@@ -661,6 +776,99 @@ mod tests {
         )
     }
 
+    fn empty_cache() -> ProtocolMemoryCache {
+        ProtocolMemoryCache::new(
+            Chain::Ethereum,
+            Duration::seconds(60),
+            Arc::new(MockGateway::new()),
+            HashMap::new(),
+        )
+    }
+
+    #[rstest::rstest]
+    #[case::same_case("0xab", "0xab")]
+    #[case::stored_in_mixed_case("0xAb", "0xab")]
+    #[case::sent_in_mixed_case("0xab", "0xAb")]
+    #[tokio::test]
+    async fn test_claim_components_refuses_an_id_of_another_protocol(
+        #[case] stored: &str,
+        #[case] sent: &str,
+    ) {
+        let cache = empty_cache();
+        cache
+            .add_components([component_of(stored, "old")])
+            .await
+            .unwrap();
+        let new = vec![component_of(sent, "new"), component_of("0xcd", "new")];
+
+        let taken = cache
+            .claim_components("new", &HashSet::from([sent, "0xcd"]), new)
+            .await;
+
+        assert_eq!(taken, HashMap::from([(sent.to_string(), "old".to_string())]));
+        let components = cache.components.read().await;
+        assert!(components.holds("new", "0xcd"));
+        assert!(!components.holds("new", sent));
+    }
+
+    #[tokio::test]
+    async fn test_claim_components_keeps_an_id_the_protocol_has_already() {
+        let cache = empty_cache();
+        cache
+            .add_components([component_of("0xab", "old"), component_of("0xab", "new")])
+            .await
+            .unwrap();
+
+        let taken = cache
+            .claim_components("new", &HashSet::from(["0xab"]), vec![])
+            .await;
+
+        assert!(taken.is_empty(), "{taken:?}");
+    }
+
+    #[tokio::test]
+    async fn test_a_claimed_id_belongs_to_its_protocol_until_released() {
+        let cache = empty_cache();
+        let id = "0xAb".to_string();
+        let changed = HashSet::from([id.as_str()]);
+        let claim =
+            |system| cache.claim_components(system, &changed, vec![component_of("0xAb", system)]);
+
+        assert!(claim("a").await.is_empty());
+        assert_eq!(claim("b").await, HashMap::from([(id.clone(), "a".to_string())]));
+
+        cache
+            .release_components("b", [&id])
+            .await;
+        assert_eq!(claim("b").await.len(), 1, "b has nothing to release");
+        cache
+            .release_components("a", [&id])
+            .await;
+        assert!(claim("b").await.is_empty());
+        assert_eq!(claim("a").await, HashMap::from([(id.clone(), "b".to_string())]));
+    }
+
+    #[rstest::rstest]
+    #[case::lowercase("0xab")]
+    #[case::other_mixed_case("0xaB")]
+    #[tokio::test]
+    async fn test_release_of_one_spelling_keeps_the_other(#[case] released: &str) {
+        let cache = empty_cache();
+        cache
+            .add_components([component_of("0xAb", "a"), component_of(released, "a")])
+            .await
+            .unwrap();
+
+        cache
+            .release_components("a", [&released.to_string()])
+            .await;
+
+        let taken = cache
+            .claim_components("b", &HashSet::from(["0xab"]), vec![])
+            .await;
+        assert_eq!(taken, HashMap::from([("0xab".to_string(), "a".to_string())]));
+    }
+
     #[tokio::test]
     async fn test_add_instance_components_adds_to_the_unit() {
         let cache = ProtocolMemoryCache::new(
@@ -676,7 +884,7 @@ mod tests {
             .unwrap();
 
         let components = cache.components.read().await;
-        assert!(components["vm:curve"].contains_key("a"));
+        assert!(components.by_system["vm:curve"].contains_key("a"));
     }
 
     #[tokio::test]
@@ -693,7 +901,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(cache.components.read().await.is_empty());
+        assert_eq!(cache.component_count().await, 0);
     }
 
     #[tokio::test]
@@ -713,7 +921,7 @@ mod tests {
             .await;
 
         assert!(matches!(res, Err(StorageError::Unexpected(_))), "{res:?}");
-        assert!(cache.components.read().await.is_empty());
+        assert_eq!(cache.component_count().await, 0);
     }
 
     #[tokio::test]
@@ -730,7 +938,7 @@ mod tests {
             .await;
 
         assert!(matches!(res, Err(StorageError::Unexpected(_))), "{res:?}");
-        assert!(cache.components.read().await.is_empty());
+        assert_eq!(cache.component_count().await, 0);
     }
 
     #[tokio::test]
@@ -788,7 +996,8 @@ mod tests {
             .map(|t| (t.address.clone(), t))
             .collect();
         let exp_prices = prices();
-        let mut exp_components: ProtocolComponentStore = HashMap::new();
+        let mut exp_components: HashMap<String, HashMap<ComponentId, ProtocolComponent>> =
+            HashMap::new();
         components().into_iter().for_each(|pc| {
             exp_components
                 .entry(pc.protocol_system.clone())
@@ -809,7 +1018,7 @@ mod tests {
             .prices
             .clone();
         assert_eq!(cached_prices, exp_prices);
-        let cached_components = cache.components.read().await.clone();
-        assert_eq!(cached_components, exp_components);
+        let cached_components = cache.components.read().await;
+        assert_eq!(cached_components.by_system, exp_components);
     }
 }
