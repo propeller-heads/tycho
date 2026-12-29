@@ -194,6 +194,16 @@ enum CommitMode {
     Following,
 }
 
+/// Which buffered blocks [`ProtocolExtractor::commit_final_blocks`] commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinalCommit {
+    /// The blocks below the final block height. The next writer streams the others again.
+    BelowFinalHeight,
+    /// Every buffered block, because the stream reached its stop block and sends no more.
+    /// Fails when a buffered block is above the final block height.
+    AllBlocks,
+}
+
 /// The drained blocks a following extractor retains for the leader to commit.
 #[derive(Clone, Copy, Debug)]
 struct Retention {
@@ -1415,12 +1425,39 @@ where
         Ok(())
     }
 
-    /// Commits every final block in the reorg buffer and every staged write, and waits until
+    /// Fails unless the leader has committed the last block this follower processed. The extractor
+    /// then restarts from the database cursor, and commits the rest itself when this process has
+    /// become the leader.
+    async fn check_leader_committed_all(&self) -> Result<(), ExtractionError> {
+        let last = self
+            .get_last_processed_block()
+            .await
+            .map(|block| block.number);
+        let committed = self.writer.committed_height(&self.name);
+        if committed < last {
+            return Err(ExtractionError::ReorgBufferError(format!(
+                "{}: the stream reached its stop block, but the leader has committed up to block \
+                 {committed:?}, not up to block {last:?}",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Commits the buffered blocks that `scope` selects and every staged write, and waits until
     /// the database holds them. Does nothing while following, because the leader commits those
     /// blocks. Skips the blocks a former leader committed before this process took over.
-    async fn commit_final_blocks(&self) -> Result<(), ExtractionError> {
+    ///
+    /// # Errors
+    /// With [`FinalCommit::AllBlocks`], returns [`ExtractionError::ReorgBufferError`] and commits
+    /// nothing when a buffered block is above the final block height, or when a followed leader
+    /// has not committed the last processed block. Also returns an error when a write fails.
+    async fn commit_final_blocks(&self, scope: FinalCommit) -> Result<(), ExtractionError> {
         let CommitMode::Committing { floor } = *self.commit_mode.lock().await else {
-            return Ok(());
+            return match scope {
+                FinalCommit::BelowFinalHeight => Ok(()),
+                FinalCommit::AllBlocks => self.check_leader_committed_all().await,
+            };
         };
         let Some(final_block_height) = self
             .inner
@@ -1430,12 +1467,30 @@ where
         else {
             return Ok(());
         };
-        let mut drained = self
-            .reorg_buffer
-            .lock()
-            .await
-            .drain_into_committing(final_block_height)
-            .map_err(ExtractionError::Storage)?;
+        let mut drained = {
+            let mut reorg_buffer = self.reorg_buffer.lock().await;
+            match scope {
+                FinalCommit::BelowFinalHeight => reorg_buffer
+                    .drain_into_committing(final_block_height)
+                    .map_err(ExtractionError::Storage)?,
+                FinalCommit::AllBlocks => {
+                    let newest = reorg_buffer
+                        .newest()
+                        .map(|block| block.block_update().block.number);
+                    if let Some(newest) = newest.filter(|&newest| newest > final_block_height) {
+                        return Err(ExtractionError::ReorgBufferError(format!(
+                            "{}: the stream reached its stop block, but block {newest} is not \
+                             final: the final block height is {final_block_height}. Committed \
+                             nothing past the last commit. Run again once the chain has \
+                             finalized block {newest}, or with a stop block at or below {}.",
+                            self.name,
+                            final_block_height + 1
+                        )));
+                    }
+                    reorg_buffer.drain_all_into_committing()
+                }
+            }
+        };
         if let Some(floor) = floor {
             drained.retain(|block| block.block_update().block.number > floor);
         }
@@ -1467,6 +1522,7 @@ where
             drained_blocks,
             final_block_height,
             ?flushed_block_height,
+            ?scope,
             "CommittedFinalBlocksBeforeStop"
         );
         Ok(())
@@ -2428,7 +2484,15 @@ where
     /// Commits every final block in the reorg buffer and every staged write, unless the extractor
     /// follows the leader. See [`ProtocolExtractor::commit_final_blocks`].
     async fn shutdown(&self) -> Result<(), ExtractionError> {
-        self.commit_final_blocks().await
+        self.commit_final_blocks(FinalCommit::BelowFinalHeight)
+            .await
+    }
+
+    /// Commits every buffered block and every staged write, unless the extractor follows the
+    /// leader. See [`ProtocolExtractor::commit_final_blocks`].
+    async fn finish_at_stop_block(&self) -> Result<(), ExtractionError> {
+        self.commit_final_blocks(FinalCommit::AllBlocks)
+            .await
     }
 
     async fn wait_for_capacity(&self) {
