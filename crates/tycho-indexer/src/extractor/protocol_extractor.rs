@@ -1497,15 +1497,7 @@ where
         let drained_blocks = drained.len();
         self.queue_commit(drained, false, WritePriority::Head)
             .await?;
-        let commit_task = self
-            .gateway
-            .commit_handle
-            .lock()
-            .await
-            .take();
-        if let Some(commit_task) = commit_task {
-            join_commit_task(commit_task).await?;
-        }
+        self.join_queued_commit().await?;
         self.gateway
             .inner
             .commit_open_transaction()
@@ -2486,6 +2478,19 @@ where
     async fn shutdown(&self) -> Result<(), ExtractionError> {
         self.commit_final_blocks(FinalCommit::BelowFinalHeight)
             .await
+    }
+
+    async fn join_queued_commit(&self) -> Result<(), ExtractionError> {
+        let commit_task = self
+            .gateway
+            .commit_handle
+            .lock()
+            .await
+            .take();
+        match commit_task {
+            Some(commit_task) => join_commit_task(commit_task).await,
+            None => Ok(()),
+        }
     }
 
     /// Commits every buffered block and every staged write, unless the extractor follows the

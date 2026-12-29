@@ -207,6 +207,13 @@ pub trait Extractor: Send + Sync {
     /// database then still marks where the next process resumes.
     async fn shutdown(&self) -> Result<(), ExtractionError>;
 
+    /// Waits until the last queued commit ended. A failed extractor calls it before the next one
+    /// reads the cursor. Writes nothing new.
+    ///
+    /// # Errors
+    /// Returns the [`ExtractionError`] the commit failed with.
+    async fn join_queued_commit(&self) -> Result<(), ExtractionError>;
+
     /// Writes every block the extractor holds, once its stream reached the stop block and sends
     /// no more, and returns once the database holds them. Writes nothing while the extractor
     /// follows a leader, which writes those blocks.

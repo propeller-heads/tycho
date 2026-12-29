@@ -355,7 +355,19 @@ impl ExtractorRunner {
             .unwrap_or_else(|| Handle::current());
 
         runtime.spawn(async move {
-            let result = self.process_stream().await;
+            let mut result = self.process_stream().await;
+            if result.is_err() {
+                // The next run starts at the stored cursor. A write that is still queued could land
+                // after that run's writes and move the cursor back.
+                if let Err(err) = self
+                    .extractor
+                    .join_queued_commit()
+                    .await
+                {
+                    error!(error = %err, "The queued commit of a failed extractor failed too");
+                    result = Err(err);
+                }
+            }
             let ExtractorRunner { extractor, substreams, .. } = self;
             // Close the substreams connection now, so a restart never holds two of them.
             drop(substreams);
