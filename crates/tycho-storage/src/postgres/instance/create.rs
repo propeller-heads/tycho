@@ -196,7 +196,8 @@ async fn check_external_ids_unique(
 ) -> Result<(), PostgresError> {
     let duplicate: Option<ExternalId> = sql_query(
         "SELECT c.external_id FROM tycho.protocol_component c \
-         JOIN tycho.protocol_component o ON lower(o.external_id) = lower(c.external_id) \
+         JOIN tycho.protocol_component o ON lower(o.external_id COLLATE \"C\") = \
+             lower(c.external_id COLLATE \"C\") \
          WHERE c.instance_id = $1 \
          AND o.instance_id IN ( \
              SELECT active_instance_id FROM protocol_system \
