@@ -3640,6 +3640,27 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_join_queued_commit_reports_its_failure_and_drains_nothing() {
+        let (gw, commits) = stop_commit_gateway_writing(1, || Err(FENCED), || Ok(()));
+        let extractor = create_extractor_with_batch_size(gw, 1).await;
+        // At block 3 the final height is 2, which queues the commit of block 1 only.
+        process_trailing_blocks(&extractor, 1..=3).await;
+
+        let result = extractor.join_queued_commit().await;
+
+        assert_eq!(result, Err(ExtractionError::Storage(FENCED)));
+        assert_eq!(commits.advanced.lock().unwrap().len(), 1, "only block 1 was queued");
+        assert_eq!(extractor.join_queued_commit().await, Ok(()), "nothing is queued any more");
+        let buffer = extractor.reorg_buffer.lock().await;
+        assert_eq!(
+            buffer
+                .newest()
+                .map(|block| block.block_update().block.number),
+            Some(3)
+        );
+    }
+
+    #[tokio::test]
     async fn test_finish_at_stop_block_fails_on_a_block_that_is_not_final() {
         let (gw, commits) = stop_commit_gateway(1);
         let extractor = create_extractor_with_batch_size(gw, 10).await;

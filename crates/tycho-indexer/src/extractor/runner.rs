@@ -897,7 +897,10 @@ mod test {
         #[case] last_block: Option<u64>,
         #[case] stop_block: Option<u64>,
     ) {
-        let extractor = extractor_at(last_block, 0, || Ok(()));
+        let mut extractor = extractor_at(last_block, 0, || Ok(()));
+        extractor
+            .expect_join_queued_commit()
+            .returning(|| Ok(()));
 
         let result = run_until_stream_end(extractor, stop_block).await;
 
@@ -910,7 +913,10 @@ mod test {
     #[tokio::test]
     async fn test_failed_finish_at_the_stop_block_fails_the_runner() {
         let not_final = || Err(ExtractionError::ReorgBufferError("block 9 is not final".into()));
-        let extractor = extractor_at(Some(9), 1, not_final);
+        let mut extractor = extractor_at(Some(9), 1, not_final);
+        extractor
+            .expect_join_queued_commit()
+            .returning(|| Ok(()));
 
         let result = run_until_stream_end(extractor, Some(10)).await;
 
@@ -919,6 +925,24 @@ mod test {
             Err(ExtractionError::ReorgBufferError("block 9 is not final".into())),
             "the supervisor restarts the extractor"
         );
+    }
+
+    #[tokio::test]
+    async fn test_failed_runner_reports_its_failed_queued_commit() {
+        let fenced = || {
+            ExtractionError::Storage(tycho_common::storage::StorageError::Fenced {
+                claimed: 1,
+                current: 2,
+            })
+        };
+        let mut extractor = extractor_at(Some(8), 0, || Ok(()));
+        extractor
+            .expect_join_queued_commit()
+            .returning(move || Err(fenced()));
+
+        let result = run_until_stream_end(extractor, Some(10)).await;
+
+        assert_eq!(result, Err(fenced()), "the supervisor must see that the writer was fenced");
     }
 
     #[tokio::test]
