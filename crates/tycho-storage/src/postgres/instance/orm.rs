@@ -12,7 +12,10 @@
 use chrono::NaiveDateTime;
 use diesel::prelude::*;
 use diesel_derive_enum::DbEnum;
-use tycho_common::{models::blockchain::TracingParams, Bytes};
+use tycho_common::{
+    models::{self, blockchain::TracingParams},
+    Bytes,
+};
 
 use super::{schema::tycho, InstanceId};
 
@@ -677,6 +680,12 @@ pub struct EntryPoint {
     pub signature: String,
     pub inserted_ts: NaiveDateTime,
     pub modified_ts: NaiveDateTime,
+}
+
+impl From<EntryPoint> for models::blockchain::EntryPoint {
+    fn from(value: EntryPoint) -> Self {
+        Self { external_id: value.external_id, target: value.target, signature: value.signature }
+    }
 }
 
 /// The id comes from `tycho.entry_point_id_seq`.
