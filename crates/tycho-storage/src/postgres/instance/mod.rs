@@ -33,6 +33,9 @@
 //! - A change that does not start after the version it replaces fails the batch (see the module doc
 //!   of `write/versioning.rs`). The old gateway's versioning skips such a change instead, and
 //!   applies two changes of one key with the same start.
+//! - An extractor runs the instance labelled with its spkg version. Every process checks it with
+//!   [`plan_instance`] before it serves; only the database writer creates or activates it, with
+//!   [`ensure_instance`] in a transaction fenced on the writer epoch.
 //! - Tests make an instance with `db_fixtures::insert_instance` on a connection from
 //!   `testing::instance_test_connection()`, which runs the instance tests one at a time.
 //!
@@ -51,7 +54,7 @@ pub mod write;
 
 use std::fmt;
 
-pub use create::ensure_instance;
+pub use create::{ensure_instance, plan_instance, EnsuredInstance, InstancePlan};
 use diesel::{
     deserialize::{self, FromSql, FromSqlRow},
     expression::AsExpression,

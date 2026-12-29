@@ -1,5 +1,10 @@
-//! Creation of an instance before an indexer run.
-use diesel::{prelude::*, sql_query, sql_types::Int4};
+//! The instance an extractor runs. Every process plans it without writing; only the database
+//! writer creates or activates it.
+use diesel::{
+    prelude::*,
+    sql_query,
+    sql_types::{Int4, Nullable, Text},
+};
 use diesel_async::{
     scoped_futures::ScopedFutureExt, AsyncConnection, AsyncPgConnection, RunQueryDsl,
 };
@@ -11,64 +16,208 @@ use crate::postgres::{
         schema::tycho::protocol_instance,
         InstanceId,
     },
-    schema, storage_error_from_diesel, PostgresError,
+    schema, storage_error_from_diesel, writer_epoch, PostgresError,
 };
 
-/// Returns the instance `label` of `protocol_system`, and makes it the active instance of the
-/// protocol. Creates the instance, with its partitions, when the database does not have it yet.
-/// The flag is true when this call created the instance.
+/// What the database writer does so that an extractor can run the instance with its label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstancePlan {
+    /// Nothing: the instance is the active instance of its protocol.
+    Run(InstanceId),
+    /// Make the instance active: it is ready, and its protocol has no active instance.
+    Activate(InstanceId),
+    /// Create the instance and make it active: no instance has the label, and the protocol has no
+    /// active instance.
+    Create,
+}
+
+/// The active instance that [`ensure_instance`] returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnsuredInstance {
+    /// The instance was stored before the call.
+    Existing(InstanceId),
+    /// The call created the instance, so it holds no data yet.
+    Created(InstanceId),
+}
+
+impl EnsuredInstance {
+    /// The id of the instance.
+    pub fn id(self) -> InstanceId {
+        match self {
+            Self::Existing(instance) | Self::Created(instance) => instance,
+        }
+    }
+}
+
+/// Plans what the database writer does for the instance `label` of `protocol_system`, without
+/// writing.
+///
+/// Fails with `NotFound` when the protocol system is not stored, and with `Unsupported` when an
+/// extractor must not run the instance: it is loading or dropped, or another instance serves the
+/// protocol. The message says what to do.
+pub async fn plan_instance(
+    protocol_system: &str,
+    label: &str,
+    conn: &mut AsyncPgConnection,
+) -> Result<InstancePlan, StorageError> {
+    let stored = read_stored(protocol_system, label, conn).await?;
+    plan(protocol_system, label, &stored)
+}
+
+/// Makes the instance `label` of `protocol_system` the active instance of its protocol, as
+/// [`plan_instance`] plans it, and creates the instance with its partitions when the plan says
+/// so.
+///
+/// Runs in one transaction that first checks that the stored writer epoch is `epoch`, so only the
+/// database writer changes instances. Before it activates a stored instance, it checks that no
+/// component of the instance has the external id of a component of another active instance.
 ///
 /// The gateway that calls it has run the migrations and stored its protocol systems when it was
 /// built.
 ///
-/// Fails with `NotFound` when the protocol system is not stored, and with `Unexpected` when the
-/// instance exists but is not ready.
+/// Fails with `Fenced` when another process claimed a newer epoch, with `DuplicateEntry` for the
+/// first external id that another active instance has too, and as [`plan_instance`] fails.
 pub async fn ensure_instance(
     protocol_system: &str,
     label: &str,
+    epoch: i64,
     conn: &mut AsyncPgConnection,
-) -> Result<(InstanceId, bool), StorageError> {
+) -> Result<EnsuredInstance, StorageError> {
     conn.transaction(|conn| {
         async move {
-            let system_id: i64 = schema::protocol_system::table
-                .filter(schema::protocol_system::name.eq(protocol_system))
-                .select(schema::protocol_system::id)
-                .get_result(conn)
-                .await
-                .map_err(|err| {
-                    storage_error_from_diesel(err, "ProtocolSystem", protocol_system, None)
-                })?;
-            let stored: Option<(InstanceId, InstanceStatus)> = protocol_instance::table
-                .filter(protocol_instance::protocol_system_id.eq(system_id))
-                .filter(protocol_instance::label.eq(label))
-                .select((protocol_instance::id, protocol_instance::status))
-                .first(conn)
-                .await
-                .optional()
-                .map_err(|err| storage_error_from_diesel(err, "ProtocolInstance", label, None))?;
-            let (instance, created) = match stored {
-                Some((instance, InstanceStatus::Ready)) => (instance, false),
-                Some((instance, status)) => {
-                    return Err(StorageError::Unexpected(format!(
-                        "instance {instance} ({protocol_system} {label}) is {status:?}, not ready"
-                    ))
-                    .into());
+            // Attaching partitions can wait for a lock while this transaction holds the epoch row,
+            // which the next writer needs. The process then restarts and tries again.
+            sql_query("SET LOCAL lock_timeout = '30s'")
+                .execute(conn)
+                .await?;
+            writer_epoch::lock_epoch_row_and_verify(conn, epoch).await?;
+            let stored = read_stored(protocol_system, label, conn).await?;
+            let ensured = match plan(protocol_system, label, &stored)? {
+                InstancePlan::Run(instance) => return Ok(EnsuredInstance::Existing(instance)),
+                InstancePlan::Activate(instance) => {
+                    check_external_ids_unique(instance, conn).await?;
+                    EnsuredInstance::Existing(instance)
                 }
-                None => (create(system_id, label, conn).await?, true),
+                InstancePlan::Create => {
+                    EnsuredInstance::Created(create(stored.system_id, label, conn).await?)
+                }
             };
-            diesel::update(schema::protocol_system::table.find(system_id))
-                .set(schema::protocol_system::active_instance_id.eq(instance))
+            diesel::update(schema::protocol_system::table.find(stored.system_id))
+                .set(schema::protocol_system::active_instance_id.eq(ensured.id()))
                 .execute(conn)
                 .await
                 .map_err(|err| {
                     storage_error_from_diesel(err, "ProtocolSystem", protocol_system, None)
                 })?;
-            Ok::<_, PostgresError>((instance, created))
+            Ok::<_, PostgresError>(ensured)
         }
         .scope_boxed()
     })
     .await
     .map_err(StorageError::from)
+}
+
+/// What the database holds for one label of a protocol.
+#[derive(Debug, Clone, Copy)]
+struct Stored {
+    system_id: i64,
+    /// The instance with the label, and its status.
+    labelled: Option<(InstanceId, InstanceStatus)>,
+    /// The active instance of the protocol.
+    active: Option<InstanceId>,
+}
+
+/// One statement, so the label and the active instance come from one state of the database.
+async fn read_stored(
+    protocol_system: &str,
+    label: &str,
+    conn: &mut AsyncPgConnection,
+) -> Result<Stored, StorageError> {
+    let (system_id, active, labelled) = schema::protocol_system::table
+        .left_join(
+            protocol_instance::table.on(protocol_instance::protocol_system_id
+                .eq(schema::protocol_system::id)
+                .and(protocol_instance::label.eq(label))),
+        )
+        .filter(schema::protocol_system::name.eq(protocol_system))
+        .select((
+            schema::protocol_system::id,
+            schema::protocol_system::active_instance_id,
+            (protocol_instance::id, protocol_instance::status).nullable(),
+        ))
+        .get_result(conn)
+        .await
+        .map_err(|err| storage_error_from_diesel(err, "ProtocolSystem", protocol_system, None))?;
+    Ok(Stored { system_id, labelled, active })
+}
+
+/// The plan for what is stored for the label. It reads nothing, so every process that reads the
+/// same rows plans the same.
+fn plan(protocol_system: &str, label: &str, stored: &Stored) -> Result<InstancePlan, StorageError> {
+    match (stored.labelled, stored.active) {
+        (Some((instance, InstanceStatus::Ready)), Some(active)) if instance == active => {
+            Ok(InstancePlan::Run(instance))
+        }
+        (Some((instance, InstanceStatus::Ready)), None) => Ok(InstancePlan::Activate(instance)),
+        (None, None) => Ok(InstancePlan::Create),
+        (Some((instance, InstanceStatus::Ready)), Some(active)) => {
+            Err(StorageError::Unsupported(format!(
+                "{protocol_system} is served by instance {active}; switching it to instance \
+                 {instance} ({label}) is not supported yet"
+            )))
+        }
+        (Some((instance, InstanceStatus::Loading)), _) => Err(StorageError::Unsupported(format!(
+            "instance {instance} ({protocol_system} {label}) is still loading; wait until its \
+             import finishes"
+        ))),
+        (Some((instance, InstanceStatus::Dropped)), _) => Err(StorageError::Unsupported(format!(
+            "instance {instance} ({protocol_system} {label}) was dropped, and a label is never \
+             reused; run an spkg with another version"
+        ))),
+        (None, Some(active)) => Err(StorageError::Unsupported(format!(
+            "{protocol_system} is served by instance {active}, and no instance has the label \
+             {label}; import {label} before running it"
+        ))),
+    }
+}
+
+#[derive(QueryableByName)]
+struct ExternalId {
+    #[diesel(sql_type = Nullable<Text>)]
+    external_id: Option<String>,
+}
+
+/// Fails with `DuplicateEntry` for an external id of a component of `instance` that a component of
+/// another active instance has too, ignoring case. Reads with an external id that has no protocol
+/// system rely on external ids being unique across the active instances.
+async fn check_external_ids_unique(
+    instance: InstanceId,
+    conn: &mut AsyncPgConnection,
+) -> Result<(), PostgresError> {
+    // With `LIMIT 1` instead of `min`, Postgres expects an early match and picks a nested loop,
+    // which reads every pair of components when there is no duplicate.
+    let ExternalId { external_id } = sql_query(
+        "SELECT min(c.external_id) AS external_id FROM tycho.protocol_component c \
+         JOIN tycho.protocol_component o ON lower(o.external_id COLLATE \"C\") = \
+             lower(c.external_id COLLATE \"C\") \
+         WHERE c.instance_id = $1 \
+         AND o.instance_id IN ( \
+             SELECT active_instance_id FROM protocol_system \
+             WHERE active_instance_id IS NOT NULL AND active_instance_id <> $1)",
+    )
+    .bind::<Int4, _>(instance)
+    .get_result(conn)
+    .await
+    .map_err(|err| {
+        storage_error_from_diesel(err, "ProtocolComponent", &instance.to_string(), None)
+    })?;
+    match external_id {
+        None => Ok(()),
+        Some(external_id) => Err(PostgresError(StorageError::DuplicateEntry(
+            format!("ProtocolComponent of instance {instance}, in another active instance"),
+            external_id,
+        ))),
+    }
 }
 
 /// Inserts the instance row, then creates and attaches its partitions.
@@ -114,12 +263,13 @@ async fn create(
 mod tests {
     use diesel::{prelude::*, sql_query, sql_types::Text};
     use diesel_async::{AsyncPgConnection, RunQueryDsl};
+    use rstest::rstest;
     use tycho_common::storage::StorageError;
 
-    use super::ensure_instance;
+    use super::{ensure_instance, plan, plan_instance, EnsuredInstance, InstancePlan, Stored};
     use crate::postgres::{
         db_fixtures,
-        instance::{orm::InstanceStatus, schema::tycho::protocol_instance},
+        instance::{orm::InstanceStatus, schema::tycho::protocol_instance, InstanceId},
         schema,
         testing::instance_test_connection,
     };
@@ -130,22 +280,73 @@ mod tests {
         tablename: String,
     }
 
-    /// A test connection with the protocol system `vm:curve` stored.
-    async fn setup() -> AsyncPgConnection {
+    /// A test connection with the protocol system `vm:curve` stored, and its id.
+    async fn setup() -> (AsyncPgConnection, i64) {
         let mut conn = instance_test_connection().await;
-        db_fixtures::insert_protocol_system(&mut conn, "vm:curve".to_string()).await;
-        conn
+        let system = db_fixtures::insert_protocol_system(&mut conn, "vm:curve".to_string()).await;
+        (conn, system)
+    }
+
+    /// The stored writer epoch, which these tests pass as the claimed one.
+    async fn stored_epoch(conn: &mut AsyncPgConnection) -> i64 {
+        schema::writer_epoch::table
+            .select(schema::writer_epoch::epoch)
+            .get_result(conn)
+            .await
+            .unwrap()
+    }
+
+    async fn active_instance(conn: &mut AsyncPgConnection, system: &str) -> Option<InstanceId> {
+        schema::protocol_system::table
+            .filter(schema::protocol_system::name.eq(system))
+            .select(schema::protocol_system::active_instance_id)
+            .get_result(conn)
+            .await
+            .unwrap()
+    }
+
+    const A: InstanceId = InstanceId(1);
+    const B: InstanceId = InstanceId(2);
+
+    #[rstest]
+    #[case::label_active(Some((A, InstanceStatus::Ready)), Some(A), Some(InstancePlan::Run(A)))]
+    #[case::label_ready_none_active(
+        Some((A, InstanceStatus::Ready)),
+        None,
+        Some(InstancePlan::Activate(A))
+    )]
+    #[case::no_label_none_active(None, None, Some(InstancePlan::Create))]
+    #[case::label_ready_other_active(Some((A, InstanceStatus::Ready)), Some(B), None)]
+    #[case::label_loading(Some((A, InstanceStatus::Loading)), None, None)]
+    #[case::label_dropped(Some((A, InstanceStatus::Dropped)), None, None)]
+    #[case::no_label_other_active(None, Some(B), None)]
+    fn test_plan(
+        #[case] labelled: Option<(InstanceId, InstanceStatus)>,
+        #[case] active: Option<InstanceId>,
+        #[case] expected: Option<InstancePlan>,
+    ) {
+        let stored = Stored { system_id: 1, labelled, active };
+
+        let planned = plan("vm:curve", "v0.0.2", &stored);
+
+        match expected {
+            Some(expected) => assert_eq!(planned.unwrap(), expected),
+            None => assert!(matches!(planned, Err(StorageError::Unsupported(_))), "{planned:?}"),
+        }
     }
 
     #[tokio::test]
     async fn test_ensure_instance_creates_an_active_instance_with_its_partitions() {
-        let mut conn = setup().await;
+        let (mut conn, _) = setup().await;
+        let epoch = stored_epoch(&mut conn).await;
 
-        let (instance, created) = ensure_instance("vm:curve", "0.0.1", &mut conn)
+        let ensured = ensure_instance("vm:curve", "v0.0.1", epoch, &mut conn)
             .await
             .unwrap();
 
-        assert!(created);
+        let EnsuredInstance::Created(instance) = ensured else {
+            panic!("expected a created instance, got {ensured:?}");
+        };
         let status: InstanceStatus = protocol_instance::table
             .find(instance)
             .select(protocol_instance::status)
@@ -153,13 +354,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, InstanceStatus::Ready);
-        let active: Option<i32> = schema::protocol_system::table
-            .filter(schema::protocol_system::name.eq("vm:curve"))
-            .select(schema::protocol_system::active_instance_id)
-            .get_result(&mut conn)
-            .await
-            .unwrap();
-        assert_eq!(active, Some(instance.0));
+        assert_eq!(active_instance(&mut conn, "vm:curve").await, Some(instance));
         let leaves: Vec<Leaf> = sql_query(format!(
             "SELECT tablename FROM pg_tables WHERE schemaname = 'tycho' \
              AND tablename = 'account_i{instance}'"
@@ -175,42 +370,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_ensure_instance_returns_the_stored_instance() {
-        let mut conn = setup().await;
-        let (first, _) = ensure_instance("vm:curve", "0.0.1", &mut conn)
+    async fn test_ensure_instance_returns_the_active_instance() {
+        let (mut conn, _) = setup().await;
+        let epoch = stored_epoch(&mut conn).await;
+        let first = ensure_instance("vm:curve", "v0.0.1", epoch, &mut conn)
             .await
             .unwrap();
 
-        let (second, created) = ensure_instance("vm:curve", "0.0.1", &mut conn)
+        let second = ensure_instance("vm:curve", "v0.0.1", epoch, &mut conn)
             .await
             .unwrap();
 
-        assert_eq!(first, second);
-        assert!(!created);
+        assert_eq!(second, EnsuredInstance::Existing(first.id()));
     }
 
     #[tokio::test]
-    async fn test_ensure_instance_fails_for_a_dropped_instance() {
-        let mut conn = setup().await;
-        let (instance, _) = ensure_instance("vm:curve", "0.0.1", &mut conn)
-            .await
-            .unwrap();
-        diesel::update(protocol_instance::table.find(instance))
-            .set(protocol_instance::status.eq(InstanceStatus::Dropped))
-            .execute(&mut conn)
+    async fn test_ensure_instance_activates_a_ready_instance_of_a_protocol_without_one() {
+        let (mut conn, system) = setup().await;
+        let imported = db_fixtures::insert_instance(&mut conn, system, "v0.0.1").await;
+        let epoch = stored_epoch(&mut conn).await;
+
+        let ensured = ensure_instance("vm:curve", "v0.0.1", epoch, &mut conn)
             .await
             .unwrap();
 
-        let result = ensure_instance("vm:curve", "0.0.1", &mut conn).await;
-
-        assert!(matches!(result, Err(StorageError::Unexpected(_))), "{result:?}");
+        assert_eq!(ensured, EnsuredInstance::Existing(imported));
+        assert_eq!(active_instance(&mut conn, "vm:curve").await, Some(imported));
     }
 
     #[tokio::test]
-    async fn test_ensure_instance_fails_for_an_unknown_protocol_system() {
+    async fn test_ensure_instance_refuses_a_component_another_active_instance_has() {
+        let (mut conn, curve) = setup().await;
+        let curve_instance = db_fixtures::insert_instance(&mut conn, curve, "v0.0.1").await;
+        db_fixtures::set_active_instance(&mut conn, curve, Some(curve_instance)).await;
+        db_fixtures::insert_instance_component(&mut conn, curve_instance, "0xPool", &[]).await;
+        let other = db_fixtures::insert_protocol_system(&mut conn, "vm:other".to_string()).await;
+        let imported = db_fixtures::insert_instance(&mut conn, other, "v0.0.1").await;
+        db_fixtures::insert_instance_component(&mut conn, imported, "0xpool", &[]).await;
+        let epoch = stored_epoch(&mut conn).await;
+
+        let result = ensure_instance("vm:other", "v0.0.1", epoch, &mut conn).await;
+
+        assert!(
+            matches!(&result, Err(StorageError::DuplicateEntry(_, id)) if id == "0xpool"),
+            "{result:?}"
+        );
+        assert_eq!(active_instance(&mut conn, "vm:other").await, None);
+    }
+
+    #[tokio::test]
+    async fn test_ensure_instance_is_fenced_on_a_stale_epoch() {
+        let (mut conn, _) = setup().await;
+        let epoch = stored_epoch(&mut conn).await;
+
+        let result = ensure_instance("vm:curve", "v0.0.1", epoch - 1, &mut conn).await;
+
+        assert!(matches!(result, Err(StorageError::Fenced { .. })), "{result:?}");
+        assert_eq!(active_instance(&mut conn, "vm:curve").await, None);
+    }
+
+    #[tokio::test]
+    async fn test_ensure_instance_refuses_a_missing_label_of_a_served_protocol() {
+        let (mut conn, system) = setup().await;
+        let served = db_fixtures::insert_instance(&mut conn, system, "v0.0.1").await;
+        db_fixtures::set_active_instance(&mut conn, system, Some(served)).await;
+        let epoch = stored_epoch(&mut conn).await;
+
+        let result = ensure_instance("vm:curve", "v0.0.2", epoch, &mut conn).await;
+
+        assert!(matches!(result, Err(StorageError::Unsupported(_))), "{result:?}");
+        assert_eq!(active_instance(&mut conn, "vm:curve").await, Some(served));
+    }
+
+    #[tokio::test]
+    async fn test_plan_instance_reads_without_writing() {
+        let (mut conn, _) = setup().await;
+
+        let planned = plan_instance("vm:curve", "v0.0.1", &mut conn)
+            .await
+            .unwrap();
+
+        assert_eq!(planned, InstancePlan::Create);
+        let instances: i64 = protocol_instance::table
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(instances, 0);
+    }
+
+    #[tokio::test]
+    async fn test_plan_instance_fails_for_an_unknown_protocol_system() {
         let mut conn = instance_test_connection().await;
 
-        let result = ensure_instance("vm:unknown", "0.0.1", &mut conn).await;
+        let result = plan_instance("vm:unknown", "v0.0.1", &mut conn).await;
 
         assert!(matches!(result, Err(StorageError::NotFound(..))), "{result:?}");
     }

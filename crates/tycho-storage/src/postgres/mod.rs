@@ -188,7 +188,7 @@ pub mod token_cache;
 mod versioning;
 mod writer_epoch;
 
-pub use instance::InstanceId;
+pub use instance::{EnsuredInstance, InstanceId, InstancePlan};
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("./migrations/");
 

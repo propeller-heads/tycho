@@ -5,7 +5,7 @@
 //! extractors and retries the lock until it gets it. A leader that loses its lock session ends
 //! with an error, so the process exits instead of writing next to a new leader. A process that
 //! shuts down releases the lock, so a follower can take over before this process exits.
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, future::Future, time::Duration};
 
 use tokio::{
     sync::{oneshot, watch},
@@ -43,6 +43,11 @@ const LOCK_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// role, so no extractor commits before the former leader is fenced. A leader's lock checks start
 /// after the epoch increment.
 ///
+/// `prepare` runs once, when this process becomes the leader: after the epoch increment and
+/// before the role switches, so it runs before any extractor commits and its writes are fenced
+/// on the new epoch. It readies the instances the extractors run. When it fails, the election
+/// fails with its error: at startup from this call, later from the task.
+///
 /// A send on `release` ends the task with `Ok`. A leader closes its lock session, which releases
 /// the lock at once. A follower stops retrying the lock, so a process that shuts down never
 /// becomes the leader. A dropped `release` releases nothing. Otherwise the task ends only with an
@@ -52,14 +57,19 @@ const LOCK_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// # Errors
 ///
 /// Returns an error when the lock session cannot connect, when the first lock attempt fails, when
-/// a process that gets the lock at once cannot increment the writer epoch, or when a follower
-/// cannot read the committed blocks for the first time.
-pub async fn elect(
+/// a process that gets the lock at once cannot increment the writer epoch or `prepare` fails, or
+/// when a follower cannot read the committed blocks for the first time.
+pub async fn elect<P, F>(
     database_url: &str,
     gateway: CachedGateway,
     chain: Chain,
     release: oneshot::Receiver<()>,
-) -> Result<(WriterStatus, JoinHandle<Result<(), ExtractionError>>), ExtractionError> {
+    prepare: P,
+) -> Result<(WriterStatus, JoinHandle<Result<(), ExtractionError>>), ExtractionError>
+where
+    P: FnOnce() -> F + Send + 'static,
+    F: Future<Output = Result<(), ExtractionError>> + Send,
+{
     let release = Box::pin(released(release));
     let mut lock = LeaderLock::connect(database_url).await?;
     let (committed_tx, committed_rx) = watch::channel(HashMap::new());
@@ -68,6 +78,7 @@ pub async fn elect(
     if lock.try_acquire().await? {
         let epoch = gateway.increment_writer_epoch().await?;
         info!(epoch, "Elected database writer at startup");
+        prepare().await?;
         metrics::gauge!("tycho_leader").set(1.0);
         let (_role_tx, role_rx) = watch::channel(Role::Leader);
         confirmed_tx.send_replace(Instant::now());
@@ -91,6 +102,7 @@ pub async fn elect(
         };
         let epoch = gateway.increment_writer_epoch().await?;
         info!(epoch, "Elected database writer; taking over commits");
+        prepare().await?;
         confirmed_tx.send_replace(Instant::now());
         metrics::gauge!("tycho_leader").set(1.0);
         role_tx
@@ -250,6 +262,11 @@ mod test_serial_db {
         oneshot::channel().1
     }
 
+    /// A new leader's preparation that has nothing to ready.
+    async fn no_preparation() -> Result<(), ExtractionError> {
+        Ok(())
+    }
+
     async fn wait_until(condition: impl Fn() -> bool) -> bool {
         for _ in 0..100 {
             if condition() {
@@ -258,6 +275,60 @@ mod test_serial_db {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         false
+    }
+
+    #[tokio::test]
+    async fn test_startup_leader_prepares_with_its_epoch_before_it_returns() {
+        run_against_db(|_| async move {
+            let (gateway, _executor) = GatewayBuilder::new(&database_url())
+                .set_chains(&[Chain::Ethereum])
+                .set_protocol_systems(&["vm:test".to_string()])
+                .build()
+                .await
+                .expect("gateway should build");
+            // Creating an instance fails before the epoch claim.
+            let prepare = {
+                let gateway = gateway.clone();
+                move || async move {
+                    gateway
+                        .ensure_instance("vm:test", "v0.0.1")
+                        .await?;
+                    Ok(())
+                }
+            };
+
+            let (status, _task) =
+                elect(&database_url(), gateway.clone(), Chain::Ethereum, never_released(), prepare)
+                    .await
+                    .expect("the election should succeed");
+
+            assert_eq!(status.role(), Role::Leader);
+            let active = gateway
+                .active_protocols()
+                .await
+                .unwrap();
+            assert_eq!(active.len(), 1, "the instance must be active: {active:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_startup_election_fails_when_the_preparation_fails() {
+        run_against_db(|_| async move {
+            let (gateway, _executor) = writer_gateway().await;
+
+            let result =
+                elect(&database_url(), gateway, Chain::Ethereum, never_released(), || async {
+                    Err(ExtractionError::Setup("instance refused".to_string()))
+                })
+                .await;
+
+            let Err(err) = result else {
+                panic!("the election must fail with the preparation's error");
+            };
+            assert!(matches!(err, ExtractionError::Setup(_)), "{err:?}");
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -308,10 +379,15 @@ mod test_serial_db {
     async fn test_follower_takes_over_when_the_leader_session_ends() {
         run_against_db(|_| async move {
             let (leader_gw, _leader_executor) = writer_gateway().await;
-            let (leader_status, leader_task) =
-                elect(&database_url(), leader_gw.clone(), Chain::Ethereum, never_released())
-                    .await
-                    .expect("first process should be elected");
+            let (leader_status, leader_task) = elect(
+                &database_url(),
+                leader_gw.clone(),
+                Chain::Ethereum,
+                never_released(),
+                no_preparation,
+            )
+            .await
+            .expect("first process should be elected");
             assert_eq!(leader_status.role(), Role::Leader);
             tokio::time::sleep(POLL_INTERVAL * 3).await;
             let since_confirmed = leader_status
@@ -326,10 +402,22 @@ mod test_serial_db {
                 .expect("the leader should write");
 
             let (follower_gw, _follower_executor) = writer_gateway().await;
-            let (follower_status, _follower_task) =
-                elect(&database_url(), follower_gw.clone(), Chain::Ethereum, never_released())
-                    .await
-                    .expect("second process should start");
+            let (preparing_tx, preparing) = oneshot::channel();
+            let (finish_preparing, finish_rx) = oneshot::channel();
+            let prepare = move || async move {
+                preparing_tx.send(()).unwrap();
+                finish_rx.await.unwrap();
+                Ok(())
+            };
+            let (follower_status, _follower_task) = elect(
+                &database_url(),
+                follower_gw.clone(),
+                Chain::Ethereum,
+                never_released(),
+                prepare,
+            )
+            .await
+            .expect("second process should start");
             assert_eq!(follower_status.role(), Role::Follower);
             assert_eq!(follower_status.time_since_lead_confirmed(), None);
             assert_eq!(follower_status.committed_height("uniswap_v2"), Some(1));
@@ -343,6 +431,12 @@ mod test_serial_db {
             );
 
             leader_task.abort();
+            tokio::time::timeout(Duration::from_secs(10), preparing)
+                .await
+                .expect("the follower must prepare once the leader's session ends")
+                .unwrap();
+            assert_eq!(follower_status.role(), Role::Follower, "no commit before the preparation");
+            finish_preparing.send(()).unwrap();
             assert!(
                 wait_until(|| follower_status.role() == Role::Leader).await,
                 "the follower must take over once the leader's session ends"
@@ -365,16 +459,26 @@ mod test_serial_db {
         run_against_db(|_| async move {
             let (leader_gw, _leader_executor) = writer_gateway().await;
             let (release_leader, leader_release) = oneshot::channel();
-            let (leader_status, leader_task) =
-                elect(&database_url(), leader_gw.clone(), Chain::Ethereum, leader_release)
-                    .await
-                    .expect("first process should be elected");
+            let (leader_status, leader_task) = elect(
+                &database_url(),
+                leader_gw.clone(),
+                Chain::Ethereum,
+                leader_release,
+                no_preparation,
+            )
+            .await
+            .expect("first process should be elected");
             assert_eq!(leader_status.role(), Role::Leader);
             let (follower_gw, _follower_executor) = writer_gateway().await;
-            let (follower_status, _follower_task) =
-                elect(&database_url(), follower_gw, Chain::Ethereum, never_released())
-                    .await
-                    .expect("second process should start");
+            let (follower_status, _follower_task) = elect(
+                &database_url(),
+                follower_gw,
+                Chain::Ethereum,
+                never_released(),
+                no_preparation,
+            )
+            .await
+            .expect("second process should start");
             assert_eq!(follower_status.role(), Role::Follower);
 
             release_leader
@@ -405,16 +509,26 @@ mod test_serial_db {
     async fn test_released_follower_stops_retrying_the_lock() {
         run_against_db(|_| async move {
             let (leader_gw, _leader_executor) = writer_gateway().await;
-            let (_leader_status, leader_task) =
-                elect(&database_url(), leader_gw, Chain::Ethereum, never_released())
-                    .await
-                    .expect("first process should be elected");
+            let (_leader_status, leader_task) = elect(
+                &database_url(),
+                leader_gw,
+                Chain::Ethereum,
+                never_released(),
+                no_preparation,
+            )
+            .await
+            .expect("first process should be elected");
             let (follower_gw, _follower_executor) = writer_gateway().await;
             let (release_follower, follower_release) = oneshot::channel();
-            let (follower_status, follower_task) =
-                elect(&database_url(), follower_gw, Chain::Ethereum, follower_release)
-                    .await
-                    .expect("second process should start");
+            let (follower_status, follower_task) = elect(
+                &database_url(),
+                follower_gw,
+                Chain::Ethereum,
+                follower_release,
+                no_preparation,
+            )
+            .await
+            .expect("second process should start");
 
             release_follower
                 .send(())
@@ -434,7 +548,7 @@ mod test_serial_db {
             );
             let (next_gw, _next_executor) = writer_gateway().await;
             let (next_status, _next_task) =
-                elect(&database_url(), next_gw, Chain::Ethereum, never_released())
+                elect(&database_url(), next_gw, Chain::Ethereum, never_released(), no_preparation)
                     .await
                     .expect("third process should start");
             assert_eq!(next_status.role(), Role::Leader, "the lock must stay free for others");

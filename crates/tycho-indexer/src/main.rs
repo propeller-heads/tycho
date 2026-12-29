@@ -66,7 +66,7 @@ use tycho_indexer::{
         SubstreamsArgs,
     },
     extractor::{
-        factory::{earlier_blocks_in_second, ExtractorFactory},
+        factory::{earlier_blocks_in_second, load_labelled_spkg, ExtractorFactory},
         pause::{PauseRefresher, PauseRegistry, PauseWatch},
         protocol_cache::ProtocolMemoryCache,
         protocol_extractor::ResumeFrom,
@@ -85,7 +85,9 @@ use tycho_indexer::{
     },
     substreams::SubstreamsAuth,
 };
-use tycho_storage::postgres::{builder::GatewayBuilder, cache::CachedGateway, InstanceId};
+use tycho_storage::postgres::{
+    builder::GatewayBuilder, cache::CachedGateway, EnsuredInstance, InstanceId,
+};
 
 mod ot;
 
@@ -94,17 +96,30 @@ mod ot;
 /// drains the channels of all extractors.
 const PENDING_DELTAS_CHANNEL_SIZE: usize = 256;
 
-/// Label of the instance that the initialized accounts of a protocol are written into. Only tests
-/// initialize accounts. Once extractors create their instances, the accounts go into the
-/// extractor's instance.
-const INITIALIZED_ACCOUNTS_LABEL: &str = "initialized-accounts";
-
 #[derive(Debug, Deserialize)]
 struct ExtractorConfigs {
     extractors: std::collections::HashMap<String, ExtractorConfig>,
 }
 
 impl ExtractorConfigs {
+    /// The protocol system of every extractor. Components carry their extractor's name as protocol
+    /// system, so these are the names, not the keys of the config.
+    ///
+    /// Fails when two extractors have one name: they would run one instance, or compete for which
+    /// version of the protocol is active.
+    fn protocol_systems(&self) -> Result<Vec<String>, ExtractionError> {
+        let mut names = HashSet::with_capacity(self.extractors.len());
+        for config in self.extractors.values() {
+            if !names.insert(config.name.clone()) {
+                return Err(ExtractionError::Setup(format!(
+                    "Two extractors are named {}; a protocol runs one extractor",
+                    config.name
+                )));
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
     fn new(extractors: std::collections::HashMap<String, ExtractorConfig>) -> Self {
         Self { extractors }
     }
@@ -657,17 +672,13 @@ async fn create_indexing_tasks(
 ) -> Result<(ExtractionTasks, ServerTasks), ExtractionError> {
     let rpc_client = global_args.rpc.build_client()?;
 
-    let protocol_systems: Vec<String> = extractors_config
-        .extractors
-        .keys()
-        .cloned()
-        .collect();
+    let protocol_systems = extractors_config.protocol_systems()?;
 
     let dci_protocols: Vec<String> = extractors_config
         .extractors
-        .iter()
-        .filter(|(_, cfg)| cfg.dci_plugin.is_some())
-        .map(|(name, _)| name.clone())
+        .values()
+        .filter(|cfg| cfg.dci_plugin.is_some())
+        .map(|cfg| cfg.name.clone())
         .collect();
 
     let (cached_gw, rpc_gw, gw_writer_handle) = GatewayBuilder::new(&global_args.database_url)
@@ -694,26 +705,24 @@ async fn create_indexing_tasks(
 
     let token_processor = EthereumTokenPreProcessor::new(&rpc_client, chain, settlement_contract);
 
-    let accounts_to_initialize: Vec<(String, Vec<InitializedAccount>, u64)> = extractors_config
-        .extractors
-        .values()
-        .map(|config| {
-            (
-                config.name.clone(),
-                config.initialized_accounts.clone(),
-                config.initialized_accounts_block,
-            )
-        })
-        .collect();
+    let extractors =
+        read_extractor_instances(extractors_config, global_args.s3_bucket.as_deref()).await?;
+    check_instances(&cached_gw, &extractors).await?;
+    let prepare_lead = {
+        let gateway = cached_gw.clone();
+        let rpc_client = rpc_client.clone();
+        let extractors = extractors.clone();
+        move || async move { ensure_instances(&gateway, &extractors, &rpc_client, chain).await }
+    };
     let (release_lead, lead_release) = oneshot::channel();
-    let (writer_status, election_task) =
-        leadership::elect(&global_args.database_url, cached_gw.clone(), chain, lead_release)
-            .await?;
-    // A process promoted later does not run this: the accounts are a testing aid to start
-    // indexing from a later block, and the first leader has written them already.
-    if writer_status.role() == Role::Leader {
-        initialize_all_accounts(accounts_to_initialize, &rpc_client, chain, &cached_gw).await?;
-    }
+    let (writer_status, election_task) = leadership::elect(
+        &global_args.database_url,
+        cached_gw.clone(),
+        chain,
+        lead_release,
+        prepare_lead,
+    )
+    .await?;
 
     let LoadedEntityCache { setup: entity_cache, cursors: snapshot_cursors, catch_up } =
         load_entity_cache(
@@ -725,7 +734,7 @@ async fn create_indexing_tasks(
         .await?;
 
     let (mut supervisors, extractor_handles, pending_deltas_rxs) = build_all_extractors(
-        &extractors_config,
+        &extractors,
         chains,
         &global_args.endpoint_url,
         global_args.s3_bucket.as_deref(),
@@ -826,31 +835,73 @@ async fn create_indexing_tasks(
     Ok((supervisor_tasks, vec![server_task, shutdown_task, election_task, refresher.task]))
 }
 
-/// Writes the configured initial state of accounts, each extractor's into its own instance of
-/// initialized accounts. Only the database writer may call this.
-async fn initialize_all_accounts(
-    accounts: Vec<(String, Vec<InitializedAccount>, u64)>,
+/// An extractor's config, and the label of the instance it runs.
+#[derive(Clone)]
+struct ExtractorInstance {
+    config: ExtractorConfig,
+    /// The version of the extractor's spkg.
+    label: String,
+}
+
+/// Reads the instance label of every configured extractor from its spkg.
+async fn read_extractor_instances(
+    config: ExtractorConfigs,
+    s3_bucket: Option<&str>,
+) -> Result<Vec<ExtractorInstance>, ExtractionError> {
+    let mut extractors = Vec::with_capacity(config.extractors.len());
+    for config in config.extractors.into_values() {
+        let (_, label) = load_labelled_spkg(&config, s3_bucket).await?;
+        extractors.push(ExtractorInstance { config, label });
+    }
+    Ok(extractors)
+}
+
+/// Fails when an extractor must not run the instance with its label, so a process that would run
+/// the wrong instance stops before it serves. Reads only: any process may call it.
+async fn check_instances(
+    gateway: &CachedGateway,
+    extractors: &[ExtractorInstance],
+) -> Result<(), ExtractionError> {
+    for extractor in extractors {
+        let plan = gateway
+            .plan_instance(&extractor.config.name, &extractor.label)
+            .await?;
+        info!(extractor = %extractor.config.name, label = %extractor.label, ?plan, "Instance planned");
+    }
+    Ok(())
+}
+
+/// Makes the instance of every extractor the active instance of its protocol, creating the
+/// missing ones, and writes the configured initial accounts into each instance it creates. Only
+/// the database writer may call this.
+async fn ensure_instances(
+    gateway: &CachedGateway,
+    extractors: &[ExtractorInstance],
     rpc_client: &EthereumRpcClient,
     chain: Chain,
-    cached_gw: &CachedGateway,
 ) -> Result<(), ExtractionError> {
-    for (extractor, initialized, block) in accounts {
-        if initialized.is_empty() {
-            continue;
-        }
-        let (instance, created) = cached_gw
-            .ensure_instance(&extractor, INITIALIZED_ACCOUNTS_LABEL)
+    for extractor in extractors {
+        let ensured = gateway
+            .ensure_instance(&extractor.config.name, &extractor.label)
             .await?;
-        // A rerun on a kept database finds the accounts already written. Writing them again
-        // fails: their changes do not start after the stored versions.
-        if created {
-            initialize_accounts(instance, initialized, block, rpc_client, chain, cached_gw).await;
-        } else {
-            info!(
-                %instance,
-                %extractor,
-                "Instance of the initialized accounts exists, skipping account initialization"
-            );
+        info!(extractor = %extractor.config.name, label = %extractor.label, ?ensured, "Instance active");
+        // shortcut: a crash between creating the instance and writing its accounts leaves it
+        // without them. Only tests configure accounts; recreate their database.
+        if let EnsuredInstance::Created(instance) = ensured {
+            initialize_accounts(
+                instance,
+                extractor
+                    .config
+                    .initialized_accounts
+                    .clone(),
+                extractor
+                    .config
+                    .initialized_accounts_block,
+                rpc_client,
+                chain,
+                gateway,
+            )
+            .await;
         }
     }
     Ok(())
@@ -943,7 +994,7 @@ async fn load_entity_cache(
     reason = "forwards the process-wide dependencies of every extractor"
 )]
 async fn build_all_extractors(
-    config: &ExtractorConfigs,
+    extractors: &[ExtractorInstance],
     chains: &[Chain],
     endpoint_url: &str,
     s3_bucket: Option<&str>,
@@ -992,7 +1043,7 @@ async fn build_all_extractors(
     );
     protocol_cache.populate().await?;
 
-    for extractor_config in config.extractors.values() {
+    for ExtractorInstance { config: extractor_config, label: _ } in extractors {
         #[expect(
             clippy::disallowed_methods,
             reason = "`run_spkg` passes no extraction runtime and runs inside `#[tokio::main]`'s multi-thread runtime"
@@ -1378,6 +1429,21 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn test_two_extractors_with_one_name_are_refused() {
+        let extractor = ExtractorConfig { name: "vm:curve".to_string(), ..Default::default() };
+        let config = ExtractorConfigs::new(HashMap::from([
+            ("curve".to_string(), extractor.clone()),
+            ("curve_new".to_string(), extractor),
+        ]));
+
+        let err = config
+            .protocol_systems()
+            .expect_err("one protocol must not run two extractors");
+
+        assert!(err.to_string().contains("vm:curve"), "{err}");
+    }
+
     mod wait_for_indexer_end {
         use std::{sync::mpsc, time::Duration};
 
@@ -1490,10 +1556,11 @@ mod test_serial_db {
                 .increment_writer_epoch()
                 .await
                 .expect("the epoch increment should succeed");
-            let (instance, _) = cached_gw
-                .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
+            let instance = cached_gw
+                .ensure_instance("vm:test", "v0.0.1")
                 .await
-                .expect("Failed to create the instance");
+                .expect("Failed to create the instance")
+                .id();
             initialize_accounts(instance, accounts, block_id, &RPC, chain, &cached_gw).await;
 
             let contracts = cached_gw
@@ -1532,10 +1599,11 @@ mod test_serial_db {
                 .increment_writer_epoch()
                 .await
                 .expect("the epoch increment should succeed");
-            let (instance, _) = cached_gw
-                .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
+            let instance = cached_gw
+                .ensure_instance("vm:test", "v0.0.1")
                 .await
-                .expect("Failed to create the instance");
+                .expect("Failed to create the instance")
+                .id();
             initialize_accounts(instance, accounts, 20378314, &RPC, chain, &cached_gw).await;
 
             let contracts = cached_gw
@@ -1596,10 +1664,11 @@ mod test_serial_db {
                 .await
                 .expect("the epoch increment should succeed");
 
-            let (instance, _) = cached_gw
-                .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
+            let instance = cached_gw
+                .ensure_instance("vm:test", "v0.0.1")
                 .await
-                .expect("Failed to create the instance");
+                .expect("Failed to create the instance")
+                .id();
             initialize_accounts(instance, accounts, block_id, &RPC, chain, &cached_gw).await;
 
             let contracts = cached_gw
@@ -1636,10 +1705,11 @@ mod test_serial_db {
                 .await
                 .expect("the epoch increment should succeed");
 
-            let (instance, _) = cached_gw
-                .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
+            let instance = cached_gw
+                .ensure_instance("vm:test", "v0.0.1")
                 .await
-                .expect("Failed to create the instance");
+                .expect("Failed to create the instance")
+                .id();
             initialize_accounts(instance, accounts, block_id, &RPC, chain, &cached_gw).await;
             let accounts = vec![Address::from_str("0x3175Df0976dFA876431C2E9eE6Bc45b65d3473CC")
                 .unwrap()
