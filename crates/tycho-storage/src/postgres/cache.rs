@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    fmt,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -45,7 +46,7 @@ use tycho_common::{
 
 use super::{
     instance::{
-        active::active_protocols, ensure_instance, gateway::PostgresGatewayNew,
+        activate_instance, active::active_protocols, ensure_instance, gateway::PostgresGatewayNew,
         origins::BatchOrigins, plan_instance, read::entry_point::decode_traced_entry_points,
         EnsuredInstance, InstancePlan,
     },
@@ -999,7 +1000,9 @@ impl CachedGateway {
     /// `protocol_system` can run the instance `label`.
     ///
     /// Fails with `NotFound` when the protocol system is not stored, and with `Unsupported` when an
-    /// extractor must not run that instance; the message says what to do.
+    /// extractor must not run that instance; the message says what to do. Fails with
+    /// `DuplicateEntry` when the protocol would switch to the instance and a component of it has
+    /// the external id of a component of another active protocol.
     pub async fn plan_instance(
         &self,
         protocol_system: &str,
@@ -1011,32 +1014,70 @@ impl CachedGateway {
 
     /// Makes the instance `label` of `protocol_system` the active instance of its protocol, as
     /// [`CachedGateway::plan_instance`] plans it, creating the instance when no instance has the
-    /// label and the protocol has no active instance.
+    /// label and the protocol has no active instance. When another instance is active, that one
+    /// stays active and the call records the switch, which
+    /// [`CachedGateway::activate_instance`] ends.
     ///
     /// Only the database writer changes instances: the change runs in one transaction that checks
     /// the writer epoch this process claimed with [`CachedGateway::increment_writer_epoch`].
     ///
     /// Fails with `Unexpected` when this process has not claimed the writer epoch, with `Fenced`
-    /// when another process claimed a newer one, with `DuplicateEntry` when a component of the
-    /// instance has the external id of a component of another active instance, and as
-    /// [`CachedGateway::plan_instance`] fails.
+    /// when another process claimed a newer one, with `DuplicateEntry` when it activates a stored
+    /// instance and a component of it has the external id of a component of another active
+    /// protocol, and with `NotFound` or `Unsupported` as [`CachedGateway::plan_instance`] does.
     pub async fn ensure_instance(
         &self,
         protocol_system: &str,
         label: &str,
     ) -> Result<EnsuredInstance, StorageError> {
-        let Some(epoch) = self
-            .instance_gateway
-            .claimed_epoch
-            .get()
-        else {
-            return Err(StorageError::Unexpected(format!(
-                "Cannot create or activate instance {label} of {protocol_system}: only the \
-                 database writer can, and this process has not claimed the writer epoch"
-            )));
-        };
+        let epoch = self.claimed_epoch(format_args!(
+            "create or activate instance {label} of {protocol_system}"
+        ))?;
         let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
         ensure_instance(protocol_system, label, epoch, &mut conn).await
+    }
+
+    /// Makes the instance this gateway is bound to the active instance of its protocol, and copies
+    /// the TVL of the components that the former active instance has too. Ends the switch that
+    /// [`CachedGateway::ensure_instance`] recorded.
+    ///
+    /// Fails with `Unexpected` when the gateway is not bound to an instance or this process has not
+    /// claimed the writer epoch, with `Fenced` when another process claimed a newer one, with
+    /// `Unsupported` when no protocol switches to the instance, and with `DuplicateEntry` when a
+    /// component of it has the external id of a component of another active protocol.
+    pub async fn activate_instance(&self) -> Result<(), StorageError> {
+        let instance = self.bound_instance("activate_instance")?;
+        let epoch = self.claimed_epoch(format_args!("activate instance {instance}"))?;
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        activate_instance(instance, epoch, &mut conn).await
+    }
+
+    /// Whether the instance this gateway is bound to is the active instance of its protocol. Fails
+    /// with `Unexpected` when the gateway is not bound to an instance.
+    pub async fn is_active_instance(&self) -> Result<bool, StorageError> {
+        let instance = self.bound_instance("is_active_instance")?;
+        let active = self.active_protocols().await?;
+        Ok(active
+            .iter()
+            .any(|(_, id)| *id == instance))
+    }
+
+    fn bound_instance(&self, method: &str) -> Result<InstanceId, StorageError> {
+        self.instance.ok_or_else(|| {
+            StorageError::Unexpected(format!("{method} needs a gateway bound to an instance"))
+        })
+    }
+
+    fn claimed_epoch(&self, action: fmt::Arguments<'_>) -> Result<i64, StorageError> {
+        self.instance_gateway
+            .claimed_epoch
+            .get()
+            .ok_or_else(|| {
+                StorageError::Unexpected(format!(
+                    "Cannot {action}: only the database writer can, and this process has not \
+                     claimed the writer epoch"
+                ))
+            })
     }
 
     /// Runs `instance::active::active_protocols` on a connection from this gateway's pool: each
@@ -1713,7 +1754,7 @@ mod test_serial_db {
         builder::GatewayBuilder,
         db_fixtures,
         db_fixtures::yesterday_one_am,
-        instance::{orm as instance_orm, schema::tycho as instance_schema},
+        instance::{orm as instance_orm, schema::tycho as instance_schema, ACTIVATION_LOCK_KEY},
         schema,
         testing::run_against_db,
     };
@@ -3251,6 +3292,212 @@ mod test_serial_db {
 
             assert_eq!(before, Vec::new());
             assert_eq!(after, vec![("vm:test".to_string(), instance)]);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_activate_instance_switches_to_the_bound_instance() {
+        run_against_db(|connection_pool| async move {
+            let (old, old_instance, handle) =
+                setup_unclaimed_instance_gateway(&connection_pool).await;
+            handle.abort();
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let system: i64 = schema::protocol_system::table
+                .filter(schema::protocol_system::name.eq("vm:test"))
+                .select(schema::protocol_system::id)
+                .get_result(&mut connection)
+                .await
+                .expect("the protocol system is stored");
+            db_fixtures::set_active_instance(&mut connection, system, Some(old_instance)).await;
+            let new_instance = db_fixtures::insert_instance(&mut connection, system, "2").await;
+            let new = old.for_instance(new_instance);
+
+            let before_claim = new.activate_instance().await;
+            new.increment_writer_epoch()
+                .await
+                .expect("the epoch increment should succeed");
+            new.ensure_instance("vm:test", "2")
+                .await
+                .expect("recording the switch failed");
+            let active_before =
+                (old.is_active_instance().await, new.is_active_instance().await);
+            new.activate_instance()
+                .await
+                .expect("activating the instance failed");
+            let active_after = (old.is_active_instance().await, new.is_active_instance().await);
+
+            assert!(
+                matches!(before_claim, Err(StorageError::Unexpected(ref msg)) if msg.contains("not claimed")),
+                "unexpected result before the claim: {before_claim:?}"
+            );
+            assert_eq!(active_before, (Ok(true), Ok(false)));
+            assert_eq!(active_after, (Ok(false), Ok(true)));
+        })
+        .await;
+    }
+
+    /// Two protocols, each with a recorded switch to an instance that has the component "0xpool".
+    /// Returns the writer epoch and the two instances.
+    async fn setup_two_switches(conn: &mut AsyncPgConnection) -> (i64, [InstanceId; 2]) {
+        let epoch: i64 = schema::writer_epoch::table
+            .select(schema::writer_epoch::epoch)
+            .get_result(conn)
+            .await
+            .expect("the writer epoch is stored");
+        let mut instances = [InstanceId(0); 2];
+        for (name, instance) in ["vm:first", "vm:second"]
+            .into_iter()
+            .zip(&mut instances)
+        {
+            let system = db_fixtures::insert_protocol_system(conn, name.to_owned()).await;
+            let old = db_fixtures::insert_instance(conn, system, "1").await;
+            db_fixtures::set_active_instance(conn, system, Some(old)).await;
+            *instance = db_fixtures::insert_instance(conn, system, "2").await;
+            ensure_instance(name, "2", epoch, conn)
+                .await
+                .expect("recording the switch failed");
+            db_fixtures::insert_instance_component(conn, *instance, "0xpool", &[]).await;
+        }
+        (epoch, instances)
+    }
+
+    /// Fails with `Unexpected` when `future` does not end in time. A panic inside a transaction
+    /// would leave it open, and the cleanup of the test would then wait for its locks forever.
+    async fn in_time<T>(
+        future: impl std::future::Future<Output = Result<T, StorageError>>,
+    ) -> Result<T, PostgresError> {
+        tokio::time::timeout(Duration::from_secs(10), future)
+            .await
+            .unwrap_or_else(|_elapsed| Err(StorageError::Unexpected("timed out".to_string())))
+            .map_err(PostgresError)
+    }
+
+    /// Waits until another session waits for the activation lock that `conn` holds.
+    async fn wait_for_a_queued_activation(
+        conn: &mut AsyncPgConnection,
+    ) -> Result<(), PostgresError> {
+        #[derive(QueryableByName)]
+        struct Queued {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            sessions: i64,
+        }
+        in_time(async {
+            loop {
+                let queued: Queued = diesel::sql_query(
+                    "SELECT count(*) AS sessions FROM pg_stat_activity \
+                     WHERE pg_backend_pid() = ANY (pg_blocking_pids(pid)) \
+                     AND wait_event = 'advisory'",
+                )
+                .get_result(conn)
+                .await
+                .map_err(PostgresError::from)?;
+                if queued.sessions == 1 {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_activate_instance_waits_for_the_switch_of_another_protocol() {
+        run_against_db(|connection_pool| async move {
+            let mut first = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let mut second = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let (epoch, [first_new, second_new]) = setup_two_switches(&mut first).await;
+
+            let mut second_switch = None;
+            let spawned = &mut second_switch;
+            let first_result = first
+                .transaction(|conn| {
+                    async move {
+                        activate_instance(first_new, epoch, conn).await?;
+                        *spawned = Some(tokio::spawn(async move {
+                            activate_instance(second_new, epoch, &mut second).await
+                        }));
+                        wait_for_a_queued_activation(conn).await
+                    }
+                    .scope_boxed()
+                })
+                .await;
+            // Ends the task before the first assertion, so it never runs during the cleanup.
+            let second_result = match second_switch { Some(task) => Some(task.await), None => None };
+            first_result.expect("the first switch failed");
+            let second_result = second_result
+                .expect("the second switch did not start")
+                .expect("the second switch panicked");
+
+            assert!(
+                matches!(&second_result, Err(StorageError::DuplicateEntry(_, id)) if id == "0xpool"),
+                "{second_result:?}"
+            );
+        })
+        .await;
+    }
+
+    /// A new writer can claim the epoch while an activation of the former writer waits for its
+    /// turn. That activation then changes nothing.
+    #[test_log::test(tokio::test)]
+    async fn test_queued_activate_instance_does_not_hold_up_a_new_writer() {
+        run_against_db(|connection_pool| async move {
+            let mut running = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let mut queued = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let mut new_writer = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let (epoch, [instance, _]) = setup_two_switches(&mut running).await;
+
+            let mut queued_activation = None;
+            let spawned = &mut queued_activation;
+            let claim = running
+                .transaction(|conn| {
+                    async move {
+                        diesel::sql_query("SELECT pg_advisory_xact_lock($1)")
+                            .bind::<diesel::sql_types::BigInt, _>(ACTIVATION_LOCK_KEY)
+                            .execute(conn)
+                            .await?;
+                        *spawned = Some(tokio::spawn(async move {
+                            activate_instance(instance, epoch, &mut queued).await
+                        }));
+                        wait_for_a_queued_activation(conn).await?;
+                        in_time(
+                            writer_epoch::ClaimedEpoch::default()
+                                .increment_writer_epoch(&mut new_writer),
+                        )
+                        .await
+                    }
+                    .scope_boxed()
+                })
+                .await;
+            // Ends the task before the first assertion, so it never runs during the cleanup.
+            let activation = match queued_activation {
+                Some(task) => Some(task.await),
+                None => None,
+            };
+            claim.expect("the new writer could not claim the epoch");
+            let activation = activation
+                .expect("the activation did not start")
+                .expect("the activation panicked");
+
+            assert!(matches!(activation, Err(StorageError::Fenced { .. })), "{activation:?}");
         })
         .await;
     }

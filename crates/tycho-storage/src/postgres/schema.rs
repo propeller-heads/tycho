@@ -341,6 +341,7 @@ diesel::table! {
         inserted_ts -> Timestamptz,
         modified_ts -> Timestamptz,
         active_instance_id -> Nullable<Int4>,
+        switching_to -> Nullable<Int4>,
     }
 }
 

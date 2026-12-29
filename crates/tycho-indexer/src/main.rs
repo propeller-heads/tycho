@@ -86,7 +86,7 @@ use tycho_indexer::{
     substreams::SubstreamsAuth,
 };
 use tycho_storage::postgres::{
-    builder::GatewayBuilder, cache::CachedGateway, EnsuredInstance, InstanceId,
+    builder::GatewayBuilder, cache::CachedGateway, EnsuredInstance, InstanceId, InstancePlan,
 };
 
 mod ot;
@@ -857,7 +857,8 @@ async fn read_extractor_instances(
 }
 
 /// Fails when an extractor must not run the instance with its label, so a process that would run
-/// the wrong instance stops before it serves. Reads only: any process may call it.
+/// the wrong instance stops before it serves. Also fails when another instance of the protocol is
+/// active. Reads only: any process may call it.
 async fn check_instances(
     gateway: &CachedGateway,
     extractors: &[ExtractorInstance],
@@ -867,24 +868,35 @@ async fn check_instances(
             .plan_instance(&extractor.config.name, &extractor.label)
             .await?;
         info!(extractor = %extractor.config.name, label = %extractor.label, ?plan, "Instance planned");
+        if let InstancePlan::Switch(instance) | InstancePlan::CatchUp(instance) = plan {
+            return Err(ExtractionError::Setup(format!(
+                "{} is served by another instance; switching it to instance {instance} ({}) is \
+                 not supported yet",
+                extractor.config.name, extractor.label
+            )));
+        }
     }
     Ok(())
 }
 
 /// Makes the instance of every extractor the active instance of its protocol, creating the
-/// missing ones, and writes the configured initial accounts into each instance it creates. Only
-/// the database writer may call this.
+/// missing ones, and writes the configured initial accounts into each instance it creates. Fails
+/// as [`check_instances`] does. Only the database writer may call this.
 async fn ensure_instances(
     gateway: &CachedGateway,
     extractors: &[ExtractorInstance],
     rpc_client: &EthereumRpcClient,
     chain: Chain,
 ) -> Result<(), ExtractionError> {
+    // A follower can wait for days before it leads, and the active instance can change meanwhile.
+    // Remove this call together with the refusal in `check_instances`: it also checks the pool ids,
+    // and a duplicate one must stop only its own protocol, not the takeover.
+    check_instances(gateway, extractors).await?;
     for extractor in extractors {
         let ensured = gateway
             .ensure_instance(&extractor.config.name, &extractor.label)
             .await?;
-        info!(extractor = %extractor.config.name, label = %extractor.label, ?ensured, "Instance active");
+        info!(extractor = %extractor.config.name, label = %extractor.label, ?ensured, "Instance ensured");
         // shortcut: a crash between creating the instance and writing its accounts leaves it
         // without them. Only tests configure accounts; recreate their database.
         if let EnsuredInstance::Created(instance) = ensured {
@@ -1524,9 +1536,69 @@ mod tests {
 mod test_serial_db {
     use once_cell::sync::Lazy;
     use tycho_common::models::Address;
-    use tycho_storage::postgres::testing::run_against_db;
+    use tycho_storage::postgres::{db_fixtures, testing::run_against_db};
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_startup_and_takeover_refuse_to_switch_the_active_instance() {
+        run_against_db(|pool| async move {
+            let db_url =
+                std::env::var("DATABASE_URL").expect("Database URL must be set for testing");
+            let chain = Chain::Ethereum;
+            let (cached_gw, _executor) = GatewayBuilder::new(&db_url)
+                .set_chains(&[chain])
+                .build()
+                .await
+                .expect("Failed to create Gateway");
+            cached_gw
+                .increment_writer_epoch()
+                .await
+                .expect("the epoch increment should succeed");
+            let mut conn = pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let system =
+                db_fixtures::insert_protocol_system(&mut conn, "vm:test".to_string()).await;
+            let active = db_fixtures::insert_instance(&mut conn, system, "v0.0.1").await;
+            db_fixtures::set_active_instance(&mut conn, system, Some(active)).await;
+            db_fixtures::insert_instance(&mut conn, system, "v0.0.2").await;
+            let extractors = [ExtractorInstance {
+                config: ExtractorConfig { name: "vm:test".to_string(), ..Default::default() },
+                label: "v0.0.2".to_string(),
+            }];
+            let rpc = EthereumRpcClient::new("http://localhost:1").expect("a valid URL");
+
+            let startup = check_instances(&cached_gw, &extractors).await;
+            let takeover = ensure_instances(&cached_gw, &extractors, &rpc, chain).await;
+            let planned = cached_gw
+                .plan_instance("vm:test", "v0.0.2")
+                .await;
+
+            for result in [startup, takeover] {
+                assert!(
+                    matches!(&result, Err(ExtractionError::Setup(msg))
+                        if msg.contains("not supported yet")),
+                    "{result:?}"
+                );
+            }
+            // `CatchUp` would mean that the takeover recorded the switch.
+            assert!(matches!(planned, Ok(InstancePlan::Switch(_))), "{planned:?}");
+            assert_eq!(
+                cached_gw.active_protocols().await,
+                Ok(vec![("vm:test".to_string(), active)])
+            );
+            // Also refused when the switch is recorded already.
+            cached_gw
+                .ensure_instance("vm:test", "v0.0.2")
+                .await
+                .expect("recording the switch failed");
+            let recorded = check_instances(&cached_gw, &extractors).await;
+            assert!(matches!(recorded, Err(ExtractionError::Setup(_))), "{recorded:?}");
+        })
+        .await;
+    }
 
     static RPC: Lazy<EthereumRpcClient> = Lazy::new(|| {
         let rpc_url = std::env::var("RPC_URL").expect("RPC URL must be set for testing");
