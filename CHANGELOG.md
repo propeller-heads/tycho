@@ -1,3 +1,10 @@
+## [0.582.1](https://github.com/propeller-heads/tycho/compare/0.582.0...0.582.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **execution:** use the fixed Uniswap V4 executor on Elysium ([45edf57](https://github.com/propeller-heads/tycho/commit/45edf5735ec2001092ecfe6a716d3cac9c52192d))
+
 ## [0.582.0](https://github.com/propeller-heads/tycho/compare/0.581.1...0.582.0) (2026-12-29)
 
 
