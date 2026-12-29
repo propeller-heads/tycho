@@ -418,6 +418,14 @@ mod tests {
     };
 
     async fn stream_against(script: Vec<MockResponse>) -> (SubstreamsStream, MockRequests) {
+        stream_until(0, script).await
+    }
+
+    /// A stream from block 42 up to `stop_block`, against an endpoint that answers `script`.
+    async fn stream_until(
+        stop_block: u64,
+        script: Vec<MockResponse>,
+    ) -> (SubstreamsStream, MockRequests) {
         let (captured, addr) = start_scripted_mock_substreams(script).await;
         let endpoint = SubstreamsEndpoint::new(
             format!("http://{addr}"),
@@ -431,7 +439,7 @@ mod tests {
             None,
             "test_module".to_string(),
             42,
-            0,
+            stop_block,
             false,
             "test_extractor".to_string(),
             false,
@@ -520,6 +528,20 @@ mod tests {
             requests[1].start_cursor, "cursor-1",
             "the reconnect should resume from the last cursor"
         );
+    }
+
+    #[tokio::test]
+    async fn test_stream_without_a_block_to_send_ends_without_a_request() {
+        let (mut stream, captured) = stream_until(42, vec![MockResponse::Ok]).await;
+
+        let ended = stream
+            .next()
+            .await
+            .expect("stream should yield an item")
+            .expect("no block left is not an error");
+
+        assert!(matches!(ended, BlockResponse::Ended));
+        assert!(captured.lock().unwrap().is_empty());
     }
 
     #[test]
