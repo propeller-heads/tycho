@@ -49,7 +49,7 @@ SOFTWARE.
 
 The following material stays under its own license. The Fynd License 1.1 does not cover it (see Sections 1.2 and 10 of the License):
 
-- **Files with a different SPDX header.** Any file whose `SPDX-License-Identifier` names a license other than `LicenseRef-Fynd-License-1.1` or `UNLICENSED` is governed by the license it names. This includes the `AGPL-3.0-or-later`, `GPL-3.0-or-later`, and `MIT` files under `protocols/adapter-integration/`, `crates/tycho-simulation/token-proxy-contracts/`, and `crates/tycho-ethereum/src/services/token_analyzer/contracts/`.
+- **Files with a different SPDX header.** Any file whose `SPDX-License-Identifier` names a license other than `LicenseRef-Fynd-License-1.1` or `UNLICENSED` is governed by the license it names. This includes the `AGPL-3.0-or-later`, `GPL-3.0-or-later`, and `MIT` files under `protocols/adapter-integration/` and `crates/tycho-simulation/token-proxy-contracts/`.
 - **Git submodules and vendored libraries.** These include everything under `crates/tycho-execution/contracts/lib/` except the PropellerHeads files that carry the `LicenseRef-Fynd-License-1.1` header, plus `crates/tycho-simulation/token-proxy-contracts/lib/` and `protocols/adapter-integration/evm/lib/`.
 - **Curve math.** `crates/tycho-simulation/src/evm/protocol/curve/math/` and `adapter/` are vendored under the MIT License. See [`LICENSE-curve-math`](crates/tycho-simulation/src/evm/protocol/curve/LICENSE-curve-math).
 - **Attributed snippets.** Code that a source comment attributes to a third-party project, together with its license (for example the alloy-derived retry logic in `crates/tycho-ethereum/src/rpc/retry.rs`), stays under that license.
