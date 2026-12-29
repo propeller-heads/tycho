@@ -172,6 +172,14 @@ fn stream_blocks(
     let mut unauthenticated_retries = 0;
 
     try_stream! {
+        // Substreams refuses a request without blocks, and the loop below retries a refusal
+        // forever. An extractor asks for one when an earlier run reached the stop block already.
+        if stop_block_num != 0 && i128::from(start_block_num) >= i128::from(stop_block_num) {
+            info!(start_block_num, stop_block_num, "No block left before the stop block");
+            yield BlockResponse::Ended;
+            return;
+        }
+
         'retry_loop: loop {
             if retry_count > 0 {
                 warn!("Blockstreams disconnected, connecting again");
