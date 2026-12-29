@@ -327,6 +327,8 @@ pub struct ProtocolSystem {
     pub inserted_ts: NaiveDateTime,
     pub modified_ts: NaiveDateTime,
     pub active_instance_id: Option<InstanceId>,
+    /// The instance the leader catches up before it makes it active. `None` when no switch runs.
+    pub switching_to: Option<InstanceId>,
 }
 
 #[derive(Insertable, Debug)]

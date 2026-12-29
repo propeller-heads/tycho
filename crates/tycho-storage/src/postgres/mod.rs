@@ -954,7 +954,7 @@ pub mod testing {
     async fn teardown(conn: &mut AsyncPgConnection) {
         // Instances first: protocol_system points at them, and their leaves are real tables.
         conn.batch_execute(
-            "UPDATE protocol_system SET active_instance_id = NULL;
+            "UPDATE protocol_system SET active_instance_id = NULL, switching_to = NULL;
              DO $$
              DECLARE
                  v_leaf text;
