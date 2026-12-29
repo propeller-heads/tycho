@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use anyhow::{format_err, Context};
+use anyhow::Context;
 use aws_config::meta::region::RegionProviderChain;
 use aws_sdk_s3::Client;
 use chrono::Duration;
@@ -28,7 +28,7 @@ use tycho_ethereum::{
         token_pre_processor::EthereumTokenPreProcessor,
     },
 };
-use tycho_storage::postgres::cache::CachedGateway;
+use tycho_storage::postgres::{cache::CachedGateway, InstancePlan};
 
 use crate::{
     extractor::{
@@ -284,8 +284,9 @@ where
 ///   mechanism refreshes stale entries automatically.
 /// - `chain_state`: estimated once at construction (block number via RPC); `Copy` so each run gets
 ///   its own copy at no cost.
-/// - `cached_gw`: each `build_runner` call creates a fresh instance via `new_instance()` (fresh
-///   `open_tx` and LRU cache; shared write channel to `DBCacheWriteExecutor`).
+/// - `cached_gw`: each `build_runner` call binds a fresh gateway to the active instance with the
+///   extractor's label, via `for_instance()` (fresh `open_tx`; shared write channel to
+///   `DBCacheWriteExecutor`).
 /// - `token_pre_processor`, `rpc_client`: stateless RPC wrappers.
 /// - `pause_registry`: one per process, shared by every extractor.
 pub struct ExtractorFactory {
@@ -406,7 +407,24 @@ impl ExtractorFactory {
         runner_state: RunnerState,
         stop_rx: oneshot::Receiver<()>,
     ) -> Result<ExtractorRunner, ExtractionError> {
-        let fresh_gw = self.cached_gw.new_instance();
+        // The label comes from the package this build streams, so a package replaced on disk
+        // never writes into the instance of the former one.
+        let (spkg, label) = load_labelled_spkg(&self.config, self.s3_bucket.as_deref()).await?;
+        let instance = match self
+            .cached_gw
+            .plan_instance(&self.config.name, &label)
+            .await?
+        {
+            InstancePlan::Run(instance) => instance,
+            plan @ (InstancePlan::Activate(_) | InstancePlan::Create) => {
+                return Err(ExtractionError::Setup(format!(
+                    "Extractor {} cannot run instance {label} yet: the database writer has not \
+                     made it active ({plan:?})",
+                    self.config.name
+                )));
+            }
+        };
+        let fresh_gw = self.cached_gw.for_instance(instance);
 
         // Protocol types from config.
         let protocol_types: HashMap<String, ProtocolType> = self
@@ -518,16 +536,6 @@ impl ExtractorFactory {
         }
         extractor = extractor.with_pause_registry(self.pause_registry.clone());
         let extractor = Arc::new(extractor);
-
-        // Ensure the spkg file is present (download from S3 if needed).
-        ensure_spkg(&self.config.spkg, self.s3_bucket.as_deref()).await?;
-
-        let content = std::fs::read(&self.config.spkg)
-            .with_context(|| format_err!("read package from file '{}'", self.config.spkg))
-            .map_err(|err| ExtractionError::SubstreamsError(err.to_string()))?;
-        let spkg = Package::decode(content.as_ref())
-            .context("decode spkg")
-            .map_err(|err| ExtractionError::SubstreamsError(err.to_string()))?;
 
         let endpoint = Arc::new(
             SubstreamsEndpoint::new(&self.endpoint_url, &self.auth)
@@ -722,6 +730,42 @@ pub async fn check_stored_block(
         Ok(_) | Err(StorageError::NotFound(..)) => Ok(()),
         Err(err) => Err(ExtractionError::Storage(err)),
     }
+}
+
+/// Reads the spkg of `config`'s extractor, downloading it from `s3_bucket` first when the file is
+/// missing. Returns it with the label of the instance the extractor runs: the version of the
+/// package, as `substreams.yaml` sets it under `package.version`.
+///
+/// # Errors
+///
+/// Returns [`ExtractionError::Setup`] when the spkg is missing or has no package version, and
+/// [`ExtractionError::SubstreamsError`] when the file cannot be read or decoded.
+pub async fn load_labelled_spkg(
+    config: &ExtractorConfig,
+    s3_bucket: Option<&str>,
+) -> Result<(Package, String), ExtractionError> {
+    let path = &config.spkg;
+    ensure_spkg(path, s3_bucket).await?;
+    let content = std::fs::read(path).map_err(|err| {
+        ExtractionError::SubstreamsError(format!("Failed to read spkg {path}: {err}"))
+    })?;
+    let spkg = Package::decode(content.as_ref()).map_err(|err| {
+        ExtractionError::SubstreamsError(format!("Failed to decode spkg {path}: {err}"))
+    })?;
+    // Substreams lists the package itself first, before the packages it imports.
+    let version = spkg
+        .package_meta
+        .first()
+        .map(|meta| meta.version.clone())
+        .filter(|version| !version.is_empty());
+    let Some(label) = version else {
+        return Err(ExtractionError::Setup(format!(
+            "spkg {path} of extractor {} has no package version; set package.version in its \
+             substreams.yaml",
+            config.name
+        )));
+    };
+    Ok((spkg, label))
 }
 
 async fn ensure_spkg(spkg_path: &str, s3_bucket: Option<&str>) -> Result<(), ExtractionError> {
