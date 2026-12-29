@@ -732,6 +732,50 @@ mod test {
         assert_eq!(tracker.contracts, contract_ids.into_iter().collect());
     }
 
+    /// A pause decided by an event of the current subscription is newer than the answer, so it
+    /// stays. Everything else recorded before the call is forgotten.
+    #[tokio::test]
+    async fn test_initialise_components_again_starts_over() {
+        let mut tracker = with_mocked_rpc();
+        let component = |id: &str| ProtocolComponent { id: id.to_string(), ..Default::default() };
+        let answer = vec![component("former_pause"), component("event_pause")];
+        tracker
+            .rpc_client
+            .expect_get_protocol_components_paginated()
+            .returning(move |_| Ok(none_paused(answer.clone())));
+        tracker
+            .components
+            .insert("gone".to_string(), component("gone"));
+        tracker.process_entrypoints(&DCIUpdate {
+            new_entrypoints: HashMap::from([(
+                "former_pause".to_string(),
+                HashSet::from([tycho_common::models::blockchain::EntryPoint {
+                    external_id: "entrypoint".to_string(),
+                    target: Bytes::from("0x1234"),
+                    signature: "sig()".to_string(),
+                }]),
+            )]),
+            trace_results: HashMap::from([(
+                "entrypoint".to_string(),
+                tycho_common::models::blockchain::TracingResult::new(
+                    HashSet::new(),
+                    HashMap::from([(Bytes::from("0x1234"), HashSet::new())]),
+                ),
+            )]),
+            ..Default::default()
+        });
+        tracker.record_paused(HashSet::from(["former_pause".to_string()]));
+        tracker.record_pause_events(&block_changes(&["event_pause"], &[], &[]));
+
+        tracker
+            .initialise_components()
+            .await
+            .expect("Retrieving components failed");
+
+        assert_eq!(tracker.get_tracked_component_ids(), vec!["former_pause"]);
+        assert!(tracker.contracts.is_empty());
+    }
+
     #[tokio::test]
     async fn test_start_tracking() {
         let mut tracker = with_mocked_rpc();
