@@ -232,6 +232,8 @@ type PartialBlockBuffer = Option<BlockChanges>;
 pub struct ProtocolExtractor<G, T, E> {
     gateway: GatewayInner<G>,
     name: String,
+    /// Label of the instance the extractor runs. Every message it sends carries it.
+    instance: String,
     chain: Chain,
     chain_state: ChainState,
     protocol_system: String,
@@ -270,6 +272,7 @@ where
         gateway: G,
         database_insert_batch_size: usize,
         name: &str,
+        instance: String,
         chain: Chain,
         chain_state: ChainState,
         protocol_system: String,
@@ -329,6 +332,7 @@ where
                 commit_batch_size: database_insert_batch_size,
             },
             name: name.to_string(),
+            instance,
             chain,
             chain_state,
             protocol_system,
@@ -1518,6 +1522,7 @@ where
             .reported_committed_height(final_block_height)
             .await;
         let mut changes = msg.into_aggregated(committed_block_height)?;
+        changes.instance = Some(self.instance.clone());
         self.handle_tvl_changes(&mut changes)
             .await?;
 
@@ -1740,6 +1745,7 @@ where
                 .reported_committed_height(inp.final_block_height)
                 .await;
             let mut changes = msg.into_aggregated(committed_block_height)?;
+            changes.instance = Some(self.instance.clone());
             self.handle_tvl_changes(&mut changes)
                 .await?;
             self.add_pause_events(&mut changes)
@@ -2404,6 +2410,7 @@ where
             partial_block_index: revert_partial_block_index,
             paused_components: HashSet::new(),
             unpaused_components: HashSet::new(),
+            instance: Some(self.instance.clone()),
         };
         self.add_pause_events(&mut revert_message)
             .await?;
@@ -3048,6 +3055,7 @@ mod test {
 
     const EXTRACTOR_NAME: &str = "TestExtractor";
     const TEST_PROTOCOL: &str = "TestProtocol";
+    const TEST_INSTANCE: &str = "v1.2.3";
     async fn create_extractor_with_writer(
         gw: MockExtractorGateway,
         batch_size: usize,
@@ -3081,6 +3089,7 @@ mod test {
             gw,
             batch_size,
             EXTRACTOR_NAME,
+            TEST_INSTANCE.to_string(),
             chain,
             ChainState::default(),
             TEST_PROTOCOL.to_string(),
@@ -4941,6 +4950,7 @@ mod test {
             extractor_gw,
             1,
             EXTRACTOR_NAME,
+            TEST_INSTANCE.to_string(),
             Chain::Ethereum,
             ChainState::default(),
             TEST_PROTOCOL.to_string(),
@@ -5077,6 +5087,7 @@ mod test {
             extractor_gw,
             1,
             "vm_name",
+            TEST_INSTANCE.to_string(),
             Chain::Ethereum,
             ChainState::default(),
             "system1".to_string(),
@@ -5929,6 +5940,38 @@ mod test {
         assert_eq!(revert.paused_components, component_ids(&["pool"]));
         assert!(partial.paused_components.is_empty());
         assert!(full.paused_components.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_every_message_names_the_instance() {
+        let extractor = create_extractor(revert_test_gateway()).await;
+        let undo = |block| {
+            let extractor = &extractor;
+            async move {
+                extractor
+                    .handle_revert(undo_to(block))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+
+        let full = full_block(&extractor, 1, 1, vec![]).await;
+        let partial = partial_block(&extractor, 2, 0, 1, vec![]).await;
+        let partial_revert = undo(1).await;
+        partial_block(&extractor, 2, 0, 1, vec![]).await;
+        let full_from_partials = extractor
+            .collect_and_process_full_block("cursor@2".to_string(), 1, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let full_revert = undo(1).await;
+
+        assert_eq!(partial_revert.partial_block_index, Some(0));
+        assert_eq!(full_revert.partial_block_index, None);
+        for msg in [full, partial, partial_revert, full_from_partials, full_revert] {
+            assert_eq!(msg.instance.as_deref(), Some(TEST_INSTANCE), "{msg}, {msg:?}");
+        }
     }
 
     #[tokio::test]
@@ -8066,6 +8109,7 @@ mod test_serial_db {
                 gw,
                 DATABASE_INSERT_BATCH_SIZE,
                 "native_name",
+                "v1.2.3".to_string(),
                 Chain::Ethereum,
                 ChainState::default(),
                 "native_protocol_system".to_string(),
@@ -8121,6 +8165,7 @@ mod test_serial_db {
 
             let base_ts = db_fixtures::yesterday_midnight().and_utc().timestamp();
             let block_entity_changes_result = BlockAggregatedChanges {
+                instance: Some("v1.2.3".to_string()),
                 extractor: "native_name".to_string(),
                 chain: Chain::Ethereum,
                 block: Block::new(
@@ -8274,6 +8319,7 @@ mod test_serial_db {
                 gw,
                 DATABASE_INSERT_BATCH_SIZE,
                 "vm_name",
+                "v1.2.3".to_string(),
                 Chain::Ethereum,
                 ChainState::default(),
                 "vm_protocol_system".to_string(),
@@ -8323,6 +8369,7 @@ mod test_serial_db {
             let account1 = Bytes::from_str("0000000000000000000000000000000000000001").unwrap();
             let account2 = Bytes::from_str("0000000000000000000000000000000000000002").unwrap();
             let block_account_expected = BlockAggregatedChanges {
+                instance: Some("v1.2.3".to_string()),
                 extractor: "vm_name".to_string(),
                 chain: Chain::Ethereum,
                 block: Block::new(
@@ -8497,6 +8544,7 @@ mod test_serial_db {
                 gw,
                 DATABASE_INSERT_BATCH_SIZE,
                 "vm_name",
+                "v1.2.3".to_string(),
                 Chain::Ethereum,
                 ChainState::default(),
                 "vm_protocol_system".to_string(),

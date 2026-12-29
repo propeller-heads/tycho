@@ -13,6 +13,7 @@
       },
       "deltas": {
         "extractor": "uniswap_v2",
+        "instance": "v1.2.0",
         "chain": "ethereum",
         "block": {
           "number": 20440962,

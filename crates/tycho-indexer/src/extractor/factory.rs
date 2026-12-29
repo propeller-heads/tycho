@@ -477,6 +477,7 @@ impl ExtractorFactory {
                 gw,
                 self.database_insert_batch_size,
                 &self.config.name,
+                label,
                 self.config.chain,
                 self.chain_state,
                 self.config.name.clone(),

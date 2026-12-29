@@ -221,12 +221,13 @@ Deltas include the following few special attributes:
 
 - `state_updates`: Includes attribute changes, given as a component to state key-value mapping, with keys being strings and values being bytes. The attributes provided are protocol-specific. Tycho occasionally makes use of reserved attributes, see [here](https://docs.propellerheads.xyz/integrations/indexing/reserved-attributes) for more details.
 - `account_updates`: Includes contract storage changes given as a contract storage key-value mapping for each involved contract address. Here both keys and values are bytes.
-- `new_protocol_components`: Components that were created on this block. Must not necessarily pass the tvl filter to appear here.
+- `new_protocol_components`: Components that were created on this block. Must not necessarily pass the tvl filter to appear here. With `--no-state`, the first message after a change of `instance` also lists older components.
 - `deleted_protocol_components`: Any components mentioned here have been removed from
   the protocol and are not available anymore.
 - `new_tokens`: Token metadata of all newly created components.
 - `component_balances`: Balances changes are emitted for every tracked protocol component.
 - `component_tvl`: If there was a balance change in a tracked component, the new tvl for the component is emitted.
+- `instance`: Label of the instance the data belongs to: the version of the extractor's Substreams package. When it changes, or first appears after a message without it, the client sends a new snapshot of the tracked components (not with `--no-state`). The removed components then list the ones it tracked before and dropped, including those whose new state is missing. Servers that do not support it leave it out.
 
 Note: exact byte encoding might differ depending on the protocol, but as a general guideline integers are big-endian encoded.
 
@@ -319,6 +320,9 @@ For use cases that do not require snapshots or state updates, we provide a light
 In this mode tycho will not emit any snapshots or state updates, it will only emit
 newly created component, associated tokens, tvl changes, balance changes and removed
 components. This mode can be turned on via the `--no-state` flag.
+
+When the extractor switches to another instance, the first message lists every component of the
+new instance that passes the filter in `new_protocol_components`.
 
 # Hosted Endpoints
 

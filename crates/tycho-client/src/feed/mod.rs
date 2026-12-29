@@ -272,6 +272,11 @@ fn blocks_behind_tip(block_history: &BlockHistory, block: &BlockHeader) -> u64 {
         .map_or(0, |tip| tip.number.saturating_sub(block.number))
 }
 
+/// The instance `msg` names.
+fn instance_of(msg: &StateSyncMessage<BlockHeader>) -> Option<&str> {
+    msg.deltas.as_ref()?.instance.as_deref()
+}
+
 pub struct SynchronizerStream {
     extractor_id: ExtractorIdentity,
     state: SynchronizerState,
@@ -281,6 +286,9 @@ pub struct SynchronizerStream {
     /// stream that keeps sending blocks without catching up still goes stale.
     delayed_since: NaiveDateTime,
     rx: Receiver<SyncResult<StateSyncMessage<BlockHeader>>>,
+    /// What a catch-up took from `rx` but left for the next call: the first message of another
+    /// instance, or the error that ends the stream.
+    held_back: Option<SyncResult<StateSyncMessage<BlockHeader>>>,
 }
 
 impl SynchronizerStream {
@@ -296,7 +304,20 @@ impl SynchronizerStream {
             modify_ts: now,
             delayed_since: now,
             rx,
+            held_back: None,
         }
+    }
+
+    /// Receives the next message, waiting at most `max_wait` for it.
+    async fn recv(
+        &mut self,
+        max_wait: std::time::Duration,
+    ) -> Result<Option<SyncResult<StateSyncMessage<BlockHeader>>>, tokio::time::error::Elapsed>
+    {
+        if let Some(held_back) = self.held_back.take() {
+            return Ok(Some(held_back));
+        }
+        timeout(max_wait, self.rx.recv()).await
     }
 
     /// Advance a synchronizer by one step.
@@ -382,7 +403,7 @@ impl SynchronizerStream {
         stale: StaleLimits,
     ) -> BlockSyncResult<Option<StateSyncMessage<BlockHeader>>> {
         let extractor_id = self.extractor_id.clone();
-        match timeout(max_wait, self.rx.recv()).await {
+        match self.recv(max_wait).await {
             Ok(Some(Ok(msg))) => {
                 self.transition(msg.header.clone(), block_history, stale)?;
                 Ok(Some(msg))
@@ -419,6 +440,10 @@ impl SynchronizerStream {
     /// within a timeout. It stops at the first block that is next expected, the next partial, or
     /// advanced. Finally, all update messages are merged into one and returned.
     ///
+    /// It also stops before a message of another instance, which the next call starts with: the
+    /// state of two instances must not be merged. When the stream ends, the messages before the end
+    /// still go out, and the next call reports the end.
+    ///
     /// A zero `max_wait` still consumes the messages already queued; it only skips the wait for
     /// new ones.
     async fn try_catch_up(
@@ -437,13 +462,18 @@ impl SynchronizerStream {
         // queued messages still drain once it has passed. Once tokio's coop budget is spent the
         // drain stops early, and what is left drains next round.
         loop {
-            match timeout(
-                deadline.saturating_duration_since(std::time::Instant::now()),
-                self.rx.recv(),
-            )
-            .await
+            match self
+                .recv(deadline.saturating_duration_since(std::time::Instant::now()))
+                .await
             {
                 Ok(Some(Ok(msg))) => {
+                    if results
+                        .last()
+                        .is_some_and(|last| instance_of(last) != instance_of(&msg))
+                    {
+                        self.held_back = Some(Ok(msg));
+                        break;
+                    }
                     debug!(%extractor_id, block=%msg.header, "Received new message during catch-up");
                     let block_pos = block_history.determine_block_position(&msg.header)?;
                     results.push(msg);
@@ -460,10 +490,18 @@ impl SynchronizerStream {
                 }
                 Ok(Some(Err(e))) => {
                     // Synchronizer errored during catch up
+                    if !results.is_empty() {
+                        self.held_back = Some(Err(e));
+                        break;
+                    }
                     self.mark_errored(e);
                     return Ok(None);
                 }
                 Ok(None) => {
+                    // A closed receiver returns `None` again on the next call.
+                    if !results.is_empty() {
+                        break;
+                    }
                     // This case should not happen, as we shouldn't poll the synchronizer after we
                     // closed it or after it errored.
                     warn!(
@@ -1220,7 +1258,8 @@ where
     /// Returns `Ok` if:
     /// - At least one synchronizer is active (Ready, Delayed, or Advanced), OR
     /// - All synchronizers are stale but none have ended — temporary disconnect (e.g. WS reconnect)
-    ///   where recovery is still possible.
+    ///   where recovery is still possible, OR
+    /// - A stale synchronizer still holds a message back, which may make it active again.
     ///
     /// Returns `Err` if at least one synchronizer has permanently ended while all
     /// remaining ones are stale — no recovery path exists.
@@ -1230,7 +1269,7 @@ where
 
         for stream in sync_streams.iter() {
             // If we have at least one active stream (ready, delayed, or advanced), continue.
-            if !stream.has_ended() && !stream.is_stale() {
+            if (!stream.has_ended() && !stream.is_stale()) || stream.held_back.is_some() {
                 return Ok(());
             }
 
@@ -2579,6 +2618,168 @@ mod tests {
 
         assert_eq!(msg.map(|msg| msg.header.number), Some(2));
         assert!(matches!(stream.state, SynchronizerState::Ready(ref header) if header.number == 2));
+    }
+
+    /// Creates a stream in `state` whose queue holds `queued`. Returns its sender, which keeps the
+    /// stream open.
+    async fn stream_with_queue(
+        name: &str,
+        state: SynchronizerState,
+        queued: Vec<SyncResult<StateSyncMessage<BlockHeader>>>,
+    ) -> (mpsc::Sender<SyncResult<StateSyncMessage<BlockHeader>>>, SynchronizerStream) {
+        let (tx, rx) = mpsc::channel(SYNC_CHANNEL_CAPACITY);
+        let id = ExtractorIdentity { chain: Chain::Ethereum, name: name.to_string() };
+        let mut stream = SynchronizerStream::new(&id, rx);
+        stream.state = state;
+        for msg in queued {
+            tx.send(msg).await.expect("send failed");
+        }
+        (tx, stream)
+    }
+
+    /// A message of `instance` that changes the TVL of a pool named after its block. An empty
+    /// `instance` means that the message names none.
+    fn instance_message(block: u8, instance: &str) -> StateSyncMessage<BlockHeader> {
+        let mut msg = with_new_token(header_message(block), None);
+        let deltas = msg.deltas.as_mut().expect("has deltas");
+        deltas.instance = (!instance.is_empty()).then(|| instance.to_string());
+        deltas
+            .component_tvl
+            .insert(format!("pool{block}"), 1.0);
+        msg
+    }
+
+    /// The block and the instance of `msg`, and the pools whose TVL it changes.
+    fn summary(msg: &StateSyncMessage<BlockHeader>) -> (u64, &str, Vec<&str>) {
+        let deltas = msg.deltas.as_ref().expect("has deltas");
+        let mut pools: Vec<_> = deltas
+            .component_tvl
+            .keys()
+            .map(String::as_str)
+            .collect();
+        pools.sort_unstable();
+        (msg.header.number, instance_of(msg).unwrap_or_default(), pools)
+    }
+
+    fn history_up_to(block: u8) -> BlockHistory {
+        let headers = (1..=block)
+            .map(|block| header_message(block).header)
+            .collect();
+        BlockHistory::new(headers, BLOCK_HISTORY_SIZE).expect("valid history")
+    }
+
+    /// A stream that is behind merges its queued blocks, but never blocks of two instances. The
+    /// blocks before the change arrive whole, in a message of their own.
+    #[rstest::rstest]
+    #[case::same(["v1", "v1", "v1"], vec![(4, "v1", vec!["pool2", "pool3", "pool4"])])]
+    #[case::changed(["v1", "v2", "v2"], vec![(2, "v1", vec!["pool2"]), (4, "v2", vec!["pool3", "pool4"])])]
+    #[case::first_named(["", "v1", "v1"], vec![(2, "", vec!["pool2"]), (4, "v1", vec!["pool3", "pool4"])])]
+    #[case::changed_twice(
+        ["", "v1", "v2"],
+        vec![(2, "", vec!["pool2"]), (3, "v1", vec!["pool3"]), (4, "v2", vec!["pool4"])]
+    )]
+    #[tokio::test]
+    async fn test_catch_up_stops_before_another_instance(
+        #[case] instances: [&str; 3],
+        #[case] expected: Vec<(u64, &str, Vec<&str>)>,
+    ) {
+        let queued = (2..)
+            .zip(instances)
+            .map(|(block, instance)| Ok(instance_message(block, instance)))
+            .collect();
+        let delayed = SynchronizerState::Delayed(header_message(1).header);
+        let (_tx, mut stream) = stream_with_queue("uniswap-v2", delayed, queued).await;
+        let history = history_up_to(5);
+
+        for expected in expected {
+            let msg = stream
+                .try_advance(
+                    &history,
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                    StaleLimits { threshold: Duration::from_secs(60), max_missed_blocks: 60 },
+                    true,
+                )
+                .await
+                .expect("no error")
+                .expect("has a message");
+
+            assert_eq!(summary(&msg), expected);
+        }
+    }
+
+    /// The last other stream ends in the round in which a stale stream holds back the block that
+    /// makes it active again. The feed must read that block before it decides to exit.
+    #[test(tokio::test)]
+    async fn test_feed_continues_while_a_stale_stream_holds_a_message() {
+        let block_sync =
+            BlockSynchronizer::<MockStateSync>::new(Duration::from_millis(100), Duration::ZERO, 3);
+        let stale = SynchronizerState::Stale(header_message(4).header);
+        let queued = vec![Ok(instance_message(5, "")), Ok(instance_message(11, "v1"))];
+        let (_tx, recovering) = stream_with_queue("uniswap-v2", stale, queued).await;
+        let ready = SynchronizerState::Ready(header_message(10).header);
+        let (ended_tx, ended) = stream_with_queue("uniswap-v3", ready, vec![]).await;
+        drop(ended_tx);
+        let mut streams = [recovering, ended];
+        let mut history = history_up_to(10);
+
+        for expected in [(5, "", vec!["pool5"]), (11, "v1", vec!["pool11"])] {
+            let mut msgs = HashMap::new();
+            block_sync
+                .handle_next_message(&mut streams, &mut msgs, &mut history)
+                .await
+                .expect("the feed continues");
+            assert_eq!(summary(&msgs["uniswap-v2"]), expected);
+        }
+
+        assert!(streams[1].has_ended());
+        assert_eq!(streams[0].state, SynchronizerState::Ready(header_message(11).header));
+    }
+
+    /// A stream ends while its block of a new instance waits. The block still goes out, and the
+    /// round after it reports the end.
+    #[rstest::rstest]
+    #[case::errored(true)]
+    #[case::closed(false)]
+    #[tokio::test]
+    async fn test_message_before_the_end_of_a_stream(#[case] errored: bool) {
+        let block_sync =
+            BlockSynchronizer::<MockStateSync>::new(Duration::from_millis(100), Duration::ZERO, 3);
+        let delayed = SynchronizerState::Delayed(header_message(9).header);
+        let mut queued = vec![Ok(instance_message(10, "")), Ok(instance_message(11, "v1"))];
+        if errored {
+            queued.push(Err(SynchronizerError::ConnectionClosed));
+        }
+        let (tx, ending) = stream_with_queue("uniswap-v2", delayed, queued).await;
+        drop(tx);
+        let ready = SynchronizerState::Ready(header_message(10).header);
+        let peer_blocks = (11..=13)
+            .map(|block| Ok(header_message(block)))
+            .collect();
+        let (_peer_tx, peer) = stream_with_queue("uniswap-v3", ready, peer_blocks).await;
+        let mut streams = [ending, peer];
+        let mut history = history_up_to(10);
+
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            let mut msgs = HashMap::new();
+            block_sync
+                .handle_next_message(&mut streams, &mut msgs, &mut history)
+                .await
+                .expect("the peer keeps the feed running");
+            received.push(msgs.remove("uniswap-v2"));
+        }
+
+        let received: Vec<_> = received
+            .iter()
+            .map(|msg| msg.as_ref().map(summary))
+            .collect();
+        assert_eq!(
+            received,
+            [Some((10, "", vec!["pool10"])), Some((11, "v1", vec!["pool11"])), None]
+        );
+        assert!(streams[0].has_ended());
+        assert_eq!(streams[0].error.is_some(), errored);
     }
 
     /// The startup timeout is set apart from the stale threshold, so a first message that takes

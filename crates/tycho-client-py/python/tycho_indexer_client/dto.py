@@ -195,6 +195,8 @@ class BlockChanges(BaseModel):
     component_tvl: Dict[str, float]
     paused_components: Set[str] = Field(default_factory=set)
     unpaused_components: Set[str] = Field(default_factory=set)
+    # Label of the instance the data belongs to; None when the server does not send it.
+    instance: Optional[str] = None
 
 
 class ResponseProtocolState(BaseModel):

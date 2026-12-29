@@ -226,6 +226,10 @@ pub struct BlockAggregatedChanges {
     /// Components unpaused in this block. Clients may track them again.
     #[serde(default)]
     pub unpaused_components: HashSet<ComponentId>,
+    /// Label of the instance this data belongs to: the package version of the extractor's spkg.
+    /// None when the sender does not know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
 }
 
 impl BlockAggregatedChanges {
@@ -269,6 +273,7 @@ impl BlockAggregatedChanges {
             partial_block_index: None,
             paused_components: HashSet::new(),
             unpaused_components: HashSet::new(),
+            instance: None,
         }
     }
 
@@ -292,6 +297,7 @@ impl BlockAggregatedChanges {
             partial_block_index: self.partial_block_index,
             paused_components: self.paused_components.clone(),
             unpaused_components: self.unpaused_components.clone(),
+            instance: self.instance.clone(),
         }
     }
 
@@ -383,6 +389,7 @@ impl BlockAggregatedChanges {
         }
         self.revert = other.revert;
         self.block = other.block;
+        self.instance = other.instance.or(self.instance);
         self
     }
 }
@@ -547,6 +554,7 @@ impl From<dto::BlockAggregatedChanges> for BlockAggregatedChanges {
             partial_block_index: value.partial_block_index,
             paused_components: value.paused_components,
             unpaused_components: value.unpaused_components,
+            instance: value.instance,
         }
     }
 }
@@ -1225,6 +1233,7 @@ impl BlockChanges {
             partial_block_index: self.partial_block_index,
             paused_components: HashSet::new(),
             unpaused_components: HashSet::new(),
+            instance: None,
         })
     }
 
@@ -1868,6 +1877,24 @@ pub mod fixtures {
 
         assert_eq!(merged.paused_components, ids(expected_paused));
         assert_eq!(merged.unpaused_components, ids(expected_unpaused));
+    }
+
+    #[rstest]
+    #[case::named(Some("v2"), "v2")]
+    #[case::absent(None, "v1")]
+    fn test_block_aggregated_changes_merge_and_drop_state_instance(
+        #[case] later: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let of = |instance: Option<&str>| BlockAggregatedChanges {
+            instance: instance.map(str::to_string),
+            ..Default::default()
+        };
+
+        let merged = of(Some("v1")).merge(of(later));
+
+        assert_eq!(merged.instance.as_deref(), Some(expected));
+        assert_eq!(merged.drop_state().instance.as_deref(), Some(expected));
     }
 
     #[test]

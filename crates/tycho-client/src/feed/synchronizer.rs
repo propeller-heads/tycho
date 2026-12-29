@@ -87,6 +87,10 @@ pub enum SynchronizerError {
     #[error("Connection closed")]
     ConnectionClosed,
 
+    /// The extractor switched to the named instance, so the state must be synchronized again.
+    #[error("Extractor switched to instance {0}")]
+    InstanceChanged(String),
+
     /// Internal error that should not happen under normal operation.
     #[error("Internal error: {0}")]
     Internal(String),
@@ -115,7 +119,8 @@ impl SynchronizerError {
             ),
             SynchronizerError::Timeout(_) |
             SynchronizerError::ConnectionError(_) |
-            SynchronizerError::ConnectionClosed => true,
+            SynchronizerError::ConnectionClosed |
+            SynchronizerError::InstanceChanged(_) => true,
             SynchronizerError::ChannelError(_) |
             SynchronizerError::CloseError(_) |
             SynchronizerError::Internal(_) => false,
@@ -157,6 +162,12 @@ pub struct ProtocolStateSynchronizer<R: RPCClient, D: DeltasClient> {
     include_snapshots: bool,
     component_tracker: ComponentTracker<R>,
     last_synced_block: Option<BlockHeader>,
+    /// Instance named by the latest message that named one.
+    instance: Option<String>,
+    /// The extractor changed instance since the last message was sent, so the tracked components
+    /// and the consumer's state belong to another instance. Stays set until a message that starts
+    /// from a snapshot of the new instance is sent.
+    instance_changed: bool,
     timeout: u64,
     include_tvl: bool,
     compression: bool,
@@ -185,8 +196,9 @@ pub struct ProtocolStateSynchronizer<R: RPCClient, D: DeltasClient> {
     /// message, so a failed start attempt does not lose them. The tracker skips the ones a later
     /// message paused again.
     unpaused_while_starting: HashSet<String>,
-    /// Components a restart stopped tracking because they are paused, which no sent message has
-    /// reported as removed yet.
+    /// Components the consumer may have to drop at the next first message: the ones a restart
+    /// stopped tracking because they are paused, and everything the consumer held when the
+    /// extractor changed instance. That message reports the ones not tracked again as removed.
     removed_while_starting: HashMap<String, ProtocolComponent>,
 }
 
@@ -252,6 +264,10 @@ impl<H> StateSyncMessage<H>
 where
     H: HeaderLike,
 {
+    /// Merges `other`, the next message, into this one.
+    ///
+    /// Only for messages that name the same instance. Consumers apply deltas on top of snapshots,
+    /// so the deltas of a former instance would change the snapshot of the next one.
     pub fn merge(mut self, other: Self) -> Self {
         // be careful with removed and snapshots attributes here, these can be ambiguous.
         self.removed_components
@@ -527,6 +543,8 @@ where
             max_retries,
             retry_cooldown,
             last_synced_block: None,
+            instance: None,
+            instance_changed: false,
             timeout,
             include_tvl,
             compression,
@@ -630,7 +648,7 @@ where
                 let mut warned_waiting_for_new_block = false;
                 let mut warned_skipping_synced = false;
                 let mut first_msg = loop {
-                    let msg = select! {
+                    let mut msg = select! {
                         deltas_result = timeout(Duration::from_secs(self.timeout), msg_rx.recv()) => {
                             deltas_result
                                 .map_err(|_elapsed| {
@@ -651,6 +669,7 @@ where
                         }
                     };
 
+                    self.observe_instance(&mut msg);
                     // The server sends each pause once, so record it even from a skipped message.
                     self.component_tracker.record_pause_events(&msg);
                     self.unpaused_while_starting
@@ -721,6 +740,9 @@ where
                 };
 
                 let header: BlockHeader = (&first_msg).into();
+                if self.instance_changed {
+                    self.reload_components().await?;
+                }
                 self.apply_missed_pauses(&header).await?;
                 self.filter_deltas(&mut first_msg);
 
@@ -831,15 +853,28 @@ where
                 break 'init (deltas_msg, header);
             };
 
+            if self.instance_changed {
+                self.complete_instance_change(&mut msg);
+            }
+            // The attempt that is sent may track a component again that an earlier one stopped.
+            let tracked = &self.component_tracker.components;
+            self.removed_while_starting
+                .retain(|id, _| !tracked.contains_key(id));
             msg.removed_components
                 .extend(std::mem::take(&mut self.removed_while_starting));
             self.unpaused_while_starting.clear();
             block_tx.send(Ok(msg)).await?;
             self.last_synced_block = Some(header);
+            self.instance_changed = false;
             loop {
                 select! {
                     deltas_opt = msg_rx.recv() => {
                         if let Some(mut deltas) = deltas_opt {
+                            // The restart takes the snapshot, spread over the clients like after
+                            // a server restart.
+                            if let Some(instance) = self.observe_instance(&mut deltas) {
+                                return Err(SynchronizerError::InstanceChanged(instance));
+                            }
                             let header: BlockHeader = (&deltas).into();
                             debug!(block_number=?header.number, "Received delta message");
 
@@ -1288,7 +1323,8 @@ where
     /// Applies the pauses and unpauses the synchronizer has not acted on before its first message.
     /// They come from the messages consumed while looking for the first block, whose unpauses are
     /// in `unpaused_while_starting`. On a restart after a gap, it also asks the server, because the
-    /// pauses of the missed blocks never reached the client.
+    /// pauses of the missed blocks never reached the client. After an instance change it does not:
+    /// `reload_components` has just asked.
     ///
     /// Starts tracking the unpaused components that pass the filter, and stops tracking the paused
     /// ones. When no snapshot follows the first message, it queues the unpaused components instead,
@@ -1299,7 +1335,10 @@ where
         &mut self,
         first_header: &BlockHeader,
     ) -> Result<(), SynchronizerError> {
-        if self.last_synced_block.is_some() && !self.is_next_expected(first_header) {
+        if self.last_synced_block.is_some() &&
+            !self.instance_changed &&
+            !self.is_next_expected(first_header)
+        {
             let unpaused = self
                 .component_tracker
                 .refresh_paused()
@@ -1329,10 +1368,6 @@ where
             .component_tracker
             .stop_tracking_paused();
         if self.last_synced_block.is_some() {
-            // An earlier attempt may have stopped a component that this attempt tracks again.
-            let tracked = &self.component_tracker.components;
-            self.removed_while_starting
-                .retain(|id, _| !tracked.contains_key(id));
             self.removed_while_starting
                 .extend(removed);
         }
@@ -1371,7 +1406,90 @@ where
         }
     }
 
+    /// Records the instance `msg` names, and returns it if the state held so far may belong to
+    /// another one.
+    ///
+    /// A message without an instance comes from a server that does not send it. It says nothing
+    /// about a change, so the instance of the earlier messages stays the one to compare with.
+    /// `msg` gets that instance, so that the feed sees the same changes when it merges messages.
+    ///
+    /// The first instance named is a change when a message was sent before: that message may come
+    /// from any instance.
+    fn observe_instance(&mut self, msg: &mut BlockAggregatedChanges) -> Option<String> {
+        let Some(incoming) = &msg.instance else {
+            msg.instance.clone_from(&self.instance);
+            return None;
+        };
+        if self.instance.as_ref() == Some(incoming) {
+            return None;
+        }
+        let former = self.instance.replace(incoming.clone());
+        if former.is_none() && self.last_synced_block.is_none() {
+            return None;
+        }
+        // Until a message is sent, a later change finds components the consumer never received.
+        if !self.instance_changed && self.last_synced_block.is_some() {
+            self.removed_while_starting.extend(
+                self.component_tracker
+                    .components
+                    .clone(),
+            );
+        }
+        self.instance_changed = true;
+        // The former instance's pauses and unpauses do not apply to this one.
+        self.component_tracker
+            .forget_pause_events();
+        self.unpaused_while_starting.clear();
+        Some(incoming.clone())
+    }
+
+    /// Replaces the components and the queued snapshots of the former instance with the components
+    /// of the current one.
+    async fn reload_components(&mut self) -> Result<(), SynchronizerError> {
+        self.snapshot_tasks.clear();
+        self.buffered_deltas.clear();
+        self.snapshot_queue.clear();
+        self.component_tracker
+            .initialise_components()
+            .await?;
+        Ok(())
+    }
+
+    /// Makes `msg`, the first message built from the new instance, replace every component of the
+    /// former one.
+    ///
+    /// The server can leave the state of a tracked component out of a snapshot. The consumer would
+    /// apply the new instance's deltas to the state it holds, so such a component is not tracked
+    /// until a background snapshot adds it. Without snapshots, `new_protocol_components` names the
+    /// components of the new instance instead.
+    fn complete_instance_change(&mut self, msg: &mut StateSyncMessage<BlockHeader>) {
+        let components = &self.component_tracker.components;
+        if !self.include_snapshots {
+            if let Some(deltas) = &mut msg.deltas {
+                deltas
+                    .new_protocol_components
+                    .extend(components.clone());
+            }
+            return;
+        }
+        let without_state: Vec<String> = components
+            .keys()
+            .filter(|id| !msg.snapshots.states.contains_key(*id))
+            .cloned()
+            .collect();
+        self.component_tracker
+            .stop_tracking(&without_state);
+        if let Some(deltas) = &mut msg.deltas {
+            self.filter_deltas(deltas);
+        }
+        self.queue_in_backoff(without_state);
+    }
+
+    /// Whether `incoming` continues the state the consumer holds, so no snapshot is needed.
     fn is_next_expected(&self, incoming: &BlockHeader) -> bool {
+        if self.instance_changed {
+            return false;
+        }
         if let Some(block) = self.last_synced_block.as_ref() {
             return incoming.parent_hash == block.hash;
         }
@@ -1542,7 +1660,7 @@ mod test {
             AddressStorageLocation, Block, BlockAggregatedChanges, DCIUpdate, EntryPoint,
             EntryPointWithTracingParams, RPCTracerParams, TracingParams, TracingResult,
         },
-        protocol::{ProtocolComponent, ProtocolComponentState},
+        protocol::{ProtocolComponent, ProtocolComponentState, ProtocolComponentStateDelta},
         token::Token,
         Chain,
     };
@@ -5518,11 +5636,24 @@ mod test {
 
     /// Runs `state_sync` until its first message, then shuts it down.
     async fn first_message(
-        mut state_sync: ProtocolStateSynchronizer<
+        state_sync: ProtocolStateSynchronizer<
             ArcRPCClient<MockRPCClient>,
             ArcDeltasClient<MockDeltasClient>,
         >,
     ) -> StateSyncMessage<BlockHeader> {
+        first_messages(state_sync, 1)
+            .await
+            .remove(0)
+    }
+
+    /// Runs `state_sync` until its first `count` messages, then shuts it down.
+    async fn first_messages(
+        mut state_sync: ProtocolStateSynchronizer<
+            ArcRPCClient<MockRPCClient>,
+            ArcDeltasClient<MockDeltasClient>,
+        >,
+        count: usize,
+    ) -> Vec<StateSyncMessage<BlockHeader>> {
         let (block_tx, mut block_rx) = channel(10);
         let (end_tx, end_rx) = oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
@@ -5530,11 +5661,15 @@ mod test {
                 .state_sync(&block_tx, end_rx, Duration::ZERO)
                 .await
         });
-        let msg = timeout(Duration::from_millis(500), block_rx.recv())
-            .await
-            .expect("Should receive the first message")
-            .expect("Channel should be open")
-            .expect("Should not be an error");
+        let mut msgs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let msg = timeout(Duration::from_millis(500), block_rx.recv())
+                .await
+                .expect("Should receive a message")
+                .expect("Channel should be open")
+                .expect("Should not be an error");
+            msgs.push(msg);
+        }
         #[expect(
             clippy::let_underscore_must_use,
             reason = "the synchronizer may already have exited; the test only requests shutdown"
@@ -5544,7 +5679,7 @@ mod test {
             .await
             .expect("Task should not panic")
             .expect("state sync should end without an error");
-        msg
+        msgs
     }
 
     #[tokio::test]
@@ -5578,6 +5713,461 @@ mod test {
                 .collect::<Vec<_>>(),
             vec!["Pool"]
         );
+    }
+
+    fn instance_block(number: u64, instance: Option<&str>) -> BlockAggregatedChanges {
+        BlockAggregatedChanges {
+            instance: instance.map(str::to_string),
+            ..make_block_changes(number, None)
+        }
+    }
+
+    fn component_of(id: &str, version: &str) -> ProtocolComponent {
+        ProtocolComponent {
+            id: id.to_string(),
+            static_attributes: HashMap::from([(
+                "version".to_string(),
+                Bytes::from(version.as_bytes().to_vec()),
+            )]),
+            ..Default::default()
+        }
+    }
+
+    fn snapshot_of<'a>(components: impl IntoIterator<Item = &'a ProtocolComponent>) -> Snapshot {
+        let states = components
+            .into_iter()
+            .map(|component| {
+                let state = ComponentWithState {
+                    state: ProtocolComponentState::new(
+                        &component.id,
+                        Default::default(),
+                        Default::default(),
+                    ),
+                    component: component.clone(),
+                    component_tvl: None,
+                    entrypoints: vec![],
+                };
+                (component.id.clone(), state)
+            })
+            .collect();
+        Snapshot { states, vm_storage: HashMap::new() }
+    }
+
+    fn components_page(components: Vec<ProtocolComponent>) -> Page<ComponentsWithPauses> {
+        let total = i64::try_from(components.len()).expect("few components");
+        Page::new(none_paused(components), total, 0, 100)
+    }
+
+    /// Mocks a server that holds instance "v2", with the components "kept" and "new". It allows
+    /// one request for the components.
+    fn mock_rpc_of_v2() -> MockRPCClient {
+        let mut rpc_client = make_mock_client();
+        rpc_client
+            .expect_get_protocol_components()
+            .times(..=1)
+            .returning(|_| {
+                Ok(components_page(vec![component_of("kept", "v2"), component_of("new", "v2")]))
+            });
+        rpc_client
+            .expect_get_snapshots()
+            .returning(|request, _, _| Ok(snapshot_of(request.components.values())));
+        rpc_client
+    }
+
+    /// Returns a synchronizer that tracks "kept" and "gone" of an earlier instance.
+    fn sync_with_former_components(
+        rpc_client: MockRPCClient,
+        deltas_client: MockDeltasClient,
+    ) -> ProtocolStateSynchronizer<ArcRPCClient<MockRPCClient>, ArcDeltasClient<MockDeltasClient>>
+    {
+        let mut state_sync =
+            with_mocked_clients(true, false, Some(rpc_client), Some(deltas_client));
+        for id in ["kept", "gone"] {
+            state_sync
+                .component_tracker
+                .components
+                .insert(id.to_string(), component_of(id, "v1"));
+        }
+        state_sync
+    }
+
+    /// Asserts that `msg` replaces "kept" and "gone" with the components of "v2".
+    fn assert_switches_to_v2(msg: &StateSyncMessage<BlockHeader>) {
+        let snapshot_components: HashMap<_, _> = msg
+            .snapshots
+            .states
+            .iter()
+            .map(|(id, state)| (id.as_str(), &state.component))
+            .collect();
+        assert_eq!(
+            snapshot_components,
+            HashMap::from([
+                ("kept", &component_of("kept", "v2")),
+                ("new", &component_of("new", "v2"))
+            ])
+        );
+        assert_eq!(
+            msg.removed_components,
+            HashMap::from([("gone".to_string(), component_of("gone", "v1"))])
+        );
+    }
+
+    /// The first block after a restart follows the last synced one.
+    #[rstest::rstest]
+    #[case::same(Some("v1"), Some("v1"), false)]
+    #[case::changed(Some("v1"), Some("v2"), true)]
+    #[case::absent_to_present(None, Some("v2"), true)]
+    #[case::present_to_absent(Some("v1"), None, false)]
+    #[case::absent(None, None, false)]
+    #[tokio::test]
+    async fn test_restart_on_next_block_with_instance(
+        #[case] synced: Option<&str>,
+        #[case] incoming: Option<&str>,
+        #[case] expect_switch: bool,
+    ) {
+        let deltas_client = mock_deltas_emitting_messages(vec![instance_block(6, incoming)]);
+        let mut state_sync = sync_with_former_components(mock_rpc_of_v2(), deltas_client);
+        state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
+        state_sync.instance = synced.map(str::to_string);
+
+        let msg = first_message(state_sync).await;
+
+        assert_eq!(msg.header.number, 6);
+        let deltas = msg.deltas.as_ref().expect("has deltas");
+        assert_eq!(deltas.instance.as_deref(), incoming.or(synced));
+        if expect_switch {
+            assert_switches_to_v2(&msg);
+        } else {
+            assert_eq!(msg.snapshots, Snapshot::default());
+            assert!(msg.removed_components.is_empty());
+        }
+    }
+
+    /// An absent instance neither counts as a change nor hides one.
+    #[rstest::rstest]
+    #[case::never_named(&[None, None], None)]
+    #[case::first_named(&[None, Some("v1")], None)]
+    #[case::no_longer_named(&[Some("v1"), None, None], None)]
+    #[case::same_after_gap(&[Some("v1"), None, Some("v1")], None)]
+    #[case::changed_after_gap(&[Some("v1"), None, Some("v2")], Some("v2"))]
+    #[case::changed_after_first_named(&[None, Some("v1"), Some("v2")], Some("v2"))]
+    fn test_observe_instance(#[case] named: &[Option<&str>], #[case] expected: Option<&str>) {
+        let mut state_sync = with_mocked_clients(true, false, None, None);
+
+        let mut observed = None;
+        for instance in named {
+            observed = state_sync.observe_instance(&mut instance_block(1, *instance));
+        }
+
+        assert_eq!(observed.as_deref(), expected);
+        assert_eq!(state_sync.instance_changed, expected.is_some());
+    }
+
+    /// The instance changes between two consecutive blocks of a running subscription. The client
+    /// must not forward a delta of "v2" before the snapshot of "v2". The last subscription
+    /// continues from the next block of the same instance, so it needs no snapshot.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn test_instance_change_in_running_subscription() {
+        let mut deltas_client = MockDeltasClient::new();
+        let v2_blocks = |numbers: std::ops::RangeInclusive<u64>| {
+            numbers
+                .map(|number| instance_block(number, Some("v2")))
+                .collect()
+        };
+        let subscriptions: [Vec<_>; 3] = [
+            vec![
+                instance_block(6, Some("v1")),
+                instance_block(7, Some("v1")),
+                instance_block(8, Some("v2")),
+                instance_block(9, Some("v2")),
+            ],
+            v2_blocks(9..=80),
+            v2_blocks(81..=82),
+        ];
+        for messages in subscriptions {
+            let (tx, rx) = channel(1);
+            deltas_client
+                .expect_subscribe()
+                .times(1)
+                .return_once(move |_, _| {
+                    tokio::spawn(async move {
+                        for message in messages {
+                            if tx.send(message).await.is_err() {
+                                return;
+                            }
+                            sleep(Duration::from_secs(1)).await;
+                        }
+                    });
+                    Ok((Uuid::default(), rx))
+                });
+        }
+        deltas_client
+            .expect_unsubscribe()
+            .returning(|_| Ok(()));
+        let mut state_sync = sync_with_former_components(mock_rpc_of_v2(), deltas_client);
+        state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
+        state_sync.instance = Some("v1".to_string());
+
+        let (handle, mut block_rx) = state_sync.start().await;
+        let (join_handle, close_tx) = handle.split();
+        let mut msgs = Vec::new();
+        loop {
+            let msg = timeout(Duration::from_secs(100), block_rx.recv())
+                .await
+                .expect("Should receive a message")
+                .expect("Channel should be open")
+                .expect("Should not be an error");
+            let is_last = msg.header.number == 82;
+            msgs.push(msg);
+            if is_last {
+                break;
+            }
+        }
+        close_tx
+            .send(())
+            .expect("the synchronizer still runs");
+        join_handle
+            .await
+            .expect("Task should not panic");
+
+        for (index, msg) in msgs.iter().enumerate() {
+            let instance = msg
+                .deltas
+                .as_ref()
+                .and_then(|deltas| deltas.instance.as_deref());
+            assert_eq!(instance, Some(if index < 2 { "v1" } else { "v2" }));
+            if index == 2 {
+                assert_switches_to_v2(msg);
+            } else {
+                assert_eq!(msg.snapshots, Snapshot::default());
+                assert!(msg.removed_components.is_empty());
+            }
+        }
+    }
+
+    /// On the first start the consumer holds nothing, but the synchronizer already loaded the
+    /// components. The skipped message names "v1" and pauses "kept", which "v2" does not. It
+    /// also unpauses "gone", which "v2" does not have: the client must not ask for it.
+    #[tokio::test]
+    async fn test_instance_change_before_first_message() {
+        let mut skipped = instance_block(1, Some("v1"));
+        skipped.partial_block_index = Some(0);
+        skipped.paused_components = HashSet::from(["kept".to_string()]);
+        skipped.unpaused_components = HashSet::from(["gone".to_string()]);
+        let mut first = instance_block(2, Some("v2"));
+        first.partial_block_index = Some(0);
+        let deltas_client = mock_deltas_emitting_messages(vec![skipped, first]);
+        let state_sync =
+            sync_with_former_components(mock_rpc_of_v2(), deltas_client).with_partial_blocks(true);
+
+        let msg = first_message(state_sync).await;
+
+        let mut ids: Vec<_> = msg.snapshots.states.keys().collect();
+        ids.sort();
+        assert_eq!(ids, vec!["kept", "new"]);
+        assert!(msg.removed_components.is_empty());
+    }
+
+    /// The first snapshot request after the change fails, and the server lists other components
+    /// when the next block retries. The removed components are the ones the consumer holds, not
+    /// the ones of the failed attempt.
+    #[rstest::rstest]
+    #[case::same_instance("v2")]
+    #[case::changed_again("v3")]
+    #[tokio::test]
+    async fn test_instance_change_with_stale_snapshot_block(#[case] retried: &str) {
+        let mut rpc_client = make_mock_client();
+        let mut listings = vec![
+            vec![component_of("new", "v2")],
+            vec![component_of("kept", "v2"), component_of("unsent", "v2")],
+        ];
+        rpc_client
+            .expect_get_protocol_components()
+            .times(2)
+            .returning(move |_| Ok(components_page(listings.pop().expect("two requests"))));
+        rpc_client
+            .expect_get_snapshots()
+            .times(1)
+            .returning(|_, _, _| Err(RPCError::StaleBlock("too old".to_string())));
+        rpc_client
+            .expect_get_snapshots()
+            .returning(|request, _, _| Ok(snapshot_of(request.components.values())));
+        let deltas_client = mock_deltas_emitting_messages(vec![
+            instance_block(6, Some("v2")),
+            instance_block(7, Some(retried)),
+        ]);
+        let mut state_sync = sync_with_former_components(rpc_client, deltas_client);
+        state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
+        state_sync.instance = Some("v1".to_string());
+
+        let msg = first_message(state_sync).await;
+
+        assert_eq!(msg.header.number, 7);
+        assert_eq!(msg.snapshots, snapshot_of(&[component_of("new", "v2")]));
+        assert_eq!(
+            msg.removed_components,
+            HashMap::from([
+                ("kept".to_string(), component_of("kept", "v1")),
+                ("gone".to_string(), component_of("gone", "v1"))
+            ])
+        );
+    }
+
+    /// The snapshot after the change leaves out "kept", and every block changes it. The consumer
+    /// must drop "kept" and receive no delta of it before its background snapshot. A component
+    /// that never gets a state is requested in the background once.
+    #[rstest::rstest]
+    #[case::state_available_later(true)]
+    #[case::never_a_state(false)]
+    #[tokio::test]
+    async fn test_instance_change_with_incomplete_snapshot(#[case] available_later: bool) {
+        let mut rpc_client = make_mock_client();
+        rpc_client
+            .expect_get_protocol_components()
+            .returning(|request| {
+                let components = [component_of("kept", "v2"), component_of("new", "v2")]
+                    .into_iter()
+                    .filter(|component| {
+                        request
+                            .component_ids()
+                            .is_none_or(|ids| ids.contains(&component.id))
+                    })
+                    .collect();
+                Ok(components_page(components))
+            });
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        rpc_client
+            .expect_get_snapshots()
+            .returning(move |request, _, _| {
+                let mut recorded = recorded.lock().unwrap();
+                let mut ids: Vec<_> = request
+                    .components
+                    .keys()
+                    .cloned()
+                    .collect();
+                ids.sort();
+                recorded.push(ids);
+                let has_kept = available_later && recorded.len() > 1;
+                let components = request.components.values();
+                Ok(snapshot_of(components.filter(|component| has_kept || component.id != "kept")))
+            });
+        let blocks = (6..=10)
+            .map(|number| {
+                let mut block = instance_block(number, Some("v2"));
+                for id in ["kept", "new"] {
+                    block
+                        .state_deltas
+                        .insert(id.to_string(), ProtocolComponentStateDelta::default());
+                }
+                block
+            })
+            .collect();
+        let mut state_sync =
+            sync_with_former_components(rpc_client, mock_deltas_emitting_messages(blocks));
+        state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
+        state_sync.instance = Some("v1".to_string());
+
+        let msgs = first_messages(state_sync, 5).await;
+
+        assert_eq!(msgs[0].snapshots, snapshot_of(&[component_of("new", "v2")]));
+        assert_eq!(
+            msgs[0].removed_components,
+            HashMap::from([
+                ("kept".to_string(), component_of("kept", "v1")),
+                ("gone".to_string(), component_of("gone", "v1"))
+            ])
+        );
+        let mut added = false;
+        for msg in &msgs {
+            let deltas = msg.deltas.as_ref().expect("has deltas");
+            assert!(deltas.state_deltas.contains_key("new"));
+            added |= msg
+                .snapshots
+                .states
+                .contains_key("kept");
+            if available_later {
+                assert_eq!(deltas.state_deltas.contains_key("kept"), added);
+            }
+        }
+        assert_eq!(added, available_later);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![vec!["kept".to_string(), "new".to_string()], vec!["kept".to_string()]]
+        );
+    }
+
+    /// Without snapshots, the first message of the new instance names its components.
+    #[rstest::rstest]
+    #[case::same("v1", false)]
+    #[case::changed("v2", true)]
+    #[tokio::test]
+    async fn test_no_state_restart_with_instance(
+        #[case] incoming: &str,
+        #[case] expect_switch: bool,
+    ) {
+        let mut rpc_client = make_mock_client();
+        rpc_client
+            .expect_get_protocol_components()
+            .returning(|_| {
+                Ok(components_page(vec![component_of("kept", "v2"), component_of("new", "v2")]))
+            });
+        rpc_client
+            .expect_get_snapshots()
+            .never();
+        let deltas_client = mock_deltas_emitting_messages(vec![instance_block(6, Some(incoming))]);
+        let mut state_sync = sync_with_former_components(rpc_client, deltas_client);
+        state_sync.include_snapshots = false;
+        state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
+        state_sync.instance = Some("v1".to_string());
+
+        let msg = first_message(state_sync).await;
+
+        let named = msg
+            .deltas
+            .expect("has deltas")
+            .new_protocol_components;
+        if expect_switch {
+            assert_eq!(
+                named,
+                HashMap::from([
+                    ("kept".to_string(), component_of("kept", "v2")),
+                    ("new".to_string(), component_of("new", "v2"))
+                ])
+            );
+            assert_eq!(
+                msg.removed_components,
+                HashMap::from([("gone".to_string(), component_of("gone", "v1"))])
+            );
+        } else {
+            assert!(named.is_empty());
+            assert!(msg.removed_components.is_empty());
+        }
+    }
+
+    /// A background snapshot of the former instance finishes after the change.
+    #[tokio::test]
+    async fn test_instance_change_drops_background_snapshots() {
+        let deltas_client = mock_deltas_emitting_messages(vec![
+            instance_block(6, Some("v2")),
+            instance_block(7, Some("v2")),
+        ]);
+        let mut state_sync = sync_with_former_components(mock_rpc_of_v2(), deltas_client);
+        state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
+        state_sync.instance = Some("v1".to_string());
+        let (task, result_tx) = snapshot_task_in_flight("late");
+        state_sync.snapshot_tasks.push(task);
+        assert!(
+            result_tx
+                .send(Ok(fetch_result("late", &[])))
+                .is_ok(),
+            "the task waits for its result"
+        );
+
+        let msgs = first_messages(state_sync, 2).await;
+
+        assert_switches_to_v2(&msgs[0]);
+        assert_eq!(msgs[1].snapshots, Snapshot::default());
     }
 
     /// A skipped message unpauses "pool". With `re_paused`, a later skipped message pauses it
