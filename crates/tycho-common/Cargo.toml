@@ -17,6 +17,7 @@ rust-version = "1.87.0"
 [dependencies]
 # TODO: eventually remove this dependency, currently used only by hex_bytes.
 serde.workspace = true
+serde_with.workspace = true
 diesel = { workspace = true, optional = true }
 thiserror.workspace = true
 hex.workspace = true

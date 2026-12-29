@@ -124,6 +124,12 @@ Spot: A get_amount_out branch returning `self.clone_box()` for an operation that
 Applies: rust, rust-test · look first at lines matching `new_state|clone|amount_out|swap|balance|reserve|deplet|state`
 Checked by: ast-grep `get-amount-out-unchanged-new-state`
 
+### simulation-delta-path-tested-through-decoder
+A native state's delta_transition is tested through `TychoStreamDecoder` for every update shape the decoder sends it: attributes only, balances only (which arrives as `ProtocolStateDelta::default()` with an empty `component_id`), both, and a pending block; each test checks that the state's attributes and balances change.
+Why: The strict range runs decode a fresh snapshot at every checked block and never apply deltas, so a state that ignores one update shape passes them all and goes stale in production after its first ordinary swap block.
+Spot: A new native state whose delta tests build the delta by hand with `component_id` set; balances looked up by `delta.component_id` instead of the state's own id; no test feeding a balance-only block through the decoder.
+Applies: rust, rust-test · look first at lines matching `delta_transition|component_balances|component_id|ProtocolStateDelta|TychoStreamDecoder`
+
 ### simulation-mutable-conditions-in-state
 Conditions that can change after a component is admitted (incentives, pauses, venue flags) are enforced in the state or adapter on every update (e.g. get_limits returns [0,0]), not by a client-side inclusion filter.
 Why: Client-side filters run only on snapshots: a pool that gains the condition later stays in the stream with every quote reverting, and one filtered at startup is never readmitted.

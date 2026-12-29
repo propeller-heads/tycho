@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fmt::Debug, ops::Range, sync::LazyLock};
+use std::{collections::HashMap, fmt::Debug, ops::Range};
 
 use alloy::{
     core::sol,
@@ -22,7 +22,7 @@ use crate::evm::{
             utils::get_storage_slot_index_at_key,
         },
     },
-    simulation::{SimulationEngine, SimulationParameters},
+    simulation::{BlockEnvOverrides, SimulationEngine, SimulationParameters},
     ContractCompiler, SlotId,
 };
 
@@ -37,11 +37,13 @@ sol! {
 }
 
 /// Base slots of the share-balance mapping in the vault layouts in use: a plain Solidity mapping
-/// declared among the first ten slots (sDAI at 1, sUSDS and sUSDC at 2, the Spark vaults at 9).
+/// declared among the first ten slots (sDAI at 1, sUSDS, sUSDC and stUSDS at 2, the Spark vaults
+/// at 9).
 const SHARE_BALANCE_MAPPING_SLOTS: Range<u64> = 0..10;
 
-/// Marker written into the candidate balance slots; far above any real share balance.
-static BALANCE_SLOT_SENTINEL: LazyLock<U256> = LazyLock::new(|| U256::from(0x5e17_1e10_u64) << 160);
+/// Marker written into the candidate balance slots, `0x5e171e10 << 160`: far above any real share
+/// balance.
+const BALANCE_SLOT_SENTINEL: U256 = U256::from_limbs([0, 0, 0x5e17_1e10_0000_0000, 0]);
 
 #[expect(
     clippy::needless_pass_by_value,
@@ -57,31 +59,42 @@ where
     <D as DatabaseRef>::Error: Debug,
     <D as EngineDatabaseInterface>::Error: Debug,
 {
-    let total_supply = simulate_and_decode_call(
-        &vm_engine,
-        pool,
-        AlloyAddress::ZERO,
-        &totalSupplyCall {},
-        None,
-        "totalSupply",
-    )?;
+    decode_at(pool, asset_token, share_token, &vm_engine, None)
+}
 
-    let share_price = simulate_and_decode_call(
-        &vm_engine,
-        pool,
+/// Reads the vault as of `timestamp`, or as of the engine's block when it is `None`.
+///
+/// The rates and limits of vaults like sUSDS and stUSDS accrue per second, and their getters
+/// accrue them to `block.timestamp` on read.
+pub(super) fn decode_at<D: EngineDatabaseInterface + Clone + Debug>(
+    pool: &Address,
+    asset_token: &Token,
+    share_token: &Token,
+    vm_engine: &SimulationEngine<D>,
+    timestamp: Option<u64>,
+) -> Result<ERC4626State, SimulationError>
+where
+    <D as DatabaseRef>::Error: Debug,
+    <D as EngineDatabaseInterface>::Error: Debug,
+{
+    let vault = Vault {
+        engine: vm_engine,
+        address: pool,
+        block: timestamp
+            .map(|timestamp| BlockEnvOverrides { number: None, timestamp: Some(timestamp) }),
+    };
+    let total_supply = vault.call(AlloyAddress::ZERO, &totalSupplyCall {}, None)?;
+
+    let share_price = vault.call(
         AlloyAddress::ZERO,
         &convertToAssetsCall { shares: U256::from(10).pow(U256::from(share_token.decimals)) },
         None,
-        "convertToAssets",
     )?;
 
-    let asset_price = simulate_and_decode_call(
-        &vm_engine,
-        pool,
+    let asset_price = vault.call(
         AlloyAddress::ZERO,
         &convertToSharesCall { assets: U256::from(10).pow(U256::from(asset_token.decimals)) },
         None,
-        "convertToShares",
     )?;
 
     vm_engine
@@ -109,16 +122,9 @@ where
 
     // Assume the caller has sufficient tokens. In simulation we only care about
     // the protocol limits, not the caller’s actual token balance.
-    let max_deposit = simulate_and_decode_call(
-        &vm_engine,
-        pool,
-        caller,
-        &maxDepositCall { caller },
-        Some(token_overwrites),
-        "maxDeposit",
-    )?;
+    let max_deposit = vault.call(caller, &maxDepositCall { caller }, Some(token_overwrites))?;
 
-    let max_redeem = read_max_redeem(&vm_engine, pool, caller, total_supply)?;
+    let max_redeem = read_max_redeem(&vault, caller, total_supply)?;
 
     Ok(ERC4626State::new(
         pool,
@@ -131,14 +137,60 @@ where
     ))
 }
 
+/// One vault, called at one block.
+struct Vault<'a, D: EngineDatabaseInterface + Clone + Debug>
+where
+    <D as DatabaseRef>::Error: Debug,
+    <D as EngineDatabaseInterface>::Error: Debug,
+{
+    engine: &'a SimulationEngine<D>,
+    address: &'a Address,
+    block: Option<BlockEnvOverrides>,
+}
+
+impl<D: EngineDatabaseInterface + Clone + Debug> Vault<'_, D>
+where
+    <D as DatabaseRef>::Error: Debug,
+    <D as EngineDatabaseInterface>::Error: Debug,
+{
+    fn call<Call, Ret>(
+        &self,
+        caller: AlloyAddress,
+        call: &Call,
+        overrides: Option<HashMap<AlloyAddress, Overwrites>>,
+    ) -> Result<Ret, SimulationError>
+    where
+        Call: SolCall<Return = Ret>,
+    {
+        let params = SimulationParameters {
+            caller,
+            to: AlloyAddress::from_bytes(self.address),
+            data: call.abi_encode(),
+            overrides,
+            block_overrides: self.block.clone(),
+            ..Default::default()
+        };
+
+        let res = self
+            .engine
+            .simulate(&params)
+            .map_err(|e| {
+                SimulationError::FatalError(format!("{} simulate failed: {e}", Call::SIGNATURE))
+            })?;
+
+        Call::abi_decode_returns(res.result.as_ref()).map_err(|e| {
+            SimulationError::FatalError(format!("{} decode failed: {e}", Call::SIGNATURE))
+        })
+    }
+}
+
 /// Returns the most shares the vault lets one owner redeem: idle liquidity, a utilization cap or a
 /// pause, whichever binds.
 ///
 /// `maxRedeem(owner)` is also capped by the owner's share balance, so it is read for an `owner`
 /// holding the whole `total_supply`.
 fn read_max_redeem<D: EngineDatabaseInterface + Clone + Debug>(
-    vm_engine: &SimulationEngine<D>,
-    pool: &Address,
+    vault: &Vault<'_, D>,
     owner: AlloyAddress,
     total_supply: U256,
 ) -> Result<U256, SimulationError>
@@ -146,19 +198,12 @@ where
     <D as DatabaseRef>::Error: Debug,
     <D as EngineDatabaseInterface>::Error: Debug,
 {
-    let balance_slot = find_share_balance_slot(vm_engine, pool, owner)?;
+    let balance_slot = find_share_balance_slot(vault, owner)?;
     let whole_supply_overrides = HashMap::from([(
-        AlloyAddress::from_bytes(pool),
+        AlloyAddress::from_bytes(vault.address),
         HashMap::from([(balance_slot, total_supply)]),
     )]);
-    simulate_and_decode_call(
-        vm_engine,
-        pool,
-        owner,
-        &maxRedeemCall { owner },
-        Some(whole_supply_overrides),
-        "maxRedeem",
-    )
+    vault.call(owner, &maxRedeemCall { owner }, Some(whole_supply_overrides))
 }
 
 /// Returns the storage slot of the vault holding `owner`'s share balance.
@@ -167,8 +212,7 @@ where
 /// base slot in `SHARE_BALANCE_MAPPING_SLOTS` and reads it back through `balanceOf`, in a single
 /// call. Fails when `balanceOf` returns none of them.
 fn find_share_balance_slot<D: EngineDatabaseInterface + Clone + Debug>(
-    vm_engine: &SimulationEngine<D>,
-    pool: &Address,
+    vault: &Vault<'_, D>,
     owner: AlloyAddress,
 ) -> Result<SlotId, SimulationError>
 where
@@ -181,56 +225,27 @@ where
     let mut candidates: Overwrites = HashMap::new();
     for mapping_slot in SHARE_BALANCE_MAPPING_SLOTS {
         candidates
-            .insert(balance_slot(mapping_slot), *BALANCE_SLOT_SENTINEL + U256::from(mapping_slot));
+            .insert(balance_slot(mapping_slot), BALANCE_SLOT_SENTINEL + U256::from(mapping_slot));
     }
-    let balance: U256 = simulate_and_decode_call(
-        vm_engine,
-        pool,
+    let balance: U256 = vault.call(
         owner,
         &balanceOfCall { owner },
-        Some(HashMap::from([(AlloyAddress::from_bytes(pool), candidates)])),
-        "balanceOf",
+        Some(HashMap::from([(AlloyAddress::from_bytes(vault.address), candidates)])),
     )?;
 
     balance
-        .checked_sub(*BALANCE_SLOT_SENTINEL)
+        .checked_sub(BALANCE_SLOT_SENTINEL)
         .and_then(|offset| u64::try_from(offset).ok())
         .filter(|mapping_slot| SHARE_BALANCE_MAPPING_SLOTS.contains(mapping_slot))
         .map(balance_slot)
         .ok_or_else(|| {
             SimulationError::FatalError(format!(
-                "Vault {pool}: balanceOf returned {balance}, none of the sentinels written into a \
+                "Vault {}: balanceOf returned {balance}, none of the sentinels written into a \
                  Solidity mapping at base slots {SHARE_BALANCE_MAPPING_SLOTS:?}; its share \
-                 balances are stored elsewhere or transformed on read"
+                 balances are stored elsewhere or transformed on read",
+                vault.address
             ))
         })
-}
-
-fn simulate_and_decode_call<D, Call, Ret>(
-    vm_engine: &SimulationEngine<D>,
-    pool: &Address,
-    caller: AlloyAddress,
-    call: &Call,
-    overrides: Option<HashMap<AlloyAddress, Overwrites>>,
-    method: &str,
-) -> Result<Ret, SimulationError>
-where
-    D: EngineDatabaseInterface + Clone + Debug,
-    <D as DatabaseRef>::Error: Debug,
-    <D as EngineDatabaseInterface>::Error: Debug,
-    Call: SolCall<Return = Ret>,
-{
-    let data = call.abi_encode();
-    let to = AlloyAddress::from_bytes(pool);
-
-    let params = SimulationParameters { caller, to, data, overrides, ..Default::default() };
-
-    let res = vm_engine
-        .simulate(&params)
-        .map_err(|e| SimulationError::FatalError(format!("{method} simulate failed: {e}")))?;
-
-    Call::abi_decode_returns(res.result.as_ref())
-        .map_err(|e| SimulationError::FatalError(format!("{method} decode failed: {e}")))
 }
 
 #[cfg(test)]
@@ -248,7 +263,7 @@ mod test {
         Bytes,
     };
 
-    use super::{decode_from_vm, find_share_balance_slot};
+    use super::{decode_at, decode_from_vm, find_share_balance_slot, Vault};
     use crate::evm::{
         engine_db::{
             engine_db_interface::EngineDatabaseInterface,
@@ -286,7 +301,7 @@ mod test {
 
     #[rstest]
     #[case::sdai(1)]
-    #[case::susds_susdc(2)]
+    #[case::susds_susdc_stusds(2)]
     #[case::spark(9)]
     fn test_find_share_balance_slot_in_solidity_mapping(#[case] mapping_slot: u8) {
         // Returns `sload(keccak256(abi.encode(calldataload(4), mapping_slot)))`: a `balanceOf`
@@ -318,8 +333,9 @@ mod test {
             0x00,
             0xf3, // RETURN(0, 32)
         ]);
-        let slot = find_share_balance_slot(&engine, &Bytes::from_str(VAULT).unwrap(), OWNER)
-            .expect("a known layout");
+        let address = Bytes::from_str(VAULT).unwrap();
+        let vault = Vault { engine: &engine, address: &address, block: None };
+        let slot = find_share_balance_slot(&vault, OWNER).expect("a known layout");
 
         assert_eq!(
             slot,
@@ -339,7 +355,9 @@ mod test {
             0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN(0, 32)
         ]);
 
-        let result = find_share_balance_slot(&engine, &Bytes::from_str(VAULT).unwrap(), OWNER);
+        let address = Bytes::from_str(VAULT).unwrap();
+        let vault = Vault { engine: &engine, address: &address, block: None };
+        let result = find_share_balance_slot(&vault, OWNER);
 
         let Err(err) = result else { panic!("found a slot in a vault without balances") };
         assert!(
@@ -392,6 +410,18 @@ mod test {
         .expect("decoding failed");
     }
 
+    fn block_26332682() -> BlockHeader {
+        BlockHeader {
+            number: 26332682,
+            hash: Bytes::from_str(
+                "0xaf14ba2c3bc28c67197fbf5b38f3e2f3aed42b174f86e612ea219308a670a2bd",
+            )
+            .unwrap(),
+            timestamp: 1793689739,
+            ..Default::default()
+        }
+    }
+
     /// The redeem limit decoded at block 26332682 equals the vault's `maxRedeem` for an owner of
     /// the whole supply, read from chain at that block.
     #[rstest]
@@ -402,6 +432,14 @@ mod test {
         "0xfe6eb3b609a7c8352a241f7f3a21cea4e9209b8f",
         "spETH",
         2_374_640_878_418_395_742_859
+    )]
+    #[case::stusds_unused_funds(
+        // 10.7% of the 166.9M stUSDS supply: the rest is lent to Lockstake borrowers.
+        "0xdc035d45d973e3ec169d2276ddab16f1e407384f",
+        "USDS",
+        "0x99cd4ec3f88a45940936f469e4bb72a2a701eeb9",
+        "stUSDS",
+        17_863_966_528_431_831_941_791_025
     )]
     #[case::susds_whole_supply(
         "0xdc035d45d973e3ec169d2276ddab16f1e407384f",
@@ -420,22 +458,48 @@ mod test {
     ) {
         let asset = token(asset, asset_symbol, 18);
         let share = token(vault, symbol, 18);
-        let block = BlockHeader {
-            number: 26332682,
-            hash: Bytes::from_str(
-                "0xaf14ba2c3bc28c67197fbf5b38f3e2f3aed42b174f86e612ea219308a670a2bd",
-            )
-            .unwrap(),
-            timestamp: 1793689739,
-            ..Default::default()
-        };
 
-        let state =
-            decode_from_vm(&Bytes::from_str(vault).unwrap(), &asset, &share, rpc_engine(block))
-                .expect("decoding failed");
+        let state = decode_from_vm(
+            &Bytes::from_str(vault).unwrap(),
+            &asset,
+            &share,
+            rpc_engine(block_26332682()),
+        )
+        .expect("decoding failed");
 
         let (max_shares_in, _) = state
             .get_limits(share.address, asset.address)
+            .expect("limits");
+        assert_eq!(max_shares_in, BigUint::from(expected));
+    }
+
+    /// stUSDS's redeem limit read at a later timestamp equals its `maxRedeem` on chain with the
+    /// block time overridden: Lockstake debt accrues per second and takes unused funds with it.
+    #[rstest]
+    #[case::same_block(0, 17_863_966_528_431_831_941_791_025)]
+    #[case::next_block(12, 17_863_965_996_607_504_775_290_834)]
+    #[case::an_hour_later(3600, 17_863_806_981_048_561_434_723_230)]
+    #[ignore = "Requires RPC_URL to be set in environment variables or .env file"]
+    fn test_redeem_limit_accrues_to_the_given_timestamp(
+        #[case] elapsed: u64,
+        #[case] expected: u128,
+    ) {
+        let usds = token("0xdc035d45d973e3ec169d2276ddab16f1e407384f", "USDS", 18);
+        let stusds = token("0x99cd4ec3f88a45940936f469e4bb72a2a701eeb9", "stUSDS", 18);
+        let block = block_26332682();
+        let timestamp = block.timestamp;
+
+        let state = decode_at(
+            &stusds.address,
+            &usds,
+            &stusds,
+            &rpc_engine(block),
+            Some(timestamp + elapsed),
+        )
+        .expect("decoding failed");
+
+        let (max_shares_in, _) = state
+            .get_limits(stusds.address, usds.address)
             .expect("limits");
         assert_eq!(max_shares_in, BigUint::from(expected));
     }

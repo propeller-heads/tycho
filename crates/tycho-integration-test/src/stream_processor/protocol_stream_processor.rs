@@ -17,9 +17,7 @@ use tycho_simulation::{
             aero_basic::state::AeroBasicState,
             aerodrome_slipstreams::state::AerodromeSlipstreamsState,
             aerodrome_v1::state::AerodromeV1State,
-            balancer_v3::BalancerV3State,
             biconomy::BiconomyState,
-            cowamm::state::CowAMMState,
             curve::CurveState,
             dodo_amm_v2::state::DodoAmmV2State,
             dollarstore::state::DollarStoreState,
@@ -283,7 +281,6 @@ impl ProtocolStreamProcessor {
                 "vm:maverick_v2".to_string(),
                 "fluid_v1".to_string(),
                 "erc4626".to_string(),
-                "cowamm".to_string(),
                 "ekubo_v3".to_string(),
                 "rocketpool".to_string(),
                 "sky".to_string(),
@@ -291,13 +288,12 @@ impl ProtocolStreamProcessor {
                 "etherfi".to_string(),
                 "vm:liquidityparty".to_string(),
                 "vm:fermiswap".to_string(),
-                "vm:bopamm".to_string(),
                 "ring_swap_v2".to_string(),
-                "vm:balancer_v3".to_string(),
                 "aero_cl".to_string(),
                 "aero_basic".to_string(),
                 "dodo_amm_v2".to_string(),
                 "dollarstore".to_string(),
+                "lista_v3".to_string(),
             ],
             Chain::Base => vec![
                 "uniswap_v2".to_string(),
@@ -327,6 +323,7 @@ impl ProtocolStreamProcessor {
                 "lunarbase".to_string(),
                 "pancakeswap_infinity_bin".to_string(),
                 "dodo_amm_v2".to_string(),
+                "lista_v3".to_string(),
             ],
             Chain::Unichain => {
                 vec![
@@ -408,7 +405,7 @@ impl ProtocolStreamProcessor {
                 );
             }
             "uniswap_v3" | "sushiswap_v3" | "robinswap_v3" | "gigadex_v3" | "pancakeswap_v3" |
-            "swaphood_v3" | "kleos_v3" | "elyspump_v3" | "stockiumswap_v3" => {
+            "swaphood_v3" | "kleos_v3" | "elyspump_v3" | "stockiumswap_v3" | "lista_v3" => {
                 stream = stream.exchange::<UniswapV3State>(protocol, tvl_filter.clone(), None);
             }
             "vm:balancer_v2" => {
@@ -508,9 +505,6 @@ impl ProtocolStreamProcessor {
             "etherfi" => {
                 stream = stream.exchange::<EtherfiState>("etherfi", tvl_filter.clone(), None);
             }
-            "cowamm" => {
-                stream = stream.exchange::<CowAMMState>("cowamm", tvl_filter.clone(), None);
-            }
             "vm:liquidityparty" => {
                 stream = stream.exchange::<EVMPoolState<PreCachedDB>>(
                     "vm:liquidityparty",
@@ -543,13 +537,6 @@ impl ProtocolStreamProcessor {
                     None,
                 );
             }
-            "vm:bopamm" => {
-                stream = stream.exchange::<EVMPoolState<PreCachedDB>>(
-                    "vm:bopamm",
-                    tvl_filter.clone(),
-                    None,
-                );
-            }
             "dollarstore" => {
                 stream =
                     stream.exchange::<DollarStoreState>("dollarstore", tvl_filter.clone(), None);
@@ -563,10 +550,6 @@ impl ProtocolStreamProcessor {
             "ring_swap_v2" => {
                 stream =
                     stream.exchange::<RingSwapV2State>("ring_swap_v2", tvl_filter.clone(), None);
-            }
-            "vm:balancer_v3" => {
-                stream =
-                    stream.exchange::<BalancerV3State>("vm:balancer_v3", tvl_filter.clone(), None);
             }
             _ => {
                 return Err(miette::miette!("Unknown protocol: {}", protocol));

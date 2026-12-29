@@ -1,0 +1,56 @@
+{
+  "ethereum": {
+    "active_from": "2026-12-24T14:20:00Z",
+    "executors": {
+      "uniswap_v4": "0x2C3464a4fCfDfCC5BC9E940bcd7a0F16F82d32aC",
+      "ekubo_v2": "0x42B65624941531830A09267419ABf2d02bCcad40"
+    }
+  },
+  "base": {
+    "active_from": "2026-12-24T14:20:00Z",
+    "executors": {
+      "uniswap_v4": "0xb962202bb6cd6F20592EbdE25Aba881D1059DE17",
+      "rfq:aqua0": "0xb962202bb6cd6F20592EbdE25Aba881D1059DE17"
+    }
+  },
+  "unichain": {
+    "active_from": "2026-12-24T14:30:00Z",
+    "executors": {
+      "uniswap_v4": "0x229DeD817D644369809E8762c1C981676400C3Db"
+    }
+  },
+  "arbitrum": {
+    "active_from": "2026-12-24T14:20:00Z",
+    "executors": {
+      "uniswap_v4": "0x6C83CdcfE8c83be03d3d894865210c8244d329c5",
+      "rfq:aqua0": "0x6C83CdcfE8c83be03d3d894865210c8244d329c5"
+    }
+  },
+  "bsc": {
+    "active_from": "2026-12-24T14:20:00Z",
+    "executors": {
+      "uniswap_v4": "0x14A0925B3e3feb14C3247B8C73F8a350C204E8e2"
+    }
+  },
+  "polygon": {
+    "active_from": "2026-12-24T17:00:00Z",
+    "executors": {
+      "uniswap_v4": "0xEfB5E141e4079BcaB253eB45a5937bEf2F067514",
+      "rfq:aqua0": "0xEfB5E141e4079BcaB253eB45a5937bEf2F067514"
+    }
+  },
+  "robinhood": {
+    "active_from": "2026-12-24T14:20:00Z",
+    "executors": {
+      "uniswap_v4": "0x246877684AD7792738B0067247bc94df789e32c7",
+      "rfq:aqua0": "0x246877684AD7792738B0067247bc94df789e32c7"
+    }
+  },
+  "arc": {
+    "active_from": "2026-12-24T14:40:00Z",
+    "executors": {
+      "uniswap_v4": "0x568e605530922c23e41766A7102aa79776B5ecf7",
+      "rfq:aqua0": "0x568e605530922c23e41766A7102aa79776B5ecf7"
+    }
+  }
+}

@@ -34,7 +34,6 @@ cargo run --example use_serialized_state
 | RocketPool | `RocketPoolState` |
 | ERC4626 Vaults | `ERC4626State` |
 | Fluid V1 | `FluidV1` |
-| CoW AMM | `CowAmmState` |
 | Ekubo | `EkuboState` |
 | Ekubo V3 | `EkuboV3State` |
 

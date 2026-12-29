@@ -4,6 +4,9 @@ protocol_type_names:
   - "erc4626"
 module_name: "map_protocol_changes"
 skip_balance_check: true
+# The MakerDAO Vat, which stUSDS reads; the Readme's Deployment section requires it.
+dci_blacklist_addresses:
+  - "0x35d1b3f3d7966a1dfe207aa4514c12a259a0492b"
 initialized_accounts:
 tests:
   - name: test_spUSDC
@@ -50,7 +53,7 @@ tests:
 
   - name: test_sUSDS
     start_block: 20677434
-    stop_block: 20727434
+    stop_block: 20780000
     expected_components:
       - id: "0xa3931d71877c0e7a3148cb7eb4463524fec27fbd"
         tokens:
@@ -75,6 +78,20 @@ tests:
         creation_tx: "0x549d8f23f755f10ac453949f7ce76f19cfd3007ca8402588fe66b0e54ada627c"
         skip_simulation: false
         skip_execution: true
+
+  - name: test_stUSDS
+    start_block: 23219535
+    stop_block: 23700000
+    expected_components:
+      - id: "0x99cd4ec3f88a45940936f469e4bb72a2a701eeb9"
+        tokens:
+          - "0xdc035d45d973e3ec169d2276ddab16f1e407384f"
+          - "0x99cd4ec3f88a45940936f469e4bb72a2a701eeb9"
+        static_attributes:
+          name: "0x737455534453"
+        creation_tx: "0x719ef7cf10e4497963bd2c0a7d4123240331d94991c5ee5010ba1beee9effcfd"
+        skip_simulation: false
+        skip_execution: false
 
   # - name: test_sDAI
   #   start_block: 16428133

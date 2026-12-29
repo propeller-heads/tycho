@@ -590,15 +590,13 @@ where
             }
 
             if let Some(dci_plugin) = &self.dci_plugin {
+                // Counts only: a size walk over the hooks DCI cache took about 2 s under the DCI
+                // lock, before the block reached subscribers.
                 async {
-                    let dci = dci_plugin.lock().await;
-                    gauge!(
-                        "dci_cache_size",
-                        "chain" => self.chain.to_string(),
-                        "extractor" => self.name.clone(),
-                    )
-                    .set(dci.cache_size() as f64);
-                    dci.emit_cache_metrics(&self.chain.to_string(), &self.name);
+                    dci_plugin
+                        .lock()
+                        .await
+                        .emit_cache_metrics(&self.chain.to_string(), &self.name);
                 }
                 .instrument(info_span!("dci_cache_metrics"))
                 .await;
@@ -3786,9 +3784,6 @@ mod test {
         gw.expect_get_block().never();
         let mut dci_plugin = MockExtractorExtension::new();
         dci_plugin
-            .expect_cache_size()
-            .returning(|| 0);
-        dci_plugin
             .expect_emit_cache_metrics()
             .returning(|_, _| ());
         let (channels, writer) = WriterChannels::follower();
@@ -4080,7 +4075,14 @@ mod test {
             .times(1)
             .returning(|_| Ok(Block::default()));
         let mut extractor = create_extractor(gw).await;
-        extractor.chain_state = ChainState::new(chrono::Local::now().naive_utc(), estimate, 1);
+        extractor.chain_state = ChainState::new(
+            chrono::Local::now().naive_utc(),
+            estimate,
+            tycho_common::models::chain_config::BlockInterval::new(std::time::Duration::from_secs(
+                1,
+            ))
+            .unwrap(),
+        );
         extractor
     }
 
