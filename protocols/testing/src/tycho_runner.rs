@@ -75,12 +75,9 @@ impl TychoRunner {
             "--start-block",
             &start_block.to_string(),
             "--stop-block",
-            // The substreams stop block is exclusive and the indexer leaves the newest streamed
-            // block uncommitted, so `+3` commits through `end_block`. It commits `end_block + 1`
-            // only when the stream ends slowly: that last commit runs in a task the process does
-            // not wait for on exit. The test runner reads the snapshot at the last committed
-            // block.
-            &(end_block + 3).to_string(),
+            // The substreams stop block is exclusive, and the indexer commits every streamed
+            // block before it exits at the stop block, so `+1` commits through `end_block`.
+            &(end_block + 1).to_string(),
             "--dci-plugin",
             "rpc",
         ]);
@@ -109,10 +106,9 @@ impl TychoRunner {
             .into_diagnostic()
             .wrap_err("Failed to wait on Tycho indexer process")?;
 
-        // Note: tycho-indexer may exit with non-zero status when stream ends normally
-        // This is expected behavior and should not be treated as an error
+        // tycho-indexer exits with status 0 once it committed every block up to the stop block.
         if !status.success() {
-            debug!("Tycho indexer process exited with status: {status}");
+            return Err(miette::miette!("Tycho indexer failed: {status}"));
         }
 
         Ok(())

@@ -989,15 +989,10 @@ impl TestRunner {
             let result = match self
                 .runtime
                 .block_on(self.last_indexed_block(&config.protocol_system))
-                .and_then(|last_indexed| snapshot_block(last_indexed, test.stop_block))
+                .and_then(|last_indexed| check_indexed_range(last_indexed, test.stop_block))
             {
-                Ok(block) => {
-                    info!(
-                        "Reading the snapshot at block {block}, the last one the indexer committed \
-                         (stop block {})",
-                        test.stop_block
-                    );
-                    let run = self.run_test(test, config, block, &mut checks);
+                Ok(()) => {
+                    let run = self.run_test(test, config, &mut checks);
                     report.add_test(checks.finish(), run)
                 }
                 Err(e) => {
@@ -1029,7 +1024,7 @@ impl TestRunner {
         }
     }
 
-    /// Runs the checks of one test on the snapshot at `block`, recording each in `checks`.
+    /// Runs the checks of one test on the snapshot at its stop block, recording each in `checks`.
     ///
     /// In legacy mode the first failing check returns its error. In strict mode every check that
     /// does not depend on a failed one still runs, and the caller reads the outcome from `checks`.
@@ -1037,9 +1032,9 @@ impl TestRunner {
         &self,
         test: &IntegrationTest,
         config: &IntegrationTestsConfig,
-        block: u64,
         checks: &mut Checks,
     ) -> miette::Result<()> {
+        let block = test.stop_block;
         let expected_ids = test
             .expected_components
             .iter()
@@ -1400,10 +1395,7 @@ impl TestRunner {
     /// Returns the last main-chain block committed by the protocol's extractor on this chain,
     /// or `None` when it has no committed extraction state.
     ///
-    /// Stopgap: `tycho-indexer run` does not wait for its final commit before exiting, so the
-    /// committed block is `stop_block` or `stop_block + 1` depending on how fast the stream
-    /// ends. Once the indexer commits through its stop block on stream end, read at
-    /// `stop_block` and remove this query, which depends on the indexer's private storage schema.
+    /// With `--reuse-last-sync` the database can hold another range than the one under test.
     async fn last_indexed_block(&self, protocol_system: &str) -> miette::Result<Option<u64>> {
         let (client, connection) = tokio_postgres::connect(&self.db_url, NoTls)
             .await
@@ -1418,11 +1410,10 @@ impl TestRunner {
 
         let row = client
             .query_opt(
-                "SELECT b.number FROM extraction_state e \
-                 JOIN chain c ON c.id = e.chain_id \
-                 JOIN block b ON b.id = e.block_id AND b.chain_id = e.chain_id \
-                 WHERE c.name = $1 AND e.name = $2 AND b.main",
-                &[&self.chain.to_string(), &protocol_system],
+                "SELECT e.block_number FROM tycho.extraction_state e \
+                 JOIN protocol_system p ON p.active_instance_id = e.instance_id \
+                 WHERE p.name = $1",
+                &[&protocol_system],
             )
             .await
             .into_diagnostic()
@@ -2059,30 +2050,18 @@ impl TestRunner {
     }
 }
 
-/// Returns the block a range test reads its snapshot at: the last block the indexer committed.
+/// Fails unless the indexer committed exactly up to `stop_block`, where a range test reads its
+/// snapshot.
 ///
-/// The indexer keeps only the latest version of every attribute and may commit one block past
-/// `stop_block`, depending on how fast the stream ends. A read at an earlier block would miss
-/// every attribute written after it, so the read targets the committed block instead. Fails
-/// when that block is missing or below `stop_block`, because the database then lacks the range
-/// under test, and when it is past `stop_block + 1`, because the database then holds a later
-/// range, such as one reused with `--reuse-last-sync` from a longer run.
-fn snapshot_block(last_indexed_block: Option<u64>, stop_block: u64) -> miette::Result<u64> {
-    let Some(block) = last_indexed_block else {
-        return Err(miette!(
-            "The extractor has no committed block, expected at least stop block {stop_block}"
-        ));
-    };
+/// The indexer keeps only the latest version of every attribute, so a database that holds a later
+/// range, such as one reused with `--reuse-last-sync`, misses the state at `stop_block`.
+fn check_indexed_range(last_indexed_block: Option<u64>, stop_block: u64) -> miette::Result<()> {
     ensure!(
-        block >= stop_block,
-        "The indexer committed up to block {block}, below the stop block {stop_block}"
+        last_indexed_block == Some(stop_block),
+        "The indexer committed up to block {last_indexed_block:?}, not up to the stop block \
+         {stop_block}; rerun without --reuse-last-sync"
     );
-    ensure!(
-        block <= stop_block + 1,
-        "The indexer committed up to block {block}, past the stop block {stop_block}; the \
-         database holds a later range, rerun without --reuse-last-sync"
-    );
-    Ok(block)
+    Ok(())
 }
 
 /// Returns the lowercase ids of the expected components without `skip_simulation` that are
