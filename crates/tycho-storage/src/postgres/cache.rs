@@ -1256,7 +1256,11 @@ impl ProtocolGateway for CachedGateway {
         chain: &Chain,
         ids: &[&str],
     ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError> {
-        Err(old_gateway_off("get_component_protocol_systems"))
+        self.read(|gw, conn| {
+            gw.get_component_protocol_systems(chain, ids, conn)
+                .scope_boxed()
+        })
+        .await
     }
 
     #[instrument(skip_all)]
@@ -1473,7 +1477,6 @@ impl ProtocolGateway for CachedGateway {
     }
 }
 
-#[expect(unused_variables, reason = "the old gateway that served these methods is off")]
 #[async_trait]
 impl ComponentPauseGateway for CachedGateway {
     // Pause writes skip `DBCacheWriteExecutor` and use their own connection, because they are
@@ -1486,7 +1489,10 @@ impl ComponentPauseGateway for CachedGateway {
         system: &str,
         pauses: &[PauseRecord],
     ) -> Result<Vec<ComponentId>, StorageError> {
-        Err(old_gateway_off("pause_components"))
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        self.instance_gateway
+            .pause_components(chain, system, pauses, &mut conn)
+            .await
     }
 
     #[instrument(skip_all)]
@@ -1497,7 +1503,10 @@ impl ComponentPauseGateway for CachedGateway {
         component_ids: &[&str],
         unpause: &UnpauseRecord,
     ) -> Result<Vec<ComponentId>, StorageError> {
-        Err(old_gateway_off("unpause_components"))
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        self.instance_gateway
+            .unpause_components(chain, system, component_ids, unpause, &mut conn)
+            .await
     }
 
     #[instrument(skip_all)]
