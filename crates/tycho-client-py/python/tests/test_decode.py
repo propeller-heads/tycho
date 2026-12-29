@@ -5,6 +5,7 @@ from hexbytes import HexBytes
 from pydantic import ValidationError
 
 from tycho_indexer_client.dto import (
+    BlockChanges,
     Chain,
     ContractId,
     ContractStateParams,
@@ -74,6 +75,26 @@ def test_decode_deltas_without_pause_fields(asset_dir):
 
     assert deltas.paused_components == set()
     assert deltas.unpaused_components == set()
+
+
+def test_decode_deltas_instance(asset_dir):
+    with (asset_dir / "deltas.json").open("r") as fp:
+        data = json.load(fp)
+
+    deltas = FeedMessage(**data).state_msgs["uniswap_v2"].deltas
+
+    assert deltas.instance == "v1.2.0"
+    assert BlockChanges(**deltas.dict()).instance == "v1.2.0"
+
+
+def test_decode_deltas_without_instance(asset_dir):
+    with (asset_dir / "deltas.json").open("r") as fp:
+        data = json.load(fp)
+    del data["state_msgs"]["uniswap_v2"]["deltas"]["instance"]
+
+    deltas = FeedMessage(**data).state_msgs["uniswap_v2"].deltas
+
+    assert deltas.instance is None
 
 
 def test_decode_protocol_components_paused_ids(asset_dir):
