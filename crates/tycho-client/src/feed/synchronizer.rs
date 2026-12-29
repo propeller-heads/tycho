@@ -115,6 +115,7 @@ impl SynchronizerError {
                 RPCError::HttpClient(_, _) |
                     RPCError::RateLimited(_) |
                     RPCError::ServerUnreachable(_) |
+                    RPCError::NotReady { .. } |
                     RPCError::StaleBlock(_)
             ),
             SynchronizerError::Timeout(_) |

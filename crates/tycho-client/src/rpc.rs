@@ -6,7 +6,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -809,6 +809,10 @@ pub enum RPCError {
 
     #[error("Server unreachable: {0}")]
     ServerUnreachable(String),
+
+    /// The server cannot answer the request yet. The same request can succeed after `retry_after`.
+    #[error("Server not ready, retry in {retry_after:?}: {reason}")]
+    NotReady { reason: String, retry_after: Duration },
 }
 
 impl RPCError {
@@ -1442,7 +1446,8 @@ impl HttpRPCClient {
     ///
     /// Raises an error if the response status code id 429, 502, 503 or 504. In the 429
     /// case it will try to look for a retry-after header an parse it accordingly. The
-    /// parsed value is then passed as part of the error.
+    /// parsed value is then passed as part of the error. A 503 with that header becomes
+    /// [`RPCError::NotReady`].
     async fn error_for_response(
         &self,
         response: reqwest::Response,
@@ -1463,14 +1468,31 @@ impl HttpRPCClient {
 
                 Err(RPCError::RateLimited(retry_after_raw))
             }
-            StatusCode::BAD_GATEWAY |
+            status @ (StatusCode::BAD_GATEWAY |
             StatusCode::SERVICE_UNAVAILABLE |
-            StatusCode::GATEWAY_TIMEOUT => Err(RPCError::ServerUnreachable(
-                response
+            StatusCode::GATEWAY_TIMEOUT) => {
+                let until = response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .filter(|_| status == StatusCode::SERVICE_UNAVAILABLE)
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(parse_retry_value);
+                let reason = response
                     .text()
                     .await
-                    .unwrap_or_else(|_| "Server Unreachable".to_string()),
-            )),
+                    .unwrap_or_else(|_| "Server Unreachable".to_string());
+                Err(match until {
+                    Some(until) => RPCError::NotReady {
+                        reason,
+                        // A date in the past means now.
+                        retry_after: until
+                            .duration_since(SystemTime::now())
+                            .unwrap_or_default()
+                            .max(NOT_READY_RETRY),
+                    },
+                    None => RPCError::ServerUnreachable(reason),
+                })
+            }
             _ => Ok(response),
         }
     }
@@ -1485,6 +1507,7 @@ impl HttpRPCClient {
             RPCError::ServerUnreachable(_) => {
                 backoff::Error::retry_after(e, self.server_restart_duration)
             }
+            RPCError::NotReady { retry_after, .. } => backoff::Error::retry_after(e, retry_after),
             RPCError::RateLimited(Some(until)) => {
                 let mut retry_after_guard = self.retry_after.write().await;
                 *retry_after_guard = Some(
@@ -1535,6 +1558,7 @@ impl HttpRPCClient {
         uri: &String,
     ) -> Result<Response, RPCError> {
         self.wait_until_retry_after().await;
+        let started = Instant::now();
         let response = backoff::future::retry(self.backoff_policy.clone(), || async {
             let server_response = self
                 .http_client
@@ -1544,18 +1568,36 @@ impl HttpRPCClient {
                 .await
                 .map_err(|e| RPCError::HttpClient(e.to_string(), e))?;
 
-            match self
+            let error = match self
                 .error_for_response(server_response)
                 .await
             {
-                Ok(response) => Ok(response),
-                Err(e) => Err(self.handle_error_for_backoff(e).await),
+                Ok(response) => return Ok(response),
+                Err(e) => e,
+            };
+            // The policy's time limit does not count a wait given with the error. A wait beyond the
+            // limit ends there without another request: it would be too early, and its error could
+            // be one that the caller does not retry.
+            if let RPCError::NotReady { retry_after, .. } = &error {
+                if let Some(limit) = self.backoff_policy.max_elapsed_time {
+                    let left = limit.saturating_sub(started.elapsed());
+                    if *retry_after >= left {
+                        sleep(left).await;
+                        return Err(backoff::Error::permanent(error));
+                    }
+                }
             }
+            Err(self
+                .handle_error_for_backoff(error)
+                .await)
         })
         .await?;
         Ok(response)
     }
 }
+
+/// The shortest wait before the next request when a server asks for a wait.
+const NOT_READY_RETRY: Duration = Duration::from_secs(1);
 
 /// Resolves a requested chunk size against the server's maximum page size. Returns the chunk size
 /// as an item count and as the page size to put in a request; `None` selects the maximum.
