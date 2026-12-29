@@ -6184,6 +6184,159 @@ mod test {
         assert_eq!(*lists.lock().unwrap(), vec![None, incoming.clone(), incoming]);
     }
 
+    /// Returns a deltas client whose subscriptions emit the current block at once and then one
+    /// every second. Block 1 is the one of `started`.
+    fn mock_block_every_second(started: Instant) -> MockDeltasClient {
+        let mut deltas_client = MockDeltasClient::new();
+        deltas_client
+            .expect_subscribe()
+            .returning(move |_, _| {
+                let (tx, rx) = channel(10);
+                tokio::spawn(async move {
+                    let mut number = started.elapsed().as_secs() + 1;
+                    while tx
+                        .send(make_block_changes(number, None))
+                        .await
+                        .is_ok()
+                    {
+                        number += 1;
+                        tokio::time::sleep_until(started + Duration::from_secs(number)).await;
+                    }
+                });
+                Ok((Uuid::default(), rx))
+            });
+        deltas_client
+            .expect_unsubscribe()
+            .returning(|_| Ok(()));
+        deltas_client
+    }
+
+    /// The server of "late" asks for a wait beyond the client's time limit, and its next answer is
+    /// an error that would stop the start of both protocols.
+    #[tokio::test]
+    async fn test_feed_starts_when_a_server_fails_after_the_limit() {
+        let mut healthy_server = mockito::Server::new_async().await;
+        healthy_server
+            .mock("POST", "/v1/protocol_components")
+            .with_body(
+                r#"{"protocol_components": [],
+                    "pagination": {"page": 0, "page_size": 1, "total": 0}}"#,
+            )
+            .create_async()
+            .await;
+        let mut late_server = mockito::Server::new_async().await;
+        late_server
+            .mock("POST", "/v1/protocol_components")
+            .with_status(503)
+            .with_header("Retry-After", "1")
+            .expect(1)
+            .create_async()
+            .await;
+        late_server
+            .mock("POST", "/v1/protocol_components")
+            .with_status(500)
+            .with_body("no database connection")
+            .create_async()
+            .await;
+        let mut block_sync =
+            crate::feed::BlockSynchronizer::new(Duration::from_secs(1), Duration::from_secs(1), 20);
+        block_sync.startup_timeout(Duration::from_secs(5));
+        for (name, server) in [("healthy", &healthy_server), ("late", &late_server)] {
+            let rpc_client =
+                HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default())
+                    .expect("create client")
+                    .with_test_backoff_policy();
+            block_sync = block_sync.register_synchronizer(
+                ExtractorIdentity::new(Chain::Ethereum, name),
+                with_http_client(rpc_client, mock_block_every_second(Instant::now())),
+            );
+        }
+
+        let (_task, mut feed) = block_sync
+            .run()
+            .await
+            .expect("the feed starts without the late protocol");
+
+        let msg = timeout(Duration::from_secs(5), feed.recv())
+            .await
+            .expect("the feed sends a message")
+            .expect("the feed is open")
+            .expect("the feed has no error");
+        assert!(msg.state_msgs.contains_key("healthy"));
+    }
+
+    /// The server lists the components of "late" 20 s after the start, and those of "healthy" at
+    /// once. The feed starts with "healthy" after the startup timeout of 5 s, and "late" joins
+    /// with a snapshot.
+    #[tokio::test(start_paused = true)]
+    async fn test_protocol_that_is_not_ready_joins_a_running_feed() {
+        let started = Instant::now();
+        let mut block_sync =
+            crate::feed::BlockSynchronizer::new(Duration::from_secs(1), Duration::from_secs(1), 20);
+        block_sync.startup_timeout(Duration::from_secs(5));
+        for (name, ready_after) in [("healthy", 0), ("late", 20)] {
+            let mut rpc_client = make_mock_client();
+            rpc_client
+                .expect_get_protocol_components()
+                .returning(move |_| {
+                    if started.elapsed() < Duration::from_secs(ready_after) {
+                        return Err(RPCError::NotReady {
+                            reason: "catching up".to_string(),
+                            retry_after: Duration::from_secs(1),
+                        });
+                    }
+                    Ok(components_page(vec![component_of(name, "v1")]))
+                });
+            rpc_client
+                .expect_get_snapshots()
+                .returning(|request, _, _| Ok(snapshot_of(request.components.values())));
+            let mut state_sync = with_mocked_clients(
+                true,
+                false,
+                Some(rpc_client),
+                Some(mock_block_every_second(started)),
+            );
+            state_sync.max_retries = 32;
+            state_sync.retry_cooldown = Duration::from_secs(2);
+            block_sync = block_sync
+                .register_synchronizer(ExtractorIdentity::new(Chain::Ethereum, name), state_sync);
+        }
+
+        let (_task, mut feed) = block_sync
+            .run()
+            .await
+            .expect("the feed starts without the late protocol");
+
+        let mut healthy_blocks = Vec::new();
+        let joined = timeout(Duration::from_secs(60), async {
+            loop {
+                let msg = feed
+                    .recv()
+                    .await
+                    .expect("the feed is open")
+                    .expect("the feed has no error");
+                let late_state = msg.sync_states.get("late");
+                assert!(
+                    !matches!(late_state, Some(crate::feed::SynchronizerState::Ended(_))),
+                    "{late_state:?}"
+                );
+                if let Some(healthy) = msg.state_msgs.get("healthy") {
+                    healthy_blocks.push(healthy.header.number);
+                }
+                if let Some(late) = msg.state_msgs.get("late") {
+                    break late.clone();
+                }
+            }
+        })
+        .await
+        .expect("the late protocol joins");
+
+        assert!(healthy_blocks.len() > 10, "{healthy_blocks:?}");
+        assert!(healthy_blocks.is_sorted(), "{healthy_blocks:?}");
+        assert!(joined.header.number >= 20, "{}", joined.header.number);
+        assert_eq!(joined.snapshots, snapshot_of(&[component_of("late", "v1")]));
+    }
+
     #[tokio::test]
     async fn test_other_error_of_the_first_list_fails_the_start() {
         let mut rpc_client = make_mock_client();
