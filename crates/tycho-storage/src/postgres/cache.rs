@@ -46,7 +46,7 @@ use tycho_common::{
 use super::{
     instance::{
         active::active_protocols, ensure_instance, gateway::PostgresGatewayNew,
-        origins::BatchOrigins,
+        origins::BatchOrigins, plan_instance, EnsuredInstance, InstancePlan,
     },
     is_transaction_conflict,
     pool::{self, EXTRACTION_POOL},
@@ -994,15 +994,48 @@ impl CachedGateway {
         CachedGateway { instance: Some(instance), ..self.new_instance() }
     }
 
-    /// Runs `instance::create::ensure_instance` on a connection from this gateway's pool. That
-    /// function's doc gives what it returns and when it fails.
+    /// Plans, without writing, what the database writer does so that an extractor of
+    /// `protocol_system` can run the instance `label`.
+    ///
+    /// Fails with `NotFound` when the protocol system is not stored, and with `Unsupported` when an
+    /// extractor must not run that instance; the message says what to do.
+    pub async fn plan_instance(
+        &self,
+        protocol_system: &str,
+        label: &str,
+    ) -> Result<InstancePlan, StorageError> {
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        plan_instance(protocol_system, label, &mut conn).await
+    }
+
+    /// Makes the instance `label` of `protocol_system` the active instance of its protocol, as
+    /// [`CachedGateway::plan_instance`] plans it, creating the instance when no instance has the
+    /// label and the protocol has no active instance.
+    ///
+    /// Only the database writer changes instances: the change runs in one transaction that checks
+    /// the writer epoch this process claimed with [`CachedGateway::increment_writer_epoch`].
+    ///
+    /// Fails with `Unexpected` when this process has not claimed the writer epoch, with `Fenced`
+    /// when another process claimed a newer one, with `DuplicateEntry` when a component of the
+    /// instance has the external id of a component of another active instance, and as
+    /// [`CachedGateway::plan_instance`] fails.
     pub async fn ensure_instance(
         &self,
         protocol_system: &str,
         label: &str,
-    ) -> Result<(InstanceId, bool), StorageError> {
+    ) -> Result<EnsuredInstance, StorageError> {
+        let Some(epoch) = self
+            .instance_gateway
+            .claimed_epoch
+            .get()
+        else {
+            return Err(StorageError::Unexpected(format!(
+                "Cannot create or activate instance {label} of {protocol_system}: only the \
+                 database writer can, and this process has not claimed the writer epoch"
+            )));
+        };
         let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
-        ensure_instance(protocol_system, label, &mut conn).await
+        ensure_instance(protocol_system, label, epoch, &mut conn).await
     }
 
     /// Runs `instance::active::active_protocols` on a connection from this gateway's pool: each
