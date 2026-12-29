@@ -15,7 +15,6 @@ use tycho_common::{
 use super::version::{resolve_version, unique_by_key_nested, ReadAt};
 use crate::postgres::{
     instance::{
-        active::active_instance_limits,
         gateway::PostgresGatewayNew,
         schema::tycho::{
             component_balance, component_balance_history, protocol_component, protocol_state,
@@ -27,11 +26,11 @@ use crate::postgres::{
 };
 
 impl PostgresGatewayNew {
-    /// Returns the token balances of the components of `system`'s active instance, by external id
+    /// Returns the token balances of the components of `system`'s read instance, by external id
     /// and token address.
     ///
-    /// - `system`: the protocol system. `NotFound` for an unknown name. A protocol system without
-    ///   an active instance has no balances.
+    /// - `system`: the protocol system. `NotFound` for an unknown name. A protocol system without a
+    ///   read instance has no balances.
     /// - `ids`: only components with these external ids.
     /// - `at`: the version. Before the head of the instance, the history tables answer too.
     ///   `Unsupported` for a version before the history horizon or before the base block of the
@@ -49,14 +48,13 @@ impl PostgresGatewayNew {
         conn: &mut AsyncPgConnection,
     ) -> Result<HashMap<ComponentId, HashMap<Address, ComponentBalance>>, StorageError> {
         self.get_chain_id(chain)?;
-        self.get_protocol_system_id(system)?;
-        let Some(instance) = active_instance_limits(system, conn).await? else {
+        let Some(instance) = self.read_instance(system, conn).await? else {
             return Ok(HashMap::new());
         };
 
-        let read = resolve_version(&instance, at, conn).await?;
+        let read = resolve_version(instance, at, conn).await?;
 
-        Ok(component_balances_at(instance.id, ids, read, conn)
+        Ok(component_balances_at(instance, ids, read, conn)
             .await?
             .into_iter()
             .map(|(external_id, balances)| {
@@ -78,14 +76,14 @@ impl PostgresGatewayNew {
             .collect())
     }
 
-    /// Returns the state of the components of `system`'s active instance. The total is always
+    /// Returns the state of the components of `system`'s read instance. The total is always
     /// `None`.
     ///
     /// - `at`: the version. Before the head of the instance, the history tables answer too.
     ///   `Unsupported` for a version before the history horizon or before the base block of the
     ///   instance.
     /// - `system`: the protocol system. Required: `None` is `Unsupported`. `NotFound` for an
-    ///   unknown name. A protocol system without an active instance has no states.
+    ///   unknown name. A protocol system without a read instance has no states.
     /// - `ids`: only components with these external ids.
     /// - `retrieve_balances`: add the token balances of each component.
     /// - `pagination_params`: `Unsupported` when set. Page the component ids instead.
@@ -110,29 +108,30 @@ impl PostgresGatewayNew {
                 "protocol states need a protocol system".to_string(),
             ));
         };
-        self.get_protocol_system_id(&system)?;
+        let instance = self
+            .read_instance(&system, conn)
+            .await?;
         if pagination_params.is_some() {
             return Err(StorageError::Unsupported(
                 "protocol states are not paged: page the component ids".to_string(),
             ));
         }
-        states_of(&system, ids, at.as_ref(), retrieve_balances, conn).await
+        let Some(instance) = instance else {
+            return Ok(WithTotal { entity: Vec::new(), total: None });
+        };
+        states_of(instance, ids, at.as_ref(), retrieve_balances, conn).await
     }
 }
 
-/// Reads the states of the matching components of the active instance of `system`.
+/// Reads the states of the matching components of `instance`.
 async fn states_of(
-    system: &str,
+    instance: InstanceId,
     ids: Option<&[&str]>,
     at: Option<&Version>,
     retrieve_balances: bool,
     conn: &mut AsyncPgConnection,
 ) -> Result<WithTotal<Vec<ProtocolComponentState>>, StorageError> {
-    let Some(active) = active_instance_limits(system, conn).await? else {
-        return Ok(WithTotal { entity: Vec::new(), total: None });
-    };
-    let read = resolve_version(&active, at, conn).await?;
-    let instance = active.id;
+    let read = resolve_version(instance, at, conn).await?;
 
     let mut rows = current_state_rows(instance, ids, read.current_until(), conn).await?;
     if let ReadAt::Past { ts, head } = read {
@@ -365,9 +364,7 @@ mod tests {
         Bytes,
     };
 
-    use super::{
-        active_instance_limits, current_state_rows, history_state_rows, resolve_version, ReadAt,
-    };
+    use super::{current_state_rows, history_state_rows, resolve_version, ReadAt};
     use crate::postgres::{
         db_fixtures,
         instance::{
@@ -1371,11 +1368,7 @@ mod tests {
                         async move {
                             // Repeats the statements of `states_of` in its order, to move the row
                             // between them. Keep it in step when `states_of` changes.
-                            let active = active_instance_limits("vm:curve", reader)
-                                .await
-                                .unwrap()
-                                .expect("vm:curve has an active instance");
-                            let read = resolve_version(&active, Some(&at(recent(2))), reader)
+                            let read = resolve_version(s.curve, Some(&at(recent(2))), reader)
                                 .await
                                 .unwrap();
                             let (ts, head) = (recent(2), recent(3));
@@ -1383,14 +1376,14 @@ mod tests {
                             if gap == Gap::BeforeCurrentQuery {
                                 move_x_to_history(writer, s.curve, a).await;
                             }
-                            let mut rows = current_state_rows(active.id, None, Some(ts), reader)
+                            let mut rows = current_state_rows(s.curve, None, Some(ts), reader)
                                 .await
                                 .unwrap();
                             if gap == Gap::BetweenQueries {
                                 move_x_to_history(writer, s.curve, a).await;
                             }
                             rows.extend(
-                                history_state_rows(active.id, None, ts, head, reader)
+                                history_state_rows(s.curve, None, ts, head, reader)
                                     .await
                                     .unwrap(),
                             );

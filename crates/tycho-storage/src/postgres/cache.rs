@@ -727,16 +727,15 @@ pub struct CachedGateway {
 
     // TODO: Remove Mutex. It is not needed but avoids changing the Extractor trait.
     open_tx: Arc<Mutex<Option<OpenTx>>>,
-    /// Instance this gateway writes for, see [`CachedGateway::for_instance`].
-    instance: Option<InstanceId>,
     /// Height of the newest block whose staged writes reached the store. `0` means
     /// nothing flushed yet, so a real flushed height of 0 reads as `None`.
     flushed_block_height: AtomicU64,
     tx: mpsc::Sender<DBCacheMessage>,
     pool: Pool<AsyncPgConnection>,
     pool_label: &'static str,
-    /// Serves the reads and runs the writes that skip the batch. The write executor, when there is
-    /// one, holds the same gateway.
+    /// Serves the reads and runs the writes that skip the batch. It holds the instance this
+    /// gateway is bound to, see [`CachedGateway::for_instance`]. The write executor, when there is
+    /// one, holds the unbound gateway, which shares the caches and the writer epoch.
     instance_gateway: Arc<PostgresGatewayNew>,
 }
 
@@ -745,7 +744,6 @@ impl Clone for CachedGateway {
         Self {
             // create a separate open tx state for new instances
             open_tx: Arc::new(Mutex::new(None)),
-            instance: self.instance,
             // each instance tracks the flush progress of its own transactions
             flushed_block_height: AtomicU64::new(0),
             tx: self.tx.clone(),
@@ -798,7 +796,7 @@ impl CachedGateway {
                     priority,
                     size: 0,
                     operations: vec![],
-                    instance: self.instance,
+                    instance: self.instance_gateway.bound_instance(),
                     tx,
                     owner: owner.map(String::from),
                     caller_span: tracing::Span::none(),
@@ -955,7 +953,6 @@ impl CachedGateway {
         CachedGateway {
             tx,
             open_tx: Arc::new(Mutex::new(None)),
-            instance: None,
             flushed_block_height: AtomicU64::new(0),
             pool,
             pool_label: EXTRACTION_POOL,
@@ -970,12 +967,11 @@ impl CachedGateway {
     /// (e.g. for a restarted extractor) rather than sharing cache state.
     ///
     /// It keeps the instance set by [`CachedGateway::for_instance`], so a restarted extractor
-    /// writes to the same instance.
+    /// reads and writes the same instance.
     pub fn new_instance(&self) -> Self {
         CachedGateway {
             tx: self.tx.clone(),
             open_tx: Arc::new(Mutex::new(None)),
-            instance: self.instance,
             // a fresh writer has not flushed anything yet
             flushed_block_height: AtomicU64::new(0),
             pool: self.pool.clone(),
@@ -984,14 +980,28 @@ impl CachedGateway {
         }
     }
 
-    /// Creates a fresh gateway, as [`CachedGateway::new_instance`] does, whose batches the write
-    /// executor runs on `instance`.
+    /// Creates a fresh gateway, as [`CachedGateway::new_instance`] does, bound to `instance` of
+    /// `protocol_system`. The write executor runs its batches on `instance`.
+    ///
+    /// A read that names `protocol_system` reads `instance`, active or not. A read that names
+    /// another known protocol system fails with `Unexpected`, and an unknown one with `NotFound`. A
+    /// read that names none (tokens, prices, token owners, all components or TVLs) reads the active
+    /// instances, as on an unbound gateway.
+    ///
+    /// Nothing checks that `instance` belongs to `protocol_system`: pass the name that
+    /// `ensure_instance` got.
+    ///
+    /// `get_state` reads the state of `instance` whatever name it gets: that is an extractor name.
     ///
     /// When an operation of a batch fails, nothing of that batch is written. `upsert_tx` stores
     /// nothing: the write executor reads the transactions of a batch only for the block and order
     /// of each versioned change.
-    pub fn for_instance(&self, instance: InstanceId) -> Self {
-        CachedGateway { instance: Some(instance), ..self.new_instance() }
+    pub fn for_instance(&self, protocol_system: &str, instance: InstanceId) -> Self {
+        let instance_gateway = Arc::new(
+            self.instance_gateway
+                .bound_to(protocol_system, instance),
+        );
+        CachedGateway { instance_gateway, ..self.new_instance() }
     }
 
     /// Runs `instance::create::ensure_instance` on a connection from this gateway's pool. That
@@ -1086,7 +1096,7 @@ impl CachedGateway {
 impl ExtractionStateGateway for CachedGateway {
     #[instrument(skip_all)]
     async fn get_state(&self, name: &str, chain: &Chain) -> Result<ExtractionState, StorageError> {
-        let Some(instance) = self.instance else {
+        let Some(instance) = self.instance_gateway.bound_instance() else {
             return Err(StorageError::Unexpected(
                 "get_state needs a gateway bound to an instance".into(),
             ));
@@ -2651,8 +2661,8 @@ mod test_serial_db {
         )
         .await;
         let handle = write_executor.run();
-        let cached_gw =
-            CachedGateway::new(tx, connection_pool.clone(), gateway).for_instance(instance);
+        let cached_gw = CachedGateway::new(tx, connection_pool.clone(), gateway)
+            .for_instance("vm:test", instance);
         (cached_gw, instance, handle)
     }
 
@@ -3184,7 +3194,13 @@ mod test_serial_db {
             let (cached_gw, instance, handle) = setup_instance_gateway(&connection_pool).await;
             handle.abort();
 
-            assert_eq!(cached_gw.new_instance().instance, Some(instance));
+            assert_eq!(
+                cached_gw
+                    .new_instance()
+                    .instance_gateway
+                    .bound_instance(),
+                Some(instance)
+            );
         })
         .await;
     }
@@ -3373,7 +3389,15 @@ mod test_serial_db {
     async fn test_batch_without_instance_writes_nothing() {
         run_against_db(|connection_pool| async move {
             let (instance_gw, _instance, handle) = setup_instance_gateway(&connection_pool).await;
-            let cached_gw = CachedGateway { instance: None, ..instance_gw.new_instance() };
+            let unbound = {
+                let mut connection = connection_pool
+                    .get()
+                    .await
+                    .expect("Failed to get a connection from the pool");
+                Arc::new(PostgresGatewayNew::from_connection(&mut connection).await)
+            };
+            let cached_gw =
+                CachedGateway { instance_gateway: unbound, ..instance_gw.new_instance() };
             let block_1 = get_sample_block(1);
 
             cached_gw
@@ -3801,68 +3825,71 @@ mod test_serial_db {
     }
 
     #[test_log::test(tokio::test)]
-    async fn test_get_traced_entry_points_by_component_reads_the_active_instance() {
+    async fn test_get_traced_entry_points_by_component_reads_the_read_instance() {
         run_against_db(|connection_pool| async move {
             let s = setup_read_gateway(&connection_pool).await;
             let mut conn = connection_pool
                 .get()
                 .await
                 .expect("Failed to get a connection from the pool");
-            let component_id = db_fixtures::insert_instance_component(
-                &mut conn,
-                s.curve,
-                "pool",
-                &[Bytes::from("0x01")],
-            )
-            .await;
             let target = Bytes::from("0xEdf63cce4bA70cbE74064b7687882E71ebB0e988");
+            let inactive_target = Bytes::from("0x7bc3485026Ac48b6cf9BaF0A377477Fff5703Af8");
             let params = models::blockchain::RPCTracerParams::new(None, Bytes::from("0x679aefce"));
-            let entry_point_id: i64 = diesel::insert_into(instance_schema::entry_point::table)
-                .values(instance_orm::NewEntryPoint {
-                    instance_id: s.curve,
-                    external_id: "ep".to_owned(),
-                    target: target.clone(),
-                    signature: "getRate()".to_owned(),
-                })
-                .returning(instance_schema::entry_point::id)
-                .get_result(&mut conn)
-                .await
-                .expect("inserting the entry point failed");
-            let params_id: i64 =
-                diesel::insert_into(instance_schema::entry_point_tracing_params::table)
-                    .values(instance_orm::NewEntryPointTracingParams {
-                        instance_id: s.curve,
-                        entry_point_id,
-                        tracing_type: instance_orm::EntryPointTracingType::RpcTracer,
-                        data: Some(serde_json::to_value(&params).expect("params are JSON")),
+            let result = TracingResult::new(HashSet::new(), HashMap::new());
+            for (instance, target) in [(s.curve, &target), (s.curve_inactive, &inactive_target)] {
+                let component_id = db_fixtures::insert_instance_component(
+                    &mut conn,
+                    instance,
+                    "pool",
+                    &[Bytes::from("0x01")],
+                )
+                .await;
+                let entry_point_id: i64 = diesel::insert_into(instance_schema::entry_point::table)
+                    .values(instance_orm::NewEntryPoint {
+                        instance_id: instance,
+                        external_id: "ep".to_owned(),
+                        target: target.clone(),
+                        signature: "getRate()".to_owned(),
                     })
-                    .returning(instance_schema::entry_point_tracing_params::id)
+                    .returning(instance_schema::entry_point::id)
                     .get_result(&mut conn)
                     .await
-                    .expect("inserting the tracing params failed");
-            diesel::insert_into(
-                instance_schema::protocol_component_has_entry_point_tracing_params::table,
-            )
-            .values(instance_orm::ProtocolComponentHasEntryPointTracingParams {
-                instance_id: s.curve,
-                protocol_component_id: component_id,
-                entry_point_tracing_params_id: params_id,
-            })
-            .execute(&mut conn)
-            .await
-            .expect("linking the tracing params failed");
-            let result = TracingResult::new(HashSet::new(), HashMap::new());
-            diesel::insert_into(instance_schema::entry_point_tracing_result::table)
-                .values(instance_orm::NewEntryPointTracingResult {
-                    instance_id: s.curve,
+                    .expect("inserting the entry point failed");
+                let params_id: i64 =
+                    diesel::insert_into(instance_schema::entry_point_tracing_params::table)
+                        .values(instance_orm::NewEntryPointTracingParams {
+                            instance_id: instance,
+                            entry_point_id,
+                            tracing_type: instance_orm::EntryPointTracingType::RpcTracer,
+                            data: Some(serde_json::to_value(&params).expect("params are JSON")),
+                        })
+                        .returning(instance_schema::entry_point_tracing_params::id)
+                        .get_result(&mut conn)
+                        .await
+                        .expect("inserting the tracing params failed");
+                diesel::insert_into(
+                    instance_schema::protocol_component_has_entry_point_tracing_params::table,
+                )
+                .values(instance_orm::ProtocolComponentHasEntryPointTracingParams {
+                    instance_id: instance,
+                    protocol_component_id: component_id,
                     entry_point_tracing_params_id: params_id,
-                    detection_block_number: 1,
-                    detection_block_hash: Bytes::from(vec![1u8; 32]),
-                    detection_data: serde_json::to_value(&result).expect("a result is JSON"),
                 })
                 .execute(&mut conn)
                 .await
-                .expect("inserting the tracing result failed");
+                .expect("linking the tracing params failed");
+                diesel::insert_into(instance_schema::entry_point_tracing_result::table)
+                    .values(instance_orm::NewEntryPointTracingResult {
+                        instance_id: instance,
+                        entry_point_tracing_params_id: params_id,
+                        detection_block_number: 1,
+                        detection_block_hash: Bytes::from(vec![1u8; 32]),
+                        detection_data: serde_json::to_value(&result).expect("a result is JSON"),
+                    })
+                    .execute(&mut conn)
+                    .await
+                    .expect("inserting the tracing result failed");
+            }
             drop(conn);
 
             let traced = s
@@ -3873,16 +3900,26 @@ mod test_serial_db {
                 )
                 .await
                 .expect("reading the traced entry points failed");
+            let traced_of_inactive = s
+                .gateway
+                .for_instance("vm:curve", s.curve_inactive)
+                .get_traced_entry_points_by_component(
+                    EntryPointFilter::new("vm:curve".to_owned()),
+                    None,
+                )
+                .await
+                .expect("reading the traced entry points of the bound instance failed");
 
-            let expected = (
-                EntryPointWithTracingParams::new(
+            let expected = |target: Bytes| {
+                let entry_point = EntryPointWithTracingParams::new(
                     EntryPoint::new("ep".to_owned(), target, "getRate()".to_owned()),
-                    TracingParams::RPCTracer(params),
-                ),
-                result,
-            );
-            assert_eq!(traced.entity, HashMap::from([("pool".to_owned(), vec![expected])]));
+                    TracingParams::RPCTracer(params.clone()),
+                );
+                HashMap::from([("pool".to_owned(), vec![(entry_point, result.clone())])])
+            };
+            assert_eq!(traced.entity, expected(target));
             assert_eq!(traced.total, None);
+            assert_eq!(traced_of_inactive.entity, expected(inactive_target));
         })
         .await;
     }
@@ -4516,8 +4553,9 @@ mod test_serial_db {
                 .await
                 .expect("Failed to get a connection from the pool");
             db_fixtures::insert_blocks(&mut conn, s.chain_id).await;
+            // An extractor name, not the protocol system: the gateway does not compare the two.
             let saved = ExtractionState::new(
-                "vm:curve".to_owned(),
+                "curve_extractor".to_owned(),
                 Chain::Ethereum,
                 Some(serde_json::json!({"key": "c1"})),
                 b"c1",
@@ -4531,8 +4569,8 @@ mod test_serial_db {
 
             let read = s
                 .gateway
-                .for_instance(s.curve)
-                .get_state("vm:curve", &Chain::Ethereum)
+                .for_instance("vm:curve", s.curve)
+                .get_state("curve_extractor", &Chain::Ethereum)
                 .await
                 .expect("reading the state failed");
 
@@ -4548,7 +4586,7 @@ mod test_serial_db {
 
             let result = s
                 .gateway
-                .for_instance(s.curve)
+                .for_instance("vm:curve", s.curve)
                 .get_state("vm:curve", &Chain::Ethereum)
                 .await;
 
@@ -4568,6 +4606,310 @@ mod test_serial_db {
                 .await;
 
             assert!(matches!(result, Err(StorageError::Unexpected(_))), "{result:?}");
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_bound_gateway_reads_the_components_of_its_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_component_with_tvl(&connection_pool, s.curve, "a", 1.0).await;
+            insert_component_with_tvl(&connection_pool, s.curve_inactive, "a", 2.0).await;
+            insert_component_with_tvl(&connection_pool, s.curve_inactive, "b", 3.0).await;
+            insert_component_with_tvl(&connection_pool, s.uniswap_v4, "u", 4.0).await;
+            let bound = s
+                .gateway
+                .for_instance("vm:curve", s.curve_inactive);
+
+            // The TVL of each component of `system`, after a check that the read of the components
+            // finds the same ones.
+            let read = |gateway: CachedGateway, system: Option<String>| async move {
+                let components = gateway
+                    .get_protocol_components(&Chain::Ethereum, system.clone(), None, None, None)
+                    .await
+                    .expect("reading the components failed")
+                    .entity;
+                let tvls = gateway
+                    .get_component_tvls(&Chain::Ethereum, system, None, None, None)
+                    .await
+                    .expect("reading the TVLs failed")
+                    .entity;
+                let ids: HashSet<_> = components
+                    .into_iter()
+                    .map(|component| component.id)
+                    .collect();
+                assert_eq!(ids, tvls.keys().cloned().collect());
+                tvls
+            };
+            let curve = || Some("vm:curve".to_owned());
+            let tvl = |id: &str, tvl: f64| (id.to_owned(), tvl);
+
+            assert_eq!(
+                read(bound.clone(), curve()).await,
+                HashMap::from([tvl("a", 2.0), tvl("b", 3.0)])
+            );
+            assert_eq!(read(s.gateway.clone(), curve()).await, HashMap::from([tvl("a", 1.0)]));
+            // Without a protocol, a bound gateway reads the active instances too.
+            assert_eq!(read(bound, None).await, HashMap::from([tvl("a", 1.0), tvl("u", 4.0)]));
+        })
+        .await;
+    }
+
+    /// The hours of yesterday, which is inside the default retention. The day is read once, so a
+    /// test that runs over midnight does not mix two days.
+    fn hours_of_yesterday() -> impl Fn(i64) -> NaiveDateTime {
+        let midnight = db_fixtures::yesterday_midnight();
+        move |hour| midnight + chrono::Duration::hours(hour)
+    }
+
+    /// Inserts the component "p" and the contract 0xaa. The state "reserve", the component
+    /// balance, the code and the balance of the token 0x02 are all `old` from `created_at` and
+    /// `new` from `changed_at` on. The head of the instance is `head`.
+    async fn insert_two_versions(
+        conn: &mut AsyncPgConnection,
+        instance: InstanceId,
+        (old, new): (&str, &str),
+        [created_at, changed_at, head]: [NaiveDateTime; 3],
+    ) {
+        let token = Bytes::from("0x01");
+        let component =
+            db_fixtures::insert_instance_component(conn, instance, "p", slice::from_ref(&token))
+                .await;
+        let account =
+            db_fixtures::insert_instance_account(conn, instance, Bytes::from("0xaa")).await;
+        db_fixtures::insert_instance_account_balance(
+            conn,
+            instance,
+            account,
+            Chain::Ethereum.native_token().address,
+            Bytes::from("0xee"),
+        )
+        .await;
+        for (value, from, to) in [(old, created_at, Some(changed_at)), (new, changed_at, None)] {
+            let value = Bytes::from(value);
+            db_fixtures::insert_instance_state_version(
+                conn,
+                instance,
+                component,
+                "reserve",
+                value.clone(),
+                from,
+                to,
+            )
+            .await;
+            db_fixtures::insert_instance_component_balance_version(
+                conn,
+                instance,
+                component,
+                token.clone(),
+                value.clone(),
+                from,
+                to,
+            )
+            .await;
+            db_fixtures::insert_instance_code_version(
+                conn,
+                instance,
+                account,
+                value.clone(),
+                from,
+                to,
+            )
+            .await;
+            db_fixtures::insert_instance_account_balance_version(
+                conn,
+                instance,
+                account,
+                Bytes::from("0x02"),
+                value,
+                from,
+                to,
+            )
+            .await;
+        }
+        db_fixtures::set_instance_head(conn, instance, head).await;
+    }
+
+    /// Reads the rows of [`insert_two_versions`] of "vm:curve" at `at`, through every read that
+    /// takes a version: the state, the balance next to the state, the component balance, the code,
+    /// the balance of the contract and the account balance.
+    async fn read_versioned(gateway: &CachedGateway, at: Option<&Version>) -> [Bytes; 6] {
+        let chain = Chain::Ethereum;
+        let (token, other_token) = (Bytes::from("0x01"), Bytes::from("0x02"));
+        let address = Bytes::from("0xaa");
+        let state = gateway
+            .get_protocol_states(&chain, at.cloned(), Some("vm:curve".into()), None, true, None)
+            .await
+            .expect("reading the states failed")
+            .entity
+            .pop()
+            .expect("one component has a state");
+        let component_balances = gateway
+            .get_component_balances(&chain, "vm:curve", None, at)
+            .await
+            .expect("reading the component balances failed");
+        let contract = gateway
+            .get_contract(&ContractId::new(chain, address.clone()), "vm:curve", at, false)
+            .await
+            .expect("reading the contract failed");
+        let account_balances = gateway
+            .get_account_balances(&chain, "vm:curve", None, at)
+            .await
+            .expect("reading the account balances failed");
+        [
+            state.attributes["reserve"].clone(),
+            state.balances[&token].clone(),
+            component_balances["p"][&token]
+                .balance
+                .clone(),
+            contract.code,
+            contract.token_balances[&other_token]
+                .balance
+                .clone(),
+            account_balances[&address][&other_token]
+                .balance
+                .clone(),
+        ]
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_bound_gateway_reads_the_versions_of_its_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            let hour = hours_of_yesterday();
+            let mut conn = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            insert_two_versions(&mut conn, s.curve, ("0x01", "0x02"), [1, 3, 4].map(&hour)).await;
+            insert_two_versions(
+                &mut conn,
+                s.curve_inactive,
+                ("0x11", "0x12"),
+                [1, 6, 8].map(&hour),
+            )
+            .await;
+            drop(conn);
+            let bound = s
+                .gateway
+                .for_instance("vm:curve", s.curve_inactive);
+
+            // 05:00 is after the head of the active instance and before the head of the bound one,
+            // so the bound read finds the old value only with the head of its own instance.
+            for (at, of_bound, of_active) in [
+                (None, "0x12", "0x02"),
+                (Some(hour(2)), "0x11", "0x01"),
+                (Some(hour(5)), "0x11", "0x02"),
+            ] {
+                let at = at.map(|ts| {
+                    Version(
+                        BlockOrTimestamp::Timestamp(ts),
+                        tycho_common::storage::VersionKind::Last,
+                    )
+                });
+                let read_bound = read_versioned(&bound, at.as_ref()).await;
+                let read_active = read_versioned(&s.gateway, at.as_ref()).await;
+
+                assert_eq!(read_bound, [(); 6].map(|()| Bytes::from(of_bound)), "{at:?}");
+                assert_eq!(read_active, [(); 6].map(|()| Bytes::from(of_active)), "{at:?}");
+            }
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_bound_gateway_keeps_the_history_limits_of_its_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            let hour = hours_of_yesterday();
+            let mut conn = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            insert_two_versions(&mut conn, s.curve, ("0x01", "0x02"), [1, 3, 4].map(&hour)).await;
+            insert_two_versions(
+                &mut conn,
+                s.curve_inactive,
+                ("0x11", "0x12"),
+                [1, 6, 8].map(&hour),
+            )
+            .await;
+            diesel::update(instance_schema::protocol_instance::table.find(s.curve_inactive))
+                .set(instance_schema::protocol_instance::base_block_ts.eq(hour(3)))
+                .execute(&mut conn)
+                .await
+                .expect("setting the base block failed");
+            drop(conn);
+            let at = Version(
+                BlockOrTimestamp::Timestamp(hour(2)),
+                tycho_common::storage::VersionKind::Last,
+            );
+
+            let of_bound = s
+                .gateway
+                .for_instance("vm:curve", s.curve_inactive)
+                .get_component_balances(&Chain::Ethereum, "vm:curve", None, Some(&at))
+                .await;
+            let of_active = read_versioned(&s.gateway, Some(&at)).await;
+
+            let Err(StorageError::Unsupported(message)) = of_bound else {
+                panic!("expected Unsupported, got {of_bound:?}");
+            };
+            assert!(message.contains("base block"), "{message}");
+            assert_eq!(of_active, [(); 6].map(|()| Bytes::from("0x01")));
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_bound_gateway_fails_reads_of_another_protocol() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            let bound = s
+                .gateway
+                .for_instance("vm:curve", s.curve);
+            let chain = Chain::Ethereum;
+            let system = "uniswap_v4";
+            let named = || Some(system.to_owned());
+
+            let errors = [
+                bound
+                    .get_protocol_components(&chain, named(), None, None, None)
+                    .await
+                    .err(),
+                bound
+                    .get_component_tvls(&chain, named(), None, None, None)
+                    .await
+                    .err(),
+                bound
+                    .get_protocol_states(&chain, None, named(), None, false, None)
+                    .await
+                    .err(),
+                bound
+                    .get_component_balances(&chain, system, None, None)
+                    .await
+                    .err(),
+                bound
+                    .get_contracts(&chain, system, None, None, false, None)
+                    .await
+                    .err(),
+                bound
+                    .get_account_balances(&chain, system, None, None)
+                    .await
+                    .err(),
+                bound
+                    .get_traced_entry_points_by_component(
+                        EntryPointFilter::new(system.to_owned()),
+                        None,
+                    )
+                    .await
+                    .err(),
+            ];
+
+            for (read, error) in errors.into_iter().enumerate() {
+                assert!(matches!(error, Some(StorageError::Unexpected(_))), "{read}: {error:?}");
+            }
         })
         .await;
     }

@@ -19,7 +19,6 @@ use tycho_common::{
 
 use crate::postgres::{
     instance::{
-        active::active_instance,
         gateway::PostgresGatewayNew,
         orm::{EntryPoint, EntryPointTracingType},
         schema::tycho::{
@@ -42,7 +41,7 @@ pub struct TracedEntryPointRows {
 }
 
 impl PostgresGatewayNew {
-    /// Loads the traced entry point rows of the components of the active instance of
+    /// Loads the traced entry point rows of the components of the read instance of
     /// `filter.protocol_system`.
     ///
     /// Each row holds a component, an entry point with tracing params linked to the component,
@@ -54,7 +53,7 @@ impl PostgresGatewayNew {
     /// - `pagination_params`: the page of components to load, ordered by component id. Without it,
     ///   the total is `None`.
     ///
-    /// `NotFound` for an unknown protocol system. A protocol system without an active instance has
+    /// `NotFound` for an unknown protocol system. A protocol system without a read instance has
     /// no rows; the total of a page is then `Some(0)`.
     ///
     /// The pagination applies to components, not to entry points, so a component is never split
@@ -72,8 +71,10 @@ impl PostgresGatewayNew {
         use protocol_component as pc;
         use protocol_component_has_entry_point_tracing_params as pcheptp;
 
-        self.get_protocol_system_id(&filter.protocol_system)?;
-        let Some(instance) = active_instance(&filter.protocol_system, conn).await? else {
+        let Some(instance) = self
+            .read_instance(&filter.protocol_system, conn)
+            .await?
+        else {
             return Ok(TracedEntryPointRows {
                 total: pagination_params.map(|_| 0),
                 rows: Vec::new(),

@@ -844,7 +844,16 @@ async fn initialize_all_accounts(
         // A rerun on a kept database finds the accounts already written. Writing them again
         // fails: their changes do not start after the stored versions.
         if created {
-            initialize_accounts(instance, initialized, block, rpc_client, chain, cached_gw).await;
+            initialize_accounts(
+                &extractor,
+                instance,
+                initialized,
+                block,
+                rpc_client,
+                chain,
+                cached_gw,
+            )
+            .await;
         } else {
             info!(
                 %instance,
@@ -1037,12 +1046,14 @@ async fn build_all_extractors(
     Ok((supervisors, extractor_handles, pending_deltas_rxs))
 }
 
-/// Writes the accounts at block `block_id`, read from `rpc`, into `instance`: the block, one
-/// synthetic transaction that creates every account, and the accounts, in one batch.
+/// Writes the accounts at block `block_id`, read from `rpc`, into `instance` of
+/// `protocol_system`: the block, one synthetic transaction that creates every account, and the
+/// accounts, in one batch.
 ///
 /// The batch carries no extraction state, so the instance's extractor keeps its own cursor.
 #[instrument(skip_all, fields(n_accounts = %accounts.len(), block_id = block_id, %instance))]
 async fn initialize_accounts(
+    protocol_system: &str,
     instance: InstanceId,
     accounts: Vec<InitializedAccount>,
     block_id: u64,
@@ -1066,7 +1077,7 @@ async fn initialize_accounts(
     };
 
     // One batch: each change finds the block and index of its transaction only in its own batch.
-    let gw = cached_gw.for_instance(instance);
+    let gw = cached_gw.for_instance(protocol_system, instance);
     gw.start_transaction(&block, None).await;
     gw.upsert_block(slice::from_ref(&block))
         .await
@@ -1494,7 +1505,8 @@ mod test_serial_db {
                 .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
                 .await
                 .expect("Failed to create the instance");
-            initialize_accounts(instance, accounts, block_id, &RPC, chain, &cached_gw).await;
+            initialize_accounts("vm:test", instance, accounts, block_id, &RPC, chain, &cached_gw)
+                .await;
 
             let contracts = cached_gw
                 .get_contracts(&chain, "", None, None, true, None)
@@ -1536,7 +1548,8 @@ mod test_serial_db {
                 .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
                 .await
                 .expect("Failed to create the instance");
-            initialize_accounts(instance, accounts, 20378314, &RPC, chain, &cached_gw).await;
+            initialize_accounts("vm:test", instance, accounts, 20378314, &RPC, chain, &cached_gw)
+                .await;
 
             let contracts = cached_gw
                 .get_contracts(&chain, "vm:test", None, None, true, None)
@@ -1600,7 +1613,8 @@ mod test_serial_db {
                 .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
                 .await
                 .expect("Failed to create the instance");
-            initialize_accounts(instance, accounts, block_id, &RPC, chain, &cached_gw).await;
+            initialize_accounts("vm:test", instance, accounts, block_id, &RPC, chain, &cached_gw)
+                .await;
 
             let contracts = cached_gw
                 .get_contracts(&chain, "", None, None, true, None)
@@ -1640,11 +1654,13 @@ mod test_serial_db {
                 .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
                 .await
                 .expect("Failed to create the instance");
-            initialize_accounts(instance, accounts, block_id, &RPC, chain, &cached_gw).await;
+            initialize_accounts("vm:test", instance, accounts, block_id, &RPC, chain, &cached_gw)
+                .await;
             let accounts = vec![Address::from_str("0x3175Df0976dFA876431C2E9eE6Bc45b65d3473CC")
                 .unwrap()
                 .into()];
-            initialize_accounts(instance, accounts, 20378315, &RPC, chain, &cached_gw).await;
+            initialize_accounts("vm:test", instance, accounts, 20378315, &RPC, chain, &cached_gw)
+                .await;
 
             let contracts = cached_gw
                 .get_contracts(&chain, "", None, None, true, None)
@@ -1680,7 +1696,16 @@ mod test_serial_db {
                 .await
                 .expect("the epoch increment should succeed");
 
-            initialize_accounts(InstanceId(1), accounts, block_id, &rpc, chain, &cached_gw).await;
+            initialize_accounts(
+                "vm:test",
+                InstanceId(1),
+                accounts,
+                block_id,
+                &rpc,
+                chain,
+                &cached_gw,
+            )
+            .await;
         })
         .await;
     }

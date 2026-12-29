@@ -17,7 +17,6 @@ use super::version::{resolve_version, unique_by_key, unique_by_key_nested, ReadA
 use crate::postgres::{
     count_to_i64,
     instance::{
-        active::active_instance_limits,
         gateway::PostgresGatewayNew,
         schema::tycho::{
             account, account_balance, account_balance_history, contract_code,
@@ -29,10 +28,10 @@ use crate::postgres::{
 };
 
 impl PostgresGatewayNew {
-    /// Returns the contract `id` from `protocol_system`'s active instance.
+    /// Returns the contract `id` from `protocol_system`'s read instance.
     ///
     /// The same as [`Self::get_contracts`] with the one address. `NotFound` if the instance has no
-    /// contract at that address, also if the protocol system has no active instance.
+    /// contract at that address, also if the protocol system has no read instance.
     pub async fn get_contract(
         &self,
         id: &ContractId,
@@ -49,11 +48,11 @@ impl PostgresGatewayNew {
             .ok_or_else(|| StorageError::NotFound("Account".to_string(), hex::encode(&id.address)))
     }
 
-    /// Returns the contracts of `protocol_system`'s active instance, with their code, balances and,
+    /// Returns the contracts of `protocol_system`'s read instance, with their code, balances and,
     /// optionally, storage slots.
     ///
     /// - `protocol_system`: the protocol system whose copy of the contracts to read. `NotFound` for
-    ///   an unknown name. A protocol system without an active instance has no contracts.
+    ///   an unknown name. A protocol system without a read instance has no contracts.
     /// - `addresses`: only the accounts at these addresses. An account without code is left out
     ///   with a warning. Without addresses, all accounts with code.
     /// - `at`: the version. Before the head of the instance, the history tables answer too.
@@ -80,12 +79,13 @@ impl PostgresGatewayNew {
         conn: &mut AsyncPgConnection,
     ) -> Result<WithTotal<Vec<Account>>, StorageError> {
         self.get_chain_id(chain)?;
-        self.get_protocol_system_id(protocol_system)?;
-        let Some(active) = active_instance_limits(protocol_system, conn).await? else {
+        let Some(instance) = self
+            .read_instance(protocol_system, conn)
+            .await?
+        else {
             return Ok(WithTotal { entity: Vec::new(), total: Some(0) });
         };
-        let read = resolve_version(&active, at, conn).await?;
-        let instance = active.id;
+        let read = resolve_version(instance, at, conn).await?;
 
         let filtered = || {
             let mut query = account::table
@@ -222,11 +222,11 @@ impl PostgresGatewayNew {
         Ok(WithTotal { entity: contracts, total: Some(total) })
     }
 
-    /// Returns the token balances of the accounts of `protocol_system`'s active instance, by
+    /// Returns the token balances of the accounts of `protocol_system`'s read instance, by
     /// account address and token address.
     ///
     /// - `protocol_system`: the protocol system whose copy of the accounts to read. `NotFound` for
-    ///   an unknown name. A protocol system without an active instance has no balances.
+    ///   an unknown name. A protocol system without a read instance has no balances.
     /// - `accounts`: only these accounts.
     /// - `at`: the version. Before the head of the instance, the history tables answer too.
     ///   `Unsupported` for a version before the history horizon or before the base block of the
@@ -246,12 +246,14 @@ impl PostgresGatewayNew {
         conn: &mut AsyncPgConnection,
     ) -> Result<HashMap<Address, HashMap<Address, AccountBalance>>, StorageError> {
         self.get_chain_id(chain)?;
-        self.get_protocol_system_id(protocol_system)?;
-        let Some(active) = active_instance_limits(protocol_system, conn).await? else {
+        let Some(instance) = self
+            .read_instance(protocol_system, conn)
+            .await?
+        else {
             return Ok(HashMap::new());
         };
-        let read = resolve_version(&active, at, conn).await?;
-        account_balances_at(chain, active.id, accounts, include_native, read, conn).await
+        let read = resolve_version(instance, at, conn).await?;
+        account_balances_at(chain, instance, accounts, include_native, read, conn).await
     }
 }
 

@@ -11,7 +11,7 @@ use tycho_common::{
 
 use crate::postgres::{
     instance::{
-        active::{active_instance, active_instance_ids, active_instance_ids_of},
+        active::{active_instance_ids, active_instance_ids_of},
         gateway::PostgresGatewayNew,
         orm as iorm,
         schema::tycho::{
@@ -25,11 +25,12 @@ use crate::postgres::{
 };
 
 impl PostgresGatewayNew {
-    /// Returns the components that match all given filters, read from the active instance of each
-    /// protocol system, and the number of matching components on all pages.
+    /// Returns the components that match all given filters, and the number of matching components
+    /// on all pages.
     ///
-    /// - `system`: only components of this protocol system. `NotFound` for an unknown name. A
-    ///   protocol system without an active instance has no components.
+    /// - `system`: only components of the read instance of this protocol system. `NotFound` for an
+    ///   unknown name. A protocol system without a read instance has no components. `None` reads
+    ///   the components of every active instance.
     /// - `ids`: only components with these external ids. Needs `system`: `ids` without `system` is
     ///   `Unsupported`.
     /// - `min_tvl`: only components with a TVL greater than this value. A component without a TVL
@@ -50,8 +51,10 @@ impl PostgresGatewayNew {
         self.get_chain_id(chain)?;
         let (rows, total) = match (system, ids) {
             (Some(system), ids) => {
-                self.get_protocol_system_id(&system)?;
-                let Some(instance) = active_instance(&system, conn).await? else {
+                let Some(instance) = self
+                    .read_instance(&system, conn)
+                    .await?
+                else {
                     return Ok(WithTotal { entity: Vec::new(), total: Some(0) });
                 };
                 let page = match (&self.component_index, ids) {
@@ -82,13 +85,13 @@ impl PostgresGatewayNew {
         Ok(WithTotal { entity, total: Some(total) })
     }
 
-    /// Returns the TVL of the components of the active instances, by external id, and the number of
-    /// matching components on all pages.
+    /// Returns the TVL of the matching components, by external id, and the number of matching
+    /// components on all pages.
     ///
-    /// - `system`: only the active instance of this protocol system. `NotFound` for an unknown
-    ///   name. A protocol system without an active instance has no TVL. `None` reads the TVL of
-    ///   every active instance. Pool IDs are unique across active instances, so the answer has one
-    ///   value per pool ID.
+    /// - `system`: only the read instance of this protocol system. `NotFound` for an unknown name.
+    ///   A protocol system without a read instance has no TVL. `None` reads the TVL of every active
+    ///   instance. Pool IDs are unique across active instances, so the answer has one value per
+    ///   pool ID.
     /// - `allowed`: without `system`, only the TVL of these protocol systems; `None` means all.
     ///   Ignored with `system`.
     /// - `component_ids`: only components with these external ids.
@@ -108,13 +111,11 @@ impl PostgresGatewayNew {
             return Err(StorageError::NotFound("Chain".to_string(), chain.to_string()));
         }
         let instances = match system {
-            Some(system) => {
-                self.get_protocol_system_id(&system)?;
-                active_instance(&system, conn)
-                    .await?
-                    .into_iter()
-                    .collect()
-            }
+            Some(system) => self
+                .read_instance(&system, conn)
+                .await?
+                .into_iter()
+                .collect(),
             None => match allowed {
                 Some(allowed) => active_instance_ids_of(allowed, conn).await?,
                 None => active_instance_ids(conn).await?,
@@ -1248,6 +1249,26 @@ mod tests {
             .expect("reading the cleared pointer failed");
         assert!(found.is_empty());
         assert_eq!(total, Some(0));
+    }
+
+    #[tokio::test]
+    async fn test_bound_components_do_not_come_from_the_active_index_unit() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+        db_fixtures::insert_instance_component(&mut conn, s.curve, "a", &[b("0x01")]).await;
+        let indexed = indexed(&mut conn).await;
+        let next = db_fixtures::insert_instance(&mut conn, s.curve_system_id, "0.0.2").await;
+        db_fixtures::insert_instance_component(&mut conn, next, "z", &[b("0x01")]).await;
+        let bound = indexed.bound_to("vm:curve", next);
+
+        for (gateway, expected) in [(&bound, "z"), (&indexed, "a")] {
+            let (found, total) = components(gateway, &mut conn, Some("vm:curve"), None, None, None)
+                .await
+                .expect("reading the components failed");
+
+            assert_eq!(external_ids(&found), vec![expected]);
+            assert_eq!(total, Some(1));
+        }
     }
 
     #[tokio::test]
