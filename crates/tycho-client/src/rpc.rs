@@ -2554,6 +2554,195 @@ mod tests {
         );
     }
 
+    /// The requests of a snapshot, in the forms that callers use.
+    #[derive(Clone, Copy, Debug)]
+    enum SnapshotRequest {
+        Components,
+        ComponentsById,
+        States,
+        Contracts,
+        EntryPoints,
+    }
+
+    impl SnapshotRequest {
+        async fn send(
+            self,
+            client: &HttpRPCClient,
+            instance: Option<&str>,
+        ) -> Result<(), RPCError> {
+            let system = "uniswap_v2";
+            let owned = instance.map(str::to_string);
+            let components = ProtocolComponentsPaginatedParams::new(Chain::Ethereum, system, 1)
+                .with_instance(owned.clone());
+            let pool = HashMap::from([("pool".to_string(), ProtocolComponent::default())]);
+            let no_pool = HashMap::new();
+            let contract = [Bytes::from("0x01")];
+            let snapshot = |components, contracts| {
+                SnapshotParameters::new(Chain::Ethereum, system, components, contracts, 1)
+                    .include_tvl(false)
+                    .instance(instance)
+            };
+            match self {
+                SnapshotRequest::Components => client
+                    .get_protocol_components_paginated(components)
+                    .await
+                    .map(drop),
+                SnapshotRequest::ComponentsById => client
+                    .get_protocol_components_paginated(
+                        components.with_component_ids(vec!["pool".to_string()]),
+                    )
+                    .await
+                    .map(drop),
+                SnapshotRequest::States => client
+                    .get_snapshots(&snapshot(&pool, &[]), None, 1)
+                    .await
+                    .map(drop),
+                SnapshotRequest::Contracts => client
+                    .get_snapshots(&snapshot(&no_pool, &contract), None, 1)
+                    .await
+                    .map(drop),
+                SnapshotRequest::EntryPoints => client
+                    .get_traced_entry_points_paginated(
+                        TracedEntryPointsPaginatedParams::new(
+                            Chain::Ethereum,
+                            system,
+                            vec!["pool".to_string()],
+                            1,
+                        )
+                        .with_instance(owned),
+                    )
+                    .await
+                    .map(drop),
+            }
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_answer_of_another_instance_is_not_accepted(
+        #[values(
+            SnapshotRequest::Components,
+            SnapshotRequest::ComponentsById,
+            SnapshotRequest::States,
+            SnapshotRequest::Contracts,
+            SnapshotRequest::EntryPoints
+        )]
+        request: SnapshotRequest,
+        #[values(None, Some("v2"))] named: Option<&str>,
+    ) {
+        let mut server = Server::new_async().await;
+        let mut mock = server
+            .mock("POST", mockito::Matcher::Any)
+            .with_body(
+                r#"{"protocol_components": [], "states": [], "accounts": [],
+                    "traced_entry_points": {},
+                    "pagination": {"page": 0, "page_size": 1, "total": 0}}"#,
+            );
+        if let Some(named) = named {
+            mock = mock.with_header(INSTANCE_HEADER, named);
+        }
+        mock.create_async().await;
+        let client = HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default())
+            .expect("create client")
+            .with_test_backoff_policy();
+
+        for expected in [None, Some("v1"), Some("v2")] {
+            let result = request.send(&client, expected).await;
+
+            if expected == Some("v1") && named.is_some() {
+                assert!(matches!(result, Err(RPCError::NotReady { .. })), "{result:?}");
+            } else {
+                assert!(result.is_ok(), "{expected:?}: {result:?}");
+            }
+        }
+    }
+
+    /// The second page first comes from a server that still runs the former instance.
+    #[tokio::test]
+    async fn test_page_of_another_instance_is_requested_again() {
+        let mut server = Server::new_async().await;
+        let mut mocks = Vec::new();
+        for (page, named) in [(0, "v2"), (1, "v1"), (1, "v2")] {
+            mocks.push(
+                server
+                    .mock("POST", "/v1/protocol_components")
+                    .match_body(mockito::Matcher::PartialJson(
+                        serde_json::json!({"pagination": {"page": page}}),
+                    ))
+                    .with_header(INSTANCE_HEADER, named)
+                    .with_body(
+                        r#"{"protocol_components": [],
+                            "pagination": {"page": 0, "page_size": 1, "total": 2}}"#,
+                    )
+                    .expect(1)
+                    .create_async()
+                    .await,
+            );
+        }
+        let client = HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default())
+            .expect("create client");
+
+        let components = client
+            .get_protocol_components_paginated(
+                ProtocolComponentsPaginatedParams::new(Chain::Ethereum, "uniswap_v2", 1)
+                    .with_chunk_size(1),
+            )
+            .await
+            .expect("the last answer is from v2");
+
+        assert_eq!(components.instance(), Some("v2"));
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[rstest]
+    #[case::same("v1", true)]
+    #[case::changed("v2", false)]
+    #[tokio::test]
+    async fn test_component_pages_name_one_instance(
+        #[case] second: &str,
+        #[case] accepted: bool,
+        #[values(false, true)] by_id: bool,
+    ) {
+        let mut server = Server::new_async().await;
+        for (page, named) in [(0, "v1"), (1, second)] {
+            let matcher = if by_id {
+                serde_json::json!({"component_ids": [format!("pool_{page}")]})
+            } else {
+                serde_json::json!({"pagination": {"page": page}})
+            };
+            server
+                .mock("POST", "/v1/protocol_components")
+                .match_body(mockito::Matcher::PartialJson(matcher))
+                .with_header(INSTANCE_HEADER, named)
+                .with_body(
+                    r#"{"protocol_components": [],
+                        "pagination": {"page": 0, "page_size": 1, "total": 2}}"#,
+                )
+                .create_async()
+                .await;
+        }
+        let client = HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default())
+            .expect("create client")
+            .with_test_backoff_policy();
+        let mut params = ProtocolComponentsPaginatedParams::new(Chain::Ethereum, "uniswap_v2", 1)
+            .with_chunk_size(1);
+        if by_id {
+            params = params.with_component_ids(vec!["pool_0".to_string(), "pool_1".to_string()]);
+        }
+
+        let result = client
+            .get_protocol_components_paginated(params)
+            .await;
+
+        if accepted {
+            assert_eq!(result.expect("one instance").instance(), Some("v1"));
+        } else {
+            assert!(matches!(result, Err(RPCError::NotReady { .. })), "{result:?}");
+        }
+    }
+
     /// Mocks `count` answers with a 503 that asks for a wait.
     async fn mock_not_ready(server: &mut Server, retry_after: &str, count: usize) -> mockito::Mock {
         server
@@ -3543,7 +3732,7 @@ mod tests {
         let uri = format!("{}/test", server.url());
 
         let result = http_client
-            .make_post_request(&request_body, &uri)
+            .make_post_request(&request_body, &uri, None)
             .await;
 
         mock.assert();
@@ -3582,7 +3771,7 @@ mod tests {
         let uri = format!("{}/test", server.url());
 
         let result = http_client
-            .make_post_request(&request_body, &uri)
+            .make_post_request(&request_body, &uri, None)
             .await;
 
         error_mock.assert();
@@ -3620,7 +3809,7 @@ mod tests {
 
         let start = std::time::Instant::now();
         let result = http_client
-            .make_post_request(&request_body, &uri)
+            .make_post_request(&request_body, &uri, None)
             .await;
         let elapsed = start.elapsed();
 
@@ -3678,7 +3867,7 @@ mod tests {
         let uri = format!("{}/test", server.url());
 
         let result = http_client
-            .make_post_request(&request_body, &uri)
+            .make_post_request(&request_body, &uri, None)
             .await;
 
         mock.assert();
@@ -3739,8 +3928,8 @@ mod tests {
         // Start both requests concurrently
         let start = std::time::Instant::now();
         let (result1, result2) = tokio::join!(
-            http_client.make_post_request(&request_body, &uri1),
-            http_client.make_post_request(&request_body, &uri2)
+            http_client.make_post_request(&request_body, &uri1, None),
+            http_client.make_post_request(&request_body, &uri2, None)
         );
         let elapsed = start.elapsed();
 
