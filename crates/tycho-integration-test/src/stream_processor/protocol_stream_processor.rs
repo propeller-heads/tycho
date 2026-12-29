@@ -421,7 +421,9 @@ impl ProtocolStreamProcessor {
             "uniswap_v4" => {
                 stream = stream.exchange::<UniswapV4State>("uniswap_v4", tvl_filter.clone(), None);
             }
-            "pancakeswap_infinity_cl" | "pancakeswap_infinity_cl_hooks" => {
+            "pancakeswap_infinity_cl" |
+            "pancakeswap_infinity_cl_hooks" |
+            "pancakeswap_infinity_cl_dual_yield" => {
                 stream = stream.exchange::<UniswapV4State>(protocol, tvl_filter.clone(), None);
             }
             "pancakeswap_infinity_bin" => {

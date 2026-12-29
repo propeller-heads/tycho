@@ -32,16 +32,17 @@ use crate::{
     },
 };
 
-/// The protocol system whose pool manager reads hook permissions from the pool key rather than
-/// the hook address, and which only emits pools whose hook takes part in swaps.
-const POOL_KEY_PERMISSION_SYSTEM: &str = "pancakeswap_infinity_cl_hooks";
+/// The protocol systems whose pool manager reads hook permissions from the pool key rather than
+/// the hook address, and which only emit pools whose hook takes part in swaps.
+const POOL_KEY_PERMISSION_SYSTEMS: [&str; 2] =
+    ["pancakeswap_infinity_cl_hooks", "pancakeswap_infinity_cl_dual_yield"];
 
 /// The gas costs of the pool manager behind `protocol_system`.
 fn gas_costs_for(protocol_system: &str) -> SwapGasCosts {
     match protocol_system {
-        "pancakeswap_infinity_cl" | "pancakeswap_infinity_cl_hooks" => {
-            SwapGasCosts::PANCAKESWAP_INFINITY_CL
-        }
+        "pancakeswap_infinity_cl" |
+        "pancakeswap_infinity_cl_hooks" |
+        "pancakeswap_infinity_cl_dual_yield" => SwapGasCosts::PANCAKESWAP_INFINITY_CL,
         _ => SwapGasCosts::UNISWAP_V4,
     }
 }
@@ -202,10 +203,14 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
         // in a swap is a plain V4 pool too, on every chain: no handler, no chain needed. A hook
         // with a native handler registered on this chain is always simulated by it, because some
         // pool managers (PancakeSwap Infinity) do not encode permissions in the hook address. For
-        // the system that only emits such hooks the address bits are never consulted, so a missing
+        // the systems that only emit such hooks the address bits are never consulted, so a missing
         // chain or handler fails the decode instead of hinging on whatever bits the address has.
-        let permissions_in_pool_key =
-            snapshot.component.protocol_system == POOL_KEY_PERMISSION_SYSTEM;
+        let permissions_in_pool_key = POOL_KEY_PERMISSION_SYSTEMS.contains(
+            &snapshot
+                .component
+                .protocol_system
+                .as_str(),
+        );
         let hook_address = hook_attribute
             .map(bytes_to_address)
             .transpose()

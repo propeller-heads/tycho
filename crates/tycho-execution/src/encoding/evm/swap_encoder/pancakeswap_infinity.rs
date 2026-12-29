@@ -66,7 +66,9 @@ impl SwapEncoder for PancakeswapInfinitySwapEncoder {
             .protocol_system
             .as_str()
         {
-            "pancakeswap_infinity_cl" | "pancakeswap_infinity_cl_hooks" => 0u8,
+            "pancakeswap_infinity_cl" |
+            "pancakeswap_infinity_cl_hooks" |
+            "pancakeswap_infinity_cl_dual_yield" => 0u8,
             "pancakeswap_infinity_bin" => 1u8,
             other => {
                 return Err(EncodingError::FatalError(format!(
@@ -229,23 +231,31 @@ mod tests {
         write_calldata_to_file(&format!("test_encode_{protocol_system}_swap"), &hex_swap);
     }
 
-    /// A `CLAlphaHook` pool is a CL pool: pool type 0, its `parameters` passed through with the
-    /// hook bitmap, and the hook from `hook_address`, while `hooks` carries the same address for
-    /// the simulator.
-    #[test]
-    fn test_encode_pancakeswap_infinity_cl_hooks_swap() {
-        let hook = Bytes::from("0xb0bb171d333569cfd28a37f5c5dddaaa90ad46af");
+    /// A `CLAlphaHook` or `DualYieldHook` pool is a CL pool: pool type 0, its `parameters` passed
+    /// through with the hook bitmap, and the hook from `hook_address`, while `hooks` carries the
+    /// same address for the simulator.
+    #[rstest]
+    #[case::clalpha("pancakeswap_infinity_cl_hooks", "b0bb171d333569cfd28a37f5c5dddaaa90ad46af")]
+    #[case::dual_yield(
+        "pancakeswap_infinity_cl_dual_yield",
+        "8be8c1ee2a0a401e89d681c4db05da60e49f2bac"
+    )]
+    fn test_encode_pancakeswap_infinity_hooked_cl_swap(
+        #[case] protocol_system: &str,
+        #[case] hook: &str,
+    ) {
+        let hook_bytes = Bytes::from(format!("0x{hook}").as_str());
         let swap = swap_fixture(
-            "pancakeswap_infinity_cl_hooks",
+            protocol_system,
             USDC,
             USDT,
-            &[("hook_address", hook.clone()), ("hooks", hook)],
+            &[("hook_address", hook_bytes.clone()), ("hooks", hook_bytes)],
         );
 
         let hex_swap = encode(encode_swap(&swap).unwrap());
 
         assert_eq!(&hex_swap[80..84], "0100", "zeroForOne, then the CL pool type");
-        assert_eq!(&hex_swap[hex_swap.len() - 40..], "b0bb171d333569cfd28a37f5c5dddaaa90ad46af");
+        assert_eq!(&hex_swap[hex_swap.len() - 40..], hook);
     }
 
     /// Direction follows the pool's currency order, in which native ETH is `address(0)` and so

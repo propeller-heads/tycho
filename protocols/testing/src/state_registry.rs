@@ -103,7 +103,8 @@ pub fn register_protocol(
         "uniswap_v4" |
         "uniswap_v4_hooks" |
         "pancakeswap_infinity_cl" |
-        "pancakeswap_infinity_cl_hooks" => stream_builder
+        "pancakeswap_infinity_cl_hooks" |
+        "pancakeswap_infinity_cl_dual_yield" => stream_builder
             .exchange_with_decoder_context::<UniswapV4State>(
                 protocol_system,
                 tvl_filter,
