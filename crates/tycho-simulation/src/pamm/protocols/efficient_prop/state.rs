@@ -48,15 +48,15 @@ pub(super) const OWN_TOKENS_GAS: u64 = 91_000;
 /// The same on a listing with a credit mode, whose front reads more before it pays. Each is the
 /// least fill measured on its chain, less the 4,800 that one saves which takes all the pool holds
 /// and, where the receiver held none of the token, less 17,100: 117,667 on the same fork of
-/// Ethereum, 110,950 on a fork of BNB Chain, and a buy on Base's live pool that used 226,969 in
-/// all. The other chains take the least of these: on Arbitrum One's live pool a buy used 191,615 in
-/// all, what that chain charges for a transaction's data among it, and on Robinhood none was
-/// measured.
+/// Ethereum, 110,950 on a fork of BNB Chain, and 136,599 at a WETH/cbBTC pool by simulation on Base
+/// at block 76,929,740, where a buy on the live WETH/USDC pool used 226,969 in all. The other
+/// chains take the least of these: on Arbitrum One's live pool a buy used 191,615 in all, what that
+/// chain charges for a transaction's data among it, and on Robinhood none was measured.
 pub(super) fn credit_direct_gas(chain: Chain) -> u64 {
     charge(if chain == Chain::Ethereum {
         112_867
     } else if chain == Chain::Base {
-        161_069
+        131_799
     } else {
         106_150
     })
@@ -73,9 +73,10 @@ pub(super) fn credit_direct_gas(chain: Chain) -> u64 {
 ///
 /// Three kinds of fill cost far more. One within the pool's price band (1 % on the pools measured)
 /// of all it holds reads its lender, though it borrows nothing: a pool that answers `swapSteps`
-/// says so, and it is charged for that. One a little past all it holds, which pays more than that
-/// while its quote, drawn between two samples, does not, borrows. And a pool that owes has its
-/// lender pay, whatever it holds, while it is paused or a safety hook of its caps what it pays.
+/// says so, and it is charged for that. On a pool that doesn't, one a little past all it holds,
+/// which pays more than that while its quote, drawn between two samples, does not, borrows. And a
+/// pool that owes has its lender pay, whatever it holds, while it is paused or a safety hook of its
+/// caps what it pays.
 pub(super) fn own_tokens_route_gas(chain: Chain) -> u64 {
     charge(if chain == Chain::Ethereum { 255_788 } else { 212_249 })
 }
@@ -98,8 +99,10 @@ pub(super) const fn hooks_gas(hooks: u64, routed: bool) -> u64 {
 /// estimator counts for it: it asks the door for its quote ahead of the fill, which runs the step
 /// once more. 173,262 was measured, by simulation on Base, at a first loan at Morpho
 /// Blue, the lender that costs least; the figure leaves room for a payback's cheaper quote. A fill
-/// from the pool's own tokens that reads no lender stays within what the estimator counts. One that
-/// reads a lender and takes no step is charged nothing for the quote's read, which wasn't measured.
+/// from the pool's own tokens is charged nothing more. By the direct lane the router added 48,794
+/// to 74,415 to one, where the estimator counts 48,000 beside a Uniswap V2 pair and 70,000 beside a
+/// V3 pool. By the pool's own swap its quote runs that swap's preview once more, with its lender's
+/// read where it has one, which wasn't measured.
 pub(super) const FALLBACK_LENDER_QUOTE_GAS: u64 = 150_000;
 
 /// What one swap's call adds to a transaction's gas limit, named by every book
@@ -894,7 +897,7 @@ mod tests {
     }
 
     /// A swap through the fallback router is charged its fill's own figure, as one sent direct.
-    /// What a fill that reads a lender takes more there comes with its rungs (see `feed.rs`).
+    /// What a fill that a lender step pays takes more there comes with its rungs (see `feed.rs`).
     #[test]
     fn a_swap_through_the_fallback_router_is_charged_as_one_sent_direct() {
         let charged = |state: EfficientPropState| {

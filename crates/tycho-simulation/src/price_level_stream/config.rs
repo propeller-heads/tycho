@@ -156,7 +156,8 @@ pub fn default_served_pamms() -> Vec<PriceLevelStreamConfig> {
 /// Further Efficient PropAMM maker desks come from its approved-desks list at runtime rather than
 /// a hand-kept list here. When running `EfficientPropFeed` beside the price-level stream, keep a
 /// clone of the feed before running it, read `EfficientPropFeed::approved_desks`, and pass each
-/// address to [`deny_pamm`](super::stream::PriceLevelStreamBuilder::deny_pamm).
+/// address to [`deny_pamm`](super::stream::PriceLevelStreamBuilder::deny_pamm). That list is empty
+/// until the feed's first good read of it: build the stream after that, and again when it changes.
 pub fn default_denied_pamms() -> Vec<Bytes> {
     let pamms = [
         // Unnamed venue that settles only for callers on its own allowlist, which Tycho's routers

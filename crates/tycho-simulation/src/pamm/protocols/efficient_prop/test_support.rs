@@ -36,9 +36,9 @@ use crate::{
         reader::{
             clockCall, complianceConfigCall, deskCellOfCall, doorOfCall, doorViewCall,
             laneStateOfCall, poolCodeVersionCall, quoteCall, quoteFillableCall, quoteFromCall,
-            safetyHooksCall, venueCountCall, venueInfoCall, BASECall, CELL_CODEHASHCall,
-            DOOR_CODEHASHCall, DoorView, FRONTCall, LANE_KINDCall, LISTINGCall, Timing,
-            IMPLEMENTATION_SLOT, POOL_VERSION,
+            safetyHooksCall, tokenCountCall, venueCountCall, venueInfoCall, BASECall,
+            CELL_CODEHASHCall, DOOR_CODEHASHCall, DoorView, FRONTCall, LANE_KINDCall, LISTINGCall,
+            Timing, IMPLEMENTATION_SLOT, POOL_VERSION,
         },
         state::EfficientPropState,
         steps::{
@@ -601,6 +601,7 @@ pub(super) enum PoolView {
     CodeVersion,
     ComplianceConfig,
     SafetyHooks,
+    TokenCount,
     LenderCount,
     /// The lender of this id.
     Lender(u8),
@@ -617,6 +618,7 @@ impl PoolView {
             poolCodeVersionCall::SELECTOR => Some(Self::CodeVersion),
             complianceConfigCall::SELECTOR => Some(Self::ComplianceConfig),
             safetyHooksCall::SELECTOR => Some(Self::SafetyHooks),
+            tokenCountCall::SELECTOR => Some(Self::TokenCount),
             venueCountCall::SELECTOR => Some(Self::LenderCount),
             venueInfoCall::SELECTOR => venueInfoCall::abi_decode(data)
                 .ok()
@@ -880,6 +882,8 @@ pub(super) struct FakeListing {
     /// actions the hook screens (bit 1 a swap's caller, bit 2 its recipient) and the hook's type
     /// (0 a list of depositors, 1 the full hook, which a swap asks). No hook by default.
     pub compliance: (Address, u8, u8),
+    /// How many tokens the pool answers to `tokenCount()`: two by default.
+    pub tokens: u64,
     /// How many hooks the pool answers to `safetyHooks()`.
     pub safety_hooks: usize,
     /// The pool's lenders by their ids, which `venueCount()` counts and `venueInfo(uint8)`
@@ -1025,6 +1029,7 @@ impl FakeListing {
             pool: own_pool(id),
             pool_code_version: Some(POOL_VERSION),
             compliance: (Address::ZERO, 0, 0),
+            tokens: 2,
             safety_hooks: 0,
             lenders: vec![FakeLender::of(0)],
             pool_answers: Vec::new(),
@@ -1379,7 +1384,7 @@ pub(super) fn door_of(id: u32) -> Address {
 }
 
 /// Slots, each with its account, by listing.
-type SlotsByListing = BTreeMap<u32, BTreeSet<(Address, U256)>>;
+type SlotsByListing = BTreeMap<u32, BTreeSet<(Address, U256, B256)>>;
 
 /// A JSON-RPC node serving a front, its factory and its doors. Every call the reader makes is
 /// allowed to fail, so a revert is a failed answer, and a call to an address with no code
@@ -1437,7 +1442,7 @@ pub(super) struct FakeNode {
     pub lands_in_block: bool,
     /// On such a node, every account a call's state override has named.
     pub overridden: Arc<Mutex<BTreeSet<Address>>>,
-    /// On such a node, the slots each listing's door was asked under.
+    /// On such a node, the slots each listing's door was asked under, and the word in each.
     pub doors_under: Arc<Mutex<SlotsByListing>>,
     /// On such a node, each desk's desk word at the latest block, as `(epoch, stopped)`: a desk
     /// not listed is at epoch 0 and running. A stop and a revive raise the epoch.
@@ -2332,8 +2337,15 @@ impl FakeNode {
                     .or_default();
                 for (account, state) in accounts {
                     let slots = state["stateDiff"].as_object().unwrap();
-                    under.extend(slots.keys().map(|slot| {
-                        (account.parse::<Address>().unwrap(), slot.parse::<U256>().unwrap())
+                    under.extend(slots.iter().map(|(slot, word)| {
+                        (
+                            account.parse::<Address>().unwrap(),
+                            slot.parse::<U256>().unwrap(),
+                            word.as_str()
+                                .unwrap()
+                                .parse::<B256>()
+                                .unwrap(),
+                        )
                     }));
                 }
             }
@@ -2800,6 +2812,7 @@ impl FakeNode {
                     .filter(|listing| listing.pool == target)
                     .find_map(|listing| listing.custody(token, self.front_ms(at)))
                     .map(|custody| custody.abi_encode()),
+                PoolView::TokenCount => Some(U256::from(listing.tokens).abi_encode()),
                 PoolView::LenderCount => Some(U256::from(listing.lenders.len()).abi_encode()),
                 PoolView::Lender(id) => listing
                     .lenders

@@ -52,8 +52,8 @@ const MAX_AHEAD_SECS: u64 = 60;
 pub(super) const READ_EVERY: Duration = Duration::from_secs(15);
 
 /// How often it is read while no list was taken yet: until then a feed whose builder names no desk
-/// serves nothing.
-const RETRY_EVERY: Duration = Duration::from_secs(3);
+/// serves nothing. Longer than one read may take, so that no two run at once.
+const RETRY_EVERY: Duration = Duration::from_secs(6);
 
 /// How long one read of the list may take. It runs beside the polls, so it need not end within one.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -193,6 +193,7 @@ impl ApprovedDesks {
                 .is_none_or(|asked| now.abs_diff(asked) >= every.as_secs());
             if due {
                 held.asked_at = Some(now);
+                held.wait = Duration::ZERO;
             }
             (due, first)
         };
@@ -586,7 +587,7 @@ mod tests {
         assert_eq!(server.request_count(), 1);
     }
 
-    /// Until a first list was taken the URL is asked again after 3 seconds, so a restart while its
+    /// Until a first list was taken the URL is asked again after 6 seconds, so a restart while its
     /// host is down is over soon after the host is back; from then on every 15.
     #[tokio::test]
     async fn a_url_that_gave_no_list_yet_is_asked_again_sooner() {
@@ -610,13 +611,13 @@ mod tests {
         assert_eq!(at(0).await, BTreeSet::new());
         assert!(desks.wants_a_list());
         up.store(1, Ordering::Relaxed);
-        assert_eq!(at(2).await, BTreeSet::new());
-        assert_eq!(at(3).await, BTreeSet::from([B]));
+        assert_eq!(at(5).await, BTreeSet::new());
+        assert_eq!(at(6).await, BTreeSet::from([B]));
         assert!(!desks.wants_a_list());
         let asked = server.request_count();
-        at(17).await;
+        at(20).await;
         assert_eq!(server.request_count(), asked);
-        at(18).await;
+        at(21).await;
         assert_eq!(server.request_count(), asked + 1);
     }
 
@@ -904,6 +905,49 @@ mod tests {
         assert_eq!(server.request_count(), 3);
     }
 
+    /// No read begins while the one before it may still be under way, so an older answer never
+    /// replaces a newer one.
+    #[tokio::test]
+    async fn no_list_is_read_while_a_read_is_under_way() {
+        const { assert!(RETRY_EVERY.as_secs() > READ_TIMEOUT.as_secs()) };
+        const { assert!(READ_EVERY.as_secs() > READ_TIMEOUT.as_secs()) };
+        let server = spawn_http_server(|_| Some(("503 Service Unavailable", String::new()))).await;
+        let now = Arc::new(AtomicU64::new(NOW));
+        let desks = approved(&server.url(), &now);
+        settled(&desks).await;
+
+        now.store(NOW + READ_TIMEOUT.as_secs(), Ordering::Relaxed);
+        settled(&desks).await;
+        assert_eq!(server.request_count(), 1);
+
+        now.store(NOW + READ_TIMEOUT.as_secs() + 1, Ordering::Relaxed);
+        settled(&desks).await;
+        assert_eq!(server.request_count(), 2);
+    }
+
+    /// The time an error names is waited for once: a read after it that fails without an answer
+    /// leaves the list to its own pace.
+    #[tokio::test]
+    async fn a_failed_read_does_not_wait_for_an_older_errors_time() {
+        let asked = AtomicU64::new(0);
+        let server = spawn_http_server(move |_| match asked.fetch_add(1, Ordering::Relaxed) {
+            0 => Some(("200 OK", list(1, NOW, &[B]))),
+            1 => Some(("429 Too Many Requests\r\nRetry-After: 40", String::new())),
+            // No status line an HTTP client reads.
+            2 => Some(("unread", String::new())),
+            _ => Some(("200 OK", list(1, NOW, &[A]))),
+        })
+        .await;
+        let now = Arc::new(AtomicU64::new(NOW));
+        let desks = approved(&server.url(), &now);
+        settled(&desks).await;
+
+        for (after, expected) in [(15, B), (55, B), (70, A)] {
+            now.store(NOW + after, Ordering::Relaxed);
+            assert_eq!(settled(&desks).await, BTreeSet::from([expected]), "{after} s on");
+        }
+    }
+
     /// An answer that cannot be trusted leaves the builder's own set ruling: any status but 200 and
     /// 404 whatever its body, another chain's, one stamped zero or ahead of the clock, one that is
     /// not the shape, one naming the zero address or too many desks, and one too large.
@@ -1103,7 +1147,7 @@ mod tests {
         let now = Arc::new(AtomicU64::new(NOW));
         let desks = approved(&server.url(), &now);
 
-        for offset in [0, 3, 6] {
+        for offset in [0, 6, 12] {
             now.store(NOW + offset, Ordering::Relaxed);
             settled(&desks).await;
         }

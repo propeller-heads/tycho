@@ -760,15 +760,15 @@ fn efficient_prop_approved_desks(
 
 /// The URLs the listing doors read the next block's state map from on Ethereum and BSC, from
 /// `EFFICIENT_PROP_STATE_URLS` (comma-separated): `None`, for the protocol's URL, where it is
-/// unset. One set on Base, Arbitrum or Robinhood fails the feed's build.
+/// unset or names none. One set on Base, Arbitrum or Robinhood fails the feed's build.
 fn efficient_prop_state_urls(secret: impl Fn(&str) -> Option<String>) -> Option<Vec<String>> {
-    secret("EFFICIENT_PROP_STATE_URLS").map(|list| {
-        list.split(',')
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .map(str::to_string)
-            .collect()
-    })
+    let urls: Vec<_> = secret("EFFICIENT_PROP_STATE_URLS")?
+        .split(',')
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+        .collect();
+    Some(urls).filter(|urls| !urls.is_empty())
 }
 
 /// What a pAMM venue that cannot run does to the run.
@@ -1038,6 +1038,7 @@ mod tests {
         Some("http://127.0.0.1:29222/v1/1/state, http://127.0.0.1:29223/v1/1/state"),
         None
     )]
+    #[case::ethereum_with_none_named(Chain::Ethereum, Some(" , "), None)]
     #[case::bsc_with_one(Chain::Bsc, Some("http://127.0.0.1:29222/v1/56/state"), None)]
     #[case::base_with_one(
         Chain::Base,

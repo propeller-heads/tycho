@@ -238,8 +238,8 @@ pub(super) enum Fault {
     ClockBehind,
     /// The node showed no quote at a later block, so a listing reading a price print is left out.
     NoLaterQuote,
-    /// The doors of this pool were not read.
-    PoolNotRead(Address),
+    /// The doors of this pool, or that of this listing of it, were not read.
+    PoolNotRead((Address, Option<u32>)),
     /// The state URL of this number gave no map, or one with an entry that does not read.
     StateUrl(usize),
     /// See [`PollOutcome::NoStateMap`].

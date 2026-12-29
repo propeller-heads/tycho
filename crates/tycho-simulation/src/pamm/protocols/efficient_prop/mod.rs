@@ -296,26 +296,27 @@
 //! number of lender steps changes, where a size between them was left out, or, on a pair with a
 //! Lista lender or with two lenders that lend, where one takes another step.
 //!
-//! A charge is the least gas a first fill of its kind was measured to cost in a fresh block, alone
-//! in its transaction, on the listing's chain or on any, so a swap may cost more and no such fill
-//! measured cost less. One whose lender's market or tokens were already touched, in its block or by
-//! hops of its route, can. The fill behind each figure is written beside its constant, in
-//! `steps.rs` and `state.rs`. By the direct lane a swap paid from the pool's own tokens is charged
-//! 91,000, and on a listing with a credit mode 110,000 on Ethereum, 160,000 on Base and 105,000 on
-//! the other chains. Through the pool's own swap it is charged 255,000 on Ethereum and 210,000 on
-//! the others. A pool without `swapSteps` doesn't say which step a size takes: one its lender pays
-//! is charged that lender's least step, the least of them where the pool has several open for the
-//! pair. The pool's safety hooks are charged on top.
+//! A charge is the least gas a fill of its kind was measured to cost in a fresh block, alone in its
+//! transaction, on the listing's chain where one was measured there, else on another, so a swap may
+//! cost more. One whose lender's market or tokens were already touched, in its block or by hops of
+//! its route, can cost less, and one at a lender its pool has used before by up to about a seventh.
+//! A lender of a kind not known is charged as Venus, the dearest measured. The fill behind each
+//! figure is written beside its constant, in `steps.rs` and `state.rs`. By the direct lane a swap
+//! paid from the pool's own tokens is charged 91,000, and on a listing with a credit mode 110,000
+//! on Ethereum, 130,000 on Base and 105,000 on the other chains. Through the pool's own swap it is
+//! charged 255,000 on Ethereum and 210,000 on the others. A pool without `swapSteps` doesn't say
+//! which step a size takes: one its lender pays is charged that lender's least step, the least of
+//! them where the pool has several open for the pair. The pool's safety hooks are charged on top.
 //!
 //! Three kinds of fill cost far more than a swap from the pool's own tokens is charged: one within
 //! the pool's price band (1 % on the pools measured) of all it holds reads the pool's lender though
-//! it borrows nothing, which a pool with `swapSteps` says and is charged for; one a little past all
-//! it holds, which pays more than that while its quote, drawn between two samples, does not,
-//! borrows; and a pool that owes has its lender pay while it is paused or a safety hook of its caps
-//! what it pays. A pool with no price band, or with a price feed cheaper to read than two plain
-//! ones, was not measured, and its fills through the pool's own swap can cost less than they are
-//! charged. A tokenized stock's fills are charged the same figures, and its asset module's checks
-//! add their own.
+//! it borrows nothing, which a pool with `swapSteps` says and is charged for; on a pool without it,
+//! one a little past all it holds, which pays more than that while its quote, drawn between two
+//! samples, does not, borrows; and a pool that owes has its lender pay while it is paused or a
+//! safety hook of its caps what it pays. A pool with no price band, or with a price feed cheaper to
+//! read than two plain ones, was not measured, and its fills through the pool's own swap can cost
+//! less than they are charged. A tokenized stock's fills are charged the same figures, and its
+//! asset module's checks add their own.
 //!
 //! Each book carries two more figures, as static attributes. [`GAS_LIMIT_ADDITION_ATTRIBUTE`] is
 //! what one swap's call adds to a transaction's gas limit: what the dearest call measured of the
@@ -404,14 +405,14 @@
 //! swaps on that pool where the door quotes nothing. tycho-execution encodes it where its config
 //! names a `fallback` executor, on Ethereum and Base today. A swap of such a component is charged
 //! its fill at the door, as one sent direct, and 150,000 more where a lender step pays it, since
-//! the router's quote runs that step once more. A fill that only reads the lender isn't charged the
-//! quote's own read, which was not measured. tycho-execution adds 40,000 for the
-//! router and its budget for the router's quote of the fallback pool, 8,000 on a Uniswap V2 pair
-//! and 30,000 on a V3 pool. On Base (simulated on 28 December 2026) the router added 50,484 beside
-//! a V2 pair and 69,664 beside a V3 pool to a fill from the pool's own tokens, and 243,262 to a
-//! first loan at Morpho Blue. A loan at Venus was not measured. A swap the fallback pool takes
-//! costs what that pool costs, whatever it was charged: 150,386 for the whole call on a V3 pool, in
-//! a block without the maker's update.
+//! the router's quote runs that step once more. A fill through the pool's own swap isn't charged
+//! for the quote's run of that swap's preview, which was not measured. tycho-execution adds 40,000
+//! for the router and its budget for the router's quote of the fallback pool, 8,000 on a Uniswap V2
+//! pair and 30,000 on a V3 pool. On Base (simulated on 28 December 2026) the router added 50,484
+//! beside a V2 pair and 69,664 beside a V3 pool to a fill from the pool's own tokens, and 243,262
+//! to a first loan at Morpho Blue beside a V3 pool. A loan at Venus was not measured. A swap the
+//! fallback pool takes costs what that pool costs, whatever it was charged: 150,386 for the whole
+//! call on a V3 pool, in a block without the maker's update.
 //!
 //! Each poll reads, at once, the listings at the node's latest block (the first request, as on
 //! Base, less BaseTime: that predeploy is Base's and has no code on Ethereum) and the next block's
@@ -557,11 +558,11 @@
 //! and supplies the other or withdraws it. That moves what the pool's other listings fill after it
 //! in the same transaction, which no book shows (see [Fills between polls](#fills-between-polls)).
 //!
-//! Direct custody sizes need no lender. For loans and repayments the pool reports up to eight
-//! lenders (`venueCount()` and `venueInfo(uint8)`). Only live, unfenced lenders without bad debt
-//! count. The bid and ask each report their own `swapSteps` crossing flag, multiple-lender flag and
-//! step ceiling. A routed size must match its direction's header. Each step must name a readable,
-//! eligible lender of the stated kind for this pair.
+//! Direct custody sizes need no lender. Every pool reports how many lenders it has, at most 64, and
+//! each of them (`venueCount()` and `venueInfo(uint8)`). Only live, unfenced lenders without bad
+//! debt count. The bid and ask each report their own `swapSteps` crossing flag, multiple-lender
+//! flag and step ceiling. A routed size must match its direction's header. Each step must name a
+//! readable, eligible lender of the stated kind for this pair.
 //!
 //! When both header calls revert, the flat route requires a complete lender list, an eligible
 //! lender, no eligible Moolah lender and at most one lender offering new loans per credit pair.
@@ -895,11 +896,11 @@ mod tests {
         );
     }
 
-    /// A swap through the fallback router is charged as one sent direct, and tycho-execution's gas
-    /// estimator adds the router's own work and its quote of the pool the swap falls back on.
-    /// Beside a Uniswap V2 pair that addition is not over the least the router was measured to add
-    /// to a fill at the door, 48,794 on Ethereum (50,484 on Base). An estimator that adds more for
-    /// a `fallback:` component fails here.
+    /// A swap that the pool's own tokens pay is charged through the fallback router as one sent
+    /// direct, and tycho-execution's gas estimator adds the router's own work and its quote of the
+    /// pool the swap falls back on. Beside a Uniswap V2 pair that addition is not over the least
+    /// the router was measured to add to a fill at the door, 48,794 on Ethereum (50,484 on Base).
+    /// An estimator that adds more for a `fallback:` component fails here.
     #[test]
     fn the_estimator_adds_no_more_for_the_router_than_it_costs() {
         const LEAST_ADDED: u32 = 48_794;

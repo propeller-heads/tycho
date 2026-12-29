@@ -155,6 +155,23 @@ impl Backoff {
 struct Waiting {
     backoff: Backoff,
     until: Option<Instant>,
+    /// When the newest request it answered was sent.
+    answered: Option<Instant>,
+}
+
+impl Waiting {
+    /// Whether the answer to a request sent at `asked` says how the URL stands: not where a later
+    /// request was answered before it, nor where a wait began while it was under way.
+    fn counts(&mut self, asked: Instant) -> bool {
+        let counts = self
+            .until
+            .max(self.answered)
+            .is_none_or(|since| since <= asked);
+        if counts {
+            self.answered = Some(asked);
+        }
+        counts
+    }
 }
 
 /// The body of `response`, read up to `cap` bytes: an answer announcing or sending more fails.
@@ -524,11 +541,19 @@ impl Held {
     }
 }
 
-/// The state override of the listings taken, and per listing wanted whether it was.
+/// Where a listing was taken from: the answer, and the slots of its desk contract that are its own
+/// there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TakenFrom {
+    answer: usize,
+    own: BTreeSet<B256>,
+}
+
+/// The state override of the listings taken, and per listing wanted where it was taken from.
 #[derive(Debug, Clone)]
 pub(super) struct Taken {
     pub state: Value,
-    pub listings: Vec<Result<(), NotTaken>>,
+    pub listings: Vec<Result<TakenFrom, NotTaken>>,
 }
 
 impl NextBlock {
@@ -545,53 +570,45 @@ impl NextBlock {
     /// cannot move a door's quote through the front, its pool, its tokens, the desk word or another
     /// listing's slots.
     pub(super) fn take<'a>(&self, wanted: impl IntoIterator<Item = &'a Wanted>) -> Taken {
-        let mut held: BTreeMap<Address, Held> = BTreeMap::new();
+        let mut held = BTreeMap::new();
         let listings = wanted
             .into_iter()
             .map(|wanted| {
                 let quote = &wanted.quote;
                 let mut clash = None;
-                let Some((answer, own)) = self
+                let from = self
                     .covering(wanted)?
                     .into_iter()
-                    .map(|(answer, word)| (answer, quote.claims(&word)))
-                    .find(|(answer, own)| {
-                        let clashing = takes_of(wanted, own).find(|(account, slots)| {
+                    .map(|(answer, word)| TakenFrom { answer, own: quote.claims(&word) })
+                    .find(|from| {
+                        let clashing = takes_of(wanted, &from.own).find(|(account, slots)| {
                             held.get(account)
-                                .is_some_and(|other| other.clashes(*slots, *answer))
+                                .is_some_and(|other: &Held| other.clashes(*slots, from.answer))
                         });
                         clash = clash.or_else(|| clashing.map(|(account, _)| account));
                         clashing.is_none()
                     })
-                else {
-                    return Err(NotTaken::OtherAnswer(clash.unwrap_or(quote.account)));
-                };
-                for (account, slots) in takes_of(wanted, &own) {
-                    match (held.get_mut(&account), slots) {
-                        (Some(Held::Whole(_)), _) => {}
-                        (Some(Held::Slots(taken)), Some(slots)) => {
-                            taken.extend(slots.iter().map(|slot| (*slot, answer)));
-                        }
-                        (_, None) => {
-                            held.insert(account, Held::Whole(answer));
-                        }
-                        (None, Some(slots)) => {
-                            held.insert(
-                                account,
-                                Held::Slots(
-                                    slots
-                                        .iter()
-                                        .map(|slot| (*slot, answer))
-                                        .collect(),
-                                ),
-                            );
-                        }
-                    }
-                }
-                Ok(())
+                    .ok_or_else(|| NotTaken::OtherAnswer(clash.unwrap_or(quote.account)))?;
+                hold(&mut held, wanted, &from);
+                Ok(from)
             })
             .collect();
-        let state = Value::Object(
+        Taken { state: self.state_of(&held), listings }
+    }
+
+    /// The state override of some of the listings one [`Self::take`] took, each from the answer it
+    /// was taken from there: what that take's own override writes for them, and nothing else of it.
+    pub(super) fn state_for(&self, taken: &[(Wanted, TakenFrom)]) -> Value {
+        let mut held = BTreeMap::new();
+        for (wanted, from) in taken {
+            hold(&mut held, wanted, from);
+        }
+        self.state_of(&held)
+    }
+
+    /// The state override that writes what is `held`.
+    fn state_of(&self, held: &BTreeMap<Address, Held>) -> Value {
+        Value::Object(
             held.iter()
                 .map(|(account, held)| {
                     let state = match held {
@@ -616,8 +633,7 @@ impl NextBlock {
                     (account.to_string(), state)
                 })
                 .collect(),
-        );
-        Taken { state, listings }
+        )
     }
 
     /// The answers covering `wanted`, each with its quote word, the newest word first and the
@@ -720,6 +736,24 @@ impl NextBlock {
         } else {
             NotTaken::NoEntry
         })
+    }
+}
+
+/// Adds to `held` what a listing takes `from` its answer.
+fn hold(held: &mut BTreeMap<Address, Held>, wanted: &Wanted, from: &TakenFrom) {
+    let answer = from.answer;
+    for (account, slots) in takes_of(wanted, &from.own) {
+        let slots = slots.map(|slots| slots.iter().map(|slot| (*slot, answer)));
+        match (held.get_mut(&account), slots) {
+            (Some(Held::Whole(_)), _) => {}
+            (Some(Held::Slots(taken)), Some(slots)) => taken.extend(slots),
+            (_, None) => {
+                held.insert(account, Held::Whole(answer));
+            }
+            (None, Some(slots)) => {
+                held.insert(account, Held::Slots(slots.collect()));
+            }
+        }
     }
 }
 
@@ -928,12 +962,7 @@ impl NextBlockReader {
         let status = response.status();
         if !status.is_success() {
             let mut waiting = self.waiting(i);
-            // An error to a request sent before the wait began is of the same bad moment, and does
-            // not lengthen it.
-            if waiting
-                .until
-                .is_none_or(|until| until <= asked)
-            {
+            if waiting.counts(asked) {
                 let wait = waiting.backoff.wait_after(&response);
                 waiting.until = Some(Instant::now() + wait);
             }
@@ -941,7 +970,13 @@ impl NextBlockReader {
                 "Efficient PropAMM state map: HTTP {status}"
             )));
         }
-        *self.waiting(i) = Waiting::default();
+        {
+            let mut waiting = self.waiting(i);
+            if waiting.counts(asked) {
+                waiting.backoff = Backoff::default();
+                waiting.until = None;
+            }
+        }
         let body = capped_body(response, MAX_STATE_BODY, "Efficient PropAMM state map").await?;
         let answer: Answer = serde_json::from_slice(&body).map_err(|e| {
             FeedError::Parsing(format!(
@@ -1224,7 +1259,7 @@ mod tests {
         assert_eq!(next.number, HEAD + 1);
         assert_eq!(next.time, BEACON_GENESIS + SLOT_SECS * 1_000);
         let taken = next.take(&[quote_contract(a), quote_contract(b)]);
-        assert_eq!(taken.listings, [Ok(()), Ok(())]);
+        assert_eq!(served(&taken), [Ok(()), Ok(())]);
         assert_eq!(
             taken.state[a.to_string()]["stateDiff"][quote_key()],
             stamped(1, HEAD + 1).to_string()
@@ -1341,7 +1376,7 @@ mod tests {
 
         let taken = next_block(vec![first, second]).take(&[wanted]);
 
-        assert_eq!(taken.listings, [Ok(())]);
+        assert_eq!(served(&taken), [Ok(())]);
         let diff = taken.state[price.to_string()]["stateDiff"]
             .as_object()
             .unwrap();
@@ -1364,12 +1399,12 @@ mod tests {
         let wanted = Wanted { needs: vec![price], ..quote_contract(cell) };
 
         let taken = next_block(vec![first.clone()]).take(std::slice::from_ref(&wanted));
-        assert_eq!(taken.listings, [Err(NotTaken::Missing(price))]);
+        assert_eq!(served(&taken), [Err(NotTaken::Missing(price))]);
         assert_eq!(taken.state, serde_json::json!({}));
 
         for answers in [vec![first.clone(), second.clone()], vec![second, first]] {
             let taken = next_block(answers).take(std::slice::from_ref(&wanted));
-            assert_eq!(taken.listings, [Ok(())]);
+            assert_eq!(served(&taken), [Ok(())]);
             for account in [cell, price] {
                 assert_eq!(
                     taken.state[account.to_string()]["stateDiff"][quote_key()],
@@ -1431,7 +1466,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            taken.listings,
+            served(&taken),
             [Ok(()), Err(NotTaken::OtherAnswer(price)), Err(NotTaken::NoEntry)]
         );
         assert!(taken
@@ -1473,7 +1508,7 @@ mod tests {
 
         let taken = next_block(vec![value]).take(&[quote_contract(cell)]);
 
-        assert_eq!(taken.listings, [Ok(())]);
+        assert_eq!(served(&taken), [Ok(())]);
     }
 
     /// A slot's value, a balance and a nonce are read as hex numbers however they are padded, and
@@ -1490,7 +1525,7 @@ mod tests {
 
         let taken = next_block(vec![value]).take(&[wanted]);
 
-        assert_eq!(taken.listings, [Ok(())]);
+        assert_eq!(served(&taken), [Ok(())]);
         let state = &taken.state[price.to_string()];
         assert_eq!(state["stateDiff"][quote_key()], B256::with_last_byte(1).to_string());
         assert_eq!(state["balance"], "0x3e8");
@@ -1515,7 +1550,7 @@ mod tests {
         let reads_it = Wanted { needs: vec![price], ..reads_no_price.clone() };
         let taken = next_block(vec![value]).take(&[reads_no_price, reads_it]);
 
-        assert_eq!(taken.listings, [Ok(()), Err(NotTaken::Malformed)]);
+        assert_eq!(served(&taken), [Ok(()), Err(NotTaken::Malformed)]);
     }
 
     /// An answer over the cap is not read, and a URL that hangs past the reader's timeout costs
@@ -1636,6 +1671,43 @@ mod tests {
         assert!(one.is_err() && two.is_err() && three.is_err());
         assert_eq!(refusing.request_count(), 3);
         assert_eq!(reader.waiting(0).backoff.0, 1);
+    }
+
+    /// Of two requests under way at once the later one's answer stands, whichever comes first: an
+    /// earlier one's good answer ends no wait it asked for, and an earlier one's error begins none
+    /// once it was good.
+    #[rstest::rstest]
+    #[case::good_then_refused(["200 OK", "429 Too Many Requests\r\nRetry-After: 60"], true)]
+    #[case::refused_then_good(["503 Service Unavailable\r\nRetry-After: 300", "200 OK"], false)]
+    #[tokio::test]
+    async fn an_earlier_requests_answer_does_not_undo_a_later_ones(
+        #[case] statuses: [&'static str; 2],
+        #[case] waits: bool,
+    ) {
+        let good = result(&map(NEXT, &[("desk", DESK, 1)]));
+        let asked = AtomicUsize::new(0);
+        let url = spawn_http_server(move |_| {
+            let nth = asked.fetch_add(1, Ordering::Relaxed);
+            Some(MockResponse {
+                status: statuses[nth],
+                body: good.clone(),
+                delay: Duration::from_millis([400, 0][nth]),
+            })
+        })
+        .await;
+        let reader = reader_of(&[&url]);
+
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            reader.read_one(0).await
+        };
+        let answers = tokio::join!(reader.read_one(0), later);
+
+        assert_eq!(
+            [answers.0.is_ok(), answers.1.is_ok()],
+            statuses.map(|status| status == "200 OK")
+        );
+        assert_eq!(reader.waiting(0).until.is_some(), waits);
     }
 
     /// An answer that announces no length is read no further than the cap.
@@ -2014,6 +2086,20 @@ mod tests {
         stamped(value, number)
     }
 
+    /// Whether each listing wanted was taken.
+    fn served(taken: &Taken) -> Vec<Result<(), NotTaken>> {
+        taken
+            .listings
+            .iter()
+            .map(|listing| {
+                listing
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|reason| *reason)
+            })
+            .collect()
+    }
+
     /// The slots the override writes in `account`.
     fn diff_of(taken: &Taken, account: Address) -> BTreeMap<u64, B256> {
         taken.state[account.to_string()]["stateDiff"]
@@ -2067,7 +2153,7 @@ mod tests {
 
         let taken = next_block(vec![answer]).take(&[listing]);
 
-        assert_eq!(taken.listings, [expected]);
+        assert_eq!(served(&taken), [expected]);
         assert_eq!(
             taken
                 .state
@@ -2086,7 +2172,7 @@ mod tests {
 
         let taken = next_block(vec![stale, fresh]).take(&[pair(DESK, A, 0, false)]);
 
-        assert_eq!(taken.listings, [Ok(())]);
+        assert_eq!(served(&taken), [Ok(())]);
         assert_eq!(diff_of(&taken, DESK), BTreeMap::from([(quote_of(A), word(2, NEXT))]));
     }
 
@@ -2108,7 +2194,7 @@ mod tests {
         let taken =
             next_block(vec![answer]).take(&[pair(DESK, A, 0, false), pair(DESK, B, 0, false)]);
 
-        assert_eq!(taken.listings, [Ok(()), Err(NotTaken::NoEntry)]);
+        assert_eq!(served(&taken), [Ok(()), Err(NotTaken::NoEntry)]);
         assert_eq!(diff_of(&taken, DESK), BTreeMap::from([(quote_of(A), word(1, NEXT))]));
         let state = taken.state[DESK.to_string()]
             .as_object()
@@ -2142,12 +2228,12 @@ mod tests {
         let with = next(answer(quote)).take(&[listing(epoch)]);
         let without = next(answer(B256::from(cleared))).take(&[listing(epoch)]);
 
-        assert_eq!(with.listings, [Ok(())]);
+        assert_eq!(served(&with), [Ok(())]);
         assert_eq!(
             diff_of(&with, DESK),
             BTreeMap::from([(quote_of(i), quote), (firm_of(i), firm)])
         );
-        assert_eq!(without.listings, [Ok(())]);
+        assert_eq!(served(&without), [Ok(())]);
         assert_eq!(diff_of(&without, DESK), BTreeMap::from([(quote_of(i), B256::from(cleared))]));
     }
 
@@ -2164,7 +2250,7 @@ mod tests {
         let taken =
             next_block(vec![answer]).take(&[pair(DESK, A, 0, false), pair(DESK, B, 0, false)]);
 
-        assert_eq!(taken.listings, [Err(NotTaken::Stale), Ok(())]);
+        assert_eq!(served(&taken), [Err(NotTaken::Stale), Ok(())]);
         assert_eq!(diff_of(&taken, DESK), BTreeMap::from([(quote_of(B), word(2, NEXT))]));
     }
 
@@ -2181,7 +2267,7 @@ mod tests {
         let taken =
             next_block(vec![answer]).take(&[pair(DESK, A, 0, true), pair(DESK, B, 0, true)]);
 
-        assert_eq!(taken.listings, [Err(NotTaken::Stopped), Err(NotTaken::Stopped)]);
+        assert_eq!(served(&taken), [Err(NotTaken::Stopped), Err(NotTaken::Stopped)]);
         assert_eq!(taken.state, serde_json::json!({}));
     }
 
@@ -2197,8 +2283,8 @@ mod tests {
         let running = next_block(vec![answer.clone()]).take(&[pair(DESK, A, 5, false)]);
         let stopped = next_block(vec![answer]).take(&[pair(DESK, A, 5, true)]);
 
-        assert_eq!(running.listings, [Ok(())]);
-        assert_eq!(stopped.listings, [Err(NotTaken::Stopped)]);
+        assert_eq!(served(&running), [Ok(())]);
+        assert_eq!(served(&stopped), [Err(NotTaken::Stopped)]);
     }
 
     /// A revive after a stop raises the head's epoch: a pair word written under the epoch before
@@ -2213,7 +2299,7 @@ mod tests {
         let taken =
             next_block(vec![answer]).take(&[pair(DESK, A, 6, false), pair(DESK, B, 6, false)]);
 
-        assert_eq!(taken.listings, [Err(NotTaken::OtherEpoch), Ok(())]);
+        assert_eq!(served(&taken), [Err(NotTaken::OtherEpoch), Ok(())]);
         assert_eq!(diff_of(&taken, DESK), BTreeMap::from([(quote_of(B), after)]));
     }
 
@@ -2233,8 +2319,8 @@ mod tests {
         let taken = next_block(vec![answer.clone()]).take(&[pair(DESK, A, head_epoch, false)]);
         let same = next_block(vec![answer]).take(&[pair(DESK, A, word_epoch, false)]);
 
-        assert_eq!(taken.listings, [Err(NotTaken::OtherEpoch)]);
-        assert_eq!(same.listings, [Ok(())]);
+        assert_eq!(served(&taken), [Err(NotTaken::OtherEpoch)]);
+        assert_eq!(served(&same), [Ok(())]);
     }
 
     /// The vectors' three records are each covered at their own pair slot (0, 7 and 255), under
@@ -2258,13 +2344,13 @@ mod tests {
             let elsewhere = next().take(&[pair(DESK, other_slot, epoch, false)]);
             let under_another = next().take(&[pair(DESK, i, other_epoch, false)]);
 
-            assert_eq!(taken.listings, [Ok(())], "slot {i}");
+            assert_eq!(served(&taken), [Ok(())], "slot {i}");
             assert!(diff_of(&taken, DESK)[&quote_of(i)] == quote);
             assert!(diff_of(&taken, DESK)
                 .keys()
                 .all(|slot| *slot == quote_of(i)));
-            assert_eq!(elsewhere.listings, [Err(NotTaken::NoEntry)], "slot {i}");
-            assert_eq!(under_another.listings, [Err(NotTaken::OtherEpoch)], "slot {i}");
+            assert_eq!(served(&elsewhere), [Err(NotTaken::NoEntry)], "slot {i}");
+            assert_eq!(served(&under_another), [Err(NotTaken::OtherEpoch)], "slot {i}");
         }
     }
 
@@ -2292,7 +2378,7 @@ mod tests {
         let taken =
             next_block(vec![answer]).take(&[pair(DESK, A, 0, false), pair(DESK, B, 0, false)]);
 
-        assert_eq!(taken.listings, [Err(NotTaken::Foreign), Err(NotTaken::Foreign)]);
+        assert_eq!(served(&taken), [Err(NotTaken::Foreign), Err(NotTaken::Foreign)]);
         assert_eq!(taken.state, serde_json::json!({}));
     }
 
@@ -2316,7 +2402,7 @@ mod tests {
             pair(third, A, 0, false),
         ]);
 
-        assert_eq!(taken.listings, [Ok(()), Ok(()), Err(NotTaken::Foreign)]);
+        assert_eq!(served(&taken), [Ok(()), Ok(()), Err(NotTaken::Foreign)]);
         assert_eq!(diff_of(&taken, DESK), BTreeMap::from([(quote_of(A), word(2, NEXT))]));
     }
 
@@ -2333,7 +2419,7 @@ mod tests {
 
         let taken = next_block(vec![answer]).take(&[pair(DESK, A, 0, false)]);
 
-        assert_eq!(taken.listings, [Err(NotTaken::NoEntry)]);
+        assert_eq!(served(&taken), [Err(NotTaken::NoEntry)]);
         assert_eq!(taken.state, serde_json::json!({}));
     }
 
@@ -2353,7 +2439,7 @@ mod tests {
             next_block(vec![conflicting, clean]).take(&[pair(DESK, A, 0, false)]);
 
         for taken in [clean_first, conflicting_first] {
-            assert_eq!(taken.listings, [Ok(())]);
+            assert_eq!(served(&taken), [Ok(())]);
             assert_eq!(diff_of(&taken, DESK), BTreeMap::from([(quote_of(A), word(1, NEXT))]));
         }
     }
@@ -2377,8 +2463,8 @@ mod tests {
             .unwrap()
             .take(&[listing]);
 
-        assert_eq!(dropped.listings, [Err(NotTaken::Conflict)]);
-        assert_eq!(after.listings, [Ok(())]);
+        assert_eq!(served(&dropped), [Err(NotTaken::Conflict)]);
+        assert_eq!(served(&after), [Ok(())]);
     }
 
     /// Two entries of one answer writing the same slot with different values drop the listing
@@ -2403,14 +2489,14 @@ mod tests {
         let after_a_clean_one = next_block(vec![conflicting, clean]).take(&listings);
         let twice = next_block(vec![same]).take(&listings[..1]);
 
-        assert_eq!(taken.listings, [Err(NotTaken::Conflict), Ok(())]);
+        assert_eq!(served(&taken), [Err(NotTaken::Conflict), Ok(())]);
         assert_eq!(diff_of(&taken, DESK), BTreeMap::from([(quote_of(B), word(5, NEXT))]));
-        assert_eq!(after_a_clean_one.listings, [Ok(()), Ok(())]);
+        assert_eq!(served(&after_a_clean_one), [Ok(()), Ok(())]);
         assert_eq!(
             diff_of(&after_a_clean_one, DESK),
             BTreeMap::from([(quote_of(A), first), (quote_of(B), word(5, NEXT))])
         );
-        assert_eq!(twice.listings, [Ok(())]);
+        assert_eq!(served(&twice), [Ok(())]);
     }
 
     /// A conflict on the firm word costs the listing only where its quote word counts the firm
@@ -2436,7 +2522,7 @@ mod tests {
 
         let taken = next_block(vec![answer]).take(&[pair(DESK, A, 0, false)]);
 
-        assert_eq!(taken.listings, [expected]);
+        assert_eq!(served(&taken), [expected]);
     }
 
     /// Two answers disagree on pair A's word: A is taken from the first, and pair B on the same
@@ -2457,7 +2543,7 @@ mod tests {
 
         let taken = next_block(vec![first, second]).take(&[a, shares_a, b]);
 
-        assert_eq!(taken.listings, [Ok(()), Err(NotTaken::OtherAnswer(DESK)), Ok(())]);
+        assert_eq!(served(&taken), [Ok(()), Err(NotTaken::OtherAnswer(DESK)), Ok(())]);
         assert_eq!(
             diff_of(&taken, DESK),
             BTreeMap::from([(quote_of(A), word(1, NEXT)), (quote_of(B), word(2, NEXT))])
@@ -2491,7 +2577,7 @@ mod tests {
 
             let taken = next_block(answers.to_vec()).take(std::slice::from_ref(&listing));
 
-            assert_eq!(taken.listings, [Ok(())]);
+            assert_eq!(served(&taken), [Ok(())]);
             assert_eq!(diff_of(&taken, DESK), BTreeMap::from([(quote_of(A), newest)]));
         }
     }
@@ -2516,7 +2602,7 @@ mod tests {
 
         let taken = next_block(vec![answer(5, 4, 1), answer(4, 5, 2)]).take(&listings);
 
-        assert_eq!(taken.listings, [Ok(()), Ok(())]);
+        assert_eq!(served(&taken), [Ok(()), Ok(())]);
         assert_eq!(
             diff_of(&taken, DESK),
             BTreeMap::from([
@@ -2571,7 +2657,7 @@ mod tests {
 
         let taken = next_block(vec![map]).take(&listings);
 
-        assert_eq!(taken.listings, [Err(NotTaken::Conflict), Err(NotTaken::Conflict)]);
+        assert_eq!(served(&taken), [Err(NotTaken::Conflict), Err(NotTaken::Conflict)]);
         assert_eq!(taken.state, serde_json::json!({}));
     }
 
@@ -2596,7 +2682,7 @@ mod tests {
 
         let taken = next_block(vec![map]).take(&listings);
 
-        assert_eq!(taken.listings, [Ok(()), Ok(())]);
+        assert_eq!(served(&taken), [Ok(()), Ok(())]);
     }
 
     /// The malformed entries a builder might send: a balance that is not hex, a nonce given as a
@@ -2652,7 +2738,7 @@ mod tests {
 
         let taken = next_block(vec![map]).take(&[pair(DESK, A, 0, false)]);
 
-        assert_eq!(taken.listings, [Err(NotTaken::Malformed)]);
+        assert_eq!(served(&taken), [Err(NotTaken::Malformed)]);
         assert_eq!(taken.state, serde_json::json!({}));
     }
 
@@ -2681,7 +2767,7 @@ mod tests {
         assert_eq!(desk_word(serde_json::json!(2)).listings, [Err(NotTaken::Malformed)]);
         assert_eq!(desk_word(serde_json::json!("0x2")).listings, [Err(NotTaken::Foreign)]);
         assert_eq!(firm(serde_json::json!(2)).listings, [Err(NotTaken::Malformed)]);
-        assert_eq!(firm(serde_json::json!("0x2")).listings, [Ok(())]);
+        assert_eq!(served(&firm(serde_json::json!("0x2"))), [Ok(())]);
     }
 
     /// A malformed answer costs coverage for its own block only where no other answer covers: a
@@ -2696,9 +2782,9 @@ mod tests {
         let first = next_block(vec![malformed.clone(), clean]).take(&[pair(DESK, A, 0, false)]);
         let alone = next_block(vec![malformed]).take(&[pair(DESK, A, 0, false)]);
 
-        assert_eq!(first.listings, [Ok(())]);
+        assert_eq!(served(&first), [Ok(())]);
         assert_eq!(diff_of(&first, DESK), BTreeMap::from([(quote_of(A), word(2, NEXT))]));
-        assert_eq!(alone.listings, [Err(NotTaken::Malformed)]);
+        assert_eq!(served(&alone), [Err(NotTaken::Malformed)]);
     }
 
     /// One entry naming the desk contract twice (checksummed and lower case), or one slot twice
@@ -2740,9 +2826,9 @@ mod tests {
         let slot = next_block(vec![slot_twice]).take(&[pair(DESK, 255, 0, false)]);
         let equal = next_block(vec![same]).take(&[pair(DESK, A, 0, false)]);
 
-        assert_eq!(address.listings, [Err(NotTaken::Conflict)]);
-        assert_eq!(slot.listings, [Err(NotTaken::Conflict)]);
-        assert_eq!(equal.listings, [Ok(())]);
+        assert_eq!(served(&address), [Err(NotTaken::Conflict)]);
+        assert_eq!(served(&slot), [Err(NotTaken::Conflict)]);
+        assert_eq!(served(&equal), [Ok(())]);
     }
 
     /// A listing's backup source is never read by its fill, so a backup's price contract is not
@@ -2766,7 +2852,7 @@ mod tests {
 
         let taken = next_block(vec![first, second]).take(&[y, z]);
 
-        assert_eq!(taken.listings, [Ok(()), Ok(())]);
+        assert_eq!(served(&taken), [Ok(()), Ok(())]);
         // Y's backup (P8, written by the second answer too) is not Y's to take: P8 is Z's, from
         // the first answer.
         assert_eq!(diff_of(&taken, p8), BTreeMap::from([(0, print)]));
@@ -2792,10 +2878,10 @@ mod tests {
         let none = next_block(vec![carried_answer.clone()]).take(&[holds(B256::ZERO)]);
         let then_fresh = next_block(vec![carried_answer, fresh_answer]).take(&[holds(other)]);
 
-        assert_eq!(held.listings, [Ok(())]);
-        assert_eq!(another.listings, [Err(NotTaken::NotHeld)]);
-        assert_eq!(none.listings, [Err(NotTaken::NotHeld)]);
-        assert_eq!(then_fresh.listings, [Ok(())]);
+        assert_eq!(served(&held), [Ok(())]);
+        assert_eq!(served(&another), [Err(NotTaken::NotHeld)]);
+        assert_eq!(served(&none), [Err(NotTaken::NotHeld)]);
+        assert_eq!(served(&then_fresh), [Ok(())]);
         assert_eq!(diff_of(&then_fresh, DESK), BTreeMap::from([(quote_of(A), fresh)]));
     }
 
@@ -2819,7 +2905,7 @@ mod tests {
 
         let taken = next_block(vec![answer]).take(&[listing]);
 
-        assert_eq!(taken.listings, [expected]);
+        assert_eq!(served(&taken), [expected]);
     }
 
     /// A word stamped for the next block is the answer's own landing, and needs nothing of the
@@ -2831,6 +2917,6 @@ mod tests {
 
         let taken = next_block(vec![answer]).take(&[listing]);
 
-        assert_eq!(taken.listings, [Ok(())]);
+        assert_eq!(served(&taken), [Ok(())]);
     }
 }
