@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use diesel::{
     pg::Pg,
@@ -10,10 +10,10 @@ use tracing::{instrument, warn};
 use tycho_common::{
     models::{
         blockchain::{
-            EntryPointWithTracingParams, RPCTracerParams, TracedEntryPoints, TracingParams,
+            self, EntryPointWithTracingParams, RPCTracerParams, TracedEntryPoints, TracingParams,
             TracingResult,
         },
-        PaginationParams,
+        ComponentId, PaginationParams,
     },
     storage::{EntryPointFilter, StorageError, WithTotal},
 };
@@ -26,6 +26,7 @@ use crate::postgres::{
         schema::tycho::{
             entry_point, entry_point_tracing_params, entry_point_tracing_result,
             protocol_component, protocol_component_has_entry_point_tracing_params,
+            protocol_component_uses_entry_point, protocol_instance,
         },
         InstanceId,
     },
@@ -136,6 +137,99 @@ impl PostgresGatewayNew {
             .map_err(load_error)?;
 
         Ok(TracedEntryPointRows { total, rows })
+    }
+
+    /// Loads the entry points of the components of `instance`, by component.
+    ///
+    /// - `filter.protocol_system`: the protocol system of `instance`.
+    /// - `filter.component_ids`: only these components. The total ignores it.
+    /// - `pagination_params`: the page of components to load, ordered by component id. Without it,
+    ///   the total is `None`.
+    ///
+    /// `NotFound` for an unknown protocol system or instance, `Unexpected` when `instance` is not
+    /// an instance of `filter.protocol_system`.
+    #[instrument(skip_all, fields(%instance))]
+    pub(crate) async fn get_entry_points(
+        &self,
+        instance: InstanceId,
+        filter: EntryPointFilter,
+        pagination_params: Option<&PaginationParams>,
+        conn: &mut AsyncPgConnection,
+    ) -> Result<WithTotal<HashMap<ComponentId, HashSet<blockchain::EntryPoint>>>, StorageError>
+    {
+        use entry_point as ep;
+        use protocol_component as pc;
+        use protocol_component_uses_entry_point as pcuep;
+
+        self.check_instance_protocol(instance, &filter.protocol_system, conn)
+            .await?;
+        let load_error = |err| {
+            storage_error_from_diesel(
+                err,
+                "EntryPoint",
+                "None",
+                Some(format!("protocol: {:?}", filter.protocol_system)),
+            )
+        };
+        let (component_query, total) =
+            component_page(instance, filter.component_ids.as_deref(), pagination_params, conn)
+                .await
+                .map_err(load_error)?;
+
+        let rows = pcuep::table
+            .inner_join(
+                pc::table.on(pcuep::instance_id
+                    .eq(pc::instance_id)
+                    .and(pcuep::protocol_component_id.eq(pc::id))),
+            )
+            .inner_join(
+                ep::table.on(pcuep::instance_id
+                    .eq(ep::instance_id)
+                    .and(pcuep::entry_point_id.eq(ep::id))),
+            )
+            .filter(pcuep::instance_id.eq(instance))
+            .filter(pc::id.eq_any(component_query))
+            .select((pc::external_id, EntryPoint::as_select()))
+            .load::<(String, EntryPoint)>(conn)
+            .await
+            .map_err(load_error)?;
+
+        let mut entry_points: HashMap<ComponentId, HashSet<blockchain::EntryPoint>> =
+            HashMap::new();
+        for (component_id, entry_point) in rows {
+            entry_points
+                .entry(component_id)
+                .or_default()
+                .insert(entry_point.into());
+        }
+        Ok(WithTotal { entity: entry_points, total })
+    }
+
+    /// Checks that `instance` is an instance of `protocol_system`.
+    ///
+    /// `NotFound` for an unknown protocol system or instance, `Unexpected` when `instance` belongs
+    /// to another protocol system.
+    async fn check_instance_protocol(
+        &self,
+        instance: InstanceId,
+        protocol_system: &str,
+        conn: &mut AsyncPgConnection,
+    ) -> Result<(), StorageError> {
+        let protocol_system_id = self.get_protocol_system_id(protocol_system)?;
+        let instance_protocol_system_id = protocol_instance::table
+            .find(instance)
+            .select(protocol_instance::protocol_system_id)
+            .get_result::<i64>(conn)
+            .await
+            .map_err(|err| {
+                storage_error_from_diesel(err, "ProtocolInstance", &instance.to_string(), None)
+            })?;
+        if instance_protocol_system_id != protocol_system_id {
+            return Err(StorageError::Unexpected(format!(
+                "instance {instance} is not an instance of protocol system {protocol_system}"
+            )));
+        }
+        Ok(())
     }
 }
 
