@@ -6091,6 +6091,115 @@ mod test {
         assert_eq!(*lists.lock().unwrap(), expected_lists);
     }
 
+    /// The server cannot list the components at the start, nor when the first message arrives. The
+    /// next attempt loads them, and its first message looks like the one of a normal start.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_start_while_server_is_not_ready(
+        #[values(None, Some("v2"))] incoming: Option<&'static str>,
+        #[values(true, false)] include_snapshots: bool,
+    ) {
+        let mut rpc_client = make_mock_client();
+        let lists = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = lists.clone();
+        rpc_client
+            .expect_get_protocol_components()
+            .returning(move |request| {
+                let mut recorded = recorded.lock().unwrap();
+                recorded.push(request.instance().map(str::to_string));
+                if recorded.len() < 3 {
+                    return Err(RPCError::NotReady {
+                        reason: "catching up".to_string(),
+                        retry_after: Duration::ZERO,
+                    });
+                }
+                let list = none_paused(vec![component_of("pool", "v2")])
+                    .with_instance(Some("v2".to_string()));
+                Ok(Page::new(list, 1, 0, 100))
+            });
+        rpc_client
+            .expect_get_snapshots()
+            .times(usize::from(include_snapshots))
+            .returning(|request, _, _| Ok(snapshot_of(request.components.values())));
+        let mut deltas_client = MockDeltasClient::new();
+        deltas_client
+            .expect_subscribe()
+            .times(2)
+            .returning(move |_, _| {
+                let (tx, rx) = channel(2);
+                for number in [6, 7] {
+                    let mut block = instance_block(number, incoming);
+                    block
+                        .state_deltas
+                        .insert("pool".to_string(), ProtocolComponentStateDelta::default());
+                    tx.try_send(block)
+                        .expect("the channel has room");
+                }
+                // Keeps the subscription open.
+                tokio::spawn(async move { tx.closed().await });
+                Ok((Uuid::default(), rx))
+            });
+        deltas_client
+            .expect_unsubscribe()
+            .returning(|_| Ok(()));
+        let mut state_sync =
+            with_mocked_clients(true, false, Some(rpc_client), Some(deltas_client));
+        state_sync.include_snapshots = include_snapshots;
+        state_sync.max_retries = 2;
+
+        state_sync
+            .initialize()
+            .await
+            .expect("the start does not need the components");
+        let (_handle, mut block_rx) = state_sync.start().await;
+        let mut msgs = Vec::new();
+        for _ in 0..2 {
+            let msg = timeout(Duration::from_secs(5), block_rx.recv())
+                .await
+                .expect("Should receive a message")
+                .expect("Channel should be open")
+                .expect("Should not be an error");
+            let instance = msg
+                .deltas
+                .as_ref()
+                .and_then(|deltas| deltas.instance.as_deref());
+            assert_eq!(instance, Some("v2"), "block {}", msg.header.number);
+            msgs.push(msg);
+        }
+        let msg = msgs.remove(0);
+
+        let expected_snapshot = if include_snapshots {
+            snapshot_of(&[component_of("pool", "v2")])
+        } else {
+            Snapshot::default()
+        };
+        assert_eq!(msg.snapshots, expected_snapshot);
+        assert!(msg.removed_components.is_empty());
+        let deltas = msg.deltas.expect("has deltas");
+        assert!(deltas.state_deltas.contains_key("pool"), "the pool is tracked");
+        assert!(deltas
+            .new_protocol_components
+            .is_empty());
+        let incoming = incoming.map(str::to_string);
+        assert_eq!(*lists.lock().unwrap(), vec![None, incoming.clone(), incoming]);
+    }
+
+    #[tokio::test]
+    async fn test_other_error_of_the_first_list_fails_the_start() {
+        let mut rpc_client = make_mock_client();
+        rpc_client
+            .expect_get_protocol_components()
+            .returning(|_| Err(RPCError::ServerUnreachable("down".to_string())));
+        let mut state_sync = with_mocked_clients(true, false, Some(rpc_client), None);
+
+        let result = state_sync.initialize().await;
+
+        assert!(
+            matches!(result, Err(SynchronizerError::RPCError(RPCError::ServerUnreachable(_)))),
+            "{result:?}"
+        );
+    }
+
     /// "pool" passes the TVL filter at block 2, which its server does not have yet: at first the
     /// server has no blocks at all, then it is still behind. No later block names "pool", so the
     /// client must ask again by itself.
