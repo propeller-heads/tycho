@@ -30,6 +30,7 @@ use tycho_common::{
         ProtocolStateRequestResponse, ProtocolSystemsRequestBody, ProtocolSystemsRequestResponse,
         StateRequestBody, StateRequestResponse, TokensRequestBody, TokensRequestResponse,
         TracedEntryPointRequestBody, TracedEntryPointRequestResponse, VersionParam,
+        INSTANCE_HEADER,
     },
     models::{
         blockchain::{EntryPointWithTracingParams, TracedEntryPoints, TracingResult},
@@ -67,6 +68,7 @@ impl ProtocolSystems {
 pub struct ComponentsWithPauses {
     components: Vec<ProtocolComponent>,
     paused_component_ids: HashSet<ComponentId>,
+    instance: Option<String>,
 }
 
 impl ComponentsWithPauses {
@@ -74,7 +76,18 @@ impl ComponentsWithPauses {
         components: Vec<ProtocolComponent>,
         paused_component_ids: HashSet<ComponentId>,
     ) -> Self {
-        Self { components, paused_component_ids }
+        Self { components, paused_component_ids, instance: None }
+    }
+
+    /// Sets the instance the components belong to.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
+    }
+
+    /// The instance the components belong to. `None` when the server does not name it.
+    pub fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
     }
 
     /// Every returned component, paused ones included.
@@ -100,10 +113,16 @@ impl ComponentsWithPauses {
             .filter(move |component| !paused_component_ids.contains(&component.id))
     }
 
-    fn extend(&mut self, other: ComponentsWithPauses) {
+    /// Adds the components of `other`. Fails when the two name different instances.
+    fn extend(&mut self, other: ComponentsWithPauses) -> Result<(), RPCError> {
+        if let Some(instance) = other.instance {
+            check_instance(self.instance.as_deref(), &instance)?;
+            self.instance = Some(instance);
+        }
         self.components.extend(other.components);
         self.paused_component_ids
             .extend(other.paused_component_ids);
+        Ok(())
     }
 }
 
@@ -208,6 +227,7 @@ pub const CONTRACT_STATE_CHUNK_SIZE: usize = 100;
 pub struct ContractStateParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     contract_ids: Option<Vec<Bytes>>,
     version: VersionParam,
     page: i64,
@@ -219,11 +239,19 @@ impl ContractStateParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             contract_ids: None,
             version: VersionParam::default(),
             page: 0,
             page_size: StateRequestBody::MAX_PAGE_SIZE_COMPRESSED,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_contract_ids(mut self, ids: Vec<Bytes>) -> Self {
@@ -253,6 +281,7 @@ impl ContractStateParams {
 pub struct ProtocolComponentsParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     component_ids: Option<Vec<ComponentId>>,
     tvl_gt: Option<f64>,
     page: i64,
@@ -264,11 +293,19 @@ impl ProtocolComponentsParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             component_ids: None,
             tvl_gt: None,
             page: 0,
             page_size: ProtocolComponentsRequestBody::MAX_PAGE_SIZE_COMPRESSED,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_component_ids(mut self, ids: Vec<ComponentId>) -> Self {
@@ -298,6 +335,7 @@ impl ProtocolComponentsParams {
 pub struct ProtocolStatesParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     protocol_ids: Option<Vec<String>>,
     include_balances: bool,
     version: VersionParam,
@@ -310,12 +348,20 @@ impl ProtocolStatesParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             protocol_ids: None,
             include_balances: false,
             version: VersionParam::default(),
             page: 0,
             page_size: ProtocolStateRequestBody::MAX_PAGE_SIZE_COMPRESSED,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_protocol_ids(mut self, ids: Vec<String>) -> Self {
@@ -455,6 +501,7 @@ impl ComponentTvlParams {
 pub struct TracedEntryPointsParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     component_ids: Option<Vec<String>>,
     page: i64,
     page_size: i64,
@@ -465,10 +512,18 @@ impl TracedEntryPointsParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             component_ids: None,
             page: 0,
             page_size: TracedEntryPointRequestBody::MAX_PAGE_SIZE_COMPRESSED,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_component_ids(mut self, ids: Vec<String>) -> Self {
@@ -488,6 +543,7 @@ impl TracedEntryPointsParams {
 pub struct ProtocolComponentsPaginatedParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     component_ids: Option<Vec<ComponentId>>,
     tvl_gt: Option<f64>,
     chunk_size: Option<usize>,
@@ -499,11 +555,19 @@ impl ProtocolComponentsPaginatedParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             component_ids: None,
             tvl_gt: None,
             chunk_size: None,
             concurrency,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_component_ids(mut self, ids: Vec<ComponentId>) -> Self {
@@ -527,6 +591,7 @@ impl ProtocolComponentsPaginatedParams {
 pub struct TracedEntryPointsPaginatedParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     component_ids: Vec<String>,
     chunk_size: Option<usize>,
     concurrency: usize,
@@ -542,10 +607,18 @@ impl TracedEntryPointsPaginatedParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             component_ids,
             chunk_size: None,
             concurrency,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
@@ -559,6 +632,7 @@ impl TracedEntryPointsPaginatedParams {
 pub struct ProtocolStatesPaginatedParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     protocol_ids: Vec<String>,
     include_balances: bool,
     version: VersionParam,
@@ -571,12 +645,20 @@ impl ProtocolStatesPaginatedParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             protocol_ids: Vec::new(),
             include_balances: true,
             version: VersionParam::default(),
             chunk_size: None,
             concurrency,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_protocol_ids(mut self, ids: Vec<String>) -> Self {
@@ -672,6 +754,7 @@ impl ComponentTvlPaginatedParams {
 pub struct ContractStatePaginatedParams {
     chain: Chain,
     protocol_system: String,
+    instance: Option<String>,
     contract_ids: Vec<Bytes>,
     version: VersionParam,
     chunk_size: Option<usize>,
@@ -683,11 +766,19 @@ impl ContractStatePaginatedParams {
         Self {
             chain,
             protocol_system: protocol_system.into(),
+            instance: None,
             contract_ids: Vec::new(),
             version: VersionParam::default(),
             chunk_size: None,
             concurrency,
         }
+    }
+
+    /// Refuses answers that name another instance ([`RPCError::NotReady`]). Accepts an answer that
+    /// names none, as older servers send it. `None` accepts every answer.
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
     }
 
     pub fn with_contract_ids(mut self, ids: Vec<Bytes>) -> Self {
@@ -733,6 +824,8 @@ pub struct SnapshotParameters<'a> {
     pub include_balances: bool,
     /// Whether to fetch TVL data
     pub include_tvl: bool,
+    /// The instance to accept states and contract storage from (see [`Self::instance`])
+    pub instance: Option<&'a str>,
 }
 
 impl<'a> SnapshotParameters<'a> {
@@ -752,6 +845,7 @@ impl<'a> SnapshotParameters<'a> {
             block_number,
             include_balances: true,
             include_tvl: true,
+            instance: None,
         }
     }
 
@@ -769,6 +863,16 @@ impl<'a> SnapshotParameters<'a> {
 
     pub fn entrypoints(mut self, entrypoints: &'a TracedEntryPoints) -> Self {
         self.entrypoints = Some(entrypoints);
+        self
+    }
+
+    /// Set the instance to accept answers from (default: any). Use the one of the component list,
+    /// [`ComponentsWithPauses::instance`].
+    ///
+    /// Without it, a snapshot taken while the server switches instances can combine the states of
+    /// one with the storage of another. An answer that names no instance is always accepted.
+    pub fn instance(mut self, instance: Option<&'a str>) -> Self {
+        self.instance = instance;
         self
     }
 }
@@ -810,7 +914,8 @@ pub enum RPCError {
     #[error("Server unreachable: {0}")]
     ServerUnreachable(String),
 
-    /// The server cannot answer the request yet. The same request can succeed after `retry_after`.
+    /// The server cannot answer the request yet: it says so itself, or it answered from another
+    /// instance than the expected one. The same request can succeed after `retry_after`.
     #[error("Server not ready, retry in {retry_after:?}: {reason}")]
     NotReady { reason: String, retry_after: Duration },
 }
@@ -882,6 +987,7 @@ pub trait RPCClient: Send + Sync {
             let sem = semaphore.clone();
             let base_params =
                 ContractStateParams::new(params.chain, params.protocol_system.as_str())
+                    .with_instance(params.instance.clone())
                     .with_contract_ids(chunk.to_vec())
                     .with_version(params.version.clone())
                     .with_pagination(0, page_size);
@@ -925,6 +1031,7 @@ pub trait RPCClient: Send + Sync {
     ) -> Result<ComponentsWithPauses, RPCError> {
         let chain = params.chain;
         let protocol_system = params.protocol_system;
+        let instance = params.instance;
         let component_ids = params.component_ids;
         let tvl_gt = params.tvl_gt;
         let chunk_size = params.chunk_size;
@@ -948,6 +1055,7 @@ pub trait RPCClient: Send + Sync {
                         let sem = semaphore.clone();
                         let mut base =
                             ProtocolComponentsParams::new(chain, protocol_system.as_str())
+                                .with_instance(instance.clone())
                                 .with_component_ids(chunk.to_vec())
                                 .with_pagination(0, page_size);
                         if let Some(tvl) = tvl_gt {
@@ -965,7 +1073,7 @@ pub trait RPCClient: Send + Sync {
                 let pages = try_join_all(tasks).await?;
                 let mut all = ComponentsWithPauses::default();
                 for page in pages {
-                    all.extend(page.into_data());
+                    all.extend(page.into_data())?;
                 }
                 Ok(all)
             }
@@ -974,6 +1082,7 @@ pub trait RPCClient: Send + Sync {
                 // number of results from the first response.
                 let mut base_params =
                     ProtocolComponentsParams::new(chain, protocol_system.as_str())
+                        .with_instance(instance.clone())
                         .with_pagination(0, page_size);
                 if let Some(tvl) = tvl_gt {
                     base_params = base_params.with_tvl_gt(tvl);
@@ -987,6 +1096,8 @@ pub trait RPCClient: Send + Sync {
                 let total_pages = total_pages(total_items, page_size);
 
                 let mut all = first_page.into_data();
+                // The other pages must come from the instance of the first one.
+                let instance = instance.or_else(|| all.instance.clone());
 
                 let mut page = 1;
                 while page < total_pages {
@@ -998,6 +1109,7 @@ pub trait RPCClient: Send + Sync {
                             let sem = semaphore.clone();
                             let mut p =
                                 ProtocolComponentsParams::new(chain, protocol_system.as_str())
+                                    .with_instance(instance.clone())
                                     .with_pagination(page + iter, page_size);
                             if let Some(tvl) = tvl_gt {
                                 p = p.with_tvl_gt(tvl);
@@ -1014,7 +1126,7 @@ pub trait RPCClient: Send + Sync {
                     let responses = try_join_all(tasks).await?;
 
                     for resp in responses {
-                        all.extend(resp.into_data());
+                        all.extend(resp.into_data())?;
                     }
 
                     page += requests_in_this_iteration;
@@ -1052,6 +1164,7 @@ pub trait RPCClient: Send + Sync {
             .map(|c| {
                 let sem = semaphore.clone();
                 let p = ProtocolStatesParams::new(params.chain, params.protocol_system.as_str())
+                    .with_instance(params.instance.clone())
                     .with_protocol_ids(c.to_vec())
                     .with_include_balances(params.include_balances)
                     .with_version(params.version.clone())
@@ -1260,6 +1373,7 @@ pub trait RPCClient: Send + Sync {
     ) -> Result<TracedEntryPoints, RPCError> {
         let chain = params.chain;
         let protocol_system = params.protocol_system;
+        let instance = params.instance;
         let component_ids = params.component_ids;
         let chunk_size = params.chunk_size;
         let concurrency = params.concurrency;
@@ -1276,6 +1390,7 @@ pub trait RPCClient: Send + Sync {
             .map(|c| {
                 let sem = semaphore.clone();
                 let params = TracedEntryPointsParams::new(chain, protocol_system.as_str())
+                    .with_instance(instance.clone())
                     .with_component_ids(c.to_vec())
                     .with_pagination(0, page_size);
                 async move {
@@ -1552,10 +1667,14 @@ impl HttpRPCClient {
     ///
     /// If a retry-after header is received it will be respected. Else the configured
     /// backoff policy is used to deal with transient network or server errors.
+    ///
+    /// An answer that names another instance than `instance` is an [`RPCError::NotReady`]: another
+    /// server, or this one a moment later, can have the right one.
     async fn make_post_request<T: Serialize + ?Sized>(
         &self,
         request: &T,
         uri: &String,
+        instance: Option<&str>,
     ) -> Result<Response, RPCError> {
         self.wait_until_retry_after().await;
         let started = Instant::now();
@@ -1572,12 +1691,18 @@ impl HttpRPCClient {
                 .error_for_response(server_response)
                 .await
             {
-                Ok(response) => return Ok(response),
+                Ok(response) => match named_instance(&response)
+                    .map_or(Ok(()), |named| check_instance(instance, named))
+                {
+                    Ok(()) => return Ok(response),
+                    Err(e) => e,
+                },
                 Err(e) => e,
             };
-            // The policy's time limit does not count a wait given with the error. A wait beyond the
-            // limit ends there without another request: it would be too early, and its error could
-            // be one that the caller does not retry.
+            // The policy's time limit does not count a wait given with the error. Without a limit
+            // the caller would never learn that no server has the instance any more. A wait beyond
+            // the limit ends there without another request: it would be too early, and its error
+            // could be one that the caller does not retry.
             if let RPCError::NotReady { retry_after, .. } = &error {
                 if let Some(limit) = self.backoff_policy.max_elapsed_time {
                     let left = limit.saturating_sub(started.elapsed());
@@ -1596,8 +1721,29 @@ impl HttpRPCClient {
     }
 }
 
-/// The shortest wait before the next request when a server asks for a wait.
+/// Wait before the next request when an answer came from another instance than the expected one,
+/// and the shortest wait when a server asks for one.
 const NOT_READY_RETRY: Duration = Duration::from_secs(1);
+
+/// The instance that `response` names, `None` when the server does not name one.
+fn named_instance(response: &Response) -> Option<&str> {
+    response
+        .headers()
+        .get(INSTANCE_HEADER)?
+        .to_str()
+        .ok()
+}
+
+/// Fails with [`RPCError::NotReady`] when an answer named another instance than `expected`.
+fn check_instance(expected: Option<&str>, named: &str) -> Result<(), RPCError> {
+    match expected {
+        Some(expected) if expected != named => Err(RPCError::NotReady {
+            reason: format!("expected instance {expected}, got an answer from {named}"),
+            retry_after: NOT_READY_RETRY,
+        }),
+        Some(_) | None => Ok(()),
+    }
+}
 
 /// Resolves a requested chunk size against the server's maximum page size. Returns the chunk size
 /// as an item count and as the page size to put in a request; `None` selects the maximum.
@@ -1670,7 +1816,7 @@ impl RPCClient for HttpRPCClient {
         debug!(%uri, "Sending contract_state request to Tycho server");
         trace!(?request, "Sending request to Tycho server");
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, params.instance.as_deref())
             .await?;
         trace!(?response, "Received response from Tycho server");
 
@@ -1725,11 +1871,12 @@ impl RPCClient for HttpRPCClient {
         trace!(?request, "Sending request to Tycho server");
 
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, params.instance.as_deref())
             .await?;
 
         trace!(?response, "Received response from Tycho server");
 
+        let instance = named_instance(&response).map(str::to_string);
         let body = response
             .text()
             .await
@@ -1748,7 +1895,7 @@ impl RPCClient for HttpRPCClient {
             .into_iter()
             .collect();
         Ok(Page::new(
-            ComponentsWithPauses::new(components, paused_component_ids),
+            ComponentsWithPauses::new(components, paused_component_ids).with_instance(instance),
             dto_response.pagination.total,
             dto_response.pagination.page,
             dto_response.pagination.page_size,
@@ -1787,7 +1934,7 @@ impl RPCClient for HttpRPCClient {
         trace!(?request, "Sending request to Tycho server");
 
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, params.instance.as_deref())
             .await?;
         trace!(?response, "Received response from Tycho server");
 
@@ -1837,7 +1984,7 @@ impl RPCClient for HttpRPCClient {
         debug!(%uri, "Sending tokens request to Tycho server");
 
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, None)
             .await?;
 
         let body = response
@@ -1879,7 +2026,7 @@ impl RPCClient for HttpRPCClient {
         debug!(%uri, "Sending protocol_systems request to Tycho server");
         trace!(?request, "Sending request to Tycho server");
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, None)
             .await?;
         trace!(?response, "Received response from Tycho server");
         let body = response
@@ -1918,7 +2065,7 @@ impl RPCClient for HttpRPCClient {
         debug!(%uri, "Sending get_component_tvl request to Tycho server");
         trace!(?request, "Sending request to Tycho server");
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, None)
             .await?;
         trace!(?response, "Received response from Tycho server");
         let body = response
@@ -1960,7 +2107,7 @@ impl RPCClient for HttpRPCClient {
         trace!(?request, "Sending request to Tycho server");
 
         let response = self
-            .make_post_request(&request, &uri)
+            .make_post_request(&request, &uri, params.instance.as_deref())
             .await?;
 
         trace!(?response, "Received response from Tycho server");
@@ -2029,6 +2176,7 @@ impl RPCClient for HttpRPCClient {
                     request.protocol_system,
                     concurrency,
                 )
+                .with_instance(request.instance.map(str::to_string))
                 .with_protocol_ids(component_ids.clone())
                 .with_include_balances(request.include_balances)
                 .with_version(version.clone()),
@@ -2080,6 +2228,7 @@ impl RPCClient for HttpRPCClient {
                 request.protocol_system,
                 concurrency,
             )
+            .with_instance(request.instance.map(str::to_string))
             .with_contract_ids(request.contract_ids.to_vec())
             .with_version(version.clone());
             if let Some(cs) = chunk_size {
