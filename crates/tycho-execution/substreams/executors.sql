@@ -121,6 +121,7 @@ INSERT INTO executors (chain, address, protocol_systems) VALUES
     ('elysium', '0x74145bbb8f3e51f7138ed3f7c96dfb3d56f784b5', ARRAY['uniswap_v4']),
     ('elysium', '0x9a98eba41d56ed6172dc4167179f7e0f9638a974', ARRAY['rfq:metric']),
     ('elysium', '0xb64e27b8ff972eb0af32fa6b4830de382cfd74f2', ARRAY['rfq:metric']),
+    ('elysium', '0xba0c57bae15fb564cb415cee6b7d1a5c50af4bfa', ARRAY['uniswap_v4']),
     ('elysium', '0xcaaaf267aef04c22cf48f85f2206178d2912e0f7', ARRAY['rfq:metric']),
     ('ethereum', '0x0017c84f2b3414514b67bfc9a63830c8e0e690d0', ARRAY['sushiswap_v2', 'uniswap_v2']),
     ('ethereum', '0x03ad6010948ac034c0bbf7e449217798b4504e1d', ARRAY['sky']),
