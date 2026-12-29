@@ -1007,4 +1007,126 @@ mod tests {
         );
         assert!(matches!(other, Err(StorageError::Unexpected(..))), "{other:?}");
     }
+
+    /// The entry points with params of each component: `(entry point version, params version)`.
+    fn with_params(
+        components: &[(&str, &[(u8, u8)])],
+    ) -> HashMap<ComponentId, HashSet<EntryPointWithTracingParams>> {
+        components
+            .iter()
+            .map(|(component, pairs)| {
+                let set = pairs
+                    .iter()
+                    .map(|&(ep, params)| {
+                        EntryPointWithTracingParams::new(entry_point(ep), tracing_params(params))
+                    })
+                    .collect();
+                (component.to_string(), set)
+            })
+            .collect()
+    }
+
+    async fn load_params(
+        gateway: &PostgresGatewayNew,
+        conn: &mut AsyncPgConnection,
+        instance: InstanceId,
+        filter: EntryPointFilter,
+        pagination: Option<&PaginationParams>,
+    ) -> WithTotal<HashMap<ComponentId, HashSet<EntryPointWithTracingParams>>> {
+        let rows = gateway
+            .load_entry_point_tracing_params_rows(instance, filter, pagination, conn)
+            .await
+            .unwrap();
+        decode_entry_point_tracing_params(rows).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_load_entry_point_tracing_params_reads_only_the_given_instance() {
+        let mut conn = instance_test_connection().await;
+        let gateway = setup(&mut conn).await;
+        let (active, inactive, _) = instances(&mut conn).await;
+        let filter = EntryPointFilter::new(SYSTEM.to_string());
+
+        let of_active = load_params(&gateway, &mut conn, active, filter.clone(), None).await;
+        let of_inactive = load_params(&gateway, &mut conn, inactive, filter, None).await;
+
+        // Each component gets the params it generated, not every params of a shared entry point.
+        assert_eq!(of_active.total, None);
+        assert_eq!(
+            of_active.entity,
+            with_params(&[("pc_0", &[(0, 0)]), ("pc_1", &[(0, 1)]), ("pc_2", &[(1, 0)])])
+        );
+        assert_eq!(
+            of_inactive.entity,
+            with_params(&[
+                ("pc_0", &[(0, 0)]),
+                ("pc_1", &[(0, 1)]),
+                ("pc_2", &[(1, 0)]),
+                ("pc_3", &[(1, 1)]),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_load_entry_point_tracing_params_filters_and_paginates_components() {
+        let mut conn = instance_test_connection().await;
+        let gateway = setup(&mut conn).await;
+        let (active, _, _) = instances(&mut conn).await;
+
+        let filter = EntryPointFilter::new(SYSTEM.to_string())
+            .with_component_ids(vec!["pc_1".to_string(), "pc_2".to_string()]);
+        let filtered = load_params(&gateway, &mut conn, active, filter, None).await;
+        let paged = load_params(
+            &gateway,
+            &mut conn,
+            active,
+            EntryPointFilter::new(SYSTEM.to_string()),
+            Some(&PaginationParams::new(2, 1)),
+        )
+        .await;
+
+        assert_eq!(filtered.entity, with_params(&[("pc_1", &[(0, 1)]), ("pc_2", &[(1, 0)])]));
+        assert_eq!(paged.total, Some(3));
+        assert_eq!(paged.entity, with_params(&[("pc_2", &[(1, 0)])]));
+    }
+
+    #[tokio::test]
+    async fn test_load_entry_point_tracing_params_rejects_a_protocol_the_instance_does_not_belong_to(
+    ) {
+        let mut conn = instance_test_connection().await;
+        let gateway = setup(&mut conn).await;
+        let (active, _, _) = instances(&mut conn).await;
+
+        let unknown = gateway
+            .load_entry_point_tracing_params_rows(
+                active,
+                EntryPointFilter::new("unknown".to_string()),
+                None,
+                &mut conn,
+            )
+            .await;
+        let other = gateway
+            .load_entry_point_tracing_params_rows(
+                active,
+                EntryPointFilter::new("other_protocol".to_string()),
+                None,
+                &mut conn,
+            )
+            .await;
+
+        assert!(matches!(unknown, Err(StorageError::NotFound(..))), "{:?}", unknown.err());
+        assert!(matches!(other, Err(StorageError::Unexpected(..))), "{:?}", other.err());
+    }
+
+    #[test]
+    fn decode_entry_point_tracing_params_rejects_malformed_params() {
+        let (component, entry_point, tracing_type, _, _) = row("pc_0", None, None);
+        let rows = EntryPointTracingParamsRows {
+            total: None,
+            rows: vec![(component, entry_point, tracing_type, Some("{".into()))],
+        };
+        let err = decode_entry_point_tracing_params(rows).unwrap_err();
+        let StorageError::DecodeError(msg) = &err else { panic!("{err:?}") };
+        assert!(msg.contains(EXTERNAL_ID), "{msg}");
+    }
 }
