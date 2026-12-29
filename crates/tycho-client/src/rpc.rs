@@ -791,7 +791,8 @@ pub enum RPCError {
     #[error("Failed to parse response: {0}")]
     ParseResponse(String),
 
-    /// The requested block is outside the server's retention window.
+    /// The server has no state for the requested block: it is outside the retention window, or the
+    /// server has not received it yet.
     #[error("Snapshot block is stale: {0}")]
     StaleBlock(String),
 
@@ -814,14 +815,18 @@ impl RPCError {
     /// Converts an HTTP response body parse failure into the correct `RPCError`.
     ///
     /// The tycho server returns plain-text error messages (not JSON) when a requested block falls
-    /// outside its retention window. Detecting these here gives callers a typed signal to retry
-    /// with a more recent block rather than treating it as an unrecoverable parse failure.
+    /// outside its retention window, or when it has not received the block yet. Detecting these
+    /// here gives callers a typed signal to retry with a more recent block rather than treating it
+    /// as an unrecoverable parse failure.
     ///
     /// NOTE: The string matching below is coupled to the server's error message text. If those
     /// messages change server-side this silently regresses to `ParseResponse`. Replace with a
     /// structured error code if the server ever returns typed error responses.
     fn from_parse_error(err: &serde_json::Error, body: &str) -> Self {
-        if body.contains("version is older than") || body.contains("Could not find Block") {
+        if ["version is older than", "Could not find Block", "Could not find Version"]
+            .iter()
+            .any(|message| body.contains(message))
+        {
             RPCError::StaleBlock(body.to_string())
         } else if body.starts_with("Unknown extractor:") {
             RPCError::UnknownExtractor(body.to_string())
