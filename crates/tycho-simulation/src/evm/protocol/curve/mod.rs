@@ -9,6 +9,8 @@ mod decoder;
 mod math;
 mod policy;
 mod pool_memo;
+#[cfg(test)]
+mod spot_price_tests;
 mod state;
 mod swap_to_price;
 mod variant;

@@ -103,7 +103,7 @@ fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, Simu
 The `SwapConstraint` you pass in `QueryPoolSwapParams` sets the goal:
 
 * `SwapConstraint::TradeLimitPrice` — maximise the trade while keeping `amount_out / amount_in` at or above a limit price.
-* `SwapConstraint::PoolTargetPrice` — move the pool's marginal price down to a target price.
+* `SwapConstraint::PoolTargetPrice` — move the pool's marginal price down to a target price. Curve CryptoSwap pools that charge a fee return `SimulationError::InvalidInput` for a target below their spot price.
 
 Both variants take a `tolerance` fraction that loosens the search, and optional `min_amount_in` / `max_amount_in` bounds. Prices use `token_out` (numerator) per `token_in` (denominator), net of all fees.
 

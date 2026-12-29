@@ -114,8 +114,8 @@ fn balanced_two_crypto(variant: CurveVariant, amp: u64) -> RawPoolState {
     }
 }
 
-/// A CryptoSwap pool without fees. The balance-only swap update leaves the fee in the pool, so
-/// any fee makes the post-swap price jump above spot and no target below spot is reachable.
+/// A CryptoSwap pool without fees. The solver refuses a CryptoSwap pool with a fee, because it does
+/// not model the pool's post-swap price.
 fn zero_fee(raw: RawPoolState) -> RawPoolState {
     let fee = Some(U256::ZERO);
     RawPoolState { mid_fee: fee, out_fee: fee, ..raw }
