@@ -5,7 +5,7 @@
 //! extractors and retries the lock until it gets it. A leader that loses its lock session ends
 //! with an error, so the process exits instead of writing next to a new leader. A process that
 //! shuts down releases the lock, so a follower can take over before this process exits.
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, future::Future, time::Duration};
 
 use tokio::{
     sync::{oneshot, watch},
@@ -43,6 +43,11 @@ const LOCK_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// role, so no extractor commits before the former leader is fenced. A leader's lock checks start
 /// after the epoch increment.
 ///
+/// `prepare` runs once, when this process becomes the leader: after the epoch increment and
+/// before the role switches, so it runs before any extractor commits and its writes are fenced
+/// on the new epoch. It readies the instances the extractors run. When it fails, the election
+/// fails with its error: at startup from this call, later from the task.
+///
 /// A send on `release` ends the task with `Ok`. A leader closes its lock session, which releases
 /// the lock at once. A follower stops retrying the lock, so a process that shuts down never
 /// becomes the leader. A dropped `release` releases nothing. Otherwise the task ends only with an
@@ -52,14 +57,19 @@ const LOCK_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// # Errors
 ///
 /// Returns an error when the lock session cannot connect, when the first lock attempt fails, when
-/// a process that gets the lock at once cannot increment the writer epoch, or when a follower
-/// cannot read the committed blocks for the first time.
-pub async fn elect(
+/// a process that gets the lock at once cannot increment the writer epoch or `prepare` fails, or
+/// when a follower cannot read the committed blocks for the first time.
+pub async fn elect<P, F>(
     database_url: &str,
     gateway: CachedGateway,
     chain: Chain,
     release: oneshot::Receiver<()>,
-) -> Result<(WriterStatus, JoinHandle<Result<(), ExtractionError>>), ExtractionError> {
+    prepare: P,
+) -> Result<(WriterStatus, JoinHandle<Result<(), ExtractionError>>), ExtractionError>
+where
+    P: FnOnce() -> F + Send + 'static,
+    F: Future<Output = Result<(), ExtractionError>> + Send,
+{
     let release = Box::pin(released(release));
     let mut lock = LeaderLock::connect(database_url).await?;
     let (committed_tx, committed_rx) = watch::channel(HashMap::new());
@@ -68,6 +78,7 @@ pub async fn elect(
     if lock.try_acquire().await? {
         let epoch = gateway.increment_writer_epoch().await?;
         info!(epoch, "Elected database writer at startup");
+        prepare().await?;
         metrics::gauge!("tycho_leader").set(1.0);
         let (_role_tx, role_rx) = watch::channel(Role::Leader);
         confirmed_tx.send_replace(Instant::now());
@@ -91,6 +102,7 @@ pub async fn elect(
         };
         let epoch = gateway.increment_writer_epoch().await?;
         info!(epoch, "Elected database writer; taking over commits");
+        prepare().await?;
         confirmed_tx.send_replace(Instant::now());
         metrics::gauge!("tycho_leader").set(1.0);
         role_tx
