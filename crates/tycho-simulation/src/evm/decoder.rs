@@ -2498,6 +2498,99 @@ mod tests {
         assert!(update.states.contains_key(&rejected));
     }
 
+    /// One protocol writes a contract that a pool of another protocol uses, and the same message
+    /// removes that pool. The pool stays gone in whichever order the two protocols are decoded, and
+    /// another pool that uses the contract is updated.
+    #[rstest]
+    #[case::removed_component(false)]
+    #[case::rejected_snapshot(true)]
+    #[tokio::test]
+    async fn test_decode_removal_drops_the_update_of_another_protocol(#[case] by_snapshot: bool) {
+        use tycho_client::feed::synchronizer::ComponentWithState;
+        use tycho_common::models::{
+            blockchain::BlockAggregatedChanges, protocol::ProtocolComponentState,
+        };
+
+        use crate::evm::protocol::uniswap_v4::state::{UniswapV4Fees, UniswapV4State};
+
+        let (pool_id, kept_id, contract) = ("0x01", "0x02", Bytes::from(vec![9u8; 20]));
+        let pool = UniswapV4State::new(
+            1,
+            U256::from(1u8) << 96,
+            UniswapV4Fees::new(0, 0, 0),
+            0,
+            1,
+            vec![],
+        )
+        .unwrap();
+        let removed = tycho_common::models::protocol::ProtocolComponent {
+            id: pool_id.to_string(),
+            ..Default::default()
+        };
+        let header = BlockHeader { number: 1, ..Default::default() };
+        let ready = SynchronizerState::Ready(header.clone());
+
+        // Each message has its own `HashMap` seed, so the order of its protocols varies.
+        for _ in 0..20 {
+            let mut decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Ethereum);
+            decoder.register_filter("uniswap_v4", |_| false);
+            {
+                let mut state = decoder.state.write().await;
+                for id in [pool_id, kept_id] {
+                    state
+                        .states
+                        .insert(id.to_string(), Box::new(pool.clone()));
+                    state
+                        .components
+                        .insert(id.to_string(), component_with_protocol_system(id, "uniswap_v4"));
+                }
+                state.contracts_map.insert(
+                    contract.clone(),
+                    HashSet::from([pool_id, kept_id].map(str::to_string)),
+                );
+            }
+            let mut msg = round_msg(&[
+                ("uniswap_v4", header.clone(), ready.clone()),
+                ("vm:curve", header.clone(), ready.clone()),
+            ]);
+            msg.state_msgs
+                .get_mut("vm:curve")
+                .unwrap()
+                .deltas = Some(BlockAggregatedChanges {
+                account_deltas: account_write(&contract, 1),
+                ..Default::default()
+            });
+            let v4_msg = msg
+                .state_msgs
+                .get_mut("uniswap_v4")
+                .unwrap();
+            if by_snapshot {
+                v4_msg.snapshots.states.insert(
+                    pool_id.to_string(),
+                    ComponentWithState {
+                        state: ProtocolComponentState::new(pool_id, HashMap::new(), HashMap::new()),
+                        component: removed.clone(),
+                        component_tvl: None,
+                        entrypoints: vec![],
+                    },
+                );
+            } else {
+                v4_msg
+                    .removed_components
+                    .insert(pool_id.to_string(), removed.clone());
+            }
+
+            let update = decoder.decode(&msg).await.unwrap();
+
+            assert!(update
+                .removed_pairs
+                .contains_key(pool_id));
+            assert_eq!(update.states.keys().collect::<Vec<_>>(), vec![kept_id]);
+            let state = decoder.state.read().await;
+            assert_eq!(state.states.keys().collect::<Vec<_>>(), vec![kept_id]);
+        }
+    }
+
     /// The pending block's account deltas must reach the clone of every pool linked to a written
     /// account, and never the stored confirmed state.
     #[tokio::test]
