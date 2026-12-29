@@ -416,7 +416,10 @@ impl ExtractorFactory {
             .await?
         {
             InstancePlan::Run(instance) => instance,
-            plan @ (InstancePlan::Activate(_) | InstancePlan::Create) => {
+            plan @ (InstancePlan::Activate(_) |
+            InstancePlan::Create |
+            InstancePlan::Switch(_) |
+            InstancePlan::CatchUp(_)) => {
                 return Err(ExtractionError::Setup(format!(
                     "Extractor {} cannot run instance {label} yet: the database writer has not \
                      made it active ({plan:?})",

@@ -86,7 +86,7 @@ use tycho_indexer::{
     substreams::SubstreamsAuth,
 };
 use tycho_storage::postgres::{
-    builder::GatewayBuilder, cache::CachedGateway, EnsuredInstance, InstanceId,
+    builder::GatewayBuilder, cache::CachedGateway, EnsuredInstance, InstanceId, InstancePlan,
 };
 
 mod ot;
@@ -857,7 +857,8 @@ async fn read_extractor_instances(
 }
 
 /// Fails when an extractor must not run the instance with its label, so a process that would run
-/// the wrong instance stops before it serves. Reads only: any process may call it.
+/// the wrong instance stops before it serves. Also fails when another instance of the protocol is
+/// active. Reads only: any process may call it.
 async fn check_instances(
     gateway: &CachedGateway,
     extractors: &[ExtractorInstance],
@@ -867,24 +868,35 @@ async fn check_instances(
             .plan_instance(&extractor.config.name, &extractor.label)
             .await?;
         info!(extractor = %extractor.config.name, label = %extractor.label, ?plan, "Instance planned");
+        if let InstancePlan::Switch(instance) | InstancePlan::CatchUp(instance) = plan {
+            return Err(ExtractionError::Setup(format!(
+                "{} is served by another instance; switching it to instance {instance} ({}) is \
+                 not supported yet",
+                extractor.config.name, extractor.label
+            )));
+        }
     }
     Ok(())
 }
 
 /// Makes the instance of every extractor the active instance of its protocol, creating the
-/// missing ones, and writes the configured initial accounts into each instance it creates. Only
-/// the database writer may call this.
+/// missing ones, and writes the configured initial accounts into each instance it creates. Fails
+/// as [`check_instances`] does. Only the database writer may call this.
 async fn ensure_instances(
     gateway: &CachedGateway,
     extractors: &[ExtractorInstance],
     rpc_client: &EthereumRpcClient,
     chain: Chain,
 ) -> Result<(), ExtractionError> {
+    // A follower can wait for days before it leads, and the active instance can change meanwhile.
+    // Remove this call together with the refusal in `check_instances`: it also checks the pool ids,
+    // and a duplicate one must stop only its own protocol, not the takeover.
+    check_instances(gateway, extractors).await?;
     for extractor in extractors {
         let ensured = gateway
             .ensure_instance(&extractor.config.name, &extractor.label)
             .await?;
-        info!(extractor = %extractor.config.name, label = %extractor.label, ?ensured, "Instance active");
+        info!(extractor = %extractor.config.name, label = %extractor.label, ?ensured, "Instance ensured");
         // shortcut: a crash between creating the instance and writing its accounts leaves it
         // without them. Only tests configure accounts; recreate their database.
         if let EnsuredInstance::Created(instance) = ensured {

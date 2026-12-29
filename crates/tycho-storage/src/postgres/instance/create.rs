@@ -1,5 +1,5 @@
 //! The instance an extractor runs. Every process plans it without writing; only the database
-//! writer creates or activates it.
+//! writer creates it, activates it, or records a switch to it.
 use diesel::{
     prelude::*,
     sql_query,
@@ -29,9 +29,14 @@ pub enum InstancePlan {
     /// Create the instance and make it active: no instance has the label, and the protocol has no
     /// active instance.
     Create,
+    /// Record the switch to the instance: it is ready, and another instance is active.
+    Switch(InstanceId),
+    /// Catch the instance up, then make it active with `activate_instance`: it is ready, another
+    /// instance is active, and the switch is recorded.
+    CatchUp(InstanceId),
 }
 
-/// The active instance that [`ensure_instance`] returns.
+/// The instance that [`ensure_instance`] returns. It is active, unless the protocol switches to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnsuredInstance {
     /// The instance was stored before the call.
@@ -53,30 +58,41 @@ impl EnsuredInstance {
 /// writing.
 ///
 /// Fails with `NotFound` when the protocol system is not stored, and with `Unsupported` when an
-/// extractor must not run the instance: it is loading or dropped, or another instance serves the
-/// protocol. The message says what to do.
+/// extractor must not run the instance: it is loading or dropped, or it is not stored and another
+/// instance serves the protocol. The message says what to do. Before a switch is recorded, fails
+/// with `DuplicateEntry` for the first external id that an active instance of another protocol has
+/// too. After that, only [`activate_instance`] checks it, so that a duplicate that appears during
+/// the catch-up does not stop the other protocols of the process.
 pub async fn plan_instance(
     protocol_system: &str,
     label: &str,
     conn: &mut AsyncPgConnection,
 ) -> Result<InstancePlan, StorageError> {
     let stored = read_stored(protocol_system, label, conn).await?;
-    plan(protocol_system, label, &stored)
+    let plan = plan(protocol_system, label, &stored)?;
+    if let InstancePlan::Switch(instance) = plan {
+        check_external_ids_unique(instance, conn).await?;
+    }
+    Ok(plan)
 }
 
-/// Makes the instance `label` of `protocol_system` the active instance of its protocol, as
-/// [`plan_instance`] plans it, and creates the instance with its partitions when the plan says
-/// so.
+/// Stores what [`plan_instance`] plans for the instance `label` of `protocol_system`, and creates
+/// the instance with its partitions when the plan says so.
+///
+/// The instance becomes the active instance of its protocol. When another instance is active, that
+/// one stays active and the call records the switch in `protocol_system.switching_to`; any other
+/// plan clears that column.
 ///
 /// Runs in one transaction that first checks that the stored writer epoch is `epoch`, so only the
 /// database writer changes instances. Before it activates a stored instance, it checks that no
-/// component of the instance has the external id of a component of another active instance.
+/// component of the instance has the external id of a component of another active protocol.
 ///
 /// The gateway that calls it has run the migrations and stored its protocol systems when it was
 /// built.
 ///
 /// Fails with `Fenced` when another process claimed a newer epoch, with `DuplicateEntry` for the
-/// first external id that another active instance has too, and as [`plan_instance`] fails.
+/// first external id that an active instance of another protocol has too when it activates a
+/// stored instance, and with `NotFound` or `Unsupported` as [`plan_instance`] does.
 pub async fn ensure_instance(
     protocol_system: &str,
     label: &str,
@@ -92,18 +108,29 @@ pub async fn ensure_instance(
                 .await?;
             writer_epoch::lock_epoch_row_and_verify(conn, epoch).await?;
             let stored = read_stored(protocol_system, label, conn).await?;
-            let ensured = match plan(protocol_system, label, &stored)? {
-                InstancePlan::Run(instance) => return Ok(EnsuredInstance::Existing(instance)),
+            let (ensured, switching_to) = match plan(protocol_system, label, &stored)? {
+                InstancePlan::Run(instance) if stored.switching_to.is_none() => {
+                    return Ok(EnsuredInstance::Existing(instance));
+                }
+                InstancePlan::Run(instance) => (EnsuredInstance::Existing(instance), None),
                 InstancePlan::Activate(instance) => {
                     check_external_ids_unique(instance, conn).await?;
-                    EnsuredInstance::Existing(instance)
+                    (EnsuredInstance::Existing(instance), None)
                 }
                 InstancePlan::Create => {
-                    EnsuredInstance::Created(create(stored.system_id, label, conn).await?)
+                    let instance = create(stored.system_id, label, conn).await?;
+                    (EnsuredInstance::Created(instance), None)
+                }
+                InstancePlan::Switch(instance) | InstancePlan::CatchUp(instance) => {
+                    (EnsuredInstance::Existing(instance), Some(instance))
                 }
             };
+            let active = if switching_to.is_some() { stored.active } else { Some(ensured.id()) };
             diesel::update(schema::protocol_system::table.find(stored.system_id))
-                .set(schema::protocol_system::active_instance_id.eq(ensured.id()))
+                .set((
+                    schema::protocol_system::active_instance_id.eq(active),
+                    schema::protocol_system::switching_to.eq(switching_to),
+                ))
                 .execute(conn)
                 .await
                 .map_err(|err| {
@@ -125,15 +152,17 @@ struct Stored {
     labelled: Option<(InstanceId, InstanceStatus)>,
     /// The active instance of the protocol.
     active: Option<InstanceId>,
+    /// The instance the protocol switches to.
+    switching_to: Option<InstanceId>,
 }
 
-/// One statement, so the label and the active instance come from one state of the database.
+/// One statement, so the label and both instances come from one state of the database.
 async fn read_stored(
     protocol_system: &str,
     label: &str,
     conn: &mut AsyncPgConnection,
 ) -> Result<Stored, StorageError> {
-    let (system_id, active, labelled) = schema::protocol_system::table
+    let (system_id, active, switching_to, labelled) = schema::protocol_system::table
         .left_join(
             protocol_instance::table.on(protocol_instance::protocol_system_id
                 .eq(schema::protocol_system::id)
@@ -143,12 +172,13 @@ async fn read_stored(
         .select((
             schema::protocol_system::id,
             schema::protocol_system::active_instance_id,
+            schema::protocol_system::switching_to,
             (protocol_instance::id, protocol_instance::status).nullable(),
         ))
         .get_result(conn)
         .await
         .map_err(|err| storage_error_from_diesel(err, "ProtocolSystem", protocol_system, None))?;
-    Ok(Stored { system_id, labelled, active })
+    Ok(Stored { system_id, labelled, active, switching_to })
 }
 
 /// The plan for what is stored for the label. It reads nothing, so every process that reads the
@@ -160,11 +190,12 @@ fn plan(protocol_system: &str, label: &str, stored: &Stored) -> Result<InstanceP
         }
         (Some((instance, InstanceStatus::Ready)), None) => Ok(InstancePlan::Activate(instance)),
         (None, None) => Ok(InstancePlan::Create),
-        (Some((instance, InstanceStatus::Ready)), Some(active)) => {
-            Err(StorageError::Unsupported(format!(
-                "{protocol_system} is served by instance {active}; switching it to instance \
-                 {instance} ({label}) is not supported yet"
-            )))
+        (Some((instance, InstanceStatus::Ready)), Some(_)) => {
+            if stored.switching_to == Some(instance) {
+                Ok(InstancePlan::CatchUp(instance))
+            } else {
+                Ok(InstancePlan::Switch(instance))
+            }
         }
         (Some((instance, InstanceStatus::Loading)), _) => Err(StorageError::Unsupported(format!(
             "instance {instance} ({protocol_system} {label}) is still loading; wait until its \

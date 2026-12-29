@@ -999,7 +999,9 @@ impl CachedGateway {
     /// `protocol_system` can run the instance `label`.
     ///
     /// Fails with `NotFound` when the protocol system is not stored, and with `Unsupported` when an
-    /// extractor must not run that instance; the message says what to do.
+    /// extractor must not run that instance; the message says what to do. Fails with
+    /// `DuplicateEntry` when the protocol would switch to the instance and a component of it has
+    /// the external id of a component of another active protocol.
     pub async fn plan_instance(
         &self,
         protocol_system: &str,
@@ -1011,15 +1013,17 @@ impl CachedGateway {
 
     /// Makes the instance `label` of `protocol_system` the active instance of its protocol, as
     /// [`CachedGateway::plan_instance`] plans it, creating the instance when no instance has the
-    /// label and the protocol has no active instance.
+    /// label and the protocol has no active instance. When another instance is active, that one
+    /// stays active and the call records the switch, which
+    /// [`CachedGateway::activate_instance`] ends.
     ///
     /// Only the database writer changes instances: the change runs in one transaction that checks
     /// the writer epoch this process claimed with [`CachedGateway::increment_writer_epoch`].
     ///
     /// Fails with `Unexpected` when this process has not claimed the writer epoch, with `Fenced`
-    /// when another process claimed a newer one, with `DuplicateEntry` when a component of the
-    /// instance has the external id of a component of another active instance, and as
-    /// [`CachedGateway::plan_instance`] fails.
+    /// when another process claimed a newer one, with `DuplicateEntry` when it activates a stored
+    /// instance and a component of it has the external id of a component of another active
+    /// protocol, and with `NotFound` or `Unsupported` as [`CachedGateway::plan_instance`] does.
     pub async fn ensure_instance(
         &self,
         protocol_system: &str,
