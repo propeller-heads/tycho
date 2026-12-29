@@ -1409,6 +1409,21 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn test_two_extractors_with_one_name_are_refused() {
+        let extractor = ExtractorConfig { name: "vm:curve".to_string(), ..Default::default() };
+        let config = ExtractorConfigs::new(HashMap::from([
+            ("curve".to_string(), extractor.clone()),
+            ("curve_new".to_string(), extractor),
+        ]));
+
+        let err = config
+            .protocol_systems()
+            .expect_err("one protocol must not run two extractors");
+
+        assert!(err.to_string().contains("vm:curve"), "{err}");
+    }
+
     mod wait_for_indexer_end {
         use std::{sync::mpsc, time::Duration};
 
