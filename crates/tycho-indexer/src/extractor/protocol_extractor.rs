@@ -4458,6 +4458,298 @@ mod test {
         assert_eq!(extractor.get_cursor().await, "cursor@2");
     }
 
+    /// A transaction that creates the component `id` when `create` is set, and sets its state.
+    fn pb_component_changes(id: &str, create: bool) -> tycho_pb::TransactionChanges {
+        let creation = tycho_pb::ProtocolComponent {
+            id: id.to_string(),
+            tokens: vec![],
+            contracts: vec![],
+            static_att: vec![],
+            change: tycho_pb::ChangeType::Creation.into(),
+            protocol_type: Some(tycho_pb::ProtocolType {
+                name: "pt_1".to_string(),
+                financial_type: 0,
+                attribute_schema: vec![],
+                implementation_type: 0,
+            }),
+        };
+        tycho_pb::TransactionChanges {
+            tx: Some(pb_fixtures::pb_transactions(1, 1)),
+            component_changes: create
+                .then_some(creation)
+                .into_iter()
+                .collect(),
+            entity_changes: vec![tycho_pb::EntityChanges {
+                component_id: id.to_string(),
+                attributes: vec![tycho_pb::Attribute {
+                    name: "reserve".to_string(),
+                    value: vec![1],
+                    change: tycho_pb::ChangeType::Update.into(),
+                }],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_component_of_another_protocol_is_skipped_in_every_block() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let (gw, _) = stop_commit_gateway(1);
+                let extractor = create_extractor_with_batch_size(gw, 10).await;
+                extractor
+                    .protocol_cache
+                    .add_components([ProtocolComponent {
+                        id: "0xPool".to_string(),
+                        protocol_system: "other_protocol".to_string(),
+                        ..Default::default()
+                    }])
+                    .await
+                    .unwrap();
+
+                // Block 1 creates both pools, block 2 only changes them.
+                for (number, create) in [(1, true), (2, false)] {
+                    let block = tycho_pb::BlockChanges {
+                        block: Some(pb_fixtures::pb_blocks(number)),
+                        changes: vec![
+                            pb_component_changes("0xpool", create),
+                            pb_component_changes("0xown", create),
+                        ],
+                        ..Default::default()
+                    };
+                    let message = extractor
+                        .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
+                            &block,
+                            Some("cursor"),
+                            Some(number),
+                        ))
+                        .await
+                        .unwrap()
+                        .unwrap();
+
+                    let created: Vec<_> = message
+                        .new_protocol_components
+                        .keys()
+                        .collect();
+                    let expected: &[&str] = if create { &["0xown"] } else { &[] };
+                    assert_eq!(created, expected, "block {number}");
+                    let changed: Vec<_> = message.state_deltas.keys().collect();
+                    assert_eq!(changed, ["0xown"], "block {number}");
+                }
+            });
+        });
+
+        let skipped: Vec<_> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "extractor_skipped_components_total")
+            .map(|(_, _, _, value)| value)
+            .collect();
+        // Each skipped creation counts once; later changes of the pool do not.
+        assert_eq!(skipped, [metrics_util::debugging::DebugValue::Counter(1)]);
+    }
+
+    #[rstest::rstest]
+    #[case::created_first_in_the_reverted_block(false)]
+    #[case::stored_before(true)]
+    #[tokio::test]
+    async fn test_revert_gives_an_id_back_unless_it_is_stored(#[case] stored: bool) {
+        let (mut gw, _) = stop_commit_gateway(1);
+        gw.expect_get_protocol_states()
+            .returning(|_| Ok(Vec::new()));
+        gw.expect_get_protocol_components()
+            .returning(move |ids| {
+                Ok(ids
+                    .iter()
+                    .filter(|_| stored)
+                    .map(|id| ProtocolComponent { id: id.to_string(), ..Default::default() })
+                    .collect())
+            });
+        gw.expect_get_contracts()
+            .returning(|_| Ok(Vec::new()));
+        gw.expect_get_components_balances()
+            .returning(|_| Ok(HashMap::new()));
+        gw.expect_get_account_balances()
+            .returning(|_| Ok(HashMap::new()));
+        let extractor = create_extractor_with_batch_size(gw, 10).await;
+        for (number, changes) in [(1, vec![]), (2, vec![pb_component_changes("0xpool", true)])] {
+            let block = tycho_pb::BlockChanges {
+                block: Some(pb_fixtures::pb_blocks(number)),
+                changes,
+                ..Default::default()
+            };
+            extractor
+                .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
+                    &block,
+                    Some("cursor"),
+                    Some(1),
+                ))
+                .await
+                .unwrap();
+        }
+        let ids = HashSet::from(["0xpool"]);
+        let claim = || {
+            extractor
+                .protocol_cache
+                .claim_components("other_protocol", &ids, vec![])
+        };
+
+        let before = claim().await;
+        extractor
+            .handle_revert(BlockUndoSignal {
+                last_valid_block: Some(BlockRef { id: format!("0x{:0>64x}", 1_u64), number: 1 }),
+                last_valid_cursor: "cursor@1".into(),
+            })
+            .await
+            .unwrap();
+        let after = claim().await;
+
+        assert_eq!(before.len(), 1);
+        assert_eq!(after.is_empty(), !stored, "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn test_token_of_a_skipped_creation_is_stored_with_its_owner_analyzed() {
+        let (gw, _) = stop_commit_gateway(1);
+        let mut extractor = create_extractor_with_batch_size(gw, 10).await;
+        // A 32-byte balance and 20-byte addresses, as the messages carry them.
+        let (token, owner) = (Bytes::from(1u64).lpad(20, 0), Bytes::from(2u64).lpad(20, 0));
+        let balance = Bytes::from(5u64).lpad(32, 0);
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut preprocessor = MockTokenPreProcessor::new();
+        preprocessor
+            .expect_get_tokens()
+            .returning({
+                let requests = requests.clone();
+                move |addresses, owners, _| {
+                    let mut tokens = Vec::new();
+                    for address in addresses {
+                        let found = futures03::executor::block_on(
+                            owners.find_owner(address.clone(), Bytes::from(1u64).lpad(32, 0)),
+                        )
+                        .unwrap();
+                        requests
+                            .lock()
+                            .unwrap()
+                            .push((address.clone(), found));
+                        tokens.push(Token::new(&address, "T", 18, 0, &[], Chain::Ethereum, 100));
+                    }
+                    tokens
+                }
+            });
+        extractor.token_pre_processor = preprocessor;
+        extractor
+            .protocol_cache
+            .add_components([ProtocolComponent {
+                id: "0xpool".to_string(),
+                protocol_system: "other_protocol".to_string(),
+                ..Default::default()
+            }])
+            .await
+            .unwrap();
+        let mut changes = pb_component_changes("0xpool", true);
+        changes.component_changes[0].tokens = vec![token.to_vec()];
+        changes.entity_changes[0]
+            .attributes
+            .push(tycho_pb::Attribute {
+                name: "balance_owner".to_string(),
+                value: owner.to_vec(),
+                change: tycho_pb::ChangeType::Creation.into(),
+            });
+        changes.balance_changes = vec![tycho_pb::BalanceChange {
+            token: token.to_vec(),
+            balance: balance.to_vec(),
+            component_id: b"0xpool".to_vec(),
+        }];
+
+        let message = extractor
+            .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
+                &tycho_pb::BlockChanges {
+                    block: Some(pb_fixtures::pb_blocks(1)),
+                    changes: vec![changes],
+                    ..Default::default()
+                },
+                Some("cursor"),
+                Some(1),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(message
+            .new_protocol_components
+            .is_empty());
+        assert!(message.component_balances.is_empty());
+        assert_eq!(
+            message
+                .new_tokens
+                .keys()
+                .collect::<Vec<_>>(),
+            [&token]
+        );
+        // Without the owner the analysis would give the token a bad quality.
+        assert_eq!(*requests.lock().unwrap(), [(token, Some((owner, balance)))]);
+    }
+
+    #[test]
+    fn test_remove_components_drops_balances_and_entry_points_of_the_skipped_ones() {
+        let params = || {
+            TracingParams::RPCTracer(tycho_common::models::blockchain::RPCTracerParams::new(
+                None,
+                Bytes::from("0x01"),
+            ))
+        };
+        let entry_point = |id: &str| {
+            HashSet::from([EntryPoint::new(id.to_string(), Bytes::from("0x02"), "f()".to_string())])
+        };
+        let both = |id: &str| id.to_string();
+        let mut tx = TxWithChanges {
+            balance_changes: HashMap::from([
+                (both("skipped"), HashMap::new()),
+                (both("kept"), HashMap::new()),
+            ]),
+            entrypoints: HashMap::from([
+                (both("skipped"), entry_point("only_skipped")),
+                (both("kept"), entry_point("shared")),
+            ]),
+            entrypoint_params: HashMap::from([
+                (both("only_skipped"), HashSet::from([(params(), both("skipped"))])),
+                (
+                    both("shared"),
+                    HashSet::from([(params(), both("skipped")), (params(), both("kept"))]),
+                ),
+            ]),
+            ..Default::default()
+        };
+
+        remove_components(&mut tx, &HashMap::from([(both("skipped"), both("other"))]));
+
+        assert_eq!(
+            tx.balance_changes
+                .keys()
+                .collect::<Vec<_>>(),
+            ["kept"]
+        );
+        assert_eq!(
+            tx.entrypoints
+                .keys()
+                .collect::<Vec<_>>(),
+            ["kept"]
+        );
+        assert_eq!(
+            tx.entrypoint_params,
+            HashMap::from([(both("shared"), HashSet::from([(params(), both("kept"))]))])
+        );
+    }
+
     #[tokio::test]
     async fn test_handle_tick_scoped_respects_batch_async_commit() {
         let mut gw = MockExtractorGateway::new();
