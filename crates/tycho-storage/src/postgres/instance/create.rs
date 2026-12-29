@@ -188,8 +188,9 @@ struct ExternalId {
 }
 
 /// Fails with `DuplicateEntry` for an external id of a component of `instance` that a component of
-/// another active instance has too, ignoring case. Reads with an external id that has no protocol
-/// system rely on external ids being unique across the active instances.
+/// an active instance of another protocol has too, ignoring case. Reads with an external id that
+/// has no protocol system rely on external ids being unique across the active instances. The active
+/// instance of the same protocol may share them, because `instance` replaces it.
 async fn check_external_ids_unique(
     instance: InstanceId,
     conn: &mut AsyncPgConnection,
@@ -202,8 +203,10 @@ async fn check_external_ids_unique(
              lower(c.external_id COLLATE \"C\") \
          WHERE c.instance_id = $1 \
          AND o.instance_id IN ( \
-             SELECT active_instance_id FROM protocol_system \
-             WHERE active_instance_id IS NOT NULL AND active_instance_id <> $1)",
+             SELECT a.id FROM protocol_system s \
+             JOIN tycho.protocol_instance a ON a.id = s.active_instance_id \
+             WHERE a.protocol_system_id <> ( \
+                 SELECT protocol_system_id FROM tycho.protocol_instance WHERE id = $1))",
     )
     .bind::<Int4, _>(instance)
     .get_result(conn)
@@ -214,7 +217,7 @@ async fn check_external_ids_unique(
     match external_id {
         None => Ok(()),
         Some(external_id) => Err(PostgresError(StorageError::DuplicateEntry(
-            format!("ProtocolComponent of instance {instance}, in another active instance"),
+            format!("ProtocolComponent of instance {instance}, active in another protocol too"),
             external_id,
         ))),
     }
