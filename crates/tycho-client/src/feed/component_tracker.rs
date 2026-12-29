@@ -302,10 +302,11 @@ where
 
         let response = self
             .rpc_client
-            .get_protocol_components(
-                crate::rpc::ProtocolComponentsParams::new(
+            .get_protocol_components_paginated(
+                ProtocolComponentsPaginatedParams::new(
                     self.chain,
                     self.protocol_system.as_str(),
+                    RPC_CLIENT_CONCURRENCY,
                 )
                 .with_component_ids(
                     new_components
@@ -314,8 +315,7 @@ where
                         .collect(),
                 ),
             )
-            .await?
-            .into_data();
+            .await?;
         let components = self
             .not_paused_components(response)
             .into_iter()

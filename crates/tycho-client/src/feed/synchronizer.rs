@@ -35,8 +35,8 @@ use crate::{
         BlockHeader, HeaderLike,
     },
     rpc::{
-        RPCClient, RPCError, SnapshotParameters, TracedEntryPointsPaginatedParams,
-        RPC_CLIENT_CONCURRENCY,
+        ProtocolComponentsPaginatedParams, RPCClient, RPCError, SnapshotParameters,
+        TracedEntryPointsPaginatedParams, RPC_CLIENT_CONCURRENCY,
     },
     DeltasError,
 };
@@ -422,7 +422,8 @@ async fn fetch_snapshot<R: RPCClient>(
     Ok((snapshot, dci_update, contract_ids))
 }
 
-/// Fetches a snapshot for new components not yet in the tracker. Calls `get_protocol_components`
+/// Fetches a snapshot for new components not yet in the tracker. Calls
+/// `get_protocol_components_paginated`
 /// to resolve the components, then delegates to `fetch_snapshot`.
 ///
 /// Leaves out the components the server reports as paused, except those in `unpaused_by_event`:
@@ -444,12 +445,15 @@ async fn fetch_snapshot_background<R: RPCClient>(
         });
     }
 
-    let request = crate::rpc::ProtocolComponentsParams::new(params.chain, &params.protocol_system)
-        .with_component_ids(component_ids);
+    let request = ProtocolComponentsPaginatedParams::new(
+        params.chain,
+        &params.protocol_system,
+        RPC_CLIENT_CONCURRENCY,
+    )
+    .with_component_ids(component_ids);
     let response = rpc_client
-        .get_protocol_components(request)
-        .await?
-        .into_data();
+        .get_protocol_components_paginated(request)
+        .await?;
     let paused_component_ids: HashSet<String> = response
         .paused_component_ids()
         .iter()
