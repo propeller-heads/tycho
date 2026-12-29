@@ -5,7 +5,10 @@ use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use itertools::Itertools;
 use tracing::warn;
 use tycho_common::{
-    models::{protocol::ProtocolComponent, Address, Chain, ChangeType, PaginationParams, StoreVal},
+    models::{
+        protocol::ProtocolComponent, Address, Chain, ChangeType, ComponentId, PaginationParams,
+        ProtocolSystem, StoreVal,
+    },
     storage::{StorageError, WithTotal},
 };
 
@@ -163,6 +166,46 @@ impl PostgresGatewayNew {
         })?;
 
         Ok(WithTotal { entity: rows.into_iter().collect(), total: Some(total) })
+    }
+
+    /// Returns the protocol system of each of `ids` that is a component of an active instance and
+    /// is not deleted. An id that no active instance holds is absent.
+    ///
+    /// An id held by two active instances maps to the protocol system of the higher instance id.
+    /// `NotFound` for an unknown chain. Components are not filtered on the chain: instance tables
+    /// have no chain column.
+    pub async fn get_component_protocol_systems(
+        &self,
+        chain: &Chain,
+        ids: &[&str],
+        conn: &mut AsyncPgConnection,
+    ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError> {
+        self.get_chain_id(chain)?;
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let instances = active_instance_ids(conn).await?;
+        let rows: Vec<(ComponentId, ProtocolSystem)> = protocol_component::table
+            .inner_join(
+                protocol_instance::table
+                    .on(protocol_component::instance_id.eq(protocol_instance::id)),
+            )
+            .inner_join(
+                protocol_system::table
+                    .on(protocol_system::id.eq(protocol_instance::protocol_system_id)),
+            )
+            .filter(protocol_component::instance_id.eq_any(&instances))
+            .filter(protocol_component::external_id.eq_any(ids))
+            .filter(protocol_component::deleted_at.is_null())
+            // Later rows win when collected, so the order picks the higher instance id.
+            .order_by(protocol_component::instance_id)
+            .select((protocol_component::external_id, protocol_system::name))
+            .load(conn)
+            .await
+            .map_err(|err| {
+                storage_error_from_diesel(err, "ProtocolComponent", &chain.to_string(), None)
+            })?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Builds the models of component rows, each with the name of its protocol system. Tokens and
