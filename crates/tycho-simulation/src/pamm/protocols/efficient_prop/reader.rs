@@ -37,6 +37,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
+    iter::successors,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -5543,7 +5544,8 @@ struct StepsLenderScan {
     // Whether an open lender takes the token that a bid pays out as its pledge, and that an ask
     // does.
     pledged: [bool; 2],
-    // What a swap's limit needs for the lenders it reads beside one of each pair.
+    // What a swap's limit needs for the lenders it reads beside the cheapest of each pair, those
+    // fenced off or in bad debt among them.
     more_reads: u64,
     incomplete: bool,
 }
@@ -5599,27 +5601,34 @@ fn routable_with_steps(
     };
     let mut scan = StepsLenderScan::default();
     let mut pairs = BTreeSet::new();
-    let mut reads: BTreeMap<u8, Vec<u64>> = BTreeMap::new();
+    // By pair: what each of its lenders takes to read, and whether a step can use one of them.
+    let mut reads: BTreeMap<u8, (Vec<u64>, bool)> = BTreeMap::new();
+    let mut unread = 0;
     for lender in lenders_of(views, count) {
         scan.venues.push(None);
         let Some(lender) = lender else {
+            unread += VenueKind::Unknown(u8::MAX).read_gas_limit();
             scan.incomplete = true;
             scan.pledged = [true; 2];
             scan.held_at
                 .push(VenueKind::Unknown(u8::MAX));
             continue;
         };
-        if lender.flags & LENDER_LIVE != 0 {
-            let kind = VenueKind::from_u8(lender.kind);
-            scan.held_at
-                .push(kind.unwrap_or(VenueKind::Unknown(lender.kind)));
-        }
-        let pair = (lender.collIdx, lender.debtIdx);
-        if (pair != (base, quote) && pair != (quote, base)) ||
-            lender.flags & (LENDER_LIVE | LENDER_FENCED | LENDER_IN_BAD_DEBT) != LENDER_LIVE
-        {
+        if lender.flags & LENDER_LIVE == 0 {
             continue;
         }
+        let read_as = VenueKind::from_u8(lender.kind).unwrap_or(VenueKind::Unknown(lender.kind));
+        scan.held_at.push(read_as);
+        let pair = (lender.collIdx, lender.debtIdx);
+        if pair != (base, quote) && pair != (quote, base) {
+            continue;
+        }
+        let (of_pair, open) = reads.entry(lender.pairId).or_default();
+        of_pair.push(read_as.read_gas_limit());
+        if lender.flags & (LENDER_FENCED | LENDER_IN_BAD_DEBT) != 0 {
+            continue;
+        }
+        *open = true;
         let Some(kind) = VenueKind::from_u8(lender.kind) else {
             scan.incomplete = true;
             continue;
@@ -5632,28 +5641,23 @@ fn routable_with_steps(
         if !scan.reachable_kinds.contains(&kind) {
             scan.reachable_kinds.push(kind);
         }
-        reads
-            .entry(lender.pairId)
-            .or_default()
-            .push(kind.read_gas_limit());
         let gas = kind.least_step_gas(chain);
         scan.route_gas = Some(
             scan.route_gas
                 .map_or(gas, |prior| prior.min(gas)),
         );
     }
-    // A swap reads every lender of a pair ahead of its steps, and a step counts one read.
+    // A swap reads every lender of a pair ahead of its steps, fenced off or in bad debt too, as the
+    // pair's debt cap counts what is owed at each. A step counts one of them, and a lender that
+    // didn't answer can be of any pair and kind.
     scan.more_reads = reads
         .values()
-        .map(|of_pair| {
-            of_pair.iter().sum::<u64>() -
-                of_pair
-                    .iter()
-                    .min()
-                    .copied()
-                    .unwrap_or(0)
+        .map(|(of_pair, open)| {
+            let counted = of_pair.iter().min().filter(|_| *open);
+            of_pair.iter().sum::<u64>() - counted.copied().unwrap_or(0)
         })
-        .sum();
+        .sum::<u64>() +
+        unread;
     scan
 }
 
@@ -6023,7 +6027,8 @@ fn probe(decimals: u32) -> U256 {
 /// 0.0002. A side reporting some custody fillable is also asked finely above it: the most fillable
 /// plus a 64th of it (at least 1 unit), then that step doubled, [`REACH_PROBES`] times in all, up
 /// to 1,025 times it, merged with the token-scale probes so residual custody dust never caps route
-/// discovery below token scale.
+/// discovery below token scale. Where the maker's depth takes a larger input than all of those, it
+/// is asked too, and every fourth part of it down to them.
 fn reach_probes(side: &OpenSide) -> Vec<U256> {
     let mut probes: Vec<_> = (0..REACH_PROBES)
         .map(|step| side.probe >> (20 + 2 * step))
@@ -6035,6 +6040,19 @@ fn reach_probes(side: &OpenSide) -> Vec<U256> {
                 .saturating_add(step_unit.saturating_mul(U256::from(1u64 << step)))
         }));
     }
+    let largest = probes
+        .iter()
+        .max()
+        .copied()
+        .unwrap_or_default();
+    let depth = side
+        .walk
+        .and_then(|walk| walk.level_ends().last().copied())
+        .unwrap_or_default()
+        .min(side.probe);
+    probes.extend(
+        successors(Some(depth), |size| Some(*size >> 2)).take_while(|size| *size > largest),
+    );
     probes.retain(|size| *size > side.fillable);
     probes.sort_unstable();
     probes.dedup();
@@ -6939,6 +6957,56 @@ mod tests {
         }
     }
 
+    /// A side whose maker's depth takes a larger input than the token's scale goes to is asked that
+    /// input and every fourth part of it down to that scale. Any other is asked no size more.
+    #[test]
+    fn reach_probes_go_up_to_the_end_of_the_makers_depth() {
+        let view = view_of(0x16_e800_0d40);
+        let quote = Quote::of_view(view.word, view.depth[0]);
+        let side = |larger: u8| OpenSide {
+            probe: probe(18),
+            walk: SideWalk::of(
+                &quote,
+                true,
+                view.pairWord + (U256::from(larger) << 120usize),
+                U256::ZERO,
+                10,
+            ),
+            ..OpenSide::default()
+        };
+        let end = |side: &OpenSide| {
+            *side
+                .walk
+                .unwrap()
+                .level_ends()
+                .last()
+                .unwrap()
+        };
+        let plain = reach_probes(&OpenSide { probe: probe(18), ..OpenSide::default() });
+        let scale = *plain.last().unwrap();
+
+        let small = side(0);
+        assert!(end(&small) < scale);
+        assert_eq!(reach_probes(&small), plain);
+
+        let deep = side(6);
+        let depth = end(&deep);
+        assert!(depth > scale);
+        let probes = reach_probes(&deep);
+        let more = &probes[plain.len()..];
+        assert_eq!(probes[..plain.len()], plain);
+        assert_eq!(more.last(), Some(&depth));
+        assert!(more[0] >> 2usize <= scale && more[0] > scale);
+        assert!(more
+            .windows(2)
+            .all(|pair| pair[0] == pair[1] >> 2usize));
+
+        // Never past the input that the door is asked its most for.
+        let endless = side(20);
+        assert!(end(&endless) > endless.probe);
+        assert_eq!(reach_probes(&endless).last(), Some(&endless.probe));
+    }
+
     /// Custody dust on an 18-decimal credit listing (`fillable = 63 wei` or small residual
     /// balances) must still probe across the full token scale up to `~953k` whole tokens while
     /// preserving fine probes just above `fillable`, strictly increasing and deduplicated.
@@ -7283,7 +7351,14 @@ mod tests {
                 assert_eq!(sole.route_gas, None);
                 assert!(!sole.incomplete);
                 assert!(sole.reachable_kinds.is_empty());
-                assert_eq!(sole.limit(Some(no_multi)), 3_790_000);
+                // Read all the same for the pair's debt cap, but where it was retired.
+                let read = match (excluded, kind) {
+                    (0, _) => 0,
+                    (_, 0) => 165_000,
+                    (_, 2) => 1_370_000,
+                    (_, _) => 850_000,
+                };
+                assert_eq!(sole.limit(Some(no_multi)), 3_790_000 + read);
 
                 let mixed = [
                     shut,
@@ -7301,7 +7376,22 @@ mod tests {
                 assert!(!scan.holes());
                 assert_eq!(scan.venues, vec![None, Some(VenueKind::MorphoBlue)]);
                 assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue]);
-                assert_eq!(scan.limit(Some(multi)), 3_790_000);
+                assert_eq!(scan.limit(Some(multi)), 3_790_000 + read);
+            }
+        }
+        // Whichever of a pair's lenders is the cheapest to read is the one a step counts.
+        for (open, shut, more) in [(2, 1, 1_370_000), (2, 2, 1_370_000), (1, 0, 600_000)] {
+            let lenders = [(open, 0), (shut, LENDER_FENCED), (shut, LENDER_IN_BAD_DEBT)].map(
+                |(kind, more)| FakeLender {
+                    flags: LENDER_LIVE | LENDER_LENDS | more,
+                    pair: 0,
+                    tokens: (0, 1),
+                    kind,
+                },
+            );
+            for shut in &lenders[1..] {
+                let scan = scan_of(&views_of_lenders(&[lenders[0], *shut]));
+                assert_eq!(scan.more_reads, more, "{open} beside {shut:?}");
             }
         }
         let mixed = [
@@ -7315,8 +7405,9 @@ mod tests {
             let lista = success.then_some(VenueKind::ListaMoolah);
             assert_eq!(scan.venues, vec![lista, Some(VenueKind::MorphoBlue)]);
             assert_eq!(scan.incomplete, !success);
-            assert_eq!(scan.limit(Some(no_multi)), 5_250_000);
-            assert_eq!(scan.limit(None), 5_250_000);
+            let limit = 5_250_000 + if success { 0 } else { 1_370_000 };
+            assert_eq!(scan.limit(Some(no_multi)), limit);
+            assert_eq!(scan.limit(None), limit);
         }
     }
 }

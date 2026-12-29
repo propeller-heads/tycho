@@ -525,6 +525,20 @@ pub(super) struct FakeQuote {
     pub boards: [U256; 2],
 }
 
+impl FakeQuote {
+    /// The front's walk of side `bid` of it.
+    pub(super) fn walk(&self, bid: bool) -> SideWalk {
+        SideWalk::of(
+            &Quote::of_view(self.word, self.high),
+            bid,
+            self.pair_word,
+            self.boards[usize::from(!bid)],
+            u64::from(self.step_ppm),
+        )
+        .unwrap()
+    }
+}
+
 /// How the fake door's quotes move with its clock, a device of the tests: it takes a discount,
 /// ppm, off each level of `drift * aged / 1000` (each side's drift, ppm a second) and
 /// `widen * sqrt(aged / 1000)`, both rounded up, `aged` being the word's age past the grace (ms),
@@ -1102,14 +1116,7 @@ impl FakeListing {
             boards: [U256::ZERO, U256::from(81_920u64) << 52usize],
         };
         let walked = |bid: bool, side: FakeSide| {
-            let walk = SideWalk::of(
-                &Quote::of_view(quoted.word, quoted.high),
-                bid,
-                quoted.pair_word,
-                quoted.boards[usize::from(!bid)],
-                u64::from(quoted.step_ppm),
-            )
-            .unwrap();
+            let walk = quoted.walk(bid);
             let max_in = *walk.level_ends().last().unwrap();
             FakeSide { max_in, walk: Some((walk, door_under)), ..side }
         };

@@ -495,16 +495,19 @@ impl EfficientPropFeedBuilder {
     /// Its pool is asked six calls more, two for what it holds of the pair, two for what its direct
     /// lane pays of that and two for the lender steps it can take.
     /// Where a side of it may route, a request before the doors' asks its door at the read's block
-    /// across its token's scale, 17 to 34 sizes, how far the route reaches, and the pool's
-    /// `swapSteps` beside them where a swap can take two lender steps. A side whose route reaches
-    /// past its pool's own tokens is then sampled at those of them it fills and at eight sizes up
-    /// to the next, up to about 31 more, at two about the end of the first of two steps, and at up
-    /// to twelve that narrow the gaps the last poll left. Each is asked at a routed fill's gas,
-    /// several times a plain quote's. On Base one such listing makes 23 calls a poll, which hold
+    /// across its token's scale, 17 to 34 sizes and a few more where its maker's depth goes past
+    /// 953,674 whole tokens, how far the route reaches, and the pool's `swapSteps` beside them
+    /// where a swap can take two lender steps. A side whose route reaches past its pool's own
+    /// tokens is then sampled at those of them it fills and at eight sizes up to the next, up to
+    /// about 31 more, at two about the end of the first of two steps, and at up to twelve that
+    /// narrow the gaps the last poll left. Each is asked at a routed fill's gas, several times a
+    /// plain quote's. On Base one such listing makes 23 calls a poll, which hold
     /// about 580 of the front's, its door's and its pool's, and ten make 212. They go out in
     /// several requests at once, which a node answers side by side: about 9 a poll for one such
-    /// listing, and on BNB Chain, where they are smaller, about 21, or 32 where it carries. The
-    /// `README.md` of `efficient_prop` says what they cost the node.
+    /// listing, 13 where it reads a price print, 20 where that print's source is guarded, and up to
+    /// 35 where such a print lapses within the life. On BNB Chain, where they are smaller, it is
+    /// about 21, or 32 where the listing carries. The `README.md` of `efficient_prop` says what
+    /// they cost the node.
     ///
     /// Where the listings are of several pools, each pool's doors are asked in requests of their
     /// own, 64 pools at a time, and a listing that borrows counts as a pool of its own, since its
@@ -3591,6 +3594,42 @@ mod tests {
                 BigUint::from(390_000u64)
             );
         }
+    }
+
+    /// A route is served as far as it fills where its maker's depth goes past the largest size of
+    /// the token's scale, 953,674 whole tokens, and to the unit where it fills that whole depth.
+    #[rstest]
+    #[case::three_quarters_of_the_depth(3, 7)]
+    #[case::the_whole_depth(4, 10)]
+    #[tokio::test]
+    async fn a_route_is_served_past_the_token_s_scale(#[case] quarters: u8, #[case] tenths: u8) {
+        let mut listing = FakeListing::walked(1, 0);
+        // The bid's depth counted in units a million times larger.
+        listing.quoted.pair_word += U256::from(6u8) << 120usize;
+        let depth = *listing
+            .quoted
+            .walk(true)
+            .level_ends()
+            .last()
+            .unwrap();
+        assert!(depth > U256::from(4_000_000u64) * U256::from(10u8).pow(U256::from(18u8)));
+        listing.credit_mode = 2;
+        listing.bid = FakeSide {
+            credit_route: Some((U256::ZERO, U256::from(2_400_000_000u64))),
+            custody_most: Some(U256::ZERO),
+            max_in: depth * U256::from(quarters) / U256::from(4u8),
+            ..FakeSide::weth_bid()
+        };
+
+        let books = books(FakeNode::new(vec![listing.clone()])).await;
+
+        let state = state_for(&books, &listing);
+        let (top, output) = state
+            .side(SwapDirection::BaseToQuote)
+            .last()
+            .unwrap();
+        assert!(top >= depth * U256::from(tenths) / U256::from(10u8), "{top} of {depth}");
+        assert_eq!(Some(output), listing.bid.quote(top), "the door's own answer");
     }
 
     /// How long a print's sides live is asked at sizes the door fills: a credit listing's largest
@@ -12011,7 +12050,33 @@ mod tests {
                     multi_lender_pair: false,
                     max_pool_steps: 2,
                 };
-                check_two_sides(listing, ask, None, Some(455_000), 5_250_000).await;
+                check_two_sides(listing, ask, None, Some(455_000), 5_250_000 + 1_370_000).await;
+            }
+        }
+
+        /// A pair's debt cap counts what is owed at each of its lenders, so a loan at one reads
+        /// those fenced off or in bad debt too, and the limit holds them. A retired one isn't read.
+        #[rstest]
+        #[case::morpho_blue(0, 165_000)]
+        #[case::aave_v3(1, 600_000)]
+        #[case::venus(2, 1_370_000)]
+        #[tokio::test]
+        async fn a_lender_that_no_step_can_use_is_in_the_limit(
+            #[case] kind: u8,
+            #[case] read: u64,
+        ) {
+            for (flags, more) in [
+                (LENDING | 0b10, read),
+                (0b11, read),
+                (LENDING | 0b100_0000, read),
+                (LENDING & !1, 0),
+            ] {
+                let mut listing = two_sided_credit();
+                listing
+                    .lenders
+                    .push(FakeLender { flags, ..FakeLender::of(kind) });
+                check_two_sides(listing, false, Some(455_000), Some(455_000), 3_790_000 + more)
+                    .await;
             }
         }
 
@@ -12173,7 +12238,7 @@ mod tests {
         }
 
         /// A pool whose lenders don't all answer may reach any: what reads its lender is charged as
-        /// at Venus, the dearest, and its limit counts the hooks as there.
+        /// at Venus, the dearest, and its limit counts one more read there, and the hooks as there.
         #[tokio::test]
         async fn a_lender_not_read_counts_as_the_dearest() {
             let mut listing = FakeListing { safety_hooks: 1, ..two_sided_credit() };
@@ -12189,7 +12254,7 @@ mod tests {
 
             let published = books(FakeNode::new(vec![listing.clone()])).await;
 
-            assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 5_560_000);
+            assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 5_560_000 + 1_370_000);
             let state = state_for(&published, &listing);
             for (direction, amount) in [
                 (SwapDirection::BaseToQuote, 800_000_000_000_000_000u64),
@@ -13090,7 +13155,7 @@ mod tests {
             for ask in [false, true] {
                 let mut unreadable = base.clone();
                 unreadable.pool_answers = vec![(PoolView::Lender(u8::from(ask)), None)];
-                check_two_sides(unreadable, ask, None, Some(455_000), 5_250_000).await;
+                check_two_sides(unreadable, ask, None, Some(455_000), 5_250_000 + 1_370_000).await;
 
                 let mut mixed = base.clone();
                 mixed.lenders[usize::from(ask)].kind = 3;
@@ -13343,7 +13408,8 @@ mod tests {
         async fn only_live_unfenced_lenders_without_bad_debt_can_borrow_or_repay() {
             for ask in [false, true] {
                 for flags in [LENDING | 0b10, LENDING | 0b100_0000, 0b100] {
-                    for kind in [0, 2] {
+                    for (kind, read) in [(0, 165_000), (2, 1_370_000)] {
+                        let limit = 3_790_000 + read * u64::from(flags & 1);
                         let mut listing = two_sided_credit();
                         let venue = &mut listing.lenders[usize::from(ask)];
                         venue.flags = flags;
@@ -13352,11 +13418,11 @@ mod tests {
                         side.capability.two_way_cross = true;
                         side.capability.max_pool_steps = 2;
                         side.step1.as_mut().unwrap().kind = VenueKind::from_u8(kind).unwrap();
-                        check_two_sides(listing.clone(), ask, None, Some(455_000), 3_790_000).await;
+                        check_two_sides(listing.clone(), ask, None, Some(455_000), limit).await;
 
                         let side = steps_on(&mut listing, ask);
                         side.step1.as_mut().unwrap().op = StepOp::RepayFullAndFree;
-                        check_two_sides(listing, ask, None, Some(455_000), 3_790_000).await;
+                        check_two_sides(listing, ask, None, Some(455_000), limit).await;
                     }
                 }
             }
@@ -13370,7 +13436,7 @@ mod tests {
                 side.capability.max_pool_steps = 2;
                 side.step1.as_mut().unwrap().kind = VenueKind::VenusCore;
             }
-            check_two_sides(listing, false, None, None, 3_790_000).await;
+            check_two_sides(listing, false, None, None, 3_790_000 + 2 * 1_370_000).await;
         }
 
         #[tokio::test]
@@ -13392,7 +13458,7 @@ mod tests {
                     venue_id: 2,
                 });
                 let published = books(FakeNode::new(vec![listing.clone()])).await;
-                assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 3_790_000);
+                assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 3_790_000 + 165_000);
                 let state = state_for(&published, &listing);
                 let bid = SwapDirection::BaseToQuote;
                 let offer = SwapDirection::QuoteToBase;
