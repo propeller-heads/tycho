@@ -1680,7 +1680,10 @@ mod test {
     use super::*;
     use crate::{
         deltas::MockDeltasClient,
-        rpc::{none_paused, ComponentsWithPauses, MockRPCClient, Page},
+        rpc::{
+            none_paused, ComponentsWithPauses, HttpRPCClient, HttpRPCClientOptions, MockRPCClient,
+            Page,
+        },
         DeltasError, RPCError,
     };
 
@@ -1834,6 +1837,25 @@ mod test {
             true, // Does not matter as we mock the client that never compresses
             rpc_client,
             deltas_client,
+            10_u64,
+        )
+    }
+
+    fn with_http_client(
+        rpc_client: HttpRPCClient,
+        deltas_client: MockDeltasClient,
+    ) -> ProtocolStateSynchronizer<HttpRPCClient, ArcDeltasClient<MockDeltasClient>> {
+        ProtocolStateSynchronizer::new(
+            ExtractorIdentity::new(Chain::Ethereum, "uniswap-v2"),
+            true,
+            ComponentFilter::with_tvl_range(50.0, 50.0),
+            1,
+            Duration::ZERO,
+            true,
+            false,
+            true,
+            rpc_client,
+            ArcDeltasClient(Arc::new(deltas_client)),
             10_u64,
         )
     }
@@ -6041,6 +6063,93 @@ mod test {
             .map(|instance| instance.map(str::to_string))
             .collect();
         assert_eq!(*lists.lock().unwrap(), expected_lists);
+    }
+
+    /// "pool" passes the TVL filter at block 2, which its server does not have yet: at first the
+    /// server has no blocks at all, then it is still behind. No later block names "pool", so the
+    /// client must ask again by itself.
+    #[tokio::test]
+    async fn test_component_joins_after_its_server_caught_up() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/v1/protocol_components")
+            .with_header(tycho_common::dto::INSTANCE_HEADER, "v1")
+            .with_body_from_request(|request| {
+                let body = request
+                    .utf8_lossy_body()
+                    .expect("the request has a body");
+                let components = if body.contains(r#""pool""#) {
+                    r#"{"id": "pool", "protocol_system": "uniswap-v2",
+                        "protocol_type_name": "Pool", "chain": "ethereum", "tokens": [],
+                        "contract_ids": [], "static_attributes": {}, "change": "Creation",
+                        "creation_tx": "0x00", "created_at": "2022-01-01T00:00:00"}"#
+                } else {
+                    ""
+                };
+                format!(
+                    r#"{{"protocol_components": [{components}],
+                        "pagination": {{"page": 0, "page_size": 1, "total": 1}}}}"#
+                )
+                .into_bytes()
+            })
+            .create_async()
+            .await;
+        let mut answers = Vec::new();
+        for (status, body) in [
+            (503, "Not ready: no blocks yet"),
+            (404, "Could not find Version with id `Block(Number((Ethereum, 2)))`!"),
+            (
+                200,
+                r#"{"states": [{"component_id": "pool", "attributes": {}, "balances": {}}],
+                    "pagination": {"page": 0, "page_size": 1, "total": 1}}"#,
+            ),
+        ] {
+            let mut answer = server
+                .mock("POST", "/v1/protocol_state")
+                .with_status(status)
+                .with_header(tycho_common::dto::INSTANCE_HEADER, "v1")
+                .with_body(body)
+                .expect(1);
+            if status == 503 {
+                answer = answer.with_header("Retry-After", "1");
+            }
+            answers.push(answer.create_async().await);
+        }
+        let mut blocks: Vec<_> = (1..=200)
+            .map(|number| instance_block(number, Some("v1")))
+            .collect();
+        blocks[1].component_tvl = HashMap::from([("pool".to_string(), 100.0)]);
+        let rpc_client = HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default())
+            .expect("create client");
+        let mut state_sync = with_http_client(rpc_client, mock_deltas_emitting_messages(blocks));
+        state_sync
+            .initialize()
+            .await
+            .expect("the server lists the components");
+
+        let (_handle, mut block_rx) = state_sync.start().await;
+        let joined = timeout(Duration::from_secs(8), async {
+            loop {
+                let msg = block_rx
+                    .recv()
+                    .await
+                    .expect("Channel should be open")
+                    .expect("Should not be an error");
+                if !msg.snapshots.states.is_empty() {
+                    break msg;
+                }
+            }
+        })
+        .await
+        .expect("the pool joins");
+
+        assert!(joined
+            .snapshots
+            .states
+            .contains_key("pool"));
+        for answer in answers {
+            answer.assert();
+        }
     }
 
     #[tokio::test]
