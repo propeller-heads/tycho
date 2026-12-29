@@ -87,6 +87,10 @@ pub enum SynchronizerError {
     #[error("Connection closed")]
     ConnectionClosed,
 
+    /// The extractor switched to the named instance, so the state must be synchronized again.
+    #[error("Extractor switched to instance {0}")]
+    InstanceChanged(String),
+
     /// Internal error that should not happen under normal operation.
     #[error("Internal error: {0}")]
     Internal(String),
@@ -115,7 +119,8 @@ impl SynchronizerError {
             ),
             SynchronizerError::Timeout(_) |
             SynchronizerError::ConnectionError(_) |
-            SynchronizerError::ConnectionClosed => true,
+            SynchronizerError::ConnectionClosed |
+            SynchronizerError::InstanceChanged(_) => true,
             SynchronizerError::ChannelError(_) |
             SynchronizerError::CloseError(_) |
             SynchronizerError::Internal(_) => false,
@@ -157,6 +162,12 @@ pub struct ProtocolStateSynchronizer<R: RPCClient, D: DeltasClient> {
     include_snapshots: bool,
     component_tracker: ComponentTracker<R>,
     last_synced_block: Option<BlockHeader>,
+    /// Instance named by the latest message that named one.
+    instance: Option<String>,
+    /// The extractor changed instance since the last message was sent, so the tracked components
+    /// and the consumer's state belong to another instance. Stays set until a message that starts
+    /// from a snapshot of the new instance is sent.
+    instance_changed: bool,
     timeout: u64,
     include_tvl: bool,
     compression: bool,
@@ -185,8 +196,9 @@ pub struct ProtocolStateSynchronizer<R: RPCClient, D: DeltasClient> {
     /// message, so a failed start attempt does not lose them. The tracker skips the ones a later
     /// message paused again.
     unpaused_while_starting: HashSet<String>,
-    /// Components a restart stopped tracking because they are paused, which no sent message has
-    /// reported as removed yet.
+    /// Components the consumer may have to drop at the next first message: the ones a restart
+    /// stopped tracking because they are paused, and everything the consumer held when the
+    /// extractor changed instance. That message reports the ones not tracked again as removed.
     removed_while_starting: HashMap<String, ProtocolComponent>,
 }
 
@@ -252,6 +264,10 @@ impl<H> StateSyncMessage<H>
 where
     H: HeaderLike,
 {
+    /// Merges `other`, the next message, into this one.
+    ///
+    /// Only for messages that name the same instance. Consumers apply deltas on top of snapshots,
+    /// so the deltas of a former instance would change the snapshot of the next one.
     pub fn merge(mut self, other: Self) -> Self {
         // be careful with removed and snapshots attributes here, these can be ambiguous.
         self.removed_components
@@ -527,6 +543,8 @@ where
             max_retries,
             retry_cooldown,
             last_synced_block: None,
+            instance: None,
+            instance_changed: false,
             timeout,
             include_tvl,
             compression,
@@ -630,7 +648,7 @@ where
                 let mut warned_waiting_for_new_block = false;
                 let mut warned_skipping_synced = false;
                 let mut first_msg = loop {
-                    let msg = select! {
+                    let mut msg = select! {
                         deltas_result = timeout(Duration::from_secs(self.timeout), msg_rx.recv()) => {
                             deltas_result
                                 .map_err(|_elapsed| {
@@ -651,6 +669,7 @@ where
                         }
                     };
 
+                    self.observe_instance(&mut msg);
                     // The server sends each pause once, so record it even from a skipped message.
                     self.component_tracker.record_pause_events(&msg);
                     self.unpaused_while_starting
@@ -721,6 +740,9 @@ where
                 };
 
                 let header: BlockHeader = (&first_msg).into();
+                if self.instance_changed {
+                    self.reload_components().await?;
+                }
                 self.apply_missed_pauses(&header).await?;
                 self.filter_deltas(&mut first_msg);
 
@@ -831,15 +853,28 @@ where
                 break 'init (deltas_msg, header);
             };
 
+            if self.instance_changed {
+                self.complete_instance_change(&mut msg);
+            }
+            // The attempt that is sent may track a component again that an earlier one stopped.
+            let tracked = &self.component_tracker.components;
+            self.removed_while_starting
+                .retain(|id, _| !tracked.contains_key(id));
             msg.removed_components
                 .extend(std::mem::take(&mut self.removed_while_starting));
             self.unpaused_while_starting.clear();
             block_tx.send(Ok(msg)).await?;
             self.last_synced_block = Some(header);
+            self.instance_changed = false;
             loop {
                 select! {
                     deltas_opt = msg_rx.recv() => {
                         if let Some(mut deltas) = deltas_opt {
+                            // The restart takes the snapshot, spread over the clients like after
+                            // a server restart.
+                            if let Some(instance) = self.observe_instance(&mut deltas) {
+                                return Err(SynchronizerError::InstanceChanged(instance));
+                            }
                             let header: BlockHeader = (&deltas).into();
                             debug!(block_number=?header.number, "Received delta message");
 
@@ -1288,7 +1323,8 @@ where
     /// Applies the pauses and unpauses the synchronizer has not acted on before its first message.
     /// They come from the messages consumed while looking for the first block, whose unpauses are
     /// in `unpaused_while_starting`. On a restart after a gap, it also asks the server, because the
-    /// pauses of the missed blocks never reached the client.
+    /// pauses of the missed blocks never reached the client. After an instance change it does not:
+    /// `reload_components` has just asked.
     ///
     /// Starts tracking the unpaused components that pass the filter, and stops tracking the paused
     /// ones. When no snapshot follows the first message, it queues the unpaused components instead,
@@ -1299,7 +1335,10 @@ where
         &mut self,
         first_header: &BlockHeader,
     ) -> Result<(), SynchronizerError> {
-        if self.last_synced_block.is_some() && !self.is_next_expected(first_header) {
+        if self.last_synced_block.is_some() &&
+            !self.instance_changed &&
+            !self.is_next_expected(first_header)
+        {
             let unpaused = self
                 .component_tracker
                 .refresh_paused()
@@ -1329,10 +1368,6 @@ where
             .component_tracker
             .stop_tracking_paused();
         if self.last_synced_block.is_some() {
-            // An earlier attempt may have stopped a component that this attempt tracks again.
-            let tracked = &self.component_tracker.components;
-            self.removed_while_starting
-                .retain(|id, _| !tracked.contains_key(id));
             self.removed_while_starting
                 .extend(removed);
         }
@@ -1371,7 +1406,90 @@ where
         }
     }
 
+    /// Records the instance `msg` names, and returns it if the state held so far may belong to
+    /// another one.
+    ///
+    /// A message without an instance comes from a server that does not send it. It says nothing
+    /// about a change, so the instance of the earlier messages stays the one to compare with.
+    /// `msg` gets that instance, so that the feed sees the same changes when it merges messages.
+    ///
+    /// The first instance named is a change when a message was sent before: that message may come
+    /// from any instance.
+    fn observe_instance(&mut self, msg: &mut BlockAggregatedChanges) -> Option<String> {
+        let Some(incoming) = &msg.instance else {
+            msg.instance.clone_from(&self.instance);
+            return None;
+        };
+        if self.instance.as_ref() == Some(incoming) {
+            return None;
+        }
+        let former = self.instance.replace(incoming.clone());
+        if former.is_none() && self.last_synced_block.is_none() {
+            return None;
+        }
+        // Until a message is sent, a later change finds components the consumer never received.
+        if !self.instance_changed && self.last_synced_block.is_some() {
+            self.removed_while_starting.extend(
+                self.component_tracker
+                    .components
+                    .clone(),
+            );
+        }
+        self.instance_changed = true;
+        // The former instance's pauses and unpauses do not apply to this one.
+        self.component_tracker
+            .forget_pause_events();
+        self.unpaused_while_starting.clear();
+        Some(incoming.clone())
+    }
+
+    /// Replaces the components and the queued snapshots of the former instance with the components
+    /// of the current one.
+    async fn reload_components(&mut self) -> Result<(), SynchronizerError> {
+        self.snapshot_tasks.clear();
+        self.buffered_deltas.clear();
+        self.snapshot_queue.clear();
+        self.component_tracker
+            .initialise_components()
+            .await?;
+        Ok(())
+    }
+
+    /// Makes `msg`, the first message built from the new instance, replace every component of the
+    /// former one.
+    ///
+    /// The server can leave the state of a tracked component out of a snapshot. The consumer would
+    /// apply the new instance's deltas to the state it holds, so such a component is not tracked
+    /// until a background snapshot adds it. Without snapshots, `new_protocol_components` names the
+    /// components of the new instance instead.
+    fn complete_instance_change(&mut self, msg: &mut StateSyncMessage<BlockHeader>) {
+        let components = &self.component_tracker.components;
+        if !self.include_snapshots {
+            if let Some(deltas) = &mut msg.deltas {
+                deltas
+                    .new_protocol_components
+                    .extend(components.clone());
+            }
+            return;
+        }
+        let without_state: Vec<String> = components
+            .keys()
+            .filter(|id| !msg.snapshots.states.contains_key(*id))
+            .cloned()
+            .collect();
+        self.component_tracker
+            .stop_tracking(&without_state);
+        if let Some(deltas) = &mut msg.deltas {
+            self.filter_deltas(deltas);
+        }
+        self.queue_in_backoff(without_state);
+    }
+
+    /// Whether `incoming` continues the state the consumer holds, so no snapshot is needed.
     fn is_next_expected(&self, incoming: &BlockHeader) -> bool {
+        if self.instance_changed {
+            return false;
+        }
         if let Some(block) = self.last_synced_block.as_ref() {
             return incoming.parent_hash == block.hash;
         }
