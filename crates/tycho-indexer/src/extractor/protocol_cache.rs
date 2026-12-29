@@ -776,6 +776,99 @@ mod tests {
         )
     }
 
+    fn empty_cache() -> ProtocolMemoryCache {
+        ProtocolMemoryCache::new(
+            Chain::Ethereum,
+            Duration::seconds(60),
+            Arc::new(MockGateway::new()),
+            HashMap::new(),
+        )
+    }
+
+    #[rstest::rstest]
+    #[case::same_case("0xab", "0xab")]
+    #[case::stored_in_mixed_case("0xAb", "0xab")]
+    #[case::sent_in_mixed_case("0xab", "0xAb")]
+    #[tokio::test]
+    async fn test_claim_components_refuses_an_id_of_another_protocol(
+        #[case] stored: &str,
+        #[case] sent: &str,
+    ) {
+        let cache = empty_cache();
+        cache
+            .add_components([component_of(stored, "old")])
+            .await
+            .unwrap();
+        let new = vec![component_of(sent, "new"), component_of("0xcd", "new")];
+
+        let taken = cache
+            .claim_components("new", &HashSet::from([sent, "0xcd"]), new)
+            .await;
+
+        assert_eq!(taken, HashMap::from([(sent.to_string(), "old".to_string())]));
+        let components = cache.components.read().await;
+        assert!(components.holds("new", "0xcd"));
+        assert!(!components.holds("new", sent));
+    }
+
+    #[tokio::test]
+    async fn test_claim_components_keeps_an_id_the_protocol_has_already() {
+        let cache = empty_cache();
+        cache
+            .add_components([component_of("0xab", "old"), component_of("0xab", "new")])
+            .await
+            .unwrap();
+
+        let taken = cache
+            .claim_components("new", &HashSet::from(["0xab"]), vec![])
+            .await;
+
+        assert!(taken.is_empty(), "{taken:?}");
+    }
+
+    #[tokio::test]
+    async fn test_a_claimed_id_belongs_to_its_protocol_until_released() {
+        let cache = empty_cache();
+        let id = "0xAb".to_string();
+        let changed = HashSet::from([id.as_str()]);
+        let claim =
+            |system| cache.claim_components(system, &changed, vec![component_of("0xAb", system)]);
+
+        assert!(claim("a").await.is_empty());
+        assert_eq!(claim("b").await, HashMap::from([(id.clone(), "a".to_string())]));
+
+        cache
+            .release_components("b", [&id])
+            .await;
+        assert_eq!(claim("b").await.len(), 1, "b has nothing to release");
+        cache
+            .release_components("a", [&id])
+            .await;
+        assert!(claim("b").await.is_empty());
+        assert_eq!(claim("a").await, HashMap::from([(id.clone(), "b".to_string())]));
+    }
+
+    #[rstest::rstest]
+    #[case::lowercase("0xab")]
+    #[case::other_mixed_case("0xaB")]
+    #[tokio::test]
+    async fn test_release_of_one_spelling_keeps_the_other(#[case] released: &str) {
+        let cache = empty_cache();
+        cache
+            .add_components([component_of("0xAb", "a"), component_of(released, "a")])
+            .await
+            .unwrap();
+
+        cache
+            .release_components("a", [&released.to_string()])
+            .await;
+
+        let taken = cache
+            .claim_components("b", &HashSet::from(["0xab"]), vec![])
+            .await;
+        assert_eq!(taken, HashMap::from([("0xab".to_string(), "a".to_string())]));
+    }
+
     #[tokio::test]
     async fn test_add_instance_components_adds_to_the_unit() {
         let cache = ProtocolMemoryCache::new(
@@ -791,7 +884,7 @@ mod tests {
             .unwrap();
 
         let components = cache.components.read().await;
-        assert!(components["vm:curve"].contains_key("a"));
+        assert!(components.by_system["vm:curve"].contains_key("a"));
     }
 
     #[tokio::test]
@@ -808,7 +901,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(cache.components.read().await.is_empty());
+        assert_eq!(cache.component_count().await, 0);
     }
 
     #[tokio::test]
@@ -828,7 +921,7 @@ mod tests {
             .await;
 
         assert!(matches!(res, Err(StorageError::Unexpected(_))), "{res:?}");
-        assert!(cache.components.read().await.is_empty());
+        assert_eq!(cache.component_count().await, 0);
     }
 
     #[tokio::test]
@@ -845,7 +938,7 @@ mod tests {
             .await;
 
         assert!(matches!(res, Err(StorageError::Unexpected(_))), "{res:?}");
-        assert!(cache.components.read().await.is_empty());
+        assert_eq!(cache.component_count().await, 0);
     }
 
     #[tokio::test]
@@ -903,7 +996,8 @@ mod tests {
             .map(|t| (t.address.clone(), t))
             .collect();
         let exp_prices = prices();
-        let mut exp_components: ProtocolComponentStore = HashMap::new();
+        let mut exp_components: HashMap<String, HashMap<ComponentId, ProtocolComponent>> =
+            HashMap::new();
         components().into_iter().for_each(|pc| {
             exp_components
                 .entry(pc.protocol_system.clone())
@@ -924,7 +1018,7 @@ mod tests {
             .prices
             .clone();
         assert_eq!(cached_prices, exp_prices);
-        let cached_components = cache.components.read().await.clone();
-        assert_eq!(cached_components, exp_components);
+        let cached_components = cache.components.read().await;
+        assert_eq!(cached_components.by_system, exp_components);
     }
 }
