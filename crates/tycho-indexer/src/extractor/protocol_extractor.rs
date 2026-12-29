@@ -3407,9 +3407,21 @@ mod test {
         staged_flushes: Arc<AtomicUsize>,
     }
 
+    const FENCED: StorageError = StorageError::Fenced { claimed: 1, current: 2 };
+
     /// A gateway that records the blocks it commits and the flushes of its staged writes. Its
     /// cursor is missing at startup and points at block `takeover_height` when read again.
     fn stop_commit_gateway(takeover_height: u64) -> (MockExtractorGateway, StopCommits) {
+        stop_commit_gateway_writing(takeover_height, || Ok(()), || Ok(()))
+    }
+
+    /// [`stop_commit_gateway`] whose block writes return `advance`, and whose flush of the staged
+    /// writes returns `flush`.
+    fn stop_commit_gateway_writing(
+        takeover_height: u64,
+        advance: fn() -> Result<(), StorageError>,
+        flush: fn() -> Result<(), StorageError>,
+    ) -> (MockExtractorGateway, StopCommits) {
         let mut gw = MockExtractorGateway::new();
         gw.expect_ensure_protocol_types()
             .returning(|_| Ok(()));
@@ -3436,13 +3448,13 @@ mod test {
                     .lock()
                     .unwrap()
                     .push((changes.block.number, force_commit));
-                Ok(())
+                advance()
             });
         let staged_flushes = commits.staged_flushes.clone();
         gw.expect_commit_open_transaction()
             .returning(move || {
                 staged_flushes.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                flush()
             });
         (gw, commits)
     }
@@ -3462,7 +3474,7 @@ mod test {
         );
 
         extractor
-            .commit_final_blocks()
+            .commit_final_blocks(FinalCommit::BelowFinalHeight)
             .await
             .expect("final blocks should commit");
 
@@ -3490,7 +3502,7 @@ mod test {
         process_trailing_blocks(&extractor, 6..=6).await;
 
         extractor
-            .commit_final_blocks()
+            .commit_final_blocks(FinalCommit::BelowFinalHeight)
             .await
             .expect("final blocks should commit");
 
@@ -3506,7 +3518,7 @@ mod test {
         process_trailing_blocks(&extractor, 1..=5).await;
 
         extractor
-            .commit_final_blocks()
+            .commit_final_blocks(FinalCommit::BelowFinalHeight)
             .await
             .expect("a follower has nothing to commit");
 
@@ -3529,9 +3541,148 @@ mod test {
         let extractor = create_extractor_with_batch_size(gw, 10).await;
 
         extractor
-            .commit_final_blocks()
+            .commit_final_blocks(FinalCommit::BelowFinalHeight)
             .await
             .expect("nothing to commit");
+
+        assert!(commits
+            .advanced
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            commits
+                .staged_flushes
+                .load(Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_finish_at_stop_block_commits_every_block() {
+        let (gw, commits) = stop_commit_gateway(1);
+        let extractor = create_extractor_with_batch_size(gw, 2).await;
+        for number in 1..=5 {
+            // While syncing history, a block is final as soon as it arrives.
+            let msg = BlockChanges::new(
+                EXTRACTOR_NAME.to_string(),
+                Chain::Ethereum,
+                crate::testing::block(number),
+                number,
+                false,
+                vec![],
+                vec![],
+            );
+            extractor
+                .process_full_block_message(msg, format!("cursor@{number}"), number)
+                .await
+                .expect("block should process");
+        }
+
+        extractor
+            .finish_at_stop_block()
+            .await
+            .expect("every block is final");
+
+        // Blocks 1 to 4 drain in batches of two, and the finish commits the newest block too.
+        assert_eq!(
+            *commits.advanced.lock().unwrap(),
+            vec![(1, false), (2, false), (3, false), (4, false), (5, true)]
+        );
+        assert_eq!(
+            commits
+                .staged_flushes
+                .load(Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::last_block(|| Err(FENCED), || Ok(()), 0)]
+    #[case::staged_writes(|| Ok(()), || Err(FENCED), 1)]
+    #[tokio::test]
+    async fn test_finish_at_stop_block_reports_a_failed_write(
+        #[case] advance: fn() -> Result<(), StorageError>,
+        #[case] flush: fn() -> Result<(), StorageError>,
+        #[case] flushes: usize,
+    ) {
+        let (gw, commits) = stop_commit_gateway_writing(1, advance, flush);
+        let extractor = create_extractor_with_batch_size(gw, 10).await;
+
+        let msg = BlockChanges::new(
+            EXTRACTOR_NAME.to_string(),
+            Chain::Ethereum,
+            crate::testing::block(1),
+            1,
+            false,
+            vec![],
+            vec![],
+        );
+        extractor
+            .process_full_block_message(msg, "cursor@1".to_string(), 1)
+            .await
+            .expect("block should process");
+
+        let result = extractor.finish_at_stop_block().await;
+
+        assert_eq!(result, Err(ExtractionError::Storage(FENCED)));
+        assert_eq!(
+            commits
+                .staged_flushes
+                .load(Ordering::SeqCst),
+            flushes
+        );
+    }
+
+    #[tokio::test]
+    async fn test_finish_at_stop_block_fails_on_a_block_that_is_not_final() {
+        let (gw, commits) = stop_commit_gateway(1);
+        let extractor = create_extractor_with_batch_size(gw, 10).await;
+        process_trailing_blocks(&extractor, 1..=5).await;
+
+        let err = extractor
+            .finish_at_stop_block()
+            .await
+            .expect_err("block 5 is not final");
+
+        let ExtractionError::ReorgBufferError(message) = &err else {
+            panic!("unexpected error: {err}");
+        };
+        assert!(
+            message.contains("block 5 is not final") && message.contains("final block height is 4"),
+            "{message}"
+        );
+        assert!(commits
+            .advanced
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            commits
+                .staged_flushes
+                .load(Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_finish_at_stop_block_while_following_waits_for_the_leader() {
+        let (gw, commits) = stop_commit_gateway(1);
+        let (channels, writer) = WriterChannels::follower();
+        let extractor = create_extractor_with_writer(gw, 10, Chain::Ethereum, writer).await;
+        process_trailing_blocks(&extractor, 1..=5).await;
+
+        channels.leader_committed(4);
+        let behind = extractor.finish_at_stop_block().await;
+        // The former leader died before it committed block 5.
+        channels.promote();
+        let promoted = extractor.finish_at_stop_block().await;
+        channels.leader_committed(5);
+        let committed = extractor.finish_at_stop_block().await;
+
+        assert!(matches!(behind, Err(ExtractionError::ReorgBufferError(_))), "{behind:?}");
+        assert!(matches!(promoted, Err(ExtractionError::ReorgBufferError(_))), "{promoted:?}");
+        assert_eq!(committed, Ok(()));
 
         assert!(commits
             .advanced
