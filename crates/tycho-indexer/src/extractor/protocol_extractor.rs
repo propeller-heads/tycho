@@ -232,6 +232,8 @@ type PartialBlockBuffer = Option<BlockChanges>;
 pub struct ProtocolExtractor<G, T, E> {
     gateway: GatewayInner<G>,
     name: String,
+    /// Label of the instance the extractor runs. Every message it sends carries it.
+    instance: String,
     chain: Chain,
     chain_state: ChainState,
     protocol_system: String,
@@ -270,6 +272,7 @@ where
         gateway: G,
         database_insert_batch_size: usize,
         name: &str,
+        instance: String,
         chain: Chain,
         chain_state: ChainState,
         protocol_system: String,
@@ -329,6 +332,7 @@ where
                 commit_batch_size: database_insert_batch_size,
             },
             name: name.to_string(),
+            instance,
             chain,
             chain_state,
             protocol_system,
@@ -1518,6 +1522,7 @@ where
             .reported_committed_height(final_block_height)
             .await;
         let mut changes = msg.into_aggregated(committed_block_height)?;
+        changes.instance = Some(self.instance.clone());
         self.handle_tvl_changes(&mut changes)
             .await?;
 
@@ -1740,6 +1745,7 @@ where
                 .reported_committed_height(inp.final_block_height)
                 .await;
             let mut changes = msg.into_aggregated(committed_block_height)?;
+            changes.instance = Some(self.instance.clone());
             self.handle_tvl_changes(&mut changes)
                 .await?;
             self.add_pause_events(&mut changes)
@@ -2404,6 +2410,7 @@ where
             partial_block_index: revert_partial_block_index,
             paused_components: HashSet::new(),
             unpaused_components: HashSet::new(),
+            instance: Some(self.instance.clone()),
         };
         self.add_pause_events(&mut revert_message)
             .await?;
