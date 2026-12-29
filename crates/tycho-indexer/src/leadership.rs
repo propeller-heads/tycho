@@ -212,15 +212,21 @@ mod test_serial_db {
         std::env::var("DATABASE_URL").expect("DATABASE_URL must be set")
     }
 
+    /// The protocol system whose blocks the tests commit.
+    const EXTRACTOR: &str = "uniswap_v2";
+
+    /// A gateway of a process, with the [`EXTRACTOR`] protocol system stored.
     async fn writer_gateway() -> (CachedGateway, JoinHandle<()>) {
         GatewayBuilder::new(&database_url())
             .set_chains(&[Chain::Ethereum])
+            .set_protocol_systems(&[EXTRACTOR.to_string()])
             .build()
             .await
             .expect("gateway should build")
     }
 
-    /// Commits block `number` and an extraction state named `extractor` pointing at it.
+    /// Commits block `number` and an extraction state named `extractor` pointing at it. Needs
+    /// `gateway` bound to the active instance of `extractor` (see `CachedGateway::for_instance`).
     async fn commit_block(
         gateway: &CachedGateway,
         extractor: &str,
@@ -304,7 +310,6 @@ mod test_serial_db {
     }
 
     #[tokio::test]
-    #[ignore = "a follower reads the committed blocks, which are not ported to the instance tables"]
     async fn test_follower_takes_over_when_the_leader_session_ends() {
         run_against_db(|_| async move {
             let (leader_gw, _leader_executor) = writer_gateway().await;
@@ -321,7 +326,12 @@ mod test_serial_db {
                 since_confirmed < POLL_INTERVAL * 2,
                 "the leader must keep confirming its lock, last confirmed {since_confirmed:?} ago"
             );
-            commit_block(&leader_gw, "uniswap_v2", 1)
+            let (instance, _created) = leader_gw
+                .ensure_instance(EXTRACTOR, "1")
+                .await
+                .expect("the extractor's instance should be created");
+            let leader_gw = leader_gw.for_instance(instance);
+            commit_block(&leader_gw, EXTRACTOR, 1)
                 .await
                 .expect("the leader should write");
 
@@ -332,13 +342,13 @@ mod test_serial_db {
                     .expect("second process should start");
             assert_eq!(follower_status.role(), Role::Follower);
             assert_eq!(follower_status.time_since_lead_confirmed(), None);
-            assert_eq!(follower_status.committed_height("uniswap_v2"), Some(1));
+            assert_eq!(follower_status.committed_height(EXTRACTOR), Some(1));
 
-            commit_block(&leader_gw, "uniswap_v2", 2)
+            commit_block(&leader_gw, EXTRACTOR, 2)
                 .await
                 .expect("the leader keeps writing");
             assert!(
-                wait_until(|| follower_status.committed_height("uniswap_v2") == Some(2)).await,
+                wait_until(|| follower_status.committed_height(EXTRACTOR) == Some(2)).await,
                 "the follower must see the leader's new commit"
             );
 
@@ -348,10 +358,11 @@ mod test_serial_db {
                 "the follower must take over once the leader's session ends"
             );
 
-            commit_block(&follower_gw, "uniswap_v2", 3)
+            let follower_gw = follower_gw.for_instance(instance);
+            commit_block(&follower_gw, EXTRACTOR, 3)
                 .await
                 .expect("the new leader should write");
-            let stale = commit_block(&leader_gw, "uniswap_v2", 4).await;
+            let stale = commit_block(&leader_gw, EXTRACTOR, 4).await;
             assert!(
                 matches!(stale, Err(StorageError::Fenced { .. })),
                 "the former leader must be fenced, got {stale:?}"
@@ -360,7 +371,6 @@ mod test_serial_db {
         .await;
     }
     #[tokio::test]
-    #[ignore = "a follower reads the committed blocks, which are not ported to the instance tables"]
     async fn test_released_leader_hands_the_lock_to_the_follower_at_once() {
         run_against_db(|_| async move {
             let (leader_gw, _leader_executor) = writer_gateway().await;
@@ -401,7 +411,6 @@ mod test_serial_db {
     }
 
     #[tokio::test]
-    #[ignore = "a follower reads the committed blocks, which are not ported to the instance tables"]
     async fn test_released_follower_stops_retrying_the_lock() {
         run_against_db(|_| async move {
             let (leader_gw, _leader_executor) = writer_gateway().await;
