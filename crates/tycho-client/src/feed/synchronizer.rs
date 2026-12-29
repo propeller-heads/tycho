@@ -6156,6 +6156,49 @@ mod test {
         }
     }
 
+    /// Only "v2" serves requests, so a background fetch for "v1" asks again every second.
+    #[tokio::test]
+    async fn test_instance_change_stops_background_requests() {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = requests.clone();
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/v1/protocol_components")
+            .with_header(tycho_common::dto::INSTANCE_HEADER, "v2")
+            .with_body_from_request(move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                br#"{"protocol_components": [],
+                    "pagination": {"page": 0, "page_size": 1, "total": 0}}"#
+                    .to_vec()
+            })
+            .create_async()
+            .await;
+        let count = || requests.load(std::sync::atomic::Ordering::SeqCst);
+        let rpc_client = HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default())
+            .expect("create client");
+        let mut state_sync = with_http_client(rpc_client, MockDeltasClient::new());
+        state_sync.component_tracker.instance = Some("v1".to_string());
+        let block = instance_block(6, Some("v1"));
+        state_sync.spawn_snapshot_task(vec!["pool".to_string()], &header_of(&block), &block);
+        timeout(Duration::from_secs(5), async {
+            while count() == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the background fetch asks the server");
+
+        state_sync.observe_instance(&mut instance_block(7, Some("v2")));
+        state_sync
+            .reload_components()
+            .await
+            .expect("the server has v2");
+        let after_reload = count();
+        sleep(Duration::from_millis(1500)).await;
+
+        assert_eq!(count(), after_reload);
+    }
+
     #[tokio::test]
     async fn test_background_snapshot_accepts_one_instance() {
         let mut rpc_client = make_mock_client();
