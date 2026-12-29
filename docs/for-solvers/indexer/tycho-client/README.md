@@ -238,7 +238,8 @@ Tycho emits data in an easy-to-read JSON format. Get granular updates on each bl
         "new_protocol_components": {},
         "deleted_protocol_components": {},
         "component_balances": {},
-        "component_tvl": {}
+        "component_tvl": {},
+        "instance": "v1.2.0"
       },
       "removed_components": {}
     }
@@ -283,13 +284,22 @@ The attributes of this struct include the header (block information), snapshots,
 
 * _Snapshots_ are provided for any components that have NOT been observed yet by the client. A snapshot contains the entire state at the header.
 * _Deltas_ contain state updates observed after or at the snapshot. Any components mentioned in the snapshots and deltas within the same StateSynchronization message must have the deltas applied to their snapshot to arrive at a correct state for the current header.
-* _Removed components_ is a map of components that should be removed by consumers. Any components mentioned here will not appear in any further messages/updates.
+* _Removed components_ is a map of components that should be removed by consumers. A component mentioned here can come back later with a new snapshot.
 
 **Snapshots**
 
 Snapshots are simple messages that contain the complete state of a component (ComponentWithState) along with the related contract data (ResponseAccount). Contract data is only emitted for protocols that require vm simulations, it is omitted for protocols implemented natively (like UniswapV2 - see the list of [supported-protocols.md](../../supported-protocols.md "mention")and how they're implemented).
 
-Snapshots are only emitted **once** per protocol, upon the client's startup. All the state is updated later via deltas from the next block onwards.
+Tycho-client sends a snapshot of every tracked component upon startup, and a snapshot of a component when it starts to track it. Deltas update the state from the next block onwards.
+
+Tycho-client sends a new snapshot of every tracked component in two more cases:
+
+* It reconnects after it missed blocks.
+* The extractor switches to another instance of its data (see `instance` below). Tycho-client sends nothing for the protocol until it has the new snapshot. It first waits for a block of the new instance above the last block that it sent. Then it waits the random snapshot jitter and requests the snapshot.
+
+In both cases `removed_components` lists the components that it no longer tracks. After a switch, these are the components that the new instance does not have, that are paused, or whose TVL is below the threshold to add a component. If the state of a component that it tracked before is missing from the new snapshot, that component is also in this list. Tycho-client requests a missing state once more in the background and, if the server has its state by then, sends the snapshot in a later message.
+
+With `--no-state`, Tycho-client sends no snapshot in these cases. After a switch, `new_protocol_components` in the first message lists every component of the new instance that passes the filter.
 
 {% hint style="info" %}
 **Note**: for related tokens, only their addresses are emitted with the component snapshots. If you require more token information, you can request using [tycho-rpc.md](../tycho-rpc.md "mention")'s [#v1-tokens](../tycho-rpc.md#v1-tokens "mention")endpoint
@@ -315,11 +325,12 @@ Deltas include the following few special attributes:
 
 * `state_updates`: Includes attribute changes, given as a component to state key-value mapping, with keys being strings and values being bytes. The attributes provided are protocol-specific. Tycho occasionally makes use of reserved attributes, see <a href="https://docs.propellerheads.xyz/integrations/indexing/reserved-attributes" target="_blank" rel="noopener noreferrer">here</a> for more details.
 * `account_updates`: Includes contract storage changes given as a contract storage key-value mapping for each involved contract address. Here, both keys and values are bytes.
-* `new_protocol_components`: Components that were created on this block. Must not necessarily pass the tvl filter to appear here.
+* `new_protocol_components`: Components that were created on this block. Must not necessarily pass the tvl filter to appear here. With `--no-state`, the first message after a change of `instance` also lists older components.
 * `deleted_protocol_components`: Any components mentioned here have been removed from the protocol and are not available anymore.
 * `new_tokens`: Token metadata of all newly created components.
 * `component_balances`: Balances changes are emitted for every tracked protocol component.
 * `component_tvl`: If there was a balance change in a tracked component, the new tvl for the component is emitted.
 * `account_balances`: For protocols that need the balance (both native and ERC-20) of accounts tracked for the simulation package (like BalancerV3 which needs the Vault balances), the updated balances are emitted.
+* `instance`: Label of the instance the data belongs to, which is the version of the extractor's Substreams package, e.g. `v1.2.0`. It is on every message of an extractor, including reverts and partial blocks. Servers that do not support it leave it out, which says nothing about a change: Tycho-client then repeats the last label it received. The first label after messages without one counts as a switch, because those messages can come from any instance. A Tycho-client version without this field still reads the messages, but it does not detect a switch.
 
 Note: exact byte encoding might differ depending on the protocol, but as a general guideline integers are big-endian encoded.
