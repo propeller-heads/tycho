@@ -5,15 +5,15 @@ use std::any::Any;
 use alloy::primitives::{Address as AlloyAddress, U256};
 use num_bigint::{BigUint, ToBigUint};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use tycho_common::{
     dto::ProtocolStateDelta,
     models::token::Token,
     simulation::{
         errors::{SimulationError, TransitionError},
         protocol_sim::{
-            Balances, GetAmountOutResult, PoolSwap, Price, ProtocolSim, QueryPoolSwapParams,
-            SwapConstraint, U256Limbs,
+            Balances, BlockContext, GetAmountOutResult, PoolSwap, Price, ProtocolSim,
+            QueryPoolSwapParams, SwapConstraint, U256Limbs,
         },
     },
     Bytes,
@@ -36,6 +36,7 @@ use crate::{
             },
             u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
         },
+        simulation::{BlockEnvOverrides, PendingOverrides},
     },
     utils::decimals_exponent,
 };
@@ -67,7 +68,8 @@ const CRYPTO_SUPPLY_TOLERANCE: f64 = 1e-9;
 ///
 /// `tokens` and `decimals` are ordered to match the pool's coin indices, so a token address maps
 /// directly to a `curve_math` coin index. State (`pool`) is rebuilt from the VM on every
-/// `delta_transition`.
+/// `delta_transition`. The rates of a StableSwap-NG pool can also grow every second, so
+/// `apply_block` reads them again at the block a quote executes in.
 ///
 /// StableSwap exchanges update pricing balances net of admin fees and recompute `D` on the
 /// next quote. CryptoSwap updates balances only, holding `D` and `price_scale` fixed: re-quoting
@@ -96,6 +98,22 @@ pub struct CurveState {
     /// The invariant, spot prices and upper probes that repeated queries on this state recompute.
     #[serde(skip)]
     memo: PoolMemo,
+    /// The block that the pool's rates were read at.
+    #[serde(skip)]
+    rates_read_at: RatesReadAt,
+}
+
+/// The block that a pool's rates were read at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RatesReadAt {
+    /// The block the VM storage was indexed at, which is earlier than the one a quote executes in.
+    #[default]
+    Indexed,
+    /// The block a quote executes in, at this timestamp.
+    Execution(u64),
+    /// A pending block. The VM storage does not have its state, so the rates must not be read
+    /// again from there.
+    Pending,
 }
 
 /// How a [`CurveState`] prices a swap.
@@ -130,6 +148,7 @@ impl CurveState {
             policy: CurvePolicy::default(),
             pricing: Pricing::Public,
             memo: PoolMemo::default(),
+            rates_read_at: RatesReadAt::default(),
         }
     }
 
@@ -211,6 +230,38 @@ impl CurveState {
                 CurveVariant::TwoCryptoStable |
                 CurveVariant::TriCryptoV1 |
                 CurveVariant::TriCryptoNG
+        )
+    }
+
+    /// Whether a coin of the pool has a rate from an oracle or a vault. A coin without one has the
+    /// constant rate `10^(36 - decimals)`.
+    fn has_dynamic_rates(&self) -> bool {
+        let Pool::StableSwapNG { rates, .. } = &self.pool else {
+            return false;
+        };
+        rates
+            .iter()
+            .zip(&self.decimals)
+            .any(|(rate, decimals)| {
+                *rate != U256::from(10u64).pow(U256::from(36u8.saturating_sub(*decimals)))
+            })
+    }
+
+    /// Reads the pool's rates from the indexed VM storage as of `block`.
+    fn read_rates_at(&self, block: &BlockContext) -> Result<Vec<U256>, SimulationError> {
+        let engine = create_engine(SHARED_TYCHO_DB.clone(), false)?;
+        let overrides = PendingOverrides {
+            block: Some(BlockEnvOverrides {
+                number: Some(block.number()),
+                timestamp: Some(block.timestamp()),
+            }),
+            ..Default::default()
+        };
+        vm::read_stored_rates(
+            &engine,
+            &AlloyAddress::from_slice(self.pool_address.as_ref()),
+            self.tokens.len(),
+            &overrides,
         )
     }
 
@@ -542,7 +593,7 @@ impl ProtocolSim for CurveState {
         for name in &delta.deleted_attributes {
             policy.delete(name);
         }
-        let state = match delta
+        let (state, rates_read_at) = match delta
             .updated_attributes
             .get(vm::POOL_STATE_ADJUSTED)
         {
@@ -562,18 +613,19 @@ impl ProtocolSim for CurveState {
                     ))
                     .into())
                 }
-                state
+                (state, RatesReadAt::Pending)
             }
             None => {
                 let engine = create_engine(SHARED_TYCHO_DB.clone(), false)?;
                 let pool_address = AlloyAddress::from_slice(self.pool_address.as_ref());
-                vm::read_raw_pool_state(
+                let state = vm::read_raw_pool_state(
                     &engine,
                     &pool_address,
                     self.variant,
                     &self.decimals,
                     &Default::default(),
-                )?
+                )?;
+                (state, RatesReadAt::Indexed)
             }
         };
         let mut pool = build_pool(&state)
@@ -593,7 +645,46 @@ impl ProtocolSim for CurveState {
         self.pool = pool;
         self.memo = PoolMemo::default();
         self.admin_fee = state.admin_fee;
+        self.rates_read_at = rates_read_at;
         Ok(())
+    }
+
+    /// Reads the rates again at the block a quote executes in, for a pool with a coin priced by an
+    /// oracle or a vault. Such a rate can grow every second, as those of sUSDS and osETH do, while
+    /// `delta_transition` runs only when the pool's storage changes, and reads at the block before.
+    ///
+    /// The rates of a pending block stay as they are. When the read fails, the previous rates stay
+    /// too, and the next block tries again.
+    fn apply_block(&mut self, block: &BlockContext) -> bool {
+        let execution_block = RatesReadAt::Execution(block.timestamp());
+        if self.rates_read_at == RatesReadAt::Pending ||
+            self.rates_read_at == execution_block ||
+            !self.has_dynamic_rates()
+        {
+            return false;
+        }
+        let rates = match self.read_rates_at(block) {
+            Ok(rates) => rates,
+            Err(error) => {
+                warn!(
+                    pool = %self.pool_address,
+                    timestamp = block.timestamp(),
+                    %error,
+                    "Curve rates read failed; keeping the previous rates"
+                );
+                return false;
+            }
+        };
+        self.rates_read_at = execution_block;
+        let Pool::StableSwapNG { rates: current, .. } = &mut self.pool else {
+            return false;
+        };
+        if *current == rates {
+            return false;
+        }
+        *current = rates;
+        self.memo = PoolMemo::default();
+        true
     }
 
     /// Answers [`SwapConstraint::PoolTargetPrice`] with the native solver, which ignores
@@ -689,8 +780,11 @@ impl ProtocolSim for CurveState {
 mod tests {
     use std::{collections::HashMap, str::FromStr};
 
+    use alloy::primitives::Bytes as AlloyBytes;
     use num_traits::ToPrimitive;
+    use revm::{bytecode::Bytecode, state::AccountInfo};
     use rstest::rstest;
+    use tycho_client::feed::BlockHeader;
     use tycho_common::{
         models::Chain,
         simulation::protocol_sim::{QueryPoolSwapParams, SwapConstraint},
@@ -698,6 +792,7 @@ mod tests {
 
     use super::*;
     use crate::evm::{
+        engine_db::engine_db_interface::EngineDatabaseInterface,
         protocol::curve::{
             adapter::RawPoolState,
             policy::{
@@ -773,6 +868,163 @@ mod tests {
             "balances must come from the attribute"
         );
         assert_ne!(curve.pool.balances()[..3], confirmed[..]);
+    }
+
+    const ONE: u64 = 1_000_000_000_000_000_000;
+    /// Timestamp of the block the shared database is indexed at in these tests.
+    const INDEXED_TIMESTAMP: u64 = 7;
+    /// Timestamp at which the rates of [`accruing_pool`] cannot be read.
+    const UNREADABLE_TIMESTAMP: u64 = 99;
+
+    /// Reverts when TIMESTAMP is 99. Otherwise every call returns the `uint256[]`
+    /// `[1e18, 1e18 + TIMESTAMP]`, as `stored_rates()` of a pool with one accruing coin.
+    const ACCRUING_POOL_RUNTIME: &[u8] = &[
+        0x42, 0x60, 0x63, 0x14, 0x60, 0x30, 0x57, // if TIMESTAMP == 99 goto 0x30
+        0x60, 0x20, 0x60, 0x00, 0x52, // offset
+        0x60, 0x02, 0x60, 0x20, 0x52, // length
+        0x67, 0x0d, 0xe0, 0xb6, 0xb3, 0xa7, 0x64, 0x00, 0x00, 0x60, 0x40, 0x52, // 1e18
+        0x42, 0x67, 0x0d, 0xe0, 0xb6, 0xb3, 0xa7, 0x64, 0x00, 0x00, 0x01, 0x60, 0x60,
+        0x52, // 1e18 + TIMESTAMP
+        0x60, 0x80, 0x60, 0x00, 0xf3, // return
+        0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd, // 0x30: revert
+    ];
+
+    fn rates_at(timestamp: u64) -> [U256; 2] {
+        [U256::from(ONE), U256::from(ONE + timestamp)]
+    }
+
+    fn stable_ng_state(rates: [U256; 2]) -> RawPoolState {
+        RawPoolState {
+            variant: CurveVariant::StableSwapNG,
+            balances: vec![u("1000000000000000000000"), u("1000000000000000000000")],
+            token_decimals: vec![18, 18],
+            amp: u("20000"),
+            fee: Some(u("1000000")),
+            offpeg_fee_multiplier: Some(u("20000000000")),
+            dynamic_rates: Some(rates.map(Some).to_vec()),
+            ..Default::default()
+        }
+    }
+
+    /// A StableSwap-NG pool with these rates, whose contract in the shared database has the ones
+    /// of [`ACCRUING_POOL_RUNTIME`].
+    fn accruing_pool(rates: [U256; 2]) -> CurveState {
+        let address = Bytes::from([0xac; 20]);
+        let bytecode = Bytecode::new_raw(AlloyBytes::from_static(ACCRUING_POOL_RUNTIME));
+        SHARED_TYCHO_DB
+            .init_account(
+                AlloyAddress::from_slice(&address),
+                AccountInfo::new(U256::ZERO, 0, bytecode.hash_slow(), bytecode),
+                None,
+                true,
+            )
+            .unwrap();
+        SHARED_TYCHO_DB
+            .update(
+                Vec::new(),
+                Some(BlockHeader { number: 1, timestamp: INDEXED_TIMESTAMP, ..Default::default() }),
+            )
+            .unwrap();
+        CurveState::new(
+            address,
+            vec![Bytes::from([1u8; 20]), Bytes::from([2u8; 20])],
+            vec![18, 18],
+            CurveVariant::StableSwapNG,
+            build_pool(&stable_ng_state(rates)).expect("build"),
+            None,
+        )
+    }
+
+    #[test]
+    fn test_apply_block_reads_rates_at_the_execution_timestamp() {
+        let mut curve = accruing_pool(rates_at(INDEXED_TIMESTAMP));
+        let spot = |curve: &CurveState| {
+            curve
+                .spot_fraction(1, 0)
+                .expect("spot price")
+        };
+        let spot_before = spot(&curve);
+
+        assert!(curve.apply_block(&BlockContext::new(2, 1_000_000)));
+
+        assert_eq!(curve.pool.rates(), Some(&rates_at(1_000_000)[..]));
+        assert_ne!(spot(&curve), spot_before, "the memoized spot price must be dropped");
+        assert!(curve.apply_block(&BlockContext::new(3, 1_000_012)));
+        assert_eq!(curve.pool.rates(), Some(&rates_at(1_000_012)[..]));
+    }
+
+    #[test]
+    fn test_apply_block_repeated_block_changes_nothing() {
+        let mut curve = accruing_pool(rates_at(INDEXED_TIMESTAMP));
+
+        assert!(curve.apply_block(&BlockContext::new(2, 24)));
+        assert!(!curve.apply_block(&BlockContext::new(2, 24)));
+        assert_eq!(curve.pool.rates(), Some(&rates_at(24)[..]));
+    }
+
+    /// An oracle rate that did not change must not re-emit the pool.
+    #[test]
+    fn test_apply_block_is_quiet_when_the_rates_did_not_move() {
+        let mut curve = accruing_pool(rates_at(24));
+
+        assert!(!curve.apply_block(&BlockContext::new(2, 24)));
+    }
+
+    /// The contract would return other rates, so an unchanged pool shows that it was not read.
+    #[rstest]
+    #[case::stable_ng(accruing_pool([U256::from(ONE); 2]))]
+    #[case::crypto(state(vec![u("2466241139205"), u("4200057336"), u("1595469030050811720465")]))]
+    fn test_apply_block_ignores_a_pool_without_dynamic_rates(#[case] mut curve: CurveState) {
+        let before = curve.clone();
+
+        assert!(!curve.apply_block(&BlockContext::new(2, 24)));
+        assert_eq!(curve, before);
+    }
+
+    #[test]
+    fn test_apply_block_keeps_the_rates_when_the_read_fails() {
+        let mut curve = accruing_pool(rates_at(INDEXED_TIMESTAMP));
+
+        assert!(!curve.apply_block(&BlockContext::new(2, UNREADABLE_TIMESTAMP)));
+        assert_eq!(curve.pool.rates(), Some(&rates_at(INDEXED_TIMESTAMP)[..]));
+
+        assert!(curve.apply_block(&BlockContext::new(3, 111)));
+        assert_eq!(curve.pool.rates(), Some(&rates_at(111)[..]));
+    }
+
+    /// The rates of a pending block are not in the VM storage, so reading them from there would
+    /// replace them with confirmed ones.
+    #[test]
+    fn test_apply_block_keeps_the_rates_of_a_pending_block() {
+        let mut curve = accruing_pool(rates_at(INDEXED_TIMESTAMP));
+        let pending = [U256::from(ONE), U256::from(2 * ONE)];
+        let attribute = encode_raw_state(&stable_ng_state(pending)).expect("encode");
+        curve
+            .delta_transition(
+                delta(HashMap::from([(vm::POOL_STATE_ADJUSTED.to_string(), attribute)])),
+                &HashMap::new(),
+                &Balances::default(),
+            )
+            .expect("delta transition from attribute failed");
+
+        assert!(!curve.apply_block(&BlockContext::new(2, 24)));
+        assert_eq!(curve.pool.rates(), Some(&pending[..]));
+    }
+
+    /// `delta_transition` reads at the indexed block, so the rates need another read for the same
+    /// execution block. Partial blocks send several deltas for one execution block.
+    #[test]
+    fn test_apply_block_reads_again_after_a_delta() {
+        let mut curve = accruing_pool(rates_at(INDEXED_TIMESTAMP));
+        curve.apply_block(&BlockContext::new(2, 24));
+
+        curve
+            .delta_transition(delta(HashMap::new()), &HashMap::new(), &Balances::default())
+            .expect("delta transition failed");
+
+        assert_eq!(curve.pool.rates(), Some(&rates_at(INDEXED_TIMESTAMP)[..]));
+        assert!(curve.apply_block(&BlockContext::new(2, 24)));
+        assert_eq!(curve.pool.rates(), Some(&rates_at(24)[..]));
     }
 
     #[test]
