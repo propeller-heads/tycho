@@ -17,6 +17,7 @@ use tycho_common::{
     models::{
         blockchain::{
             Block, BlockAggregatedChanges, BlockTag, DCIUpdate, EntryPoint, TracingParams,
+            TxWithChanges,
         },
         contract::{Account, AccountBalance, AccountDelta},
         protocol::{
@@ -301,6 +302,13 @@ where
             .increment(0);
         }
 
+        counter!(
+            "extractor_skipped_components_total",
+            "extractor" => name.to_string(),
+            "chain" => chain.to_string(),
+        )
+        .increment(0);
+
         let (cursor, last_processed_block) = match stored {
             None => {
                 warn!(?name, ?chain, "No cursor found, starting from the beginning");
@@ -404,8 +412,8 @@ where
     /// Returns the ids among `ids` with no component creation in the reorg buffer history
     /// and no component row in the DB.
     ///
-    /// The protocol cache is not consulted: it keeps creations that a revert undid, so it would
-    /// label a reverted ghost as known.
+    /// The protocol cache is not consulted: it keeps creations of a failed run, so it could label
+    /// a ghost as known.
     async fn find_unknown_components(
         &self,
         reorg_buffer: &ReorgBuffer<BlockUpdateWithCursor<BlockChanges>>,
@@ -1472,6 +1480,67 @@ where
         Ok(())
     }
 
+    /// Drops every change of a component whose id another active protocol has, ignoring case.
+    /// Clients key components by id alone, so they would mix the two.
+    ///
+    /// Runs on each message before anything else reads it, so neither the database nor a client
+    /// sees the component. Later changes of a skipped component are dropped too, also after a
+    /// restart, because this protocol never has it.
+    ///
+    /// Returns the skipped creations, with their states and balances, as a message of their own.
+    /// `None` when it skipped no creation.
+    async fn skip_components_of_other_protocols(
+        &self,
+        msg: &mut BlockChanges,
+    ) -> Option<BlockChanges> {
+        let skipped = self
+            .protocol_cache
+            .claim_components(
+                &self.protocol_system,
+                &changed_component_ids(&msg.txs_with_update),
+                msg.protocol_components(),
+            )
+            .await;
+        if skipped.is_empty() {
+            return None;
+        }
+        let mut removed = Vec::new();
+        for tx in &mut msg.txs_with_update {
+            for id in tx.protocol_components.keys() {
+                let Some(holder) = skipped.get(id) else { continue };
+                warn!(
+                    extractor_id = self.name,
+                    component = id,
+                    holder,
+                    block_number = msg.block.number,
+                    "SkippedComponent: another active protocol has a component with this id"
+                );
+                counter!(
+                    "extractor_skipped_components_total",
+                    "extractor" => self.name.clone(),
+                    "chain" => self.chain.to_string(),
+                )
+                .increment(1);
+            }
+            let from_tx = remove_components(tx, &skipped);
+            if !from_tx.protocol_components.is_empty() {
+                removed.push(from_tx);
+            }
+        }
+        if removed.is_empty() {
+            return None;
+        }
+        Some(BlockChanges::new(
+            msg.extractor.clone(),
+            msg.chain,
+            msg.block.clone(),
+            msg.finalized_block_height,
+            msg.revert,
+            removed,
+            Vec::new(),
+        ))
+    }
+
     /// Process a full block
     ///
     /// This includes updating the reorg buffer, committing finalized blocks or retaining them for
@@ -1532,6 +1601,69 @@ where
             );
         }
         Ok(Some(Arc::new(changes)))
+    }
+}
+
+/// The ids of every component that `txs` creates or changes.
+fn changed_component_ids(txs: &[TxWithChanges]) -> HashSet<&str> {
+    let mut ids = HashSet::new();
+    for tx in txs {
+        ids.extend(
+            tx.protocol_components
+                .keys()
+                .map(String::as_str),
+        );
+        ids.extend(
+            tx.state_updates
+                .keys()
+                .map(String::as_str),
+        );
+        ids.extend(
+            tx.balance_changes
+                .keys()
+                .map(String::as_str),
+        );
+        ids.extend(
+            tx.entrypoints
+                .keys()
+                .map(String::as_str),
+        );
+        for params in tx.entrypoint_params.values() {
+            ids.extend(params.iter().map(|(_, id)| id.as_str()));
+        }
+    }
+    ids
+}
+
+/// Removes the components in `skipped` from `tx`, with their states, balances and entry points.
+/// Changes of contracts stay: they are keyed by address, and other components can use the same
+/// contract. Returns the removed components, states and balances.
+fn remove_components(
+    tx: &mut TxWithChanges,
+    skipped: &HashMap<ComponentId, String>,
+) -> TxWithChanges {
+    tx.entrypoints
+        .retain(|id, _| !skipped.contains_key(id));
+    tx.entrypoint_params
+        .retain(|_, params| {
+            params.retain(|(_, id)| !skipped.contains_key(id));
+            !params.is_empty()
+        });
+    TxWithChanges {
+        tx: tx.tx.clone(),
+        protocol_components: tx
+            .protocol_components
+            .extract_if(|id, _| skipped.contains_key(id))
+            .collect(),
+        state_updates: tx
+            .state_updates
+            .extract_if(|id, _| skipped.contains_key(id))
+            .collect(),
+        balance_changes: tx
+            .balance_changes
+            .extract_if(|id, _| skipped.contains_key(id))
+            .collect(),
+        ..Default::default()
     }
 }
 
@@ -1705,6 +1837,10 @@ where
                 }
             }
 
+            let skipped = self
+                .skip_components_of_other_protocols(&mut msg)
+                .await;
+
             // Send message to DCI plugin
             if let Some(dci_plugin) = &self.dci_plugin {
                 dci_plugin
@@ -1717,11 +1853,20 @@ where
             msg.new_tokens = self
                 .construct_currency_tokens(&msg)
                 .await?;
+            if let Some(skipped) = skipped {
+                // The balances of contracts stay in the message and can use a token that only a
+                // skipped component brings. The database refuses a balance without its token.
+                for (address, token) in self
+                    .construct_currency_tokens(&skipped)
+                    .await?
+                {
+                    msg.new_tokens
+                        .entry(address)
+                        .or_insert(token);
+                }
+            }
             self.protocol_cache
                 .add_tokens(msg.new_tokens.values().cloned())
-                .await?;
-            self.protocol_cache
-                .add_components(msg.protocol_components())
                 .await?;
 
             trace!(?msg, "Processing message");
@@ -2008,6 +2153,18 @@ where
                 },
             );
         trace!(?reverted_components_creations, "Reverted components creations");
+        // A creation can repeat one that stays, so release only what is stored nowhere else.
+        let gone = self
+            .find_unknown_components(
+                &reorg_buffer,
+                reverted_components_creations
+                    .keys()
+                    .cloned(),
+            )
+            .await?;
+        self.protocol_cache
+            .release_components(&self.protocol_system, &gone)
+            .await;
         // TODO: For these reverted deletions we need to fetch the whole state (so get it from the
         //  db and apply buffer update)
         trace!(?reverted_components_deletions, "Reverted components deletions");
