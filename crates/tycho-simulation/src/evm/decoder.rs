@@ -2231,6 +2231,55 @@ mod tests {
         assert!(state.components.is_empty());
     }
 
+    /// The removal names a token that the decoder does not know. The consumer gets the pool as it
+    /// knows it. A pool it never got is not reported.
+    #[rstest]
+    #[case::held(true)]
+    #[case::never_held(false)]
+    #[tokio::test]
+    async fn test_decode_removal_names_an_unknown_token(#[case] is_held: bool) {
+        let decoder = setup_decoder(true).await;
+        let mut msg = load_test_msg("uniswap_v2_snapshot");
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.removed_components.clear();
+        let mut removed: HashMap<_, _> = v2_msg
+            .snapshots
+            .states
+            .iter()
+            .map(|(id, snapshot)| (id.clone(), snapshot.component.clone()))
+            .collect();
+        for component in removed.values_mut() {
+            component
+                .tokens
+                .push(Bytes::from([1u8; 20].to_vec()));
+        }
+        let mut held = HashMap::new();
+        if is_held {
+            held = decoder
+                .decode(&msg)
+                .await
+                .unwrap()
+                .new_pairs;
+            assert_eq!(held.len(), 1);
+        }
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.snapshots.states.clear();
+        v2_msg.removed_components = removed;
+
+        let update = decoder.decode(&msg).await.unwrap();
+
+        assert_eq!(update.removed_pairs, held);
+        let state = decoder.state.read().await;
+        assert!(state.states.is_empty());
+        assert!(state.components.is_empty());
+    }
+
     #[rstest]
     #[case::unknown_token(false)]
     #[case::undecodable_address(true)]
