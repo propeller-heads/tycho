@@ -3,7 +3,7 @@
 use diesel::{
     prelude::*,
     sql_query,
-    sql_types::{Int4, Nullable, Text},
+    sql_types::{BigInt, Int4, Nullable, Text},
 };
 use diesel_async::{
     scoped_futures::ScopedFutureExt, AsyncConnection, AsyncPgConnection, RunQueryDsl,
@@ -142,6 +142,93 @@ pub async fn ensure_instance(
     })
     .await
     .map_err(StorageError::from)
+}
+
+/// Postgres advisory lock key that lets one [`activate_instance`] run at a time.
+pub const ACTIVATION_LOCK_KEY: i64 = 0x7479_6368_6f5f_6163;
+
+/// Makes `instance` the active instance of its protocol and ends the switch to it, which
+/// [`ensure_instance`] recorded.
+///
+/// Runs in one transaction that first checks that the stored writer epoch is `epoch`. The instance
+/// gets the TVL of every component that the former active instance has too, because no extractor
+/// writes the TVL, and a read with a minimum TVL leaves out a component without one.
+///
+/// Two calls take turns: otherwise each could miss a component id that the other is activating. The
+/// one that waits does not hold the epoch row, so it does not hold up a new writer. This needs the
+/// default isolation level, READ COMMITTED: under a higher one, the call that waited would not see
+/// what the other one activated.
+///
+/// Fails with `Fenced` when another process claimed a newer epoch, with `Unsupported` when no
+/// protocol switches to `instance`, and with `DuplicateEntry` for the first external id that an
+/// active instance of another protocol has too.
+pub async fn activate_instance(
+    instance: InstanceId,
+    epoch: i64,
+    conn: &mut AsyncPgConnection,
+) -> Result<(), StorageError> {
+    conn.transaction(|conn| {
+        async move {
+            sql_query("SET LOCAL lock_timeout = '30s'")
+                .execute(conn)
+                .await?;
+            sql_query("SELECT pg_advisory_xact_lock($1)")
+                .bind::<BigInt, _>(ACTIVATION_LOCK_KEY)
+                .execute(conn)
+                .await?;
+            writer_epoch::lock_epoch_row_and_verify(conn, epoch).await?;
+            let (system_id, former) = schema::protocol_system::table
+                .filter(schema::protocol_system::switching_to.eq(instance))
+                .select((schema::protocol_system::id, schema::protocol_system::active_instance_id))
+                .get_result::<(i64, Option<InstanceId>)>(conn)
+                .await
+                .optional()?
+                .ok_or_else(|| {
+                    PostgresError(StorageError::Unsupported(format!(
+                        "cannot activate instance {instance}: no protocol is switching to it"
+                    )))
+                })?;
+            check_external_ids_unique(instance, conn).await?;
+            if let Some(former) = former {
+                copy_tvl(former, instance, conn).await?;
+            }
+            diesel::update(schema::protocol_system::table.find(system_id))
+                .set((
+                    schema::protocol_system::active_instance_id.eq(instance),
+                    schema::protocol_system::switching_to.eq(None::<InstanceId>),
+                ))
+                .execute(conn)
+                .await?;
+            Ok::<_, PostgresError>(())
+        }
+        .scope_boxed()
+    })
+    .await
+    .map_err(StorageError::from)
+}
+
+/// Gives every component of `to` the TVL of the component of `from` with the same external id. A
+/// component without one there keeps what it has.
+async fn copy_tvl(
+    from: InstanceId,
+    to: InstanceId,
+    conn: &mut AsyncPgConnection,
+) -> Result<(), PostgresError> {
+    sql_query(
+        "INSERT INTO tycho.component_tvl (instance_id, protocol_component_id, tvl) \
+         SELECT n.instance_id, n.id, t.tvl \
+         FROM tycho.component_tvl t \
+         JOIN tycho.protocol_component o \
+             ON o.instance_id = t.instance_id AND o.id = t.protocol_component_id \
+         JOIN tycho.protocol_component n ON n.external_id = o.external_id \
+         WHERE t.instance_id = $1 AND n.instance_id = $2 \
+         ON CONFLICT (instance_id, protocol_component_id) DO UPDATE SET tvl = EXCLUDED.tvl",
+    )
+    .bind::<Int4, _>(from)
+    .bind::<Int4, _>(to)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// What the database holds for one label of a protocol.

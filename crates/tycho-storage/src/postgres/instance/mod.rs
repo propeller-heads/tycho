@@ -36,6 +36,10 @@
 //! - An extractor runs the instance labelled with its spkg version. Every process checks it with
 //!   [`plan_instance`] before it serves; only the database writer creates or activates it, with
 //!   [`ensure_instance`] in a transaction fenced on the writer epoch.
+//! - When another instance of the protocol is active, [`ensure_instance`] leaves it active and
+//!   records the new one in `public.protocol_system.switching_to`. The writer catches the new
+//!   instance up and then moves the pointer with [`activate_instance`]. The indexer still refuses
+//!   to start such a switch.
 //! - Tests make an instance with `db_fixtures::insert_instance` on a connection from
 //!   `testing::instance_test_connection()`, which runs the instance tests one at a time.
 //!
@@ -54,7 +58,11 @@ pub mod write;
 
 use std::fmt;
 
-pub use create::{ensure_instance, plan_instance, EnsuredInstance, InstancePlan};
+#[cfg(test)]
+pub use create::ACTIVATION_LOCK_KEY;
+pub use create::{
+    activate_instance, ensure_instance, plan_instance, EnsuredInstance, InstancePlan,
+};
 use diesel::{
     deserialize::{self, FromSql, FromSqlRow},
     expression::AsExpression,

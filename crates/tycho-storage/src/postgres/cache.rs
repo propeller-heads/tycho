@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    fmt,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -45,7 +46,7 @@ use tycho_common::{
 
 use super::{
     instance::{
-        active::active_protocols, ensure_instance, gateway::PostgresGatewayNew,
+        activate_instance, active::active_protocols, ensure_instance, gateway::PostgresGatewayNew,
         origins::BatchOrigins, plan_instance, read::entry_point::decode_traced_entry_points,
         EnsuredInstance, InstancePlan,
     },
@@ -1029,18 +1030,54 @@ impl CachedGateway {
         protocol_system: &str,
         label: &str,
     ) -> Result<EnsuredInstance, StorageError> {
-        let Some(epoch) = self
-            .instance_gateway
-            .claimed_epoch
-            .get()
-        else {
-            return Err(StorageError::Unexpected(format!(
-                "Cannot create or activate instance {label} of {protocol_system}: only the \
-                 database writer can, and this process has not claimed the writer epoch"
-            )));
-        };
+        let epoch = self.claimed_epoch(format_args!(
+            "create or activate instance {label} of {protocol_system}"
+        ))?;
         let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
         ensure_instance(protocol_system, label, epoch, &mut conn).await
+    }
+
+    /// Makes the instance this gateway is bound to the active instance of its protocol, and copies
+    /// the TVL of the components that the former active instance has too. Ends the switch that
+    /// [`CachedGateway::ensure_instance`] recorded.
+    ///
+    /// Fails with `Unexpected` when the gateway is not bound to an instance or this process has not
+    /// claimed the writer epoch, with `Fenced` when another process claimed a newer one, with
+    /// `Unsupported` when no protocol switches to the instance, and with `DuplicateEntry` when a
+    /// component of it has the external id of a component of another active protocol.
+    pub async fn activate_instance(&self) -> Result<(), StorageError> {
+        let instance = self.bound_instance("activate_instance")?;
+        let epoch = self.claimed_epoch(format_args!("activate instance {instance}"))?;
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        activate_instance(instance, epoch, &mut conn).await
+    }
+
+    /// Whether the instance this gateway is bound to is the active instance of its protocol. Fails
+    /// with `Unexpected` when the gateway is not bound to an instance.
+    pub async fn is_active_instance(&self) -> Result<bool, StorageError> {
+        let instance = self.bound_instance("is_active_instance")?;
+        let active = self.active_protocols().await?;
+        Ok(active
+            .iter()
+            .any(|(_, id)| *id == instance))
+    }
+
+    fn bound_instance(&self, method: &str) -> Result<InstanceId, StorageError> {
+        self.instance.ok_or_else(|| {
+            StorageError::Unexpected(format!("{method} needs a gateway bound to an instance"))
+        })
+    }
+
+    fn claimed_epoch(&self, action: fmt::Arguments<'_>) -> Result<i64, StorageError> {
+        self.instance_gateway
+            .claimed_epoch
+            .get()
+            .ok_or_else(|| {
+                StorageError::Unexpected(format!(
+                    "Cannot {action}: only the database writer can, and this process has not \
+                     claimed the writer epoch"
+                ))
+            })
     }
 
     /// Runs `instance::active::active_protocols` on a connection from this gateway's pool: each
