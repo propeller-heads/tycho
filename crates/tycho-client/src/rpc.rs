@@ -291,6 +291,11 @@ impl ProtocolComponentsParams {
     pub(crate) fn component_ids(&self) -> Option<&Vec<ComponentId>> {
         self.component_ids.as_ref()
     }
+
+    #[cfg(test)]
+    pub(crate) fn page_size(&self) -> i64 {
+        self.page_size
+    }
 }
 
 /// Parameters for [`RPCClient::get_protocol_states`].
