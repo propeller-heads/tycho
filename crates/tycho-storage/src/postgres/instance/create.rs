@@ -298,12 +298,20 @@ mod tests {
     use diesel::{prelude::*, sql_query, sql_types::Text};
     use diesel_async::{AsyncPgConnection, RunQueryDsl};
     use rstest::rstest;
-    use tycho_common::storage::StorageError;
+    use tycho_common::{models::Chain, storage::StorageError, Bytes};
 
-    use super::{ensure_instance, plan, plan_instance, EnsuredInstance, InstancePlan, Stored};
+    use super::{
+        activate_instance, ensure_instance, plan, plan_instance, EnsuredInstance, InstancePlan,
+        Stored,
+    };
     use crate::postgres::{
         db_fixtures,
-        instance::{orm::InstanceStatus, schema::tycho::protocol_instance, InstanceId},
+        instance::{
+            gateway::PostgresGatewayNew,
+            orm::InstanceStatus,
+            schema::tycho::{component_tvl, protocol_component, protocol_instance},
+            InstanceId,
+        },
         schema,
         testing::instance_test_connection,
     };
@@ -339,27 +347,112 @@ mod tests {
             .unwrap()
     }
 
+    /// The active instance of `system` and the one it switches to.
+    async fn pointers(
+        conn: &mut AsyncPgConnection,
+        system: &str,
+    ) -> (Option<InstanceId>, Option<InstanceId>) {
+        schema::protocol_system::table
+            .filter(schema::protocol_system::name.eq(system))
+            .select((
+                schema::protocol_system::active_instance_id,
+                schema::protocol_system::switching_to,
+            ))
+            .get_result(conn)
+            .await
+            .unwrap()
+    }
+
+    struct Versions {
+        conn: AsyncPgConnection,
+        epoch: i64,
+        /// The active instance of `vm:curve`, labelled `v0.0.1`.
+        old: InstanceId,
+        /// A ready instance of `vm:curve`, labelled `v0.0.2`.
+        new: InstanceId,
+    }
+
+    async fn setup_versions() -> Versions {
+        let (mut conn, system) = setup().await;
+        let old = db_fixtures::insert_instance(&mut conn, system, "v0.0.1").await;
+        let new = db_fixtures::insert_instance(&mut conn, system, "v0.0.2").await;
+        db_fixtures::set_active_instance(&mut conn, system, Some(old)).await;
+        let epoch = stored_epoch(&mut conn).await;
+        Versions { conn, epoch, old, new }
+    }
+
+    /// Records the switch of `vm:curve` to `v0.0.2`.
+    async fn record_switch(versions: &mut Versions) {
+        ensure_instance("vm:curve", "v0.0.2", versions.epoch, &mut versions.conn)
+            .await
+            .expect("recording the switch failed");
+    }
+
+    /// Stores another protocol whose active instance has the component `external_id`.
+    async fn insert_other_protocol_with(conn: &mut AsyncPgConnection, external_id: &str) {
+        let other = db_fixtures::insert_protocol_system(conn, "vm:other".to_string()).await;
+        let instance = db_fixtures::insert_instance(conn, other, "v0.0.1").await;
+        db_fixtures::set_active_instance(conn, other, Some(instance)).await;
+        db_fixtures::insert_instance_component(conn, instance, external_id, &[]).await;
+    }
+
+    /// The stored TVL of every component of `instance`, by component id.
+    async fn tvls(conn: &mut AsyncPgConnection, instance: InstanceId) -> Vec<(i64, f64)> {
+        component_tvl::table
+            .filter(component_tvl::instance_id.eq(instance))
+            .order(component_tvl::protocol_component_id)
+            .select((component_tvl::protocol_component_id, component_tvl::tvl))
+            .load(conn)
+            .await
+            .unwrap()
+    }
+
     const A: InstanceId = InstanceId(1);
     const B: InstanceId = InstanceId(2);
+    const C: InstanceId = InstanceId(3);
 
     #[rstest]
-    #[case::label_active(Some((A, InstanceStatus::Ready)), Some(A), Some(InstancePlan::Run(A)))]
+    #[case::label_active(
+        Some((A, InstanceStatus::Ready)),
+        Some(A),
+        None,
+        Some(InstancePlan::Run(A))
+    )]
     #[case::label_ready_none_active(
         Some((A, InstanceStatus::Ready)),
         None,
+        None,
         Some(InstancePlan::Activate(A))
     )]
-    #[case::no_label_none_active(None, None, Some(InstancePlan::Create))]
-    #[case::label_ready_other_active(Some((A, InstanceStatus::Ready)), Some(B), None)]
-    #[case::label_loading(Some((A, InstanceStatus::Loading)), None, None)]
-    #[case::label_dropped(Some((A, InstanceStatus::Dropped)), None, None)]
-    #[case::no_label_other_active(None, Some(B), None)]
+    #[case::no_label_none_active(None, None, None, Some(InstancePlan::Create))]
+    #[case::label_ready_other_active(
+        Some((A, InstanceStatus::Ready)),
+        Some(B),
+        None,
+        Some(InstancePlan::Switch(A))
+    )]
+    #[case::label_ready_switch_recorded(
+        Some((A, InstanceStatus::Ready)),
+        Some(B),
+        Some(A),
+        Some(InstancePlan::CatchUp(A))
+    )]
+    #[case::label_ready_switch_to_a_third_recorded(
+        Some((A, InstanceStatus::Ready)),
+        Some(B),
+        Some(C),
+        Some(InstancePlan::Switch(A))
+    )]
+    #[case::label_loading(Some((A, InstanceStatus::Loading)), None, None, None)]
+    #[case::label_dropped(Some((A, InstanceStatus::Dropped)), None, None, None)]
+    #[case::no_label_other_active(None, Some(B), None, None)]
     fn test_plan(
         #[case] labelled: Option<(InstanceId, InstanceStatus)>,
         #[case] active: Option<InstanceId>,
+        #[case] switching_to: Option<InstanceId>,
         #[case] expected: Option<InstancePlan>,
     ) {
-        let stored = Stored { system_id: 1, labelled, active };
+        let stored = Stored { system_id: 1, labelled, active, switching_to };
 
         let planned = plan("vm:curve", "v0.0.2", &stored);
 
@@ -474,6 +567,66 @@ mod tests {
 
         assert!(matches!(result, Err(StorageError::Unsupported(_))), "{result:?}");
         assert_eq!(active_instance(&mut conn, "vm:curve").await, Some(served));
+    }
+
+    #[tokio::test]
+    async fn test_ensure_instance_records_a_switch_until_the_old_label_returns() {
+        let Versions { mut conn, epoch, old, new } = setup_versions().await;
+
+        for _ in 0..2 {
+            let ensured = ensure_instance("vm:curve", "v0.0.2", epoch, &mut conn)
+                .await
+                .unwrap();
+
+            assert_eq!(ensured, EnsuredInstance::Existing(new));
+            assert_eq!(pointers(&mut conn, "vm:curve").await, (Some(old), Some(new)));
+        }
+
+        let ensured = ensure_instance("vm:curve", "v0.0.1", epoch, &mut conn)
+            .await
+            .unwrap();
+
+        assert_eq!(ensured, EnsuredInstance::Existing(old));
+        assert_eq!(pointers(&mut conn, "vm:curve").await, (Some(old), None));
+    }
+
+    #[tokio::test]
+    async fn test_ensure_instance_records_no_switch_on_a_stale_epoch() {
+        let Versions { mut conn, epoch, old, .. } = setup_versions().await;
+
+        let result = ensure_instance("vm:curve", "v0.0.2", epoch - 1, &mut conn).await;
+
+        assert!(matches!(result, Err(StorageError::Fenced { .. })), "{result:?}");
+        assert_eq!(pointers(&mut conn, "vm:curve").await, (Some(old), None));
+    }
+
+    #[tokio::test]
+    async fn test_plan_instance_refuses_another_protocols_component_until_the_switch_is_recorded() {
+        let mut versions = setup_versions().await;
+        let new = versions.new;
+        db_fixtures::insert_instance_component(&mut versions.conn, new, "0xpool", &[]).await;
+        insert_other_protocol_with(&mut versions.conn, "0xPool").await;
+
+        let switch = plan_instance("vm:curve", "v0.0.2", &mut versions.conn).await;
+        record_switch(&mut versions).await;
+        let catch_up = plan_instance("vm:curve", "v0.0.2", &mut versions.conn).await;
+
+        assert!(
+            matches!(&switch, Err(StorageError::DuplicateEntry(_, id)) if id == "0xpool"),
+            "{switch:?}"
+        );
+        assert_eq!(catch_up, Ok(InstancePlan::CatchUp(new)));
+    }
+
+    #[tokio::test]
+    async fn test_plan_instance_accepts_a_component_the_former_version_has() {
+        let Versions { mut conn, old, new, .. } = setup_versions().await;
+        db_fixtures::insert_instance_component(&mut conn, old, "0xpool", &[]).await;
+        db_fixtures::insert_instance_component(&mut conn, new, "0xpool", &[]).await;
+
+        let planned = plan_instance("vm:curve", "v0.0.2", &mut conn).await;
+
+        assert_eq!(planned, Ok(InstancePlan::Switch(new)));
     }
 
     #[tokio::test]

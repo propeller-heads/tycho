@@ -1536,9 +1536,69 @@ mod tests {
 mod test_serial_db {
     use once_cell::sync::Lazy;
     use tycho_common::models::Address;
-    use tycho_storage::postgres::testing::run_against_db;
+    use tycho_storage::postgres::{db_fixtures, testing::run_against_db};
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_startup_and_takeover_refuse_to_switch_the_active_instance() {
+        run_against_db(|pool| async move {
+            let db_url =
+                std::env::var("DATABASE_URL").expect("Database URL must be set for testing");
+            let chain = Chain::Ethereum;
+            let (cached_gw, _executor) = GatewayBuilder::new(&db_url)
+                .set_chains(&[chain])
+                .build()
+                .await
+                .expect("Failed to create Gateway");
+            cached_gw
+                .increment_writer_epoch()
+                .await
+                .expect("the epoch increment should succeed");
+            let mut conn = pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let system =
+                db_fixtures::insert_protocol_system(&mut conn, "vm:test".to_string()).await;
+            let active = db_fixtures::insert_instance(&mut conn, system, "v0.0.1").await;
+            db_fixtures::set_active_instance(&mut conn, system, Some(active)).await;
+            db_fixtures::insert_instance(&mut conn, system, "v0.0.2").await;
+            let extractors = [ExtractorInstance {
+                config: ExtractorConfig { name: "vm:test".to_string(), ..Default::default() },
+                label: "v0.0.2".to_string(),
+            }];
+            let rpc = EthereumRpcClient::new("http://localhost:1").expect("a valid URL");
+
+            let startup = check_instances(&cached_gw, &extractors).await;
+            let takeover = ensure_instances(&cached_gw, &extractors, &rpc, chain).await;
+            let planned = cached_gw
+                .plan_instance("vm:test", "v0.0.2")
+                .await;
+
+            for result in [startup, takeover] {
+                assert!(
+                    matches!(&result, Err(ExtractionError::Setup(msg))
+                        if msg.contains("not supported yet")),
+                    "{result:?}"
+                );
+            }
+            // `CatchUp` would mean that the takeover recorded the switch.
+            assert!(matches!(planned, Ok(InstancePlan::Switch(_))), "{planned:?}");
+            assert_eq!(
+                cached_gw.active_protocols().await,
+                Ok(vec![("vm:test".to_string(), active)])
+            );
+            // Also refused when the switch is recorded already.
+            cached_gw
+                .ensure_instance("vm:test", "v0.0.2")
+                .await
+                .expect("recording the switch failed");
+            let recorded = check_instances(&cached_gw, &extractors).await;
+            assert!(matches!(recorded, Err(ExtractionError::Setup(_))), "{recorded:?}");
+        })
+        .await;
+    }
 
     static RPC: Lazy<EthereumRpcClient> = Lazy::new(|| {
         let rpc_url = std::env::var("RPC_URL").expect("RPC URL must be set for testing");
