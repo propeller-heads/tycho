@@ -2839,6 +2839,67 @@ mod tests {
         ready.assert();
     }
 
+    /// A load balancer gives the first connection to a server that is not ready, and the next ones
+    /// to a ready one. Two requests get a 503, and both move to one new connection.
+    #[tokio::test]
+    async fn test_not_ready_server_is_left_for_another_connection() {
+        let mut waiting = Server::new_async().await;
+        let not_ready = mock_not_ready(&mut waiting, "1", 2).await;
+        let mut serving = Server::new_async().await;
+        let ready = serving
+            .mock("POST", "/v1/protocol_components")
+            .with_body(
+                r#"{"protocol_components": [],
+                    "pagination": {"page": 0, "page_size": 1, "total": 0}}"#,
+            )
+            .expect(2)
+            .create_async()
+            .await;
+        let load_balancer = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the load balancer");
+        let url = format!(
+            "http://{}",
+            load_balancer
+                .local_addr()
+                .expect("a local address")
+        );
+        let servers = [waiting.host_with_port(), serving.host_with_port()];
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = load_balancer.accept().await {
+                let connection = accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let server = servers[connection.min(1)].clone();
+                tokio::spawn(async move {
+                    let mut outbound = tokio::net::TcpStream::connect(server)
+                        .await
+                        .expect("connect to the server");
+                    drop(tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await);
+                });
+            }
+        });
+        let client =
+            HttpRPCClient::new(&url, HttpRPCClientOptions::default()).expect("create client");
+        let request = || {
+            client.get_protocol_components(ProtocolComponentsParams::new(
+                Chain::Ethereum,
+                "uniswap_v2",
+            ))
+        };
+
+        let answers = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(request(), request())
+        })
+        .await
+        .expect("the client leaves the server that is not ready");
+
+        assert!(answers.0.is_ok() && answers.1.is_ok(), "{answers:?}");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+        not_ready.assert();
+        ready.assert();
+    }
+
     /// The server asks for a wait beyond the client's limit. The client waits until the limit and
     /// does not ask again, and the caller can retry the error.
     #[tokio::test]
