@@ -29,6 +29,7 @@ use tracing::{debug, warn, Instrument};
 
 use crate::{
     pamm::protocols::efficient_prop::{
+        reader::CALLS_PER_MULTICALL,
         slots::{fills_at, is_pair_slot, word_order, ListingSlots},
         telemetry::{Fault, Warned},
     },
@@ -99,6 +100,26 @@ impl Cadence {
         }
     }
 
+    /// How the calls that run a listing's lenders are dealt out, so that a node answers them within
+    /// [`Self::pool_timeout`]. It runs the `eth_call`s of one request one after the other, and
+    /// those of several side by side. So what counts is the gas of the dearest request of each
+    /// round, of which a poll has three in a row, against the time a listing has. Measured on a
+    /// copy of BNB Chain, on a listing with two lenders at Venus, new loans open and nothing owed,
+    /// the dearest state: 138M gas a poll, up to 22M in an `eth_call` of 48 calls and 13M in one of
+    /// 24.
+    ///
+    /// On [`Cadence::Blocks`] a listing has 225 ms, so each request holds one `eth_call` of 24
+    /// calls: 29M gas in a row. Elsewhere it has a second by default, so each holds two of 48: 85M
+    /// in a row. No node's speed was measured: one that ran 300M gas a second would take 0.1 s and
+    /// 0.3 s over them. Elsewhere one each would double the requests that reach a node at the same
+    /// moment where several listings borrow, for time that isn't short.
+    pub(super) fn lender_parts(self) -> Parts {
+        match self {
+            Self::Slots => Parts { calls: CALLS_PER_MULTICALL, per_request: 2 },
+            Self::Blocks { .. } => Parts { calls: CALLS_PER_MULTICALL / 2, per_request: 1 },
+        }
+    }
+
     /// How long a URL's request is given, of the `timeout` the feed allows it.
     fn request_timeout(self, timeout: Duration) -> Duration {
         match self {
@@ -106,6 +127,15 @@ impl Cadence {
             Self::Blocks { .. } => timeout.min(BLOCKS_REQUEST_TIMEOUT),
         }
     }
+}
+
+/// How calls are dealt out over `eth_call`s, and those over JSON-RPC batches, each an HTTP request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Parts {
+    /// The most calls in one `eth_call`, the reads of the front's clock that open it included.
+    pub(super) calls: usize,
+    /// The most `eth_call`s in one request.
+    pub(super) per_request: usize,
 }
 
 /// The largest `/state` answer read, bytes.

@@ -453,10 +453,10 @@ impl EfficientPropFeedBuilder {
     /// # The load on the node
     ///
     /// A poll is three HTTP requests (four where a print lapses within the book's life), more where
-    /// one would carry over 50 JSON-RPC calls (they then go out at once), but a node
-    /// meters each JSON-RPC call inside them. For `n` listings, each side sampled at about 16 sizes
-    /// (32 door quotes a listing; a side on a depth post adds one for each rung boundary its walk
-    /// crosses, at most 17), a poll makes:
+    /// one would carry over 50 JSON-RPC calls (they then go out at once) and where a listing
+    /// borrows, but a node meters each JSON-RPC call inside them. For `n` listings, each side
+    /// sampled at about 16 sizes (32 door quotes a listing; a side on a depth post adds one for
+    /// each rung boundary its walk crosses, at most 17), a poll makes:
     /// - `2 + 6n` `eth_getStorageAt` calls: the front's implementation slot twice, and each
     ///   listing's settings, session, source, live-source and two board words;
     /// - `eth_call`s of `Multicall3.aggregate3`: `ceil((n + 10 + d) / 48)` reading the listings,
@@ -481,9 +481,9 @@ impl EfficientPropFeedBuilder {
     /// - where `g` of those listings read a guarded source, `ceil(32g / 45)` more under each block
     ///   override at each block of its lane's hold after the read's block, through the first at or
     ///   past its end, asking every size of both sides: two blocks where the lane holds 400 ms on a
-    ///   front stepping 200 ms, or 2 s on one stepping a second, and ten on the first poll of a
-    ///   front stepping 200 ms, which samples 2 s while it asks the lane its `HOLD_MS`, once a lane
-    ///   in the at-block call, and on every poll where the lane refused;
+    ///   front stepping 200 ms, or 2 s on one stepping a second, and ten on a front stepping 200 ms
+    ///   where the lane refused its `HOLD_MS`. Each lane is asked that once, in one `eth_call` more
+    ///   before the quotes of the first poll that reads its listing;
     /// - where `q` of those listings' prints lapse within the life, a fourth request: `ceil(32q /
     ///   45)` under each block override at the last second's ask the print lived through and at
     ///   each block between it and the next ask, five blocks where the front's clock steps 200 ms
@@ -501,7 +501,10 @@ impl EfficientPropFeedBuilder {
     /// to the next, up to about 31 more, at two about the end of the first of two steps, and at up
     /// to twelve that narrow the gaps the last poll left. Each is asked at a routed fill's gas,
     /// several times a plain quote's. On Base one such listing makes 23 calls a poll, which hold
-    /// about 580 of the front's, its door's and its pool's, and ten make 212.
+    /// about 580 of the front's, its door's and its pool's, and ten make 212. They go out in
+    /// several requests at once, which a node answers side by side: about 9 a poll for one such
+    /// listing, and on BNB Chain, where they are smaller, about 21, or 32 where it carries. The
+    /// `README.md` of `efficient_prop` says what they cost the node.
     ///
     /// Where the listings are of several pools, each pool's doors are asked in requests of their
     /// own, 64 pools at a time, and a listing that borrows counts as a pool of its own, since its
@@ -746,6 +749,7 @@ impl EfficientPropFeedBuilder {
         // still go out in it.
         let poll_timeout = self.feed_config.request_timeout;
         reader.pool_timeout = cadence.pool_timeout(poll_timeout / 2);
+        reader.lender_parts = cadence.lender_parts();
         reader.pools_within = poll_timeout * 9 / 10;
         Ok(EfficientPropFeed {
             feed_config: self.feed_config,
@@ -2466,8 +2470,8 @@ mod tests {
     /// hold and more once it ends, past an output bound it then refuses. So every block of the
     /// hold after the read's is sampled, through the first that is past it, and the book holds at
     /// every block of its life: here a post that moved the price up holds the bid 300 ppm down, at
-    /// the read's block or the block before, and one that moved it down holds the ask, on a poll
-    /// after the one that asked the lane its hold, and on that first poll too. A lane on
+    /// the read's block or the block before, and one that moved it down holds the ask, on the first
+    /// poll, which asks the lane its hold, and on the one after. A lane on
     /// Base holds 400 ms, and 2 s where the front's clock reads the block's second; the bid drifts
     /// 250 ppm a second there and 70 here, so 1 WETH is refused from the hold's end until the drift
     /// brings it under the cap, within a second.
@@ -2593,8 +2597,9 @@ mod tests {
     }
 
     /// A lane's `HOLD_MS` is an immutable of its code: the first poll serving a listing on it asks
-    /// for it, and later polls sample the hold it answered, or the longest where it refused. A lane
-    /// is a contract its pool's operator names, so one that refuses is not asked at every poll.
+    /// for it, in one `eth_call` more, and every poll samples the hold it answered, or the longest
+    /// where it refused. A lane is a contract its pool's operator names, so one that refuses is not
+    /// asked at every poll.
     #[rstest]
     #[case::answered(400, Some(400), 250)]
     #[case::refused(2_000, None, 70)]
@@ -2618,30 +2623,27 @@ mod tests {
         let books = source.fetch().await.unwrap().books;
 
         assert_eq!(reads.load(Ordering::SeqCst), 1);
-        assert_eq!(calls.load(Ordering::SeqCst) < first, answer.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst) + 1, first);
         let books = Arc::try_unwrap(books).unwrap();
         assert_holds(&listing, state_of(&books, 1), &life);
     }
 
     /// A lane that answers a longer hold than any lane keeps is sampled as the longest, so that it
-    /// does not set how many blocks a poll asks: the poll after it answered asks no more than the
-    /// one before.
+    /// does not set how many blocks a poll asks: no more than where the lane refused.
     #[tokio::test]
     async fn a_lanes_hold_past_the_longest_asks_no_more_blocks() {
-        let mut node = FakeNode::new(Vec::new());
-        node.clock = FakeClock::counted(0);
-        guarded_listing_on(&mut node, 400, Some(u64::MAX), 0, (300, 0), 250);
-        let calls = Arc::clone(&node.eth_calls);
-        let now = node.timestamp * 1000;
-        let server = node.spawn().await;
-        let source = source(&server.url(), book_config(), now);
+        let mut asked = Vec::new();
+        for answer in [Some(400), None, Some(u64::MAX)] {
+            let mut node = FakeNode::new(Vec::new());
+            node.clock = FakeClock::counted(0);
+            guarded_listing_on(&mut node, 400, answer, 0, (300, 0), 250);
+            let calls = Arc::clone(&node.eth_calls);
+            books(node).await;
+            asked.push(calls.load(Ordering::SeqCst));
+        }
 
-        source.fetch().await.unwrap();
-        let first = calls.swap(0, Ordering::SeqCst);
-        source.fetch().await.unwrap();
-
-        let second = calls.load(Ordering::SeqCst);
-        assert!(second <= first, "{second} calls after {first}");
+        assert!(asked[0] < asked[1], "{asked:?}");
+        assert_eq!(asked[1], asked[2]);
     }
 
     /// A node that refuses or ignores the overrides cannot show a guarded listing's hold, nor its
@@ -3442,7 +3444,7 @@ mod tests {
 
         let books = books(FakeNode::new(vec![listing])).await;
 
-        assert_names_gas(&books[&id(1).to_string()], expected, 3_600_000);
+        assert_names_gas(&books[&id(1).to_string()], expected, 3_790_000);
     }
 
     /// A pool's safety hooks are charged to each of its swaps, more by the direct lane than through
@@ -3450,15 +3452,15 @@ mod tests {
     /// the pool does not show are charged nothing and counted as four, the most a pool runs. A hook
     /// can read every token of the pool, which counts as 64, the most, where it doesn't say.
     #[rstest]
-    #[case::one_hook(Some(1), Some(2), 0, false, [280_000, 450_000], 4_000_000)]
-    #[case::three_hooks(Some(3), Some(2), 0, false, [320_000, 490_000], 4_220_000)]
-    #[case::three_hooks_at_venus(Some(3), Some(2), 2, false, [320_000, 1_350_000], 5_520_000)]
-    #[case::hooks_not_shown(None, Some(2), 0, false, [130_000, 390_000], 4_330_000)]
-    #[case::ten_tokens(Some(1), Some(10), 0, false, [280_000, 450_000], 4_280_000)]
-    #[case::tokens_not_shown(Some(1), None, 0, false, [280_000, 450_000], 6_170_000)]
-    #[case::ten_tokens_and_no_hook(Some(0), Some(10), 0, false, [130_000, 390_000], 3_600_000)]
-    #[case::a_stock(Some(0), Some(2), 0, true, [130_000, 390_000], 3_760_000)]
-    #[case::a_stock_and_a_hook(Some(1), Some(2), 0, true, [280_000, 450_000], 4_160_000)]
+    #[case::one_hook(Some(1), Some(2), 0, false, [280_000, 450_000], 4_190_000)]
+    #[case::three_hooks(Some(3), Some(2), 0, false, [320_000, 490_000], 4_410_000)]
+    #[case::three_hooks_at_venus(Some(3), Some(2), 2, false, [320_000, 1_350_000], 5_710_000)]
+    #[case::hooks_not_shown(None, Some(2), 0, false, [130_000, 390_000], 4_520_000)]
+    #[case::ten_tokens(Some(1), Some(10), 0, false, [280_000, 450_000], 4_470_000)]
+    #[case::tokens_not_shown(Some(1), None, 0, false, [280_000, 450_000], 6_360_000)]
+    #[case::ten_tokens_and_no_hook(Some(0), Some(10), 0, false, [130_000, 390_000], 3_790_000)]
+    #[case::a_stock(Some(0), Some(2), 0, true, [130_000, 390_000], 3_950_000)]
+    #[case::a_stock_and_a_hook(Some(1), Some(2), 0, true, [280_000, 450_000], 4_350_000)]
     #[tokio::test]
     async fn a_pools_hooks_are_charged_and_its_checks_counted_in_the_limit(
         #[case] hooks: Option<usize>,
@@ -3500,8 +3502,8 @@ mod tests {
     /// them in its limit, what a hook reads of its tokens and lenders too, and not twice through
     /// the fallback router, whose quote of it runs none.
     #[rstest]
-    #[case::one_lender(vec![FakeLender::of(0)], 4_160_000)]
-    #[case::three_at_venus(vec![FakeLender::of(2); 3], 8_200_000)]
+    #[case::one_lender(vec![FakeLender::of(0)], 4_350_000)]
+    #[case::three_at_venus(vec![FakeLender::of(2); 3], 8_390_000)]
     #[tokio::test]
     async fn a_pools_checks_are_counted_in_the_limit_without_a_credit_mode(
         #[case] lenders: Vec<FakeLender>,
@@ -5430,18 +5432,20 @@ mod tests {
             },
         };
 
+        use alloy::sol_types::SolCall as _;
         use tokio::{io::AsyncReadExt as _, net::TcpListener};
 
         use super::*;
         use crate::{
             pamm::protocols::efficient_prop::{
                 overrides::{MERGE_WINDOW, SLOT_SECS},
+                reader::{quoteCall, HOLD_MSCall},
                 steps::{StepDesc, StepOp, VenueKind},
                 test_support::{
                     price_contract, quote_word, spawn_shared_state_server, spawn_state_server,
                     state_map, state_map_of, with_account, FakeSideSteps, HashPins, LatestHeader,
-                    ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT, FENCE_NONE, HEAD_HASH,
-                    IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
+                    Once, BNB_HEAD_SUB_MS, ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT,
+                    FENCE_NONE, HEAD_HASH, HOLD_LANE, IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
                 },
             },
             protocol::models::ProtocolComponent,
@@ -6794,12 +6798,12 @@ mod tests {
 
             assert_eq!(books.len(), 2);
             let (system, credit_limit) = if through_the_router {
-                (FALLBACK_PROTOCOL_SYSTEM, 7_200_000)
+                (FALLBACK_PROTOCOL_SYSTEM, 7_580_000)
             } else {
-                (PROTOCOL_SYSTEM, 3_600_000)
+                (PROTOCOL_SYSTEM, 3_790_000)
             };
             for (listing, expected, limit, charge) in
-                [(1, Some(91_000), 3_600_000, 91_000u64), (2, None, credit_limit, 110_000)]
+                [(1, Some(91_000), 3_790_000, 91_000u64), (2, None, credit_limit, 110_000)]
             {
                 let id = component_id(
                     system,
@@ -6822,14 +6826,14 @@ mod tests {
             }
         }
 
-        /// A listing whose pool can take two lender steps at Venus names 5,050,000, and twice that
+        /// A listing whose pool can take two lender steps at Venus names 5,250,000, and twice that
         /// through the fallback router.
         #[rstest]
-        #[case::sent_direct(|builder| builder, PROTOCOL_SYSTEM, 5_050_000)]
+        #[case::sent_direct(|builder| builder, PROTOCOL_SYSTEM, 5_250_000)]
         #[case::through_the_router(
             EfficientPropFeedBuilder::with_fallback_router,
             FALLBACK_PROTOCOL_SYSTEM,
-            10_100_000
+            10_500_000
         )]
         #[tokio::test]
         async fn a_listing_that_can_take_two_steps_names_their_limit(
@@ -6863,6 +6867,279 @@ mod tests {
             let book = books.values().next().unwrap();
             assert_eq!(book.component.protocol_system, system);
             assert_names_gas(book, None, limit);
+        }
+
+        /// A lender that lends each token of a pair.
+        fn both_ways() -> Vec<FakeLender> {
+            vec![FakeLender::of(0), FakeLender { tokens: (1, 0), pair: 1, ..FakeLender::of(0) }]
+        }
+
+        /// An ask that borrows past 300 USDC, as [`credit_on`]'s bid does past 0.1 WETH.
+        fn borrowed_ask() -> FakeSide {
+            let custody_most = U256::from(300_000_000u64);
+            FakeSide {
+                credit_route: Some((custody_most, U256::from(900_000_000_000_000_000u64))),
+                custody_most: Some(custody_most),
+                ..FakeSide::weth_ask()
+            }
+        }
+
+        /// A source over a node of `chain` whose listings 1 and 2 are of one pool with two lenders,
+        /// which they borrow from where `borrow`, each then given a second to answer.
+        async fn two_of_a_pool(
+            chain: Chain,
+            borrow: bool,
+        ) -> (Arc<Mutex<FakeNode>>, EfficientPropBookSource) {
+            let borrowing = |id: u32, listing: FakeListing| {
+                let credit = credit_on(id, both_ways());
+                FakeListing {
+                    pool: own_pool(1),
+                    credit_mode: if borrow { credit.credit_mode } else { 0 },
+                    bid: credit.bid,
+                    ask: borrowed_ask(),
+                    lenders: credit.lenders,
+                    ..listing
+                }
+            };
+            let on = |make: fn(u32) -> FakeListing| {
+                [1, 2]
+                    .map(|id| borrowing(id, make(id)))
+                    .to_vec()
+            };
+            let node = Arc::new(Mutex::new(if chain == Chain::Base {
+                FakeNode::new(on(FakeListing::weth_usdc))
+            } else if chain == Chain::Bsc {
+                FakeNode::bnb(on(FakeListing::ethereum))
+            } else {
+                FakeNode::ethereum(on(FakeListing::ethereum))
+            }));
+            let url = FakeNode::spawn_shared(Arc::clone(&node))
+                .await
+                .url();
+            let mut source = if chain == Chain::Base {
+                super::source(&url, book_config(), NODE_TIMESTAMP * 1000)
+            } else {
+                let mut map = next_map(&[(1, false), (2, false)]);
+                let mut now_ms = NOW_MS;
+                if chain == Chain::Bsc {
+                    map.as_object_mut()
+                        .unwrap()
+                        .remove("slot");
+                    now_ms = ETHEREUM_NEXT_TIME * 1000 + BNB_HEAD_SUB_MS + 50;
+                }
+                let state = spawn_state_server(map).await;
+                let config = BookFeedConfig { chain, ..book_config() };
+                source_at(next_block_builder(config, &url, [state.url()]), now_ms)
+            };
+            source.reader.pool_timeout = Duration::from_secs(1);
+            (node, source)
+        }
+
+        /// The calls that run a listing's lenders go out several requests at once, none larger than
+        /// a node answers in the time the listing has: one `eth_call` of 24 calls each on BNB
+        /// Chain, where that is 225 ms, and two of 48 elsewhere, where it is a second by default.
+        /// How large is chosen by the gas measured in the dearest `eth_call`: see
+        /// [`Cadence::lender_parts`]. More in one request makes the quotes late, since a node runs
+        /// its `eth_call`s one after the other. A listing that doesn't borrow asks each round in
+        /// one request.
+        #[rstest]
+        #[case::base(Chain::Base, 48, 2)]
+        #[case::ethereum(Chain::Ethereum, 48, 2)]
+        #[case::bnb(Chain::Bsc, 24, 1)]
+        #[tokio::test]
+        async fn no_request_that_runs_lenders_is_larger_than_its_time_allows(
+            #[case] chain: Chain,
+            #[case] calls: usize,
+            #[case] per_request: usize,
+        ) {
+            let (node, source) = two_of_a_pool(chain, true).await;
+            assert_eq!(polled(&source).await, ids([1, 2]));
+
+            let asked = quote_requests(&node);
+            assert_eq!(asked.iter().map(Vec::len).max(), Some(per_request), "{asked:?}");
+            assert_eq!(asked.iter().flatten().max(), Some(&calls), "{asked:?}");
+            // Each listing is asked how far it reaches and then its sizes.
+            assert!(asked.len() > 4, "{asked:?}");
+
+            let (node, source) = two_of_a_pool(chain, false).await;
+            assert_eq!(polled(&source).await, ids([1, 2]));
+
+            let asked = quote_requests(&node);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+        }
+
+        /// How many calls each `eth_call` held of each request that asked `node`'s doors for
+        /// quotes.
+        fn quote_requests(node: &Mutex<FakeNode>) -> Vec<Vec<usize>> {
+            let node = node.lock().unwrap();
+            let asked = node.quote_requests.lock().unwrap();
+            asked.clone()
+        }
+
+        /// One of those requests refused costs its own listing alone, whichever it is: of how far
+        /// the listing reaches or of its sizes. On Base the listing is out of that poll. On
+        /// Ethereum and BNB Chain, where requests name the head by its hash, it is asked again by
+        /// number at once.
+        #[rstest]
+        #[tokio::test]
+        async fn a_refused_part_costs_its_own_listing_alone_for_one_poll(
+            #[values(Chain::Base, Chain::Ethereum, Chain::Bsc)] chain: Chain,
+            #[values(0, 1, 2)] skip: usize,
+        ) {
+            let (node, source) = two_of_a_pool(chain, true).await;
+            {
+                let node = node.lock().unwrap();
+                let door = format!("{:x}", node.door_address(2));
+                *node.once.lock().unwrap() =
+                    Some(Once { holds: vec![door, hex(quoteCall::SELECTOR)], skip, takes: None });
+            }
+
+            let served = if chain == Chain::Base { ids([1]) } else { ids([1, 2]) };
+            assert_eq!(polled(&source).await, served);
+            assert!(node
+                .lock()
+                .unwrap()
+                .once
+                .lock()
+                .unwrap()
+                .is_none());
+            assert_eq!(polled(&source).await, ids([1, 2]));
+        }
+
+        /// A node that runs the requests it is asked side by side, and those `eth_call`s in one
+        /// request one after the other, answers a listing that borrows in its time on BNB Chain:
+        /// there all of a round's calls in one request take longer than it has.
+        #[tokio::test]
+        async fn a_borrowing_listing_is_answered_in_its_time_by_requests_side_by_side() {
+            let (node, source) = two_of_a_pool(Chain::Bsc, true).await;
+            node.lock().unwrap().call_time = Duration::from_millis(10);
+
+            assert_eq!(polled(&source).await, ids([1, 2]));
+
+            let calls: usize = quote_requests(&node)
+                .iter()
+                .flatten()
+                .sum();
+            // One listing's, in a row.
+            assert!(calls / 2 * 10 > 1_500, "{calls}");
+        }
+
+        /// A source of a listing that borrows and reads a guarded source, beside another pool's,
+        /// each given a second to answer, on a front that steps 200 ms. Its lane answers `hold_ms`.
+        async fn a_guarded_borrower(
+            hold_ms: Option<u64>,
+        ) -> (Arc<Mutex<FakeNode>>, EfficientPropBookSource) {
+            let mut node = FakeNode::new(Vec::new());
+            node.clock = FakeClock::counted(0);
+            let guarded = guarded_listing_on(&mut node, 400, hold_ms, 0, (300, 0), 0);
+            let credit = credit_on(1, both_ways());
+            node.listings = vec![
+                FakeListing {
+                    credit_mode: credit.credit_mode,
+                    bid: credit.bid,
+                    bid_out_cap: None,
+                    ask: borrowed_ask(),
+                    lenders: credit.lenders,
+                    ..guarded
+                },
+                FakeListing { lane_hold_ms: None, ..FakeListing::weth_usdc(2) },
+            ];
+            let node = Arc::new(Mutex::new(node));
+            let url = FakeNode::spawn_shared(Arc::clone(&node))
+                .await
+                .url();
+            let mut source = super::source(&url, book_config(), NODE_TIMESTAMP * 1000);
+            source.reader.pool_timeout = Duration::from_secs(1);
+            (node, source)
+        }
+
+        /// A listing that borrows, on a guarded source, is served where the node has time for the
+        /// blocks of its lane's hold, four with the read's and the life's end, and none for the
+        /// twelve that the longest a lane holds takes. The lane is asked before the sizes, so no
+        /// poll asks more blocks than the hold has.
+        #[tokio::test]
+        async fn a_guarded_borrower_is_served_where_the_longest_hold_would_take_too_long() {
+            let mut asked = Vec::new();
+            for hold_ms in [Some(400), None] {
+                let (node, source) = a_guarded_borrower(hold_ms).await;
+                assert_eq!(polled(&source).await, ids([1, 2]));
+                asked.push(
+                    node.lock()
+                        .unwrap()
+                        .calls
+                        .load(Ordering::SeqCst),
+                );
+            }
+            // A node that needs 0.7 s for a poll of the hold's blocks.
+            let call_time = Duration::from_millis(700) / u32::try_from(asked[0]).unwrap();
+            assert!(
+                call_time * u32::try_from(asked[1]).unwrap() > Duration::from_millis(1_300),
+                "{asked:?}"
+            );
+
+            let (node, source) = a_guarded_borrower(Some(400)).await;
+            {
+                let mut node = node.lock().unwrap();
+                node.call_time = call_time;
+                node.busy_until = Some(Arc::new(Mutex::new(std::time::Instant::now())));
+            }
+
+            for _ in 0..3 {
+                assert_eq!(polled(&source).await, ids([1, 2]));
+            }
+        }
+
+        /// Where the lane's own request fails, the listing is left out of that poll, and the next
+        /// asks the lane again: no size is asked at blocks chosen without its hold.
+        #[tokio::test]
+        async fn a_lane_whose_request_fails_is_asked_again() {
+            let (node, source) = a_guarded_borrower(Some(400)).await;
+            let reads = {
+                let node = node.lock().unwrap();
+                let lane = format!("{HOLD_LANE:x}");
+                *node.once.lock().unwrap() = Some(Once {
+                    holds: vec![lane, hex(HOLD_MSCall::SELECTOR)],
+                    skip: 0,
+                    takes: None,
+                });
+                Arc::clone(&node.hold_ms_reads)
+            };
+
+            assert_eq!(polled(&source).await, ids([2]));
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
+            for _ in 0..2 {
+                assert_eq!(polled(&source).await, ids([1, 2]));
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+        }
+
+        /// The lane's answer is kept where the request beside it, how far the listing reaches, is
+        /// refused or late, and where the lane refused: no poll after it asks again.
+        #[rstest]
+        #[tokio::test]
+        async fn a_lanes_answer_outlives_the_request_beside_it(
+            #[values(None, Some(Duration::from_secs(3)))] takes: Option<Duration>,
+            #[values(Some(400), None)] hold_ms: Option<u64>,
+        ) {
+            let (node, source) = a_guarded_borrower(hold_ms).await;
+            let reads = {
+                let node = node.lock().unwrap();
+                let door = format!("{:x}", node.door_address(1));
+                *node.once.lock().unwrap() =
+                    Some(Once { holds: vec![door, hex(quoteCall::SELECTOR)], skip: 0, takes });
+                Arc::clone(&node.hold_ms_reads)
+            };
+
+            assert_eq!(polled(&source).await, ids([2]));
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            for _ in 0..2 {
+                assert_eq!(polled(&source).await, ids([1, 2]));
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+        }
+
+        fn hex(selector: [u8; 4]) -> String {
+            alloy::primitives::hex::encode(selector)
         }
 
         /// Every URL a feed asks beside its node is asked under the name its builder was given.
@@ -7406,7 +7683,7 @@ mod tests {
 
             assert_eq!(books.len(), 1);
             assert!(!routes(&books, &credit));
-            assert_names_gas(&books[&id(1).to_string()], None, 3_600_000);
+            assert_names_gas(&books[&id(1).to_string()], None, 3_790_000);
             let state = state_for(&books, &credit);
             let bid = samples(state, SwapDirection::BaseToQuote);
             assert_eq!(bid, door_quotes(&credit, &bid, true, ETHEREUM_NEXT_TIME));
@@ -9374,7 +9651,7 @@ mod tests {
         mod bnb {
             use super::*;
             use crate::pamm::protocols::efficient_prop::test_support::{
-                FakePrecompile, BNB_HEAD_SUB_MS, PARENT_HASH,
+                FakePrecompile, PARENT_HASH,
             };
 
             /// The fake node's latest block's milliseconds.
@@ -9821,9 +10098,9 @@ mod tests {
 
                 let plain = least_charges(state_for(&books, &plain));
                 assert_eq!(plain, [91_000u64; 2].map(BigUint::from));
-                assert_names_gas(&books[&id(1).to_string()], Some(91_000), 3_600_000);
+                assert_names_gas(&books[&id(1).to_string()], Some(91_000), 3_790_000);
                 assert!(routes(&books, &credit));
-                assert_names_gas(&books[&id(2).to_string()], None, 3_600_000);
+                assert_names_gas(&books[&id(2).to_string()], None, 3_790_000);
             }
 
             /// A front keeping its makers' updates in another chain's lane kind ends the feed, as
@@ -10407,7 +10684,7 @@ mod tests {
 
         /// Exact bit-for-bit preservation for legacy pools (where `swapSteps(0)` reverts):
         /// emits only the two capability probes (`amountIn == 0`), zero `amountIn > 0` `swapSteps`
-        /// calls, keeps `gas_limit_addition == 3,600,000`, and charges a routed fill its lender's
+        /// calls, keeps `gas_limit_addition == 3,790,000`, and charges a routed fill its lender's
         /// least step, with identical quotes and limits.
         #[tokio::test]
         async fn legacy_pool_is_bit_for_bit_unchanged_with_zero_sized_swap_steps_calls() {
@@ -10439,7 +10716,7 @@ mod tests {
                 [(&morpho, ROUTE_GAS), (&venus, VENUS_REPAY_FULL_AND_FREE_GAS)]
             {
                 let book = &published[&id(listing.id).to_string()];
-                assert_eq!(gas_limit_attr(book), 3_600_000);
+                assert_eq!(gas_limit_attr(book), 3_790_000);
                 let state = state_for(&published, listing);
                 assert_eq!(
                     charged(
@@ -10816,7 +11093,7 @@ mod tests {
                 .routes());
             let book = &published[&id(1).to_string()];
             // The two steps' limit and the second lender's read.
-            assert_eq!(gas_limit_attr(book), 5_430_000);
+            assert_eq!(gas_limit_attr(book), 5_850_000);
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, bound - delta).unwrap(),
                 BigUint::from(MORPHO_BORROW_FIRST_GAS)
@@ -11648,9 +11925,9 @@ mod tests {
                         venue_id: second,
                     });
                     let (expected, limit) = if cross {
-                        (MORPHO_CROSS_GAS, 3_600_000)
+                        (MORPHO_CROSS_GAS, 3_790_000)
                     } else {
-                        (MORPHO_TWO_BORROWS_GAS, 3_690_000)
+                        (MORPHO_TWO_BORROWS_GAS, 3_955_000)
                     };
                     check_two_sides(
                         listing,
@@ -11685,7 +11962,7 @@ mod tests {
                     let side = steps_on(&mut listing, ask);
                     side.step1.as_mut().unwrap().kind = VenueKind::VenusCore;
                     side.raw_capability_override = Some(bad);
-                    check_two_sides(listing, ask, None, Some(455_000), 5_050_000).await;
+                    check_two_sides(listing, ask, None, Some(455_000), 5_250_000).await;
                 }
             }
 
@@ -11700,7 +11977,7 @@ mod tests {
                 steps_on(&mut listing, ask).raw_capability_override =
                     Some(RawCapabilityOverride::Bytes(reserved.to_be_bytes_vec()));
             }
-            check_two_sides(listing, false, None, None, 5_050_000).await;
+            check_two_sides(listing, false, None, None, 5_250_000).await;
         }
 
         #[tokio::test]
@@ -11715,7 +11992,7 @@ mod tests {
                     steps_on(&mut listing, ask)
                         .capability
                         .multi_lender_pair = bit;
-                    check_two_sides(listing.clone(), ask, Some(455_000), Some(455_000), 3_690_000)
+                    check_two_sides(listing.clone(), ask, Some(455_000), Some(455_000), 3_955_000)
                         .await;
                 }
             }
@@ -11734,7 +12011,7 @@ mod tests {
                     multi_lender_pair: false,
                     max_pool_steps: 2,
                 };
-                check_two_sides(listing, ask, None, Some(455_000), 5_050_000).await;
+                check_two_sides(listing, ask, None, Some(455_000), 5_250_000).await;
             }
         }
 
@@ -11750,22 +12027,22 @@ mod tests {
                     if ask { (0, 1_000_000_000_000_000_000) } else { (1, 3_000_000_000) };
                 base.pool_answers =
                     vec![(PoolView::Custody(token), Some(answer(&[word(held), word(0)])))];
-                check_two_sides(base.clone(), ask, Some(210_000), None, 3_600_000).await;
+                check_two_sides(base.clone(), ask, Some(210_000), None, 3_790_000).await;
 
                 let mut unreadable = base.clone();
                 unreadable
                     .pool_answers
                     .push((PoolView::LenderCount, None));
-                check_two_sides(unreadable, ask, Some(210_000), None, 3_600_000).await;
+                check_two_sides(unreadable, ask, Some(210_000), None, 3_790_000).await;
 
                 let mut idle = base.clone();
                 idle.pool_answers =
                     vec![(PoolView::Custody(token), Some(answer(&[word(held), word(held)])))];
-                check_two_sides(idle, ask, None, None, 3_600_000).await;
+                check_two_sides(idle, ask, None, None, 3_790_000).await;
 
                 let side = steps_on(&mut base, ask);
                 side.raw_capability_override = Some(RawCapabilityOverride::Revert);
-                check_two_sides(base, ask, None, None, 3_600_000).await;
+                check_two_sides(base, ask, None, None, 3_790_000).await;
             }
         }
 
@@ -11788,7 +12065,7 @@ mod tests {
                     ));
                     side.capability = echoed;
                     steps_on(&mut listing, !ask).capability = echoed;
-                    check_two_sides(listing, ask, None, Some(455_000), 3_600_000).await;
+                    check_two_sides(listing, ask, None, Some(455_000), 3_790_000).await;
                 }
             }
         }
@@ -11912,7 +12189,7 @@ mod tests {
 
             let published = books(FakeNode::new(vec![listing.clone()])).await;
 
-            assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 5_370_000);
+            assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 5_560_000);
             let state = state_for(&published, &listing);
             for (direction, amount) in [
                 (SwapDirection::BaseToQuote, 800_000_000_000_000_000u64),
@@ -11926,8 +12203,8 @@ mod tests {
         /// A pool may have many lenders, of several kinds: each listing goes by those of its own
         /// pair, wherever they stand among them, and the others add nothing to its charge or limit.
         #[rstest]
-        #[case::aave_v3_at_the_last(62, VenueKind::AaveV3, 755_000, 5_050_000)]
-        #[case::morpho_blue_past_the_eighth(9, VenueKind::MorphoBlue, 455_000, 3_600_000)]
+        #[case::aave_v3_at_the_last(62, VenueKind::AaveV3, 755_000, 5_250_000)]
+        #[case::morpho_blue_past_the_eighth(9, VenueKind::MorphoBlue, 455_000, 3_790_000)]
         #[tokio::test]
         async fn a_listing_goes_by_its_own_pairs_lenders_among_many(
             #[case] first: u8,
@@ -11962,10 +12239,11 @@ mod tests {
         /// What a poll asks of a pool whose listings borrow, each at two lenders of its own pair
         /// among all the pool's, once the gaps between its sizes are narrowed: `aggregate3`'s
         /// calls, the `eth_call`s that hold them, storage words and requests. Each listing is asked
-        /// in three requests of its own.
+        /// in eight requests of its own: one that opens it, then how far it reaches and its sizes,
+        /// two `eth_call`s in each.
         #[rstest]
-        #[case::one(1, [577, 15, 8, 4])]
-        #[case::ten(10, [5_426, 141, 71, 31])]
+        #[case::one(1, [577, 15, 8, 9])]
+        #[case::ten(10, [5_426, 141, 71, 81])]
         #[tokio::test]
         async fn what_a_poll_costs_by_the_listings_that_borrow(
             #[case] listings: u8,
@@ -12050,13 +12328,13 @@ mod tests {
             ask.step1_bound_in = 1_400_000_000;
             ask.step2 = Some(StepDesc { op: StepOp::BorrowFirst, kind: second, venue_id: 1 });
 
-            check_two_sides(listing, true, Some(crossing), Some(opposite), 5_050_000).await;
+            check_two_sides(listing, true, Some(crossing), Some(opposite), 5_250_000).await;
         }
 
         /// Quotes Venus Core two-step crossings at their measured pair and the two steps' limit,
         /// closes invalid 2-step pairings (`BorrowFirst -> BorrowFirst` without bit 254), charges
         /// valid unmeasured 2-step pairs (`BorrowFirst -> BorrowFirst` with bit 254) their dearer
-        /// step and 115,000, keeps `3,600,000` when bits 253 and 254 are both 0, and bills legacy
+        /// step and 115,000, keeps `3,790,000` when bits 253 and 254 are both 0, and bills legacy
         /// reverting pools at Venus's least step while bit-255-enabled pools bill per-op Venus
         /// 1-step rows.
         #[tokio::test]
@@ -12121,7 +12399,7 @@ mod tests {
             let published = books(FakeNode::new(vec![crossing.clone()])).await;
             let book = &published[&id(1).to_string()];
             assert_eq!(gas_limit_attr(book), TWO_STEP_GAS_LIMIT);
-            assert_eq!(gas_limit_attr(book), 5_050_000);
+            assert_eq!(gas_limit_attr(book), 5_250_000);
             let state = state_for(&published, &crossing);
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, U256::from(50_000_000_000_000_000u64))
@@ -12163,7 +12441,7 @@ mod tests {
                 });
             }
             let partial = books(FakeNode::new(vec![missing_bit254.clone()])).await;
-            assert_eq!(gas_limit_attr(&partial[&id(1).to_string()]), 5_050_000);
+            assert_eq!(gas_limit_attr(&partial[&id(1).to_string()]), 5_250_000);
             let partial_state = state_for(&partial, &missing_bit254);
             assert_eq!(
                 charged(partial_state, SwapDirection::BaseToQuote, bound).unwrap(),
@@ -12180,7 +12458,7 @@ mod tests {
                 ask_steps.capability.multi_lender_pair = true;
             }
             let fallback = books(FakeNode::new(vec![valid_unmeasured.clone()])).await;
-            assert_eq!(gas_limit_attr(&fallback[&id(1).to_string()]), 5_050_000);
+            assert_eq!(gas_limit_attr(&fallback[&id(1).to_string()]), 5_250_000);
             let fallback_state = state_for(&fallback, &valid_unmeasured);
             assert_eq!(
                 charged(fallback_state, SwapDirection::BaseToQuote, bound).unwrap(),
@@ -12191,7 +12469,7 @@ mod tests {
                 BigUint::from(1_815_000u64)
             );
 
-            // 3. Bits 253 == 0 && 254 == 0 on Venus: stays 3,600,000, while legacy reverting pool
+            // 3. Bits 253 == 0 && 254 == 0 on Venus: stays 3,790,000, while legacy reverting pool
             //    keeps Venus's least step and bit-255-enabled pool bills per-op Venus 1-step gas.
             let legacy_venus = credit_on(2, venus_lenders.clone());
             let mut off_venus = legacy_venus.clone();
@@ -12211,8 +12489,8 @@ mod tests {
             ));
             let legacy_books = books(FakeNode::new(vec![legacy_venus.clone()])).await;
             let off_books = books(FakeNode::new(vec![off_venus.clone()])).await;
-            assert_eq!(gas_limit_attr(&legacy_books[&id(2).to_string()]), 3_600_000);
-            assert_eq!(gas_limit_attr(&off_books[&id(2).to_string()]), 3_600_000);
+            assert_eq!(gas_limit_attr(&legacy_books[&id(2).to_string()]), 3_790_000);
+            assert_eq!(gas_limit_attr(&off_books[&id(2).to_string()]), 3_790_000);
             assert_eq!(
                 charged(state_for(&legacy_books, &legacy_venus), SwapDirection::BaseToQuote, bound)
                     .unwrap(),
@@ -12803,16 +13081,16 @@ mod tests {
 
             let mut empty = base.clone();
             empty.lenders.clear();
-            check_two_sides(empty, false, None, None, 3_600_000).await;
+            check_two_sides(empty, false, None, None, 3_790_000).await;
 
             let mut unknown_count = base.clone();
             unknown_count.pool_answers = vec![(PoolView::LenderCount, None)];
-            check_two_sides(unknown_count, false, None, None, 5_050_000).await;
+            check_two_sides(unknown_count, false, None, None, 5_250_000).await;
 
             for ask in [false, true] {
                 let mut unreadable = base.clone();
                 unreadable.pool_answers = vec![(PoolView::Lender(u8::from(ask)), None)];
-                check_two_sides(unreadable, ask, None, Some(455_000), 5_050_000).await;
+                check_two_sides(unreadable, ask, None, Some(455_000), 5_250_000).await;
 
                 let mut mixed = base.clone();
                 mixed.lenders[usize::from(ask)].kind = 3;
@@ -12821,14 +13099,14 @@ mod tests {
                     .as_mut()
                     .unwrap();
                 step.kind = VenueKind::ListaMoolah;
-                check_two_sides(mixed, ask, Some(780_000), Some(455_000), 5_050_000).await;
+                check_two_sides(mixed, ask, Some(780_000), Some(455_000), 5_250_000).await;
             }
 
             let mut too_many = base.clone();
             too_many
                 .lenders
                 .extend((2u8..65).map(|pair| FakeLender { pair, ..FakeLender::of(0) }));
-            check_two_sides(too_many, false, None, None, 5_050_000).await;
+            check_two_sides(too_many, false, None, None, 5_250_000).await;
 
             let mut lista = base;
             lista.lenders = opposing_lenders(3);
@@ -12836,7 +13114,7 @@ mod tests {
                 let side = steps_on(&mut lista, ask);
                 side.step1.as_mut().unwrap().kind = VenueKind::ListaMoolah;
             }
-            check_two_sides(lista, false, Some(780_000), Some(780_000), 5_050_000).await;
+            check_two_sides(lista, false, Some(780_000), Some(780_000), 5_250_000).await;
         }
 
         /// Each crossing is billed for the ordered pair of operations on that side.
@@ -12916,7 +13194,7 @@ mod tests {
             let published = books(FakeNode::new(vec![listing.clone()])).await;
             let book = &published[&id(1).to_string()];
             assert_eq!(gas_limit_attr(book), GAS_LIMIT_ADDITION);
-            assert_eq!(gas_limit_attr(book), 3_600_000);
+            assert_eq!(gas_limit_attr(book), 3_790_000);
             let state = state_for(&published, &listing);
 
             // Base to quote repays in full, then borrows for the first time.
@@ -12946,7 +13224,7 @@ mod tests {
                 side.step1.as_mut().unwrap().op = first;
                 side.step2.as_mut().unwrap().op = second;
                 let published = books(FakeNode::new(vec![listing.clone()])).await;
-                assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 3_600_000);
+                assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 3_790_000);
                 let state = state_for(&published, &listing);
                 assert_eq!(
                     charged(state, SwapDirection::BaseToQuote, bid_bound + bid_delta).unwrap(),
@@ -13011,7 +13289,10 @@ mod tests {
             // 1. Borrow both (`BorrowFirst -> BorrowFirst`): the dearer and 115,000.
             let borrow_both = make_listing(1, StepOp::BorrowFirst, StepOp::BorrowFirst);
             let published = books(FakeNode::new(vec![borrow_both.clone()])).await;
-            assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), GAS_LIMIT_ADDITION + 90_000);
+            assert_eq!(
+                gas_limit_attr(&published[&id(1).to_string()]),
+                GAS_LIMIT_ADDITION + 165_000
+            );
             let state = state_for(&published, &borrow_both);
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, bound - delta).unwrap(),
@@ -13025,7 +13306,10 @@ mod tests {
             // 2. Repay both whole (`RepayFullAndFree -> RepayFullAndFree`).
             let repay_both = make_listing(2, StepOp::RepayFullAndFree, StepOp::RepayFullAndFree);
             let published = books(FakeNode::new(vec![repay_both.clone()])).await;
-            assert_eq!(gas_limit_attr(&published[&id(2).to_string()]), GAS_LIMIT_ADDITION + 90_000);
+            assert_eq!(
+                gas_limit_attr(&published[&id(2).to_string()]),
+                GAS_LIMIT_ADDITION + 165_000
+            );
             let state = state_for(&published, &repay_both);
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, bound + delta).unwrap(),
@@ -13045,7 +13329,7 @@ mod tests {
             ] {
                 let listing = make_listing(3, op1, op2);
                 let published = books(FakeNode::new(vec![listing.clone()])).await;
-                assert_eq!(gas_limit_attr(&published[&id(3).to_string()]), 3_690_000);
+                assert_eq!(gas_limit_attr(&published[&id(3).to_string()]), 3_955_000);
                 let state = state_for(&published, &listing);
                 assert_eq!(
                     charged(state, SwapDirection::BaseToQuote, bound + delta).unwrap(),
@@ -13068,11 +13352,11 @@ mod tests {
                         side.capability.two_way_cross = true;
                         side.capability.max_pool_steps = 2;
                         side.step1.as_mut().unwrap().kind = VenueKind::from_u8(kind).unwrap();
-                        check_two_sides(listing.clone(), ask, None, Some(455_000), 3_600_000).await;
+                        check_two_sides(listing.clone(), ask, None, Some(455_000), 3_790_000).await;
 
                         let side = steps_on(&mut listing, ask);
                         side.step1.as_mut().unwrap().op = StepOp::RepayFullAndFree;
-                        check_two_sides(listing, ask, None, Some(455_000), 3_600_000).await;
+                        check_two_sides(listing, ask, None, Some(455_000), 3_790_000).await;
                     }
                 }
             }
@@ -13086,7 +13370,7 @@ mod tests {
                 side.capability.max_pool_steps = 2;
                 side.step1.as_mut().unwrap().kind = VenueKind::VenusCore;
             }
-            check_two_sides(listing, false, None, None, 3_600_000).await;
+            check_two_sides(listing, false, None, None, 3_790_000).await;
         }
 
         #[tokio::test]
@@ -13108,7 +13392,7 @@ mod tests {
                     venue_id: 2,
                 });
                 let published = books(FakeNode::new(vec![listing.clone()])).await;
-                assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 3_600_000);
+                assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 3_790_000);
                 let state = state_for(&published, &listing);
                 let bid = SwapDirection::BaseToQuote;
                 let offer = SwapDirection::QuoteToBase;
@@ -13138,7 +13422,7 @@ mod tests {
                     let mut listing = two_sided_credit();
                     let side = steps_on(&mut listing, ask);
                     side.step1 = Some(StepDesc { op: StepOp::BorrowFirst, kind, venue_id: id });
-                    check_two_sides(listing, ask, None, Some(455_000), 3_600_000).await;
+                    check_two_sides(listing, ask, None, Some(455_000), 3_790_000).await;
                 }
             }
         }

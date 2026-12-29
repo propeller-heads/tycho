@@ -189,13 +189,13 @@
 //! the front's clock. So after a post that moved the price, the door quotes that side less within
 //! the hold and more once it ends, and a size at the side's output bound (a maker's bucket, the
 //! pool's room) is refused from the hold's end. A post the read saw was
-//! made at or before the read's block, so its hold ends at most `HOLD_MS` after the read: in the
-//! same call as the other samples, under block overrides, each size of both sides is also asked
+//! made at or before the read's block, so its hold ends at most `HOLD_MS` after the read:
+//! beside the other samples, under block overrides, each size of both sides is also asked
 //! at every block after the read's through the first at or past that, kept at the least, and
 //! dropped where the door refuses it at any of them. The lane's `HOLD_MS` (a public immutable of
 //! its code: two of the front's clock steps, 400 ms on a lane whose front counts Base's 200 ms
-//! blocks) is asked the first time the listing is read. That read samples 2,000 ms, the longest a
-//! lane holds, and so does every read where the lane refused. The lane holds on the clock the front
+//! blocks) is asked once, before the first read that asks its sizes. Where the lane refused, 2,000
+//! ms is sampled, the longest a lane holds. The lane holds on the clock the front
 //! reads, as Base's does. A node that refuses or ignores the overrides cannot show the hold, so
 //! there a guarded listing is not quoted. A listing reading a print whose live source's copy the
 //! node does not answer is left out.
@@ -319,18 +319,18 @@
 //! asset module's checks add their own.
 //!
 //! Each book carries two more figures, as static attributes. [`GAS_LIMIT_ADDITION_ATTRIBUTE`] is
-//! what one swap's call adds to a transaction's gas limit: what the dearest call measured of the
-//! kinds the pool can make needed in hand, and a tenth more. It is 3,600,000 where a swap takes one
-//! lender step at most or two at Morpho Blue, and 5,050,000 where it can take two with another
-//! lender's among them; a second lender on a pair, safety hooks and a tokenized stock add to it.
-//! Size no limit from a charge: it is net of a refund, each nested call holds back a 64th of the
-//! gas it is given, and on a listing with a credit mode the front routes a fill wherever the pool's
-//! custody falls short when it lands, whatever its book quoted. A listing with a credit mode names
-//! twice its figure through the fallback router, whose quote runs the listing's route once more.
-//! The limit does not count the pool a solver names to fall back on. [`EXPECTED_GAS_ATTRIBUTE`] is
-//! under the least a fill the pool pays from its own tokens costs, in a charge's terms, any safety
-//! hooks of the pool apart. A listing with a credit mode carries none, since its routed fills cost
-//! several times that.
+//! what one swap's call adds to a transaction's gas limit: what the dearest call of the kinds the
+//! pool can make needs in hand, and a tenth more, with room for what reading a lender's account can
+//! take. It is 3,790,000 where a swap takes one lender step at most or two at Morpho Blue, and
+//! 5,250,000 where it can take two with another lender's among them; a second lender on a pair,
+//! safety hooks and a tokenized stock add to it. Size no limit from a charge: it is net of a
+//! refund, each nested call holds back a 64th of the gas it is given, and on a listing with a
+//! credit mode the front routes a fill wherever the pool's custody falls short when it lands,
+//! whatever its book quoted. A listing with a credit mode names twice its figure through the
+//! fallback router, whose quote runs the listing's route once more. The limit does not count the
+//! pool a solver names to fall back on. [`EXPECTED_GAS_ATTRIBUTE`] is under the least a fill the
+//! pool pays from its own tokens costs, in a charge's terms, any safety hooks of the pool apart. A
+//! listing with a credit mode carries none, since its routed fills cost several times that.
 //!
 //! # The tip cap: a limit no book can enforce
 //!
@@ -821,7 +821,7 @@ pub const ASK_VALID_UNTIL_MS_ATTRIBUTE: &str = "ask_valid_until_ms";
 pub const EXPECTED_GAS_ATTRIBUTE: &str = "expected_gas";
 
 /// Static attribute holding what one swap's call adds to a transaction's gas limit, big-endian:
-/// 3,600,000, or 5,050,000 where a swap can take two lender steps and a lender it can reach is not
+/// 3,790,000, or 5,250,000 where a swap can take two lender steps and a lender it can reach is not
 /// Morpho Blue's, with more for a second lender on a pair, safety hooks and a tokenized stock, and
 /// twice that for a listing with a credit mode sent through the fallback router.
 /// An addition for the swap's call, not the transaction's limit, and it never covers the pool a

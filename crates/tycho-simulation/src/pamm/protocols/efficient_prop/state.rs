@@ -48,8 +48,8 @@ pub(super) const OWN_TOKENS_GAS: u64 = 91_000;
 /// The same on a listing with a credit mode, whose front reads more before it pays. Each is the
 /// least fill measured on its chain, less the 4,800 that one saves which takes all the pool holds
 /// and, where the receiver held none of the token, less 17,100: 117,667 on the same fork of
-/// Ethereum, 110,950 on a fork of BNB Chain, and 136,599 at a WETH/cbBTC pool by simulation on Base
-/// at block 76,929,740, where a buy on the live WETH/USDC pool used 226,969 in all. The other
+/// Ethereum, 110,950 on a fork of BNB Chain, and 136,599 at a test pool by simulation on Base at
+/// block 76,929,740, where a buy on the live WETH/USDC pool used 226,969 in all. The other
 /// chains take the least of these: on Arbitrum One's live pool a buy used 191,615 in all, what that
 /// chain charges for a transaction's data among it, and on Robinhood none was measured.
 pub(super) fn credit_direct_gas(chain: Chain) -> u64 {
@@ -106,13 +106,14 @@ pub(super) const fn hooks_gas(hooks: u64, routed: bool) -> u64 {
 pub(super) const FALLBACK_LENDER_QUOTE_GAS: u64 = 150_000;
 
 /// What one swap's call adds to a transaction's gas limit, named by every book
-/// (`gas_limit_addition`), where a swap takes at most one lender step: the dearest call measured
-/// needed 3,262,683 in all through the listing's door, a pledge freed at Venus on a copy of BNB
-/// Chain with that market's first price source late, and a tenth more. What was measured is the
-/// least limit the call fills under, so what each nested call holds back of the gas it is given is
-/// in it. See [`super::steps`] for what a second step, a second lender on a pair, safety hooks and
-/// a tokenized stock's checks add.
-pub(super) const GAS_LIMIT_ADDITION: u64 = 3_600_000;
+/// (`gas_limit_addition`), where a swap takes at most one lender step: what the dearest call needs
+/// in all through the listing's door, 3,429,373, and a tenth more. That is at Venus with its first
+/// price source late, and reckoned, with room for what reading a lender's account can take. The
+/// dearest measured, a pledge freed there on a copy of BNB Chain, needed 3,262,683. What was
+/// measured is the least limit the call fills under, so what each nested call holds back of the gas
+/// it is given is in it. See [`super::steps`] for what a second step, a second lender on a pair,
+/// safety hooks and a tokenized stock's checks add.
+pub(super) const GAS_LIMIT_ADDITION: u64 = 3_790_000;
 
 /// The moment a side stops quoting: on this process's monotonic clock, and the wall clock's Unix
 /// milliseconds it was set from. Two deadlines are equal where they name the same millisecond:

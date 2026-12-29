@@ -1,28 +1,30 @@
 //! Reads every listing door of one front over JSON-RPC, all at one block.
 //!
 //! A read is three JSON-RPC batches, one more where a credit listing may route (see
-//! [`DoorsReader::reaches`]) and one where a print lapses within the book's life (see
+//! [`DoorsReader::reaches`]), a small one beside it the first time a guarded source's lane is read
+//! (see [`DoorsReader::lane_holds`]) and one where a print lapses within the book's life (see
 //! [`DoorsReader::sample`]), each one HTTP request, or as many at once as its requests fill at
-//! [`REQUESTS_PER_BATCH`] in each. Where the listings are of several pools, each pool's doors are
-//! read in batches of their own after the first, and so is the door of each listing that borrows
-//! (see [`DoorsReader::by_pool`]). The first, at the latest block, reads the front proxy's EIP-1967
-//! implementation slot (no contract can read it for Multicall3) and runs `Multicall3.aggregate3`
-//! over the block's number, timestamp and chain id, the factory's `FRONT` and `DOOR_CODEHASH`, the
-//! front's `clock`, `CELL_CODEHASH` and `LANE_KIND`, on Base the milliseconds BaseTime answers,
-//! which that clock may read, the front's `doorView` for each listing the front's slot map names
-//! for an approved desk, and the words of that map which name them (see `finder.rs`). Each
-//! listing's door is the CREATE2 address, under the factory, of the door code hash the factory
-//! itself answered, and its maker's desk contract that, under the front, of the code hash the front
-//! answered, both computed here: no code hash is configured. The two that follow are pinned to that
-//! block's number. The second reads the implementation slot again, at that block, and each
-//! listing's words ([`RECORD_WORDS`]) from the front's storage, and asks each door with code for
-//! its front, listing and base and for the most each side fills (`quoteFillable`), each pool for
-//! how many lenders it has, and a credit listing's for its lender steps. The third asks each side's
-//! `quote` at the sizes sampled, at the block and again under block overrides at the end of the
-//! book's life, on a listing reading a guarded source at each block of its lane's hold, and on a
-//! listing that reads a price print, whether the door still fills each side's smallest and largest
-//! size at the last block of each second between (see [`DoorsReader::sample`]); it asks a guarded
-//! source's lane its hold the first time, and each listing's pool its code version, its compliance
+//! [`REQUESTS_PER_BATCH`] in each. Those of a listing that borrows ask its sizes in smaller batches
+//! at once (see [`Cadence::lender_parts`]). Where the listings are of several pools, each
+//! pool's doors are read in batches of their own after the first, and so is the door of each
+//! listing that borrows (see [`DoorsReader::by_pool`]). The first, at the latest block, reads the
+//! front proxy's EIP-1967 implementation slot (no contract can read it for Multicall3) and runs
+//! `Multicall3.aggregate3` over the block's number, timestamp and chain id, the factory's `FRONT`
+//! and `DOOR_CODEHASH`, the front's `clock`, `CELL_CODEHASH` and `LANE_KIND`, on Base the
+//! milliseconds BaseTime answers, which that clock may read, the front's `doorView` for each
+//! listing the front's slot map names for an approved desk, and the words of that map which name
+//! them (see `finder.rs`). Each listing's door is the CREATE2 address, under the factory, of the
+//! door code hash the factory itself answered, and its maker's desk contract that, under the front,
+//! of the code hash the front answered, both computed here: no code hash is configured. The two
+//! that follow are pinned to that block's number. The second reads the implementation slot again,
+//! at that block, and each listing's words ([`RECORD_WORDS`]) from the front's storage, and asks
+//! each door with code for its front, listing and base and for the most each side fills
+//! (`quoteFillable`), each pool for how many lenders it has, and a credit listing's for its lender
+//! steps. The third asks each side's `quote` at the sizes sampled, at the block and again under
+//! block overrides at the end of the book's life, on a listing reading a guarded source at each
+//! block of its lane's hold, and on a listing that reads a price print, whether the door still
+//! fills each side's smallest and largest size at the last block of each second between (see
+//! [`DoorsReader::sample`]); it asks each listing's pool its code version, its compliance
 //! hook, its safety hooks, how many tokens it has and its lenders at the block, and a credit
 //! listing's what it holds of the pair ([`pool_views`]). Calls to the doors may fail (a door
 //! refuses a size by reverting), so each is allowed to; the calls of a batch are split over several
@@ -66,7 +68,7 @@ use alloy::{
     transports::TransportError,
 };
 use futures::{
-    future::{join_all, pending, try_join_all, BoxFuture},
+    future::{join, join_all, pending, try_join_all, BoxFuture},
     stream, StreamExt,
 };
 use reqwest::Url;
@@ -83,7 +85,8 @@ use crate::{
             finder::ListingFinder,
             ladder::{FillPath, Ladder, LIMIT_MARGIN},
             overrides::{
-                endpoint_text, Cadence, NextBlock, NextBlockReader, TakenFrom, Wanted, SLOT_SECS,
+                endpoint_text, Cadence, NextBlock, NextBlockReader, Parts, TakenFrom, Wanted,
+                SLOT_SECS,
             },
             slots::{HeadWords, ListingSlots, SLOT_RULE},
             state::{
@@ -125,10 +128,9 @@ pub(super) const PRICE_WORD: u8 = 2;
 /// source, which a fill reads for its side's worst price over the prints its lane still holds.
 const GUARD_BIT: usize = 247;
 
-/// The longest a price lane of a storage build holds a replaced print, ms: sampled on the read that
-/// asks a guarded source's lane its `HOLD_MS()` and on every read where the lane refused, and the
-/// most sampled of what it answers, since anyone can register a lane (Stork Fast builder sources
-/// are unguarded).
+/// The longest a price lane of a storage build holds a replaced print, ms: sampled where a guarded
+/// source's lane refused its `HOLD_MS()`, and the most sampled of what it answers, since anyone can
+/// register a lane (Stork Fast builder sources are unguarded).
 const MAX_HOLD_MS: u64 = 2_000;
 
 /// A tied listing's scopes, its settings word's bits 228-231 read as one number
@@ -190,7 +192,8 @@ const MS_PRECOMPILE: Address = address!("000000000000000000000000000000000000007
 /// routed quote 563k to 684k, a refused one up to 740k, a plan 107k, so a full call of routed
 /// quotes is about 36M, inside the 50M most nodes grant an `eth_call` by default. A pool on a
 /// dearer lender may spend more: a chunk that runs out of the node's gas is asked again, each
-/// contract's calls apart (see [`DoorsReader::chunk_answers`]).
+/// contract's calls apart (see [`DoorsReader::chunk_answers`]). A listing that borrows may take
+/// fewer a call (see [`Cadence::lender_parts`]).
 pub(super) const CALLS_PER_MULTICALL: usize = 48;
 
 /// The most calls to one contract that aren't halved again where they run out of gas together:
@@ -941,17 +944,27 @@ impl FrontClock {
     }
 }
 
-/// The requests of one read, in JSON-RPC batches of at most [`REQUESTS_PER_BATCH`].
+/// The requests of one read, in JSON-RPC batches of at most [`REQUESTS_PER_BATCH`], and those that
+/// run a listing's lenders in batches of their own ([`Parts`]).
 struct Batches<'a> {
     client: ClientRef<'a>,
     full: Vec<BatchRequest<'a>>,
     open: BatchRequest<'a>,
     asked: usize,
+    parts: Vec<BatchRequest<'a>>,
+    asked_in_parts: usize,
 }
 
 impl<'a> Batches<'a> {
     fn new(client: ClientRef<'a>) -> Self {
-        Self { client, full: Vec::new(), open: BatchRequest::new(client), asked: 0 }
+        Self {
+            client,
+            full: Vec::new(),
+            open: BatchRequest::new(client),
+            asked: 0,
+            parts: Vec::new(),
+            asked_in_parts: 0,
+        }
     }
 
     /// The batch one more request is added to: a new one where the last is full.
@@ -967,10 +980,29 @@ impl<'a> Batches<'a> {
         &mut self.open
     }
 
+    /// The batch one more `eth_call` of `parts` is added to: a new one where the last holds as many
+    /// as one may.
+    fn for_one_more_of(&mut self, parts: Parts) -> &mut BatchRequest<'a> {
+        if self
+            .asked_in_parts
+            .is_multiple_of(parts.per_request)
+        {
+            self.parts
+                .push(BatchRequest::new(self.client));
+        }
+        self.asked_in_parts += 1;
+        let last = self.parts.len() - 1;
+        &mut self.parts[last]
+    }
+
     /// Sends them all at once, each an HTTP request of its own: none where nothing was asked.
     async fn send(self) -> Result<(), TransportError> {
         let open = (self.asked > 0).then_some(self.open);
-        let batches = self.full.into_iter().chain(open);
+        let batches = self
+            .full
+            .into_iter()
+            .chain(open)
+            .chain(self.parts);
         try_join_all(batches.map(BatchRequest::send)).await?;
         Ok(())
     }
@@ -1018,6 +1050,9 @@ struct Group {
     calls: Vec<Call3>,
     at: Option<At>,
     apart: Apart,
+    /// How its calls are dealt out where they run a listing's lenders. Else they go
+    /// [`CALLS_PER_MULTICALL`] to an `eth_call`, in the batch with the read's other requests.
+    parts: Option<Parts>,
 }
 
 /// Whether a contract whose calls alone pass the gas the node grants an `eth_call` has them read
@@ -1524,6 +1559,9 @@ pub(super) struct DoorsReader {
     /// How long one pool's doors are given to answer where the feed knows several pools: see
     /// [`Self::by_pool`].
     pub(super) pool_timeout: Duration,
+    /// How the calls that run a listing's lenders are dealt out, so that they are answered in that
+    /// time: see [`Cadence::lender_parts`].
+    pub(super) lender_parts: Parts,
     /// How long after a read's start the last of several pools' doors may answer, so that the
     /// poll is not cut while one of them hangs.
     pub(super) pools_within: Duration,
@@ -1575,6 +1613,7 @@ impl DoorsReader {
             next_request: Arc::default(),
             out_of_gas: Arc::default(),
             pool_timeout: Duration::from_secs(1),
+            lender_parts: Cadence::Slots.lender_parts(),
             pools_within: Duration::from_secs(2),
             slow: Arc::default(),
             first_pool: Arc::default(),
@@ -2460,7 +2499,7 @@ impl DoorsReader {
                 if spaced { Also::ImplementationAndHeads } else { Also::ImplementationAndHead };
             self.batch(
                 BlockId::number(number),
-                vec![Group { calls: calls.clone(), at: None, apart: Apart::No }],
+                vec![Group { calls: calls.clone(), at: None, apart: Apart::No, parts: None }],
                 &slots,
                 also,
                 None,
@@ -2477,7 +2516,12 @@ impl DoorsReader {
                 match self
                     .batch(
                         BlockId::hash_canonical(latest.hash),
-                        vec![Group { calls: calls.clone(), at: None, apart: Apart::No }],
+                        vec![Group {
+                            calls: calls.clone(),
+                            at: None,
+                            apart: Apart::No,
+                            parts: None,
+                        }],
                         &slots,
                         also,
                         None,
@@ -2692,10 +2736,10 @@ impl DoorsReader {
         let also = latest
             .filter(|_| self.chain == Chain::Bsc)
             .map_or(Also::Implementation, Also::ImplementationAndParentOf);
-        let mut groups = vec![Group { calls, at: None, apart: Apart::No }];
+        let mut groups = vec![Group { calls, at: None, apart: Apart::No, parts: None }];
         let prefetch = prefetch.unwrap_or_default();
         if !prefetch.calls.is_empty() {
-            groups.push(Group { calls: prefetch.calls, at: None, apart: Apart::No });
+            groups.push(Group { calls: prefetch.calls, at: None, apart: Apart::No, parts: None });
         }
         let (answers, approved_desks) = tokio::join!(
             self.batch(block, groups, &prefetch.slots, also, None, None),
@@ -3018,7 +3062,7 @@ impl DoorsReader {
         let BatchAnswers { groups, words, .. } = self
             .batch(
                 block,
-                vec![Group { calls, at, apart: Apart::OfAll }],
+                vec![Group { calls, at, apart: Apart::OfAll, parts: None }],
                 &slots
                     .iter()
                     .map(|slot| (self.front, *slot))
@@ -3296,8 +3340,7 @@ impl DoorsReader {
     /// hold ends at the latest `HOLD_MS` after the read: each size of both sides is also asked at
     /// every block after the read's through the first at or past that, kept at the least and
     /// dropped where it is refused at any; from there the price moves one way again. The lane's
-    /// `HOLD_MS` is asked in this request the first time its listing is read. That read samples
-    /// the longest a lane holds, 2 s, and so does every read where the lane refused.
+    /// `HOLD_MS` is known before the sizes are asked ([`Self::lane_holds`]).
     ///
     /// A listing that reads a price print (its fence kind PRINT or SESSION) fills only while the
     /// front takes that print, and no later print is assumed: past the print's window or the
@@ -3367,23 +3410,11 @@ impl DoorsReader {
         // A credit listing's route fills sizes its door's most-fillable read does not report:
         // each side that may route is first asked how far it reaches, at the read's block.
         let block = BlockId::number(clock.number);
-        let reaches = self
-            .reaches(doors, None, clock, block, None)
-            .await?;
-        // The holds of the guarded sources' lanes already asked, and the lanes to ask this read,
-        // which takes their hold as the longest a lane keeps.
-        let holds_ms = self
-            .holds_ms
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let lanes: Vec<Address> = doors
-            .iter()
-            .filter_map(|door| door.guarded_lane)
-            .filter(|lane| !holds_ms.contains_key(lane))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        // Neither is dropped where the other fails: a lane's answer is kept for the next poll.
+        let (reaches, holds_ms) =
+            join(self.reaches(doors, None, clock, block, None), self.lane_holds(doors, block))
+                .await;
+        let (reaches, holds_ms) = (reaches?, holds_ms?);
         // Per door and side: the sizes, its calls, and on a guarded source every block of the
         // lane's hold after the read's and the first past it: a print a post replaced at or before
         // the read prices the side there, worse for its taker, and from the hold's end on it pays
@@ -3415,19 +3446,15 @@ impl DoorsReader {
             .iter()
             .flat_map(|(_, calls, _)| calls.iter().cloned())
             .collect();
-        // The lanes not yet asked are asked their hold at the block, after every quote, and
-        // after them each door's pool its views.
+        // At the block each door's pool is asked its views, after every quote.
         let quotes = all.len();
         let at_block_calls = all
             .into_iter()
-            .chain(
-                lanes
-                    .iter()
-                    .map(|&lane| call(lane, HOLD_MSCall {}.abi_encode())),
-            )
             .chain(doors.iter().flat_map(pool_views))
             .collect();
-        let mut groups = vec![Group { calls: at_block_calls, at: None, apart: Apart::OfAll }];
+        let parts = self.parts(doors);
+        let mut groups =
+            vec![Group { calls: at_block_calls, at: None, apart: Apart::OfAll, parts }];
         // Per side, its place in the group of its life's end: the group and its first call there.
         let mut end_places = Vec::with_capacity(sides.len());
         let mut end_groups: BTreeMap<At, (usize, Vec<Call3>)> = BTreeMap::new();
@@ -3442,7 +3469,9 @@ impl DoorsReader {
         let end_count = end_groups.len();
         let mut end_groups: Vec<_> = end_groups
             .into_iter()
-            .map(|(at, (group, calls))| (group, Group { calls, at: Some(at), apart: Apart::OfAll }))
+            .map(|(at, (group, calls))| {
+                (group, Group { calls, at: Some(at), apart: Apart::OfAll, parts })
+            })
             .collect();
         end_groups.sort_by_key(|(group, _)| *group);
         groups.extend(
@@ -3467,7 +3496,7 @@ impl DoorsReader {
                 .iter()
                 .flat_map(|&i| sides[i].1.iter().cloned())
                 .collect();
-            groups.push(Group { calls, at: Some(*at), apart: Apart::OfAll });
+            groups.push(Group { calls, at: Some(*at), apart: Apart::OfAll, parts });
         }
         // Then one group a second of the life between the read and its end, asking every side
         // that reads a print for its smallest and its largest size: `probed[s]` is side `s`'s
@@ -3504,7 +3533,7 @@ impl DoorsReader {
         }
         let seconds = if probes.is_empty() { Vec::new() } else { clock.seconds_until(until_ms) };
         for at in &seconds {
-            groups.push(Group { calls: probes.clone(), at: Some(*at), apart: Apart::OfAll });
+            groups.push(Group { calls: probes.clone(), at: Some(*at), apart: Apart::OfAll, parts });
         }
         let BatchAnswers { groups: answers, .. } = self
             .batch(block, groups, &[], Also::Nothing, Some(clock), None)
@@ -3514,20 +3543,6 @@ impl DoorsReader {
             .next()
             .flatten()
             .unwrap_or_default();
-        for (lane, answer) in lanes.iter().zip(
-            at_block
-                .get(quotes..quotes + lanes.len())
-                .unwrap_or_default(),
-        ) {
-            // A lane that refuses is taken to hold for the longest, and is not asked again.
-            let hold_ms = decode::<HOLD_MSCall>(answer, "price lane's HOLD_MS")
-                .map_or(MAX_HOLD_MS, |ms| ms.saturating_to::<u64>())
-                .min(MAX_HOLD_MS);
-            self.holds_ms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(*lane, hold_ms);
-        }
         let at_ends: Vec<_> = answers
             .by_ref()
             .take(end_count)
@@ -3567,7 +3582,7 @@ impl DoorsReader {
         let mut pools = views_of(
             doors,
             at_block
-                .get(quotes + lanes.len()..)
+                .get(quotes..)
                 .unwrap_or_default(),
         );
         // Each side's answers in each group, by position: its quotes, then on a credit listing
@@ -3660,7 +3675,7 @@ impl DoorsReader {
                 .iter()
                 .flat_map(|&i| sides[i].1.iter().cloned())
                 .collect();
-            refine_groups.push(Group { calls, at: Some(*at), apart: Apart::OfSome });
+            refine_groups.push(Group { calls, at: Some(*at), apart: Apart::OfSome, parts });
         }
         let at_refine = if refine_groups.is_empty() {
             Vec::new()
@@ -3970,10 +3985,11 @@ impl DoorsReader {
             .collect();
         // Every side at each time the next block may carry, then the carrying sides at each
         // time the block after may.
+        let parts = self.parts(doors);
         let mut groups: Vec<_> = moments
             .next
             .iter()
-            .map(|&at| Group { calls: all.clone(), at: Some(at), apart: Apart::OfAll })
+            .map(|&at| Group { calls: all.clone(), at: Some(at), apart: Apart::OfAll, parts })
             .collect();
         let carries = !carried.is_empty();
         if carries {
@@ -3981,6 +3997,7 @@ impl DoorsReader {
                 calls: carried.clone(),
                 at: Some(at),
                 apart: Apart::OfAll,
+                parts,
             }));
         }
         let BatchAnswers { groups: answers, .. } = self
@@ -4385,6 +4402,58 @@ impl DoorsReader {
         all
     }
 
+    /// How the quotes of `doors` are dealt out: where one of them borrows, by
+    /// [`Self::lender_parts`], since each of its quotes runs its lenders. The others' share the
+    /// read's one batch.
+    fn parts(&self, doors: &[OpenDoor]) -> Option<Parts> {
+        doors
+            .iter()
+            .any(|door| door.credit)
+            .then_some(self.lender_parts)
+    }
+
+    /// How long the lane of each guarded source that `doors` read holds a replaced print, ms, by
+    /// the lane. A lane is asked its `HOLD_MS` once, in a small request of its own beside
+    /// [`Self::reaches`]: its answer is kept as it comes, whatever becomes of that one, and says at
+    /// how many blocks the sizes are asked. One that refuses is taken to hold for the longest and
+    /// isn't asked again. Where the request fails, so does the read.
+    async fn lane_holds(
+        &self,
+        doors: &[OpenDoor],
+        block: BlockId,
+    ) -> Result<BTreeMap<Address, u64>, FeedError> {
+        let held = || {
+            self.holds_ms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let known = held().clone();
+        let lanes: BTreeSet<Address> = doors
+            .iter()
+            .filter_map(|door| door.guarded_lane)
+            .filter(|lane| !known.contains_key(lane))
+            .collect();
+        let calls = lanes
+            .iter()
+            .map(|&lane| call(lane, HOLD_MSCall {}.abi_encode()))
+            .collect();
+        let group = Group { calls, at: None, apart: Apart::OfSome, parts: None };
+        let BatchAnswers { groups, .. } = self
+            .batch(block, vec![group], &[], Also::Nothing, None, None)
+            .await?;
+        let mut holds_ms = held();
+        for (lane, answer) in lanes
+            .iter()
+            .zip(groups.iter().flatten().flatten())
+        {
+            let hold_ms = decode::<HOLD_MSCall>(answer, "price lane's HOLD_MS")
+                .map_or(MAX_HOLD_MS, |ms| ms.saturating_to::<u64>())
+                .min(MAX_HOLD_MS);
+            holds_ms.insert(*lane, hold_ms);
+        }
+        Ok(holds_ms.clone())
+    }
+
     /// How far each side of each of `doors` reaches, the bid then the ask, at the next block
     /// `target` under `state`, or at `block` itself where neither is given (a chain whose words
     /// stand in storage): zero for every side but a credit listing's.
@@ -4443,7 +4512,7 @@ impl DoorsReader {
         let BatchAnswers { groups, .. } = self
             .batch(
                 block,
-                vec![Group { calls, at: target, apart: Apart::OfSome }],
+                vec![Group { calls, at: target, apart: Apart::OfSome, parts: self.parts(doors) }],
                 &[],
                 Also::Nothing,
                 Some(clock),
@@ -4520,7 +4589,8 @@ impl DoorsReader {
     /// Sends `groups` at `block` as `aggregate3` calls, every call allowed to fail, in one JSON-RPC
     /// batch or, past [`REQUESTS_PER_BATCH`], several at once, with reads of the storage `slots`
     /// (account and slot) at the block and, when `also` asks it, of the front's implementation
-    /// slot, checked against the caller's list before any answer is looked at.
+    /// slot, checked against the caller's list before any answer is looked at. A group with
+    /// [`Parts`] goes in batches of its own beside them.
     ///
     /// Each `aggregate3` of a group under a block override starts with Multicall3's block number
     /// and timestamp and the front's millisecond source, read under it, from which `clock` computes
@@ -4643,10 +4713,12 @@ impl DoorsReader {
             let mut waiters = Vec::new();
             // Under an override, each chunk starts with its own reads of the front's clock.
             let checks = if group.at.is_some() { self.override_checks(clock) } else { Vec::new() };
-            for chunk in group
-                .calls
-                .chunks(CALLS_PER_MULTICALL - checks.len())
-            {
+            for chunk in group.calls.chunks(
+                group
+                    .parts
+                    .map_or(CALLS_PER_MULTICALL, |parts| parts.calls) -
+                    checks.len(),
+            ) {
                 let mut chunk = chunk.to_vec();
                 chunk.splice(0..0, checks.iter().cloned());
                 let input: AlloyBytes = aggregate3Call { calls: chunk.clone() }
@@ -4659,7 +4731,7 @@ impl DoorsReader {
                     waiters.push(SentChunk::Kept(answers));
                     continue;
                 }
-                let waiter = self.add_aggregate(&mut batch, input, block, group.at, state)?;
+                let waiter = self.add_aggregate(&mut batch, input, block, group, state)?;
                 raws.push(self.chunk_answers(waiter, chunk, checks.len(), block, group, state));
                 waiters.push(SentChunk::Sent(key));
             }
@@ -4899,21 +4971,25 @@ impl DoorsReader {
         }
     }
 
-    /// Adds to `batch` an `aggregate3` of calldata `input` at `block`, or where `at` is given
-    /// under its block override and the state override `state`, else that of its sub-second.
+    /// Adds to `batch` an `aggregate3` of `group`'s, of calldata `input`, at `block`, or where the
+    /// group is asked at another moment under its block override and the state override `state`,
+    /// else that of its sub-second.
     fn add_aggregate(
         &self,
         batch: &mut Batches<'_>,
         input: AlloyBytes,
         block: BlockId,
-        at: Option<At>,
+        group: &Group,
         state: Option<&serde_json::Value>,
     ) -> Result<Waiter<AlloyBytes>, FeedError> {
         let request = TransactionRequest::default()
             .to(MULTICALL3_ADDRESS)
             .input(TransactionInput::new(input));
-        let batch = batch.for_one_more();
-        match at {
+        let batch = match group.parts {
+            Some(parts) => batch.for_one_more_of(parts),
+            None => batch.for_one_more(),
+        };
+        match group.at {
             None => batch.add_call::<_, AlloyBytes>("eth_call", &(request, block)),
             Some(at) => batch.add_call::<_, AlloyBytes>(
                 "eth_call",
@@ -4937,8 +5013,9 @@ impl DoorsReader {
     ///
     /// Where a chunk of a group asked [`Group::apart`] ran out of the gas the node grants an
     /// `eth_call`, one answer to each run of calls to one contract instead, each asked again after
-    /// the same reads in an `aggregate3` of its own, all in one more JSON-RPC batch: a listing
-    /// whose door costs that much takes no other listing's answers with it. A run that runs out
+    /// the same reads in an `aggregate3` of its own, all in one more JSON-RPC batch, or dealt out
+    /// as the group's [`Parts`] say: a listing whose door costs that much takes no other listing's
+    /// answers with it. A run that runs out
     /// again is asked in halves, a batch for each halving, down to [`LEAST_PART`] calls. What runs
     /// out even so is out of gas on its own, and is warned of the first time.
     async fn chunk_answers(
@@ -4973,7 +5050,7 @@ impl DoorsReader {
                     let input = aggregate3Call { calls: [checks, part].concat() }
                         .abi_encode()
                         .into();
-                    asked.push(self.add_aggregate(&mut batch, input, block, group.at, state)?);
+                    asked.push(self.add_aggregate(&mut batch, input, block, group, state)?);
                     kept.push((part, None));
                 }
             }
@@ -7180,7 +7257,7 @@ mod tests {
         assert!(!scan.accepts(StepDesc { venue_id: 2, ..step }));
         assert!(scan.holes());
         // A swap can read Aave V3's market beside the one it takes.
-        assert_eq!(scan.limit(Some(no_multi)), 5_050_000 + 380_000);
+        assert_eq!(scan.limit(Some(no_multi)), 5_250_000 + 600_000);
         assert_eq!(scan.route_gas, Some(420_000));
         assert!(!scan.incomplete);
         assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue, VenueKind::AaveV3]);
@@ -7206,7 +7283,7 @@ mod tests {
                 assert_eq!(sole.route_gas, None);
                 assert!(!sole.incomplete);
                 assert!(sole.reachable_kinds.is_empty());
-                assert_eq!(sole.limit(Some(no_multi)), 3_600_000);
+                assert_eq!(sole.limit(Some(no_multi)), 3_790_000);
 
                 let mixed = [
                     shut,
@@ -7224,7 +7301,7 @@ mod tests {
                 assert!(!scan.holes());
                 assert_eq!(scan.venues, vec![None, Some(VenueKind::MorphoBlue)]);
                 assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue]);
-                assert_eq!(scan.limit(Some(multi)), 3_600_000);
+                assert_eq!(scan.limit(Some(multi)), 3_790_000);
             }
         }
         let mixed = [
@@ -7238,8 +7315,8 @@ mod tests {
             let lista = success.then_some(VenueKind::ListaMoolah);
             assert_eq!(scan.venues, vec![lista, Some(VenueKind::MorphoBlue)]);
             assert_eq!(scan.incomplete, !success);
-            assert_eq!(scan.limit(Some(no_multi)), 5_050_000);
-            assert_eq!(scan.limit(None), 5_050_000);
+            assert_eq!(scan.limit(Some(no_multi)), 5_250_000);
+            assert_eq!(scan.limit(None), 5_250_000);
         }
     }
 }

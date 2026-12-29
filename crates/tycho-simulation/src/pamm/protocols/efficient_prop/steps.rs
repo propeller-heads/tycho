@@ -89,15 +89,15 @@ const MORPHO_ON_ETHEREUM: Steps = [474_596, 477_872, 422_673, 543_193, 554_001];
 /// 528,200.
 const MORPHO: Steps = [422_435, 421_374, 390_859, 459_857, 458_862];
 
-/// Aave V3, the WETH/USDC and WETH/cbBTC pools on Base's state, at the pool itself.
+/// Aave V3, the WETH/USDC pool and a test pool on Base's state, at the pool itself.
 const AAVE: Steps = [727_533, 692_421, 696_611, 759_338, 678_060];
 
 /// Venus's core pool, the USDC/USDT pool on copies of BNB Chain (from block 140,838,285 on):
-/// 1,384,647, 1,318,914, 1,328,500, 1,765,284 and 1,539,578, less the 65,105 that a cheaper build
-/// of the pool's lender adapter saves on a payback or a release and the 62,000 on a loan.
+/// 1,384,647, 1,318,914, 1,328,500, 1,765,284 and 1,539,578, less 65,105 on a payback or a release
+/// and 62,000 on a loan, so each lies a little under today's cost.
 const VENUS: Steps = [1_319_542, 1_253_809, 1_263_395, 1_703_284, 1_477_578];
 
-/// Lista's Moolah, a new BTCB pool on a copy of BNB Chain at block 141,268,331, at the pool itself,
+/// Lista's Moolah, a test pool on a copy of BNB Chain at block 141,268,331, at the pool itself,
 /// with a test price that costs it about 21,600 to read.
 const LISTA: Steps = [710_883, 672_972, 655_301, 782_312, 732_096];
 
@@ -130,7 +130,7 @@ const AAVE_PAIRS: Pairs = &[
 ];
 
 /// Two steps at Venus, the USDC/USDT pool on a copy of BNB Chain: 2,520,168, 2,661,706, 2,550,505
-/// and 2,205,964, each less the 105,198 that a cheaper build of the lender adapter saves on both.
+/// and 2,205,964, each less 105,198, so they too lie a little under today's cost.
 const VENUS_PAIRS: Pairs = &[
     (StepOp::RepayFullAndFree, StepOp::BorrowFirst, 2_414_970),
     (StepOp::FreeZeroDebtPledge, StepOp::BorrowFirst, 2_556_508),
@@ -142,7 +142,7 @@ const VENUS_PAIRS: Pairs = &[
 /// least gas a fill with both was measured to cost, in the terms of [`Steps`].
 type MixedPairs = &'static [((StepOp, VenueKind), (StepOp, VenueKind), u64)];
 
-/// Two steps with Morpho Blue and Aave V3 on one pair, at a WETH/cbBTC pool on a copy of Base at
+/// Two steps with Morpho Blue and Aave V3 on one pair, at a test pool on a copy of Base at
 /// block 76,744,801, at the pool itself, each lender used before.
 const MORPHO_AND_AAVE: MixedPairs = {
     use StepOp::{BorrowFirst, FreeZeroDebtPledge, RepayFullAndFree};
@@ -165,20 +165,22 @@ const SECOND_STEP_GAS: u64 = 115_000;
 
 /// A swap that the pool pays from its own tokens after it read its lender (`path == 2`), as near
 /// the end of those tokens. The least such fill cost 794,376 at Venus, on a copy of BNB Chain with
-/// new loans shut, 441,428 at Aave V3, for WETH/cbBTC on Base's state, and 421,188 at Lista, on a
-/// copy of BNB Chain. The first two leave room for a cheaper build of the adapter and a cheaper
-/// pair of tokens. At Morpho Blue it is charged as if no lender were read. Once a loan is paid back
-/// and new loans are shut the pool can name this path with a lender it doesn't read, and the fill
-/// then costs less than it is charged.
+/// new loans shut, 441,428 at Aave V3, at a test pool on Base's state, and 421,188 at Lista, on a
+/// copy of BNB Chain. The first two leave room for a pair of tokens that is cheaper to read. At
+/// Morpho Blue it is charged as if no lender were read. Once a loan is paid back and new loans are
+/// shut the pool can name this path with a lender it doesn't read, and the fill then costs less
+/// than it is charged.
 const VENUS_READ_GAS: u64 = 780_000;
 const AAVE_READ_GAS: u64 = 410_000;
 const LISTA_READ_GAS: u64 = 420_000;
 
 /// `gas_limit_addition` where a swap can take two lender steps and a lender it can reach isn't
-/// Morpho Blue's: the dearest one, a pledge freed and a first loan at Venus with its first price
-/// source late, needed 4,572,851 in all through the listing's door, on a copy of BNB Chain, and a
-/// tenth more. Two steps at Morpho Blue needed less than 1,200,000 and take [`GAS_LIMIT_ADDITION`].
-pub(super) const TWO_STEP_GAS_LIMIT: u64 = 5_050_000;
+/// Morpho Blue's: what the dearest needs in all through the listing's door, 4,761,092, and a tenth
+/// more. That is a pledge freed and a first loan at Venus with its first price source late,
+/// reckoned with room for what reading a lender's account can take. On a copy of BNB Chain it
+/// needed 4,572,851. Two steps at Morpho Blue needed less than 1,200,000, are reckoned at 1,607,619
+/// so, and take [`GAS_LIMIT_ADDITION`].
+pub(super) const TWO_STEP_GAS_LIMIT: u64 = 5_250_000;
 
 /// Mask of every defined non-zero bit in the 256-bit `swapSteps` word.
 /// Trailing zero bytes of `step1` (`56..63`) and `step2` (`88..95`) plus reserved bits
@@ -322,11 +324,15 @@ impl VenueKind {
         }
     }
 
-    /// What reading a second lender of this kind on a pair adds to a swap's gas limit.
+    /// What reading a second lender of this kind on a pair adds to a swap's gas limit, with room
+    /// for what reading its account can take: 150,000 is reckoned at Morpho Blue and 555,100 at
+    /// Aave V3. With it the limit holds what a swap needs, and a tenth more, that takes a loan at
+    /// each of two lenders on one side of a pair with many of them and a debt cap. At a second
+    /// account at Venus it holds the need alone.
     pub(super) const fn read_gas_limit(self) -> u64 {
         match self {
-            Self::MorphoBlue => 90_000,
-            Self::AaveV3 => 380_000,
+            Self::MorphoBlue => 165_000,
+            Self::AaveV3 => 600_000,
             Self::ListaMoolah | Self::AaveV4(_) => 850_000,
             Self::VenusCore | Self::MorphoProof | Self::Unknown(_) => 1_370_000,
         }
@@ -1811,11 +1817,35 @@ mod tests {
             assert_eq!(gas_limit_addition(2, &[morpho, kind]), two);
         }
         assert_eq!(gas_limit_addition(2, &[]), TWO_STEP_GAS_LIMIT);
-        assert_eq!((GAS_LIMIT_ADDITION, TWO_STEP_GAS_LIMIT), (3_600_000, 5_050_000));
-        // The least limits measured, at Venus with one step and two, and at Morpho Blue with two.
-        const { assert!(GAS_LIMIT_ADDITION * 10 >= 3_262_683 * 11) };
-        const { assert!(TWO_STEP_GAS_LIMIT * 10 >= 4_572_851 * 11) };
-        const { assert!(GAS_LIMIT_ADDITION * 10 >= 1_200_000 * 11) };
+        assert_eq!((GAS_LIMIT_ADDITION, TWO_STEP_GAS_LIMIT), (3_790_000, 5_250_000));
+        // What the dearest calls need, reckoned with room for what reading a lender's account can
+        // take: at Venus with one step and two, and at Morpho Blue with two. The first two were
+        // measured at 3,262,683 and 4,572,851.
+        const { assert!(GAS_LIMIT_ADDITION * 10 >= 3_429_373 * 11) };
+        const { assert!(TWO_STEP_GAS_LIMIT * 10 >= 4_761_092 * 11) };
+        const { assert!(GAS_LIMIT_ADDITION * 10 >= 1_607_619 * 11) };
+        // The same for a pair with many lenders and a debt cap where one side has several of them:
+        // the lenders read beside the cheapest once a pair, and the need of two steps.
+        let aave = VenueKind::AaveV3;
+        for (one_step, beside, needed) in [
+            (true, vec![morpho], 2_502_151),
+            (true, vec![morpho; 9], 3_721_198),
+            (false, vec![aave], 3_668_365),
+            (false, vec![aave; 2], 4_232_276),
+            (false, vec![venus], 5_302_456),
+        ] {
+            let limit = if one_step { GAS_LIMIT_ADDITION } else { TWO_STEP_GAS_LIMIT };
+            let reads: u64 = beside
+                .iter()
+                .map(|kind| kind.read_gas_limit())
+                .sum();
+            assert!((limit + reads) * 10 >= needed * 11, "{beside:?} beside another");
+        }
+        // A second account at Venus on one side: the need, without the whole tenth.
+        assert!(TWO_STEP_GAS_LIMIT + venus.read_gas_limit() >= 6_317_989);
+        // What one more lender's read is reckoned at. Aave V3's holds it without the whole tenth.
+        assert!(morpho.read_gas_limit() * 10 >= 150_000 * 11);
+        assert!(aave.read_gas_limit() >= 555_100);
 
         assert_eq!(checks_gas_limit(0, false, 2, &[venus]), 0);
         assert_eq!(checks_gas_limit(1, false, 2, &[]), 330_000);

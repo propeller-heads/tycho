@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy::{
@@ -1510,6 +1510,51 @@ pub(super) struct FakeNode {
     pub hung_doors: Vec<u32>,
     /// The listings whose doors' requests the node refuses at once, as a rate limit does.
     pub refused_doors: Vec<u32>,
+    /// How long the node takes over each call its `eth_call`s hold, those of one request one after
+    /// the other.
+    pub call_time: Duration,
+    /// Where set, the node runs the requests one after the other too, and is busy until then. Else
+    /// it runs them side by side.
+    pub busy_until: Option<Arc<Mutex<Instant>>>,
+    /// Of each request that asks a door for a quote, in order, how many calls each of its
+    /// `eth_call`s held.
+    pub quote_requests: Arc<Mutex<Vec<Vec<usize>>>>,
+    /// The one request that the node answers in another way.
+    pub once: Arc<Mutex<Option<Once>>>,
+}
+
+/// One request that a node answers late or not at all.
+#[derive(Clone, Debug)]
+pub(super) struct Once {
+    /// What it holds, all of these, in hex.
+    pub holds: Vec<String>,
+    /// How many such requests go before it.
+    pub skip: usize,
+    /// How long the node takes over it, or `None` where it refuses it, as a rate limit does.
+    pub takes: Option<Duration>,
+}
+
+/// The calls of an `eth_call` of Multicall3's `aggregate3`.
+fn calls_in(request: &serde_json::Value) -> Vec<Call3> {
+    let input = request["params"][0]["input"]
+        .as_str()
+        .or_else(|| request["params"][0]["data"].as_str())
+        .unwrap();
+    aggregate3Call::abi_decode(&alloy::primitives::hex::decode(input).unwrap())
+        .unwrap()
+        .calls
+}
+
+/// The calls of each `eth_call` of `request`.
+fn calls_of(request: &MockRequest) -> Vec<Vec<Call3>> {
+    let request: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+    request
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|request| request["method"] == "eth_call")
+        .map(calls_in)
+        .collect()
 }
 
 /// The fake front's clock, as `PropAMMClock.read` reads it, and the chain's blocks: in its mode 2
@@ -1794,6 +1839,10 @@ impl FakeNode {
             views_asked: Arc::default(),
             hung_doors: Vec::new(),
             refused_doors: Vec::new(),
+            call_time: Duration::ZERO,
+            busy_until: None,
+            quote_requests: Arc::default(),
+            once: Arc::default(),
         }
     }
 
@@ -1920,12 +1969,53 @@ impl FakeNode {
         if asks_one_of(&self.refused_doors) {
             return ("429 Too Many Requests", String::new()).into();
         }
-        let hangs = asks_one_of(&self.hung_doors);
-        MockResponse {
-            status: "200 OK",
-            body: self.answer(request),
-            delay: if hangs { Duration::from_secs(60) } else { Duration::ZERO },
+        let once = {
+            let mut once = self.once.lock().unwrap();
+            let meets = once.as_ref().is_some_and(|once| {
+                once.holds
+                    .iter()
+                    .all(|held| request.body.contains(held))
+            });
+            match once.as_mut() {
+                Some(once) if meets && once.skip > 0 => {
+                    once.skip -= 1;
+                    None
+                }
+                Some(_) if meets => once.take(),
+                Some(_) | None => None,
+            }
+        };
+        if once
+            .as_ref()
+            .is_some_and(|once| once.takes.is_none())
+        {
+            return ("429 Too Many Requests", String::new()).into();
         }
+        let held = calls_of(request);
+        let runs =
+            self.call_time * u32::try_from(held.iter().map(Vec::len).sum::<usize>()).unwrap();
+        if held.iter().flatten().any(|call| {
+            call.callData
+                .starts_with(&quoteCall::SELECTOR)
+        }) {
+            self.quote_requests
+                .lock()
+                .unwrap()
+                .push(held.iter().map(Vec::len).collect());
+        }
+        let hangs = asks_one_of(&self.hung_doors);
+        let delay = if hangs {
+            Duration::from_secs(60)
+        } else if let Some(busy_until) = &self.busy_until {
+            let mut until = busy_until.lock().unwrap();
+            let now = Instant::now();
+            *until = now.max(*until) + runs;
+            *until - now
+        } else {
+            once.and_then(|once| once.takes)
+                .unwrap_or(runs)
+        };
+        MockResponse { status: "200 OK", body: self.answer(request), delay }
     }
 
     /// Answers one request or a batch of them, each by its method.
@@ -2308,14 +2398,7 @@ impl FakeNode {
                 }
             };
         }
-        let input = request["params"][0]["input"]
-            .as_str()
-            .or_else(|| request["params"][0]["data"].as_str())
-            .unwrap();
-        let input = alloy::primitives::hex::decode(input).unwrap();
-        let calls = aggregate3Call::abi_decode(&input)
-            .unwrap()
-            .calls;
+        let calls = calls_in(request);
         assert!(calls.len() <= super::reader::CALLS_PER_MULTICALL);
         self.calls
             .fetch_add(calls.len(), Ordering::SeqCst);
