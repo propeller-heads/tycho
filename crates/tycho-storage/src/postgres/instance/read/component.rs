@@ -1314,4 +1314,75 @@ mod tests {
         assert_eq!(external_ids(&found), vec!["c"]);
         assert_eq!(total, Some(1));
     }
+
+    async fn component_protocol_systems(
+        gateway: &PostgresGatewayNew,
+        conn: &mut AsyncPgConnection,
+        chain: Chain,
+        ids: &[&str],
+    ) -> Result<HashMap<String, String>, StorageError> {
+        gateway
+            .get_component_protocol_systems(&chain, ids, conn)
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_component_protocol_systems_read_active_instances_only() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+        db_fixtures::insert_instance_component(&mut conn, s.curve, "a", &[b("0x01")]).await;
+        db_fixtures::insert_instance_component(&mut conn, s.uniswap_v4, "u", &[b("0x02")]).await;
+        let gone =
+            db_fixtures::insert_instance_component(&mut conn, s.curve, "gone", &[b("0x03")]).await;
+        diesel::update(tycho::protocol_component::table.find((s.curve, gone)))
+            .set(tycho::protocol_component::deleted_at.eq(chrono::Utc::now().naive_utc()))
+            .execute(&mut conn)
+            .await
+            .expect("deleting the component failed");
+        let ready = db_fixtures::insert_instance(&mut conn, s.curve_system_id, "0.0.2").await;
+        db_fixtures::insert_instance_component(&mut conn, ready, "old", &[b("0x04")]).await;
+
+        let systems = component_protocol_systems(
+            &s.gateway,
+            &mut conn,
+            Chain::Ethereum,
+            &["a", "u", "gone", "old", "unknown"],
+        )
+        .await
+        .expect("reading the protocol systems failed");
+
+        assert_eq!(
+            systems,
+            HashMap::from([
+                ("a".to_string(), "vm:curve".to_string()),
+                ("u".to_string(), "uniswap_v4".to_string()),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_component_protocol_systems_pick_the_higher_instance() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+        assert!(s.uniswap_v4 > s.curve, "the setup creates uniswap_v4 after vm:curve");
+        for instance in [s.uniswap_v4, s.curve] {
+            db_fixtures::insert_instance_component(&mut conn, instance, "both", &[b("0x01")]).await;
+        }
+
+        let systems = component_protocol_systems(&s.gateway, &mut conn, Chain::Ethereum, &["both"])
+            .await
+            .expect("reading the protocol systems failed");
+
+        assert_eq!(systems, HashMap::from([("both".to_string(), "uniswap_v4".to_string())]));
+    }
+
+    #[tokio::test]
+    async fn test_component_protocol_systems_of_unknown_chain_is_not_found() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+
+        let result = component_protocol_systems(&s.gateway, &mut conn, Chain::Base, &["a"]).await;
+
+        assert!(matches!(result, Err(StorageError::NotFound(..))), "{result:?}");
+    }
 }
