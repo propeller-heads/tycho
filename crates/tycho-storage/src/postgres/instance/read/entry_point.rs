@@ -1196,4 +1196,85 @@ mod tests {
         let StorageError::DecodeError(msg) = &err else { panic!("{err:?}") };
         assert!(msg.contains(EXTERNAL_ID), "{msg}");
     }
+
+    const TOTAL_SUPPLY_ID: &str = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2:totalSupply()";
+
+    async fn load_results(
+        gateway: &PostgresGatewayNew,
+        conn: &mut AsyncPgConnection,
+        instance: InstanceId,
+        entry_points: &[&str],
+    ) -> HashMap<EntryPointId, HashMap<TracingParams, TracingResult>> {
+        let entry_points = entry_points
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let rows = gateway
+            .load_tracing_result_rows(instance, &entry_points, conn)
+            .await
+            .unwrap();
+        decode_tracing_results(rows).unwrap()
+    }
+
+    /// The results of each entry point: `(params version, result slot)`.
+    fn results(
+        entry_points: &[(&str, &[(u8, u8)])],
+    ) -> HashMap<EntryPointId, HashMap<TracingParams, TracingResult>> {
+        entry_points
+            .iter()
+            .map(|(entry_point, results)| {
+                let by_params = results
+                    .iter()
+                    .map(|&(params, slot)| (tracing_params(params), tracing_result(slot)))
+                    .collect();
+                (entry_point.to_string(), by_params)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_load_tracing_results_reads_only_the_given_instance() {
+        let mut conn = instance_test_connection().await;
+        let gateway = setup(&mut conn).await;
+        let (active, inactive, other) = instances(&mut conn).await;
+        let both = [EXTERNAL_ID, TOTAL_SUPPLY_ID];
+
+        let of_active = load_results(&gateway, &mut conn, active, &both).await;
+        let of_inactive = load_results(&gateway, &mut conn, inactive, &both).await;
+        let of_other = load_results(&gateway, &mut conn, other, &both).await;
+
+        // The params of "totalSupply()" in the active instance have no result: no entry.
+        assert_eq!(of_active, results(&[(EXTERNAL_ID, &[(0, 1), (1, 2)])]));
+        assert_eq!(
+            of_inactive,
+            results(&[(EXTERNAL_ID, &[(0, 7), (1, 8)]), (TOTAL_SUPPLY_ID, &[(1, 7)])])
+        );
+        assert_eq!(of_other, results(&[(EXTERNAL_ID, &[(0, 3)])]));
+    }
+
+    #[tokio::test]
+    async fn test_load_tracing_results_reads_only_the_requested_entry_points() {
+        let mut conn = instance_test_connection().await;
+        let gateway = setup(&mut conn).await;
+        let (_, inactive, _) = instances(&mut conn).await;
+
+        let requested = load_results(&gateway, &mut conn, inactive, &[TOTAL_SUPPLY_ID]).await;
+        let unknown = load_results(&gateway, &mut conn, inactive, &["unknown"]).await;
+        let none = load_results(&gateway, &mut conn, inactive, &[]).await;
+
+        assert_eq!(requested, results(&[(TOTAL_SUPPLY_ID, &[(1, 7)])]));
+        assert_eq!(unknown, HashMap::new());
+        assert_eq!(none, HashMap::new());
+    }
+
+    #[test]
+    fn decode_tracing_results_rejects_malformed_data() {
+        for (params, result) in [(None, result_json()), (Some(params_json()), "[".to_string())] {
+            let rows =
+                vec![(EXTERNAL_ID.to_string(), EntryPointTracingType::RpcTracer, params, result)];
+            let err = decode_tracing_results(rows).unwrap_err();
+            let StorageError::DecodeError(msg) = &err else { panic!("{err:?}") };
+            assert!(msg.contains(EXTERNAL_ID), "{msg}");
+        }
+    }
 }
