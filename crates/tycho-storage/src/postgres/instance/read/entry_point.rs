@@ -13,7 +13,7 @@ use tycho_common::{
             self, EntryPointWithTracingParams, RPCTracerParams, TracedEntryPoints, TracingParams,
             TracingResult,
         },
-        ComponentId, PaginationParams,
+        ComponentId, EntryPointId, PaginationParams,
     },
     storage::{EntryPointFilter, StorageError, WithTotal},
 };
@@ -52,6 +52,9 @@ pub struct EntryPointTracingParamsRows {
     pub total: Option<i64>,
     pub rows: Vec<EntryPointTracingParamsRow>,
 }
+
+/// An entry point id, the tracing type and tracing params JSON of a result, and the result JSON.
+pub type TracingResultRow = (String, EntryPointTracingType, Option<String>, String);
 
 impl PostgresGatewayNew {
     /// Loads the traced entry point rows of the components of the active instance of
@@ -288,6 +291,47 @@ impl PostgresGatewayNew {
         Ok(EntryPointTracingParamsRows { total, rows })
     }
 
+    /// Loads the tracing results of `entry_points` stored in `instance`, one row per traced
+    /// params. Params without a result have no row.
+    ///
+    /// The JSON columns are loaded as text: use [`decode_tracing_results`] to parse them, after
+    /// the connection is back in the pool.
+    #[instrument(skip_all, fields(%instance))]
+    pub(crate) async fn load_tracing_result_rows(
+        &self,
+        instance: InstanceId,
+        entry_points: &HashSet<EntryPointId>,
+        conn: &mut AsyncPgConnection,
+    ) -> Result<Vec<TracingResultRow>, StorageError> {
+        use entry_point as ep;
+        use entry_point_tracing_params as eptp;
+        use entry_point_tracing_result as eptr;
+
+        let rows = eptr::table
+            .inner_join(
+                eptp::table.on(eptr::instance_id
+                    .eq(eptp::instance_id)
+                    .and(eptr::entry_point_tracing_params_id.eq(eptp::id))),
+            )
+            .inner_join(
+                ep::table.on(eptp::instance_id
+                    .eq(ep::instance_id)
+                    .and(eptp::entry_point_id.eq(ep::id))),
+            )
+            .filter(eptr::instance_id.eq(instance))
+            .filter(ep::external_id.eq_any(entry_points.iter().collect::<Vec<_>>()))
+            .select((
+                ep::external_id,
+                eptp::tracing_type,
+                eptp::data.cast::<Nullable<Text>>(),
+                eptr::detection_data.cast::<Text>(),
+            ))
+            .load::<TracingResultRow>(conn)
+            .await
+            .map_err(|err| storage_error_from_diesel(err, "TracingResult", "None", None))?;
+        Ok(rows)
+    }
+
     /// Checks that `instance` is an instance of `protocol_system`.
     ///
     /// `NotFound` for an unknown protocol system or instance, `Unexpected` when `instance` belongs
@@ -396,6 +440,29 @@ pub fn decode_entry_point_tracing_params(
             .insert(EntryPointWithTracingParams::new(entry_point.into(), params));
     }
     Ok(WithTotal { entity: entry_points, total: rows.total })
+}
+
+/// Decodes tracing result rows into the results of each entry point, by tracing params.
+///
+/// Missing or malformed params, and malformed results, return `StorageError::DecodeError`.
+#[instrument(skip_all)]
+pub fn decode_tracing_results(
+    rows: Vec<TracingResultRow>,
+) -> Result<HashMap<EntryPointId, HashMap<TracingParams, TracingResult>>, StorageError> {
+    let mut results: HashMap<EntryPointId, HashMap<TracingParams, TracingResult>> = HashMap::new();
+    for (entry_point, tracing_type, params, result) in rows {
+        let params = decode_tracing_params(tracing_type, params, &entry_point)?;
+        let result = serde_json::from_str::<TracingResult>(&result).map_err(|e| {
+            StorageError::DecodeError(format!(
+                "Failed to deserialize TracingResult for entry point {entry_point}: {e}"
+            ))
+        })?;
+        results
+            .entry(entry_point)
+            .or_default()
+            .insert(params, result);
+    }
+    Ok(results)
 }
 
 /// Decode traced entry point rows into the traced entry points of each component.
