@@ -262,12 +262,13 @@ async fn create(
 mod tests {
     use diesel::{prelude::*, sql_query, sql_types::Text};
     use diesel_async::{AsyncPgConnection, RunQueryDsl};
+    use rstest::rstest;
     use tycho_common::storage::StorageError;
 
-    use super::ensure_instance;
+    use super::{ensure_instance, plan, plan_instance, EnsuredInstance, InstancePlan, Stored};
     use crate::postgres::{
         db_fixtures,
-        instance::{orm::InstanceStatus, schema::tycho::protocol_instance},
+        instance::{orm::InstanceStatus, schema::tycho::protocol_instance, InstanceId},
         schema,
         testing::instance_test_connection,
     };
@@ -278,22 +279,73 @@ mod tests {
         tablename: String,
     }
 
-    /// A test connection with the protocol system `vm:curve` stored.
-    async fn setup() -> AsyncPgConnection {
+    /// A test connection with the protocol system `vm:curve` stored, and its id.
+    async fn setup() -> (AsyncPgConnection, i64) {
         let mut conn = instance_test_connection().await;
-        db_fixtures::insert_protocol_system(&mut conn, "vm:curve".to_string()).await;
-        conn
+        let system = db_fixtures::insert_protocol_system(&mut conn, "vm:curve".to_string()).await;
+        (conn, system)
+    }
+
+    /// The stored writer epoch, which these tests pass as the claimed one.
+    async fn stored_epoch(conn: &mut AsyncPgConnection) -> i64 {
+        schema::writer_epoch::table
+            .select(schema::writer_epoch::epoch)
+            .get_result(conn)
+            .await
+            .unwrap()
+    }
+
+    async fn active_instance(conn: &mut AsyncPgConnection, system: &str) -> Option<InstanceId> {
+        schema::protocol_system::table
+            .filter(schema::protocol_system::name.eq(system))
+            .select(schema::protocol_system::active_instance_id)
+            .get_result(conn)
+            .await
+            .unwrap()
+    }
+
+    const A: InstanceId = InstanceId(1);
+    const B: InstanceId = InstanceId(2);
+
+    #[rstest]
+    #[case::label_active(Some((A, InstanceStatus::Ready)), Some(A), Some(InstancePlan::Run(A)))]
+    #[case::label_ready_none_active(
+        Some((A, InstanceStatus::Ready)),
+        None,
+        Some(InstancePlan::Activate(A))
+    )]
+    #[case::no_label_none_active(None, None, Some(InstancePlan::Create))]
+    #[case::label_ready_other_active(Some((A, InstanceStatus::Ready)), Some(B), None)]
+    #[case::label_loading(Some((A, InstanceStatus::Loading)), None, None)]
+    #[case::label_dropped(Some((A, InstanceStatus::Dropped)), None, None)]
+    #[case::no_label_other_active(None, Some(B), None)]
+    fn test_plan(
+        #[case] labelled: Option<(InstanceId, InstanceStatus)>,
+        #[case] active: Option<InstanceId>,
+        #[case] expected: Option<InstancePlan>,
+    ) {
+        let stored = Stored { system_id: 1, labelled, active };
+
+        let planned = plan("vm:curve", "v0.0.2", &stored);
+
+        match expected {
+            Some(expected) => assert_eq!(planned.unwrap(), expected),
+            None => assert!(matches!(planned, Err(StorageError::Unsupported(_))), "{planned:?}"),
+        }
     }
 
     #[tokio::test]
     async fn test_ensure_instance_creates_an_active_instance_with_its_partitions() {
-        let mut conn = setup().await;
+        let (mut conn, _) = setup().await;
+        let epoch = stored_epoch(&mut conn).await;
 
-        let (instance, created) = ensure_instance("vm:curve", "0.0.1", &mut conn)
+        let ensured = ensure_instance("vm:curve", "v0.0.1", epoch, &mut conn)
             .await
             .unwrap();
 
-        assert!(created);
+        let EnsuredInstance::Created(instance) = ensured else {
+            panic!("expected a created instance, got {ensured:?}");
+        };
         let status: InstanceStatus = protocol_instance::table
             .find(instance)
             .select(protocol_instance::status)
@@ -301,13 +353,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, InstanceStatus::Ready);
-        let active: Option<i32> = schema::protocol_system::table
-            .filter(schema::protocol_system::name.eq("vm:curve"))
-            .select(schema::protocol_system::active_instance_id)
-            .get_result(&mut conn)
-            .await
-            .unwrap();
-        assert_eq!(active, Some(instance.0));
+        assert_eq!(active_instance(&mut conn, "vm:curve").await, Some(instance));
         let leaves: Vec<Leaf> = sql_query(format!(
             "SELECT tablename FROM pg_tables WHERE schemaname = 'tycho' \
              AND tablename = 'account_i{instance}'"
@@ -323,42 +369,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_ensure_instance_returns_the_stored_instance() {
-        let mut conn = setup().await;
-        let (first, _) = ensure_instance("vm:curve", "0.0.1", &mut conn)
+    async fn test_ensure_instance_returns_the_active_instance() {
+        let (mut conn, _) = setup().await;
+        let epoch = stored_epoch(&mut conn).await;
+        let first = ensure_instance("vm:curve", "v0.0.1", epoch, &mut conn)
             .await
             .unwrap();
 
-        let (second, created) = ensure_instance("vm:curve", "0.0.1", &mut conn)
+        let second = ensure_instance("vm:curve", "v0.0.1", epoch, &mut conn)
             .await
             .unwrap();
 
-        assert_eq!(first, second);
-        assert!(!created);
+        assert_eq!(second, EnsuredInstance::Existing(first.id()));
     }
 
     #[tokio::test]
-    async fn test_ensure_instance_fails_for_a_dropped_instance() {
-        let mut conn = setup().await;
-        let (instance, _) = ensure_instance("vm:curve", "0.0.1", &mut conn)
-            .await
-            .unwrap();
-        diesel::update(protocol_instance::table.find(instance))
-            .set(protocol_instance::status.eq(InstanceStatus::Dropped))
-            .execute(&mut conn)
+    async fn test_ensure_instance_activates_a_ready_instance_of_a_protocol_without_one() {
+        let (mut conn, system) = setup().await;
+        let imported = db_fixtures::insert_instance(&mut conn, system, "v0.0.1").await;
+        let epoch = stored_epoch(&mut conn).await;
+
+        let ensured = ensure_instance("vm:curve", "v0.0.1", epoch, &mut conn)
             .await
             .unwrap();
 
-        let result = ensure_instance("vm:curve", "0.0.1", &mut conn).await;
-
-        assert!(matches!(result, Err(StorageError::Unexpected(_))), "{result:?}");
+        assert_eq!(ensured, EnsuredInstance::Existing(imported));
+        assert_eq!(active_instance(&mut conn, "vm:curve").await, Some(imported));
     }
 
     #[tokio::test]
-    async fn test_ensure_instance_fails_for_an_unknown_protocol_system() {
+    async fn test_ensure_instance_refuses_a_component_another_active_instance_has() {
+        let (mut conn, curve) = setup().await;
+        let curve_instance = db_fixtures::insert_instance(&mut conn, curve, "v0.0.1").await;
+        db_fixtures::set_active_instance(&mut conn, curve, Some(curve_instance)).await;
+        db_fixtures::insert_instance_component(&mut conn, curve_instance, "0xpool", &[]).await;
+        let other = db_fixtures::insert_protocol_system(&mut conn, "vm:other".to_string()).await;
+        let imported = db_fixtures::insert_instance(&mut conn, other, "v0.0.1").await;
+        db_fixtures::insert_instance_component(&mut conn, imported, "0xpool", &[]).await;
+        let epoch = stored_epoch(&mut conn).await;
+
+        let result = ensure_instance("vm:other", "v0.0.1", epoch, &mut conn).await;
+
+        assert!(
+            matches!(&result, Err(StorageError::DuplicateEntry(_, id)) if id == "0xpool"),
+            "{result:?}"
+        );
+        assert_eq!(active_instance(&mut conn, "vm:other").await, None);
+    }
+
+    #[tokio::test]
+    async fn test_ensure_instance_is_fenced_on_a_stale_epoch() {
+        let (mut conn, _) = setup().await;
+        let epoch = stored_epoch(&mut conn).await;
+
+        let result = ensure_instance("vm:curve", "v0.0.1", epoch - 1, &mut conn).await;
+
+        assert!(matches!(result, Err(StorageError::Fenced { .. })), "{result:?}");
+        assert_eq!(active_instance(&mut conn, "vm:curve").await, None);
+    }
+
+    #[tokio::test]
+    async fn test_ensure_instance_refuses_a_missing_label_of_a_served_protocol() {
+        let (mut conn, system) = setup().await;
+        let served = db_fixtures::insert_instance(&mut conn, system, "v0.0.1").await;
+        db_fixtures::set_active_instance(&mut conn, system, Some(served)).await;
+        let epoch = stored_epoch(&mut conn).await;
+
+        let result = ensure_instance("vm:curve", "v0.0.2", epoch, &mut conn).await;
+
+        assert!(matches!(result, Err(StorageError::Unsupported(_))), "{result:?}");
+        assert_eq!(active_instance(&mut conn, "vm:curve").await, Some(served));
+    }
+
+    #[tokio::test]
+    async fn test_plan_instance_reads_without_writing() {
+        let (mut conn, _) = setup().await;
+
+        let planned = plan_instance("vm:curve", "v0.0.1", &mut conn)
+            .await
+            .unwrap();
+
+        assert_eq!(planned, InstancePlan::Create);
+        let instances: i64 = protocol_instance::table
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(instances, 0);
+    }
+
+    #[tokio::test]
+    async fn test_plan_instance_fails_for_an_unknown_protocol_system() {
         let mut conn = instance_test_connection().await;
 
-        let result = ensure_instance("vm:unknown", "0.0.1", &mut conn).await;
+        let result = plan_instance("vm:unknown", "v0.0.1", &mut conn).await;
 
         assert!(matches!(result, Err(StorageError::NotFound(..))), "{result:?}");
     }
