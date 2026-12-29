@@ -1477,9 +1477,19 @@ impl HttpRPCClientOptions {
     }
 }
 
+/// The HTTP/2 connection that carries all requests, so behind a load balancer they all reach the
+/// same server.
+#[derive(Debug)]
+struct Connection {
+    client: Client,
+    /// How many connections came before this one.
+    id: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpRPCClient {
-    http_client: Client,
+    connection: Arc<RwLock<Connection>>,
+    headers: header::HeaderMap,
     url: Url,
     retry_after: Arc<RwLock<Option<SystemTime>>>,
     backoff_policy: ExponentialBackoff,
@@ -1528,21 +1538,12 @@ impl HttpRPCClient {
             headers.insert(header::HeaderName::from_static(CLIENT_METADATA_HEADER), value);
         }
 
-        let mut client_builder = ClientBuilder::new()
-            .default_headers(headers)
-            .http2_prior_knowledge();
-
-        // When compression is disabled, turn off all automatic compression
-        if !options.compression {
-            client_builder = client_builder.no_zstd();
-        }
-
-        let client = client_builder
-            .build()
+        let client = build_http_client(headers.clone(), options.compression)
             .map_err(|e| RPCError::HttpClient(e.to_string(), e))?;
 
         Ok(Self {
-            http_client: client,
+            connection: Arc::new(RwLock::new(Connection { client, id: 0 })),
+            headers,
             url: uri,
             retry_after: Arc::new(RwLock::new(None)),
             backoff_policy: ExponentialBackoffBuilder::new()
@@ -1678,13 +1679,27 @@ impl HttpRPCClient {
         }
     }
 
+    /// Lets the next requests use a new connection, which a load balancer can give to another
+    /// server. Does nothing when another request has replaced the connection `used` already.
+    async fn reconnect(&self, used: u64) {
+        let mut connection = self.connection.write().await;
+        if connection.id != used {
+            return;
+        }
+        match build_http_client(self.headers.clone(), self.compression) {
+            Ok(client) => *connection = Connection { client, id: used + 1 },
+            Err(error) => warn!(%error, "Cannot open a new connection; keeping the current one"),
+        }
+    }
+
     /// Makes a post request handling transient failures.
     ///
     /// If a retry-after header is received it will be respected. Else the configured
     /// backoff policy is used to deal with transient network or server errors.
     ///
     /// An answer that names another instance than `instance` is an [`RPCError::NotReady`]: another
-    /// server, or this one a moment later, can have the right one.
+    /// server, or this one a moment later, can have the right one. The next try then uses a new
+    /// connection.
     async fn make_post_request<T: Serialize + ?Sized>(
         &self,
         request: &T,
@@ -1694,8 +1709,11 @@ impl HttpRPCClient {
         self.wait_until_retry_after().await;
         let started = Instant::now();
         let response = backoff::future::retry(self.backoff_policy.clone(), || async {
-            let server_response = self
-                .http_client
+            let (client, connection_id) = {
+                let connection = self.connection.read().await;
+                (connection.client.clone(), connection.id)
+            };
+            let server_response = client
                 .post(uri)
                 .json(request)
                 .send()
@@ -1719,6 +1737,7 @@ impl HttpRPCClient {
             // the limit ends there without another request: it would be too early, and its error
             // could be one that the caller does not retry.
             if let RPCError::NotReady { retry_after, .. } = &error {
+                self.reconnect(connection_id).await;
                 if let Some(limit) = self.backoff_policy.max_elapsed_time {
                     let left = limit.saturating_sub(started.elapsed());
                     if *retry_after >= left {
@@ -1734,6 +1753,17 @@ impl HttpRPCClient {
         .await?;
         Ok(response)
     }
+}
+
+fn build_http_client(headers: header::HeaderMap, compression: bool) -> reqwest::Result<Client> {
+    let mut builder = ClientBuilder::new()
+        .default_headers(headers)
+        .http2_prior_knowledge();
+    // When compression is disabled, turn off all automatic compression
+    if !compression {
+        builder = builder.no_zstd();
+    }
+    builder.build()
 }
 
 /// Wait before the next request when an answer came from another instance than the expected one,
