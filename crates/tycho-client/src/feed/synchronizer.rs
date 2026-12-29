@@ -165,7 +165,8 @@ pub struct ProtocolStateSynchronizer<R: RPCClient, D: DeltasClient> {
     last_synced_block: Option<BlockHeader>,
     /// The extractor changed instance since the last message was sent, so the tracked components
     /// and the consumer's state belong to another instance. Stays set until a message that starts
-    /// from a snapshot of the new instance is sent.
+    /// from a snapshot of the new instance is sent. Also set when the server could not list the
+    /// components at the start, because the first message must load them then, too.
     instance_changed: bool,
     timeout: u64,
     include_tvl: bool,
@@ -747,6 +748,10 @@ where
                 let header: BlockHeader = (&first_msg).into();
                 if self.instance_changed {
                     self.reload_components().await?;
+                    // The list can name an instance that the message does not.
+                    first_msg
+                        .instance
+                        .clone_from(&self.component_tracker.instance);
                 }
                 self.apply_missed_pauses(&header).await?;
                 self.filter_deltas(&mut first_msg);
@@ -1476,14 +1481,16 @@ where
     /// The server can leave the state of a tracked component out of a snapshot. The consumer would
     /// apply the new instance's deltas to the state it holds, so such a component is not tracked
     /// until a background snapshot adds it. Without snapshots, `new_protocol_components` names the
-    /// components of the new instance instead.
+    /// components of the new instance instead, unless the consumer has received nothing yet.
     fn complete_instance_change(&mut self, msg: &mut StateSyncMessage<BlockHeader>) {
         let components = &self.component_tracker.components;
         if !self.include_snapshots {
-            if let Some(deltas) = &mut msg.deltas {
-                deltas
-                    .new_protocol_components
-                    .extend(components.clone());
+            if self.last_synced_block.is_some() {
+                if let Some(deltas) = &mut msg.deltas {
+                    deltas
+                        .new_protocol_components
+                        .extend(components.clone());
+                }
             }
             return;
         }
@@ -1532,9 +1539,24 @@ where
 {
     async fn initialize(&mut self) -> SyncResult<()> {
         info!("Retrieving relevant protocol components");
-        self.component_tracker
+        match self
+            .component_tracker
             .initialise_components()
-            .await?;
+            .await
+        {
+            Ok(()) => {}
+            // An error here would stop every other extractor of the client from starting.
+            Err(err @ RPCError::NotReady { .. }) => {
+                warn!(
+                    extractor = %self.extractor_id,
+                    %err,
+                    "Server cannot list the components yet; loading them with the first message"
+                );
+                self.instance_changed = true;
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        }
         info!(
             n_components = self.component_tracker.components.len(),
             n_contracts = self.component_tracker.contracts.len(),
