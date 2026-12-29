@@ -45,8 +45,13 @@ use tycho_common::{
 
 use super::{
     instance::{
-        active::active_protocols, ensure_instance, gateway::PostgresGatewayNew,
-        origins::BatchOrigins, read::entry_point::decode_traced_entry_points,
+        active::active_protocols,
+        ensure_instance,
+        gateway::PostgresGatewayNew,
+        origins::BatchOrigins,
+        read::entry_point::{
+            decode_entry_point_tracing_params, decode_traced_entry_points, decode_tracing_results,
+        },
     },
     is_transaction_conflict,
     pool::{self, EXTRACTION_POOL},
@@ -1054,6 +1059,15 @@ impl CachedGateway {
             .map_err(StorageError::from)
     }
 
+    /// The instance this gateway is bound to, for `method`, which reads only that instance.
+    ///
+    /// `Unexpected` for a gateway without an instance.
+    fn bound_instance(&self, method: &str) -> Result<InstanceId, StorageError> {
+        self.instance.ok_or_else(|| {
+            StorageError::Unexpected(format!("{method} needs a gateway bound to an instance"))
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn pool(&self) -> &Pool<AsyncPgConnection> {
         &self.pool
@@ -1513,7 +1527,6 @@ impl ComponentPauseGateway for CachedGateway {
     }
 }
 
-#[expect(unused_variables, reason = "the old gateway that served these methods is off")]
 #[async_trait]
 impl EntryPointGateway for CachedGateway {
     #[instrument(skip_all)]
@@ -1542,7 +1555,12 @@ impl EntryPointGateway for CachedGateway {
         filter: EntryPointFilter,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<HashMap<ComponentId, HashSet<EntryPoint>>>, StorageError> {
-        Err(old_gateway_off("get_entry_points"))
+        let instance = self.bound_instance("get_entry_points")?;
+        self.read(|gw, conn| {
+            gw.get_entry_points(instance, filter, pagination_params, conn)
+                .scope_boxed()
+        })
+        .await
     }
 
     #[instrument(skip_all)]
@@ -1552,7 +1570,14 @@ impl EntryPointGateway for CachedGateway {
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<HashMap<ComponentId, HashSet<EntryPointWithTracingParams>>>, StorageError>
     {
-        Err(old_gateway_off("get_entry_points_tracing_params"))
+        let instance = self.bound_instance("get_entry_points_tracing_params")?;
+        let rows = self
+            .read(|gw, conn| {
+                gw.load_entry_point_tracing_params_rows(instance, filter, pagination_params, conn)
+                    .scope_boxed()
+            })
+            .await?;
+        decode_entry_point_tracing_params(rows)
     }
 
     #[instrument(skip_all)]
@@ -1570,7 +1595,14 @@ impl EntryPointGateway for CachedGateway {
         &self,
         entry_points: &HashSet<EntryPointId>,
     ) -> Result<HashMap<EntryPointId, HashMap<TracingParams, TracingResult>>, StorageError> {
-        Err(old_gateway_off("get_traced_entry_points"))
+        let instance = self.bound_instance("get_traced_entry_points")?;
+        let rows = self
+            .read(|gw, conn| {
+                gw.load_tracing_result_rows(instance, entry_points, conn)
+                    .scope_boxed()
+            })
+            .await?;
+        decode_tracing_results(rows)
     }
 
     #[instrument(skip_all)]
