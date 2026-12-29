@@ -402,7 +402,7 @@ mod tests {
         let (mut conn, curve) = setup().await;
         let curve_instance = db_fixtures::insert_instance(&mut conn, curve, "v0.0.1").await;
         db_fixtures::set_active_instance(&mut conn, curve, Some(curve_instance)).await;
-        db_fixtures::insert_instance_component(&mut conn, curve_instance, "0xpool", &[]).await;
+        db_fixtures::insert_instance_component(&mut conn, curve_instance, "0xPool", &[]).await;
         let other = db_fixtures::insert_protocol_system(&mut conn, "vm:other".to_string()).await;
         let imported = db_fixtures::insert_instance(&mut conn, other, "v0.0.1").await;
         db_fixtures::insert_instance_component(&mut conn, imported, "0xpool", &[]).await;
