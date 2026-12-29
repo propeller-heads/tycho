@@ -169,6 +169,10 @@ pub struct ComponentTracker<R: RPCClient> {
     /// subscribed. A server answer does not change whether they are paused: the event is at least
     /// as new, and a server process can lag behind the one that sent it.
     decided_by_event: HashSet<ComponentId>,
+    /// The instance the tracked components belong to: the one named last, by a message or by the
+    /// first component list. Requests accept answers from it only. `None` until the server names
+    /// one.
+    pub(crate) instance: Option<String>,
     /// Client to retrieve necessary protocol components from the rpc.
     rpc_client: R,
 }
@@ -188,6 +192,7 @@ where
             entrypoints: Default::default(),
             paused: Default::default(),
             decided_by_event: Default::default(),
+            instance: None,
         }
     }
 
@@ -207,7 +212,8 @@ where
             self.chain,
             self.protocol_system.as_str(),
             RPC_CLIENT_CONCURRENCY,
-        );
+        )
+        .with_instance(self.instance.clone());
         if let Some(ids) = component_ids {
             paginated_params = paginated_params.with_component_ids(ids);
         }
@@ -219,6 +225,9 @@ where
             .rpc_client
             .get_protocol_components_paginated(paginated_params)
             .await?;
+        if let Some(instance) = response.instance() {
+            self.instance = Some(instance.to_string());
+        }
         self.entrypoints.clear();
         self.paused
             .retain(|id| self.decided_by_event.contains(id));
@@ -313,6 +322,7 @@ where
                     self.chain,
                     self.protocol_system.as_str(),
                 )
+                .with_instance(self.instance.clone())
                 .with_component_ids(
                     new_components
                         .into_iter()
@@ -494,6 +504,7 @@ where
             self.protocol_system.as_str(),
             RPC_CLIENT_CONCURRENCY,
         )
+        .with_instance(self.instance.clone())
         .with_component_ids(ids.into_iter().collect());
         let response = self
             .rpc_client
@@ -547,6 +558,7 @@ where
             self.protocol_system.as_str(),
             RPC_CLIENT_CONCURRENCY,
         )
+        .with_instance(self.instance.clone())
         .with_component_ids(untracked)
         .with_tvl_gt(add_tvl);
         let response = self

@@ -163,8 +163,6 @@ pub struct ProtocolStateSynchronizer<R: RPCClient, D: DeltasClient> {
     include_snapshots: bool,
     component_tracker: ComponentTracker<R>,
     last_synced_block: Option<BlockHeader>,
-    /// Instance named by the latest message that named one.
-    instance: Option<String>,
     /// The extractor changed instance since the last message was sent, so the tracked components
     /// and the consumer's state belong to another instance. Stays set until a message that starts
     /// from a snapshot of the new instance is sent.
@@ -376,6 +374,8 @@ struct FetchSnapshotParams {
     uses_dci: bool,
     retrieve_balances: bool,
     include_tvl: bool,
+    /// The instance every answer must come from, `None` for any.
+    instance: Option<String>,
 }
 
 /// Fetches a snapshot for given components. If DCI is enabled, also traces entry
@@ -397,12 +397,15 @@ async fn fetch_snapshot<R: RPCClient>(
 
     let (dci_update, entrypoints_result) = if params.uses_dci {
         let result = rpc_client
-            .get_traced_entry_points_paginated(TracedEntryPointsPaginatedParams::new(
-                params.chain,
-                &params.protocol_system,
-                component_ids.clone(),
-                RPC_CLIENT_CONCURRENCY,
-            ))
+            .get_traced_entry_points_paginated(
+                TracedEntryPointsPaginatedParams::new(
+                    params.chain,
+                    &params.protocol_system,
+                    component_ids.clone(),
+                    RPC_CLIENT_CONCURRENCY,
+                )
+                .with_instance(params.instance.clone()),
+            )
             .await?;
         let dci_contracts: HashSet<Bytes> = result
             .values()
@@ -430,7 +433,8 @@ async fn fetch_snapshot<R: RPCClient>(
     )
     .entrypoints(&entrypoints_result)
     .include_balances(params.retrieve_balances)
-    .include_tvl(params.include_tvl);
+    .include_tvl(params.include_tvl)
+    .instance(params.instance.as_deref());
 
     let snapshot = rpc_client
         .get_snapshots(&request, None, RPC_CLIENT_CONCURRENCY)
@@ -462,6 +466,7 @@ async fn fetch_snapshot_background<R: RPCClient>(
     }
 
     let request = crate::rpc::ProtocolComponentsParams::new(params.chain, &params.protocol_system)
+        .with_instance(params.instance.clone())
         .with_component_ids(component_ids);
     let response = rpc_client
         .get_protocol_components(request)
@@ -544,7 +549,6 @@ where
             max_retries,
             retry_cooldown,
             last_synced_block: None,
-            instance: None,
             instance_changed: false,
             timeout,
             include_tvl,
@@ -797,6 +801,7 @@ where
                             uses_dci: self.uses_dci,
                             retrieve_balances: self.retrieve_balances,
                             include_tvl: self.include_tvl,
+                            instance: self.component_tracker.instance.clone(),
                         };
                         match fetch_snapshot(
                             &self.rpc_client,
@@ -1186,6 +1191,7 @@ where
             uses_dci: self.uses_dci,
             retrieve_balances: self.retrieve_balances,
             include_tvl: self.include_tvl,
+            instance: self.component_tracker.instance.clone(),
         };
         let ids = component_ids.clone();
         let unpaused_by_event: HashSet<String> = component_ids
@@ -1418,13 +1424,17 @@ where
     /// from any instance.
     fn observe_instance(&mut self, msg: &mut BlockAggregatedChanges) -> Option<String> {
         let Some(incoming) = &msg.instance else {
-            msg.instance.clone_from(&self.instance);
+            msg.instance
+                .clone_from(&self.component_tracker.instance);
             return None;
         };
-        if self.instance.as_ref() == Some(incoming) {
+        if self.component_tracker.instance.as_ref() == Some(incoming) {
             return None;
         }
-        let former = self.instance.replace(incoming.clone());
+        let former = self
+            .component_tracker
+            .instance
+            .replace(incoming.clone());
         if former.is_none() && self.last_synced_block.is_none() {
             return None;
         }
