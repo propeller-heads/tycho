@@ -1879,6 +1879,24 @@ pub mod fixtures {
         assert_eq!(merged.unpaused_components, ids(expected_unpaused));
     }
 
+    #[rstest]
+    #[case::named(Some("v2"), "v2")]
+    #[case::absent(None, "v1")]
+    fn test_block_aggregated_changes_merge_and_drop_state_instance(
+        #[case] later: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let of = |instance: Option<&str>| BlockAggregatedChanges {
+            instance: instance.map(str::to_string),
+            ..Default::default()
+        };
+
+        let merged = of(Some("v1")).merge(of(later));
+
+        assert_eq!(merged.instance.as_deref(), Some(expected));
+        assert_eq!(merged.drop_state().instance.as_deref(), Some(expected));
+    }
+
     #[test]
     fn test_block_aggregated_changes_drop_state_keeps_pause_events() {
         let changes = pause_changes(&["a"], &["b"]);

@@ -2940,6 +2940,50 @@ mod test {
     }
 
     #[rstest]
+    #[case::present(Some("v1.2.0"))]
+    #[case::absent(None)]
+    fn test_block_changes_instance_round_trip(#[case] instance: Option<&str>) {
+        let mut model = create_models_block_changes();
+        model.instance = instance.map(str::to_string);
+
+        let sent =
+            serde_json::to_value(BlockAggregatedChanges::from(model.clone())).expect("serialize");
+        let received: BlockAggregatedChanges =
+            serde_json::from_value(sent.clone()).expect("deserialize dto");
+        let back = models::blockchain::BlockAggregatedChanges::from(received);
+        let model_again: models::blockchain::BlockAggregatedChanges =
+            serde_json::from_value(serde_json::to_value(&model).expect("serialize model"))
+                .expect("deserialize model");
+
+        assert_eq!(
+            sent.get("instance"),
+            instance
+                .map(serde_json::Value::from)
+                .as_ref()
+        );
+        assert_eq!(back.instance, model.instance);
+        assert_eq!(model_again.instance, model.instance);
+    }
+
+    #[rstest]
+    #[case::named(Some("v2"), "v2")]
+    #[case::absent(None, "v1")]
+    fn test_block_changes_merge_and_drop_state_instance(
+        #[case] later: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let of = |instance: Option<&str>| BlockAggregatedChanges {
+            instance: instance.map(str::to_string),
+            ..Default::default()
+        };
+
+        let merged = of(Some("v1")).merge(of(later));
+
+        assert_eq!(merged.instance.as_deref(), Some(expected));
+        assert_eq!(merged.drop_state().instance.as_deref(), Some(expected));
+    }
+
+    #[rstest]
     #[case::pause_then_unpause(pause_changes(&["a"], &[]), pause_changes(&[], &["a"]), &[], &["a"])]
     #[case::unpause_then_pause(pause_changes(&[], &["a"]), pause_changes(&["a"], &[]), &["a"], &[])]
     #[case::disjoint_ids(pause_changes(&["a"], &["b"]), pause_changes(&["c"], &["d"]), &["a", "c"], &["b", "d"])]
