@@ -192,7 +192,7 @@ The stream created emits `Update` messages which consist of:
 
 * `block_number`- the block this update message refers to
 * `new_pairs`- new components witnessed (recently created, newly meeting filter criteria, or [unpaused](../concepts.md#paused-components))
-* `removed_pairs`- components no longer tracked (deleted due to a reorg, no longer meeting filter criteria, or [paused](../concepts.md#paused-components))
+* `removed_pairs`- components no longer tracked (deleted due to a reorg, no longer meeting filter criteria, [paused](../concepts.md#paused-components), or with a new snapshot or update that does not decode)
 * `states`- the updated `ProtocolSim` states for all components modified in this block
 * `sync_states`- the synchronization state of every protocol (see SynchronizerState in [Tycho Client](indexer/tycho-client/README.md))
 * `execution_block`- the block (number and timestamp) the states are priced for, which a quote from them targets. For a full block, it is the next block, with a projected timestamp. For a partial block, it is the block being built. When a revert drops only partials, it is the block still open after the sealed block the update names, again with a projected timestamp. The projection follows the chain's block timing. The decoder projects a block on schedule at most a second off, a block that comes late (a missed slot, a halt) early by its delay, and the first block after a chain with variable timing speeds up late by up to the slower block time, rounded up to whole seconds. In a round in which no synchronizer is Ready, it keeps the previous execution block, and before the first block it has none. Updates of the price level stream, and serialized updates that do not carry the field, leave it out.

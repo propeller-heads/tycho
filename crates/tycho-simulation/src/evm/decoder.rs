@@ -430,6 +430,8 @@ where
         let mut removed_pairs = HashMap::new();
         let mut contracts_map = HashMap::new();
         let mut msg_failed_components = HashSet::new();
+        // Pools whose snapshot in this message gave no state
+        let mut pools_without_new_state = Vec::new();
 
         // The block the client advanced the chain to. A round that advanced none carries only
         // the messages of extractors behind the others: it takes the header the same rule picks
@@ -665,7 +667,6 @@ where
 
             let mut new_components = HashMap::new();
             let mut count_token_skips = 0;
-            let mut components_to_store = HashMap::new();
             {
                 let state_guard = self.state.read().await;
 
@@ -783,10 +784,7 @@ where
                     }
 
                     // Collect new pairs (components)
-                    new_pairs.insert(id.clone(), component.clone());
-
-                    // Store component for later batch insertion
-                    components_to_store.insert(id.clone(), component);
+                    new_pairs.insert(id.clone(), component);
 
                     // Construct state from snapshot
                     if let Some(state_decode_f) = self.registry.get(protocol.as_str()) {
@@ -828,15 +826,14 @@ where
                 }
             }
 
-            // Batch insert components into state
-            if !components_to_store.is_empty() {
-                let mut state_guard = self.state.write().await;
-                for (id, component) in components_to_store {
-                    state_guard
-                        .components
-                        .insert(id, component);
-                }
-            }
+            pools_without_new_state.extend(
+                protocol_msg
+                    .snapshots
+                    .states
+                    .keys()
+                    .filter(|id| !new_components.contains_key(*id))
+                    .cloned(),
+            );
 
             if !protocol_msg.snapshots.states.is_empty() {
                 info!("Decoded {} snapshots for protocol {protocol}", new_components.len());
@@ -1102,6 +1099,18 @@ where
 
         // Persist the newly added/updated states
         let mut state_guard = self.state.write().await;
+
+        // Drop the former state of a pool whose new snapshot gave none. Only here, because an error
+        // above ends the call without telling the consumer.
+        for id in pools_without_new_state {
+            if state_guard.states.remove(&id).is_none() {
+                continue;
+            }
+            updated_states.remove(&id);
+            if let Some(component) = state_guard.components.remove(&id) {
+                removed_pairs.insert(id, component);
+            }
+        }
 
         // Update failed components with any new ones
         state_guard
