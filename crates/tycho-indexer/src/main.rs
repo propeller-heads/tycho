@@ -1573,10 +1573,11 @@ mod test_serial_db {
                 .increment_writer_epoch()
                 .await
                 .expect("the epoch increment should succeed");
-            let (instance, _) = cached_gw
-                .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
+            let instance = cached_gw
+                .ensure_instance("vm:test", "v0.0.1")
                 .await
-                .expect("Failed to create the instance");
+                .expect("Failed to create the instance")
+                .id();
             initialize_accounts(instance, accounts, block_id, &RPC, chain, &cached_gw).await;
 
             let contracts = cached_gw
@@ -1615,10 +1616,11 @@ mod test_serial_db {
                 .increment_writer_epoch()
                 .await
                 .expect("the epoch increment should succeed");
-            let (instance, _) = cached_gw
-                .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
+            let instance = cached_gw
+                .ensure_instance("vm:test", "v0.0.1")
                 .await
-                .expect("Failed to create the instance");
+                .expect("Failed to create the instance")
+                .id();
             initialize_accounts(instance, accounts, 20378314, &RPC, chain, &cached_gw).await;
 
             let contracts = cached_gw
@@ -1679,10 +1681,11 @@ mod test_serial_db {
                 .await
                 .expect("the epoch increment should succeed");
 
-            let (instance, _) = cached_gw
-                .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
+            let instance = cached_gw
+                .ensure_instance("vm:test", "v0.0.1")
                 .await
-                .expect("Failed to create the instance");
+                .expect("Failed to create the instance")
+                .id();
             initialize_accounts(instance, accounts, block_id, &RPC, chain, &cached_gw).await;
 
             let contracts = cached_gw
@@ -1719,10 +1722,11 @@ mod test_serial_db {
                 .await
                 .expect("the epoch increment should succeed");
 
-            let (instance, _) = cached_gw
-                .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
+            let instance = cached_gw
+                .ensure_instance("vm:test", "v0.0.1")
                 .await
-                .expect("Failed to create the instance");
+                .expect("Failed to create the instance")
+                .id();
             initialize_accounts(instance, accounts, block_id, &RPC, chain, &cached_gw).await;
             let accounts = vec![Address::from_str("0x3175Df0976dFA876431C2E9eE6Bc45b65d3473CC")
                 .unwrap()

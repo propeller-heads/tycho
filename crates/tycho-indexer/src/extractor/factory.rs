@@ -828,9 +828,12 @@ mod tests {
     use chrono::NaiveDateTime;
 
     use super::*;
-    use crate::testing::{
-        mock_node::{block_response, node},
-        MockGateway,
+    use crate::{
+        pb::sf::substreams::v1::PackageMetadata,
+        testing::{
+            mock_node::{block_response, node},
+            MockGateway,
+        },
     };
 
     const SECOND: i64 = 1_700_000_000;
@@ -850,6 +853,57 @@ mod tests {
             Bytes::from(number.saturating_sub(1)).lpad(32, 0),
             ts,
         )
+    }
+
+    fn config_with_spkg(spkg: &str) -> ExtractorConfig {
+        ExtractorConfig {
+            name: "vm:test".to_string(),
+            spkg: spkg.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_spkg_label_is_the_package_version() {
+        let config = config_with_spkg("test/spkg/substreams-ethereum-quickstart-v1.0.0.spkg");
+
+        let (_, label) = load_labelled_spkg(&config, None)
+            .await
+            .unwrap();
+
+        assert_eq!(label, "v1.0.0");
+    }
+
+    #[rstest::rstest]
+    #[case::no_package_version(Package::default().encode_to_vec(), "no package version")]
+    #[case::empty_package_version(
+        Package { package_meta: vec![PackageMetadata::default()], ..Default::default() }
+            .encode_to_vec(),
+        "no package version"
+    )]
+    #[case::not_a_package(vec![0xff], "Failed to decode")]
+    #[tokio::test]
+    async fn test_unusable_spkg_fails_and_names_the_file(
+        #[case] content: Vec<u8>,
+        #[case] expected: &str,
+    ) {
+        let name = format!("tycho-{}-{}.spkg", std::process::id(), content.len());
+        let file = std::env::temp_dir().join(name);
+        std::fs::write(&file, content).unwrap();
+        let path = file.to_str().unwrap();
+
+        let result = load_labelled_spkg(&config_with_spkg(path), None).await;
+
+        std::fs::remove_file(&file).unwrap();
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains(expected) && err.contains(path), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_missing_spkg_without_a_bucket_fails() {
+        let result = load_labelled_spkg(&config_with_spkg("test/spkg/missing.spkg"), None).await;
+
+        assert!(matches!(result, Err(ExtractionError::Setup(_))));
     }
 
     // The node of `test_extractors_starting_at_different_blocks_stamp_the_same` in
