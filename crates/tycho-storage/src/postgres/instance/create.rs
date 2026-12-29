@@ -3,7 +3,7 @@
 use diesel::{
     prelude::*,
     sql_query,
-    sql_types::{Int4, Text},
+    sql_types::{Int4, Nullable, Text},
 };
 use diesel_async::{
     scoped_futures::ScopedFutureExt, AsyncConnection, AsyncPgConnection, RunQueryDsl,
@@ -183,37 +183,37 @@ fn plan(protocol_system: &str, label: &str, stored: &Stored) -> Result<InstanceP
 
 #[derive(QueryableByName)]
 struct ExternalId {
-    #[diesel(sql_type = Text)]
-    external_id: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    external_id: Option<String>,
 }
 
-/// Fails with `DuplicateEntry` for the first external id of a component of `instance` that a
-/// component of another active instance has too, ignoring case. Reads with an external id that has
-/// no protocol system rely on external ids being unique across the active instances.
+/// Fails with `DuplicateEntry` for an external id of a component of `instance` that a component of
+/// another active instance has too, ignoring case. Reads with an external id that has no protocol
+/// system rely on external ids being unique across the active instances.
 async fn check_external_ids_unique(
     instance: InstanceId,
     conn: &mut AsyncPgConnection,
 ) -> Result<(), PostgresError> {
-    let duplicate: Option<ExternalId> = sql_query(
-        "SELECT c.external_id FROM tycho.protocol_component c \
+    // With `LIMIT 1` instead of `min`, Postgres expects an early match and picks a nested loop,
+    // which reads every pair of components when there is no duplicate.
+    let ExternalId { external_id } = sql_query(
+        "SELECT min(c.external_id) AS external_id FROM tycho.protocol_component c \
          JOIN tycho.protocol_component o ON lower(o.external_id COLLATE \"C\") = \
              lower(c.external_id COLLATE \"C\") \
          WHERE c.instance_id = $1 \
          AND o.instance_id IN ( \
              SELECT active_instance_id FROM protocol_system \
-             WHERE active_instance_id IS NOT NULL AND active_instance_id <> $1) \
-         LIMIT 1",
+             WHERE active_instance_id IS NOT NULL AND active_instance_id <> $1)",
     )
     .bind::<Int4, _>(instance)
     .get_result(conn)
     .await
-    .optional()
     .map_err(|err| {
         storage_error_from_diesel(err, "ProtocolComponent", &instance.to_string(), None)
     })?;
-    match duplicate {
+    match external_id {
         None => Ok(()),
-        Some(ExternalId { external_id }) => Err(PostgresError(StorageError::DuplicateEntry(
+        Some(external_id) => Err(PostgresError(StorageError::DuplicateEntry(
             format!("ProtocolComponent of instance {instance}, in another active instance"),
             external_id,
         ))),
