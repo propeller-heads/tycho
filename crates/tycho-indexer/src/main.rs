@@ -1443,12 +1443,17 @@ mod tests {
         }
 
         #[test]
-        fn test_returns_after_the_services_end() {
+        fn test_reports_an_extraction_failure_after_the_services_end() {
             let (tx, rx) = mpsc::channel();
             tx.send((IndexerTask::Services, Ok(())))
                 .unwrap();
+            tx.send((IndexerTask::Extraction, Err(failure())))
+                .unwrap();
 
-            assert!(wait_for_indexer_end(&rx, SHORT).is_ok());
+            assert!(
+                wait_for_indexer_end(&rx, SHORT).is_err(),
+                "a failed extraction must not exit cleanly"
+            );
         }
 
         #[test]
@@ -1463,6 +1468,16 @@ mod tests {
                 wait_for_indexer_end(&rx, SHORT).is_err(),
                 "the result of the services must be the outcome"
             );
+        }
+
+        #[test]
+        fn test_fails_when_the_extraction_does_not_end_after_the_services() {
+            let (tx, rx) = mpsc::channel();
+            tx.send((IndexerTask::Services, Ok(())))
+                .unwrap();
+
+            assert!(wait_for_indexer_end(&rx, SHORT).is_err(), "its result is unknown");
+            drop(tx);
         }
 
         #[test]
@@ -1490,6 +1505,49 @@ mod tests {
             drop(tx);
 
             assert!(wait_for_indexer_end(&rx, SHORT).is_err());
+        }
+    }
+
+    mod extractors_finished {
+        use std::time::Duration;
+
+        use tokio::sync::{mpsc, watch};
+        use tycho_common::models::{Chain, ExtractorIdentity};
+        use tycho_indexer::extractor::runner::{ControlMessage, ExtractorHandle, StreamState};
+
+        use super::super::extractors_finished;
+
+        const SHORT: Duration = Duration::from_millis(50);
+
+        /// A handle, and the receiver of its control channel, which its supervisor closes when it
+        /// ends.
+        fn handle() -> (ExtractorHandle, mpsc::Receiver<ControlMessage>) {
+            let (control_tx, control_rx) = mpsc::channel(1);
+            let (_, stream_state) = watch::channel(StreamState::Open);
+            let id = ExtractorIdentity::new(Chain::Ethereum, "uniswap_v2");
+            (ExtractorHandle::new(id, control_tx, stream_state, false), control_rx)
+        }
+
+        #[tokio::test]
+        async fn test_resolves_once_every_supervisor_ended() {
+            let (first, mut first_rx) = handle();
+            let (second, mut second_rx) = handle();
+            let extractors = [first, second];
+
+            first_rx.close();
+            let one_running = tokio::time::timeout(SHORT, extractors_finished(&extractors)).await;
+            second_rx.close();
+            let none_running = tokio::time::timeout(SHORT, extractors_finished(&extractors)).await;
+
+            assert!(one_running.is_err(), "a supervisor still runs");
+            assert!(none_running.is_ok());
+        }
+
+        #[tokio::test]
+        async fn test_never_resolves_without_extractors() {
+            let finished = tokio::time::timeout(SHORT, extractors_finished(&[])).await;
+
+            assert!(finished.is_err(), "the rpc command runs until a signal");
         }
     }
 
