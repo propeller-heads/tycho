@@ -193,6 +193,9 @@ where
 
     /// Retrieves all components that belong to the system we are streaming that have sufficient
     /// tvl. Also detects which contracts are relevant for simulating on those components.
+    ///
+    /// A later call starts over: it forgets the entrypoints and pauses recorded before, except the
+    /// pauses decided by an event since the stream was last subscribed.
     pub async fn initialise_components(&mut self) -> Result<(), RPCError> {
         let (component_ids, tvl_gt) = match &self.filter.variant {
             ComponentFilterVariant::Ids(ids) => (Some(ids.clone()), None),
@@ -216,6 +219,9 @@ where
             .rpc_client
             .get_protocol_components_paginated(paginated_params)
             .await?;
+        self.entrypoints.clear();
+        self.paused
+            .retain(|id| self.decided_by_event.contains(id));
         self.components = self
             .not_paused_components(response)
             .into_iter()
