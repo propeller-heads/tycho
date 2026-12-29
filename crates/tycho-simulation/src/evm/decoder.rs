@@ -2161,6 +2161,67 @@ mod tests {
             .expect("decode failure");
 
         assert_eq!(res1.states.len(), 0);
+        assert!(res1.removed_pairs.is_empty());
+    }
+
+    /// The decoder holds a pool, and a new snapshot of it gives no state.
+    #[rstest]
+    #[case::undecodable(|snapshot: &mut ComponentWithState| {
+        snapshot.state.attributes.remove("reserve0");
+        snapshot.component.static_attributes.insert("fee".to_string(), Bytes::from([9u8]));
+    })]
+    #[case::unknown_token(|snapshot: &mut ComponentWithState| {
+        snapshot.component.tokens[0] = Bytes::from([1u8; 20].to_vec());
+    })]
+    #[case::rejected_by_filter(|snapshot: &mut ComponentWithState| {
+        snapshot.component.static_attributes.insert("unsupported".to_string(), Bytes::new());
+    })]
+    #[tokio::test]
+    async fn test_decode_removes_pool_without_new_state(
+        #[case] change: fn(&mut ComponentWithState),
+    ) {
+        let mut decoder = setup_decoder(true).await;
+        decoder.skip_state_decode_failures = true;
+        decoder.register_filter("uniswap_v2", |snapshot| {
+            !snapshot
+                .component
+                .static_attributes
+                .contains_key("unsupported")
+        });
+        let mut msg = load_test_msg("uniswap_v2_snapshot");
+        // The test message also lists the pool as removed.
+        msg.state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap()
+            .removed_components
+            .clear();
+        let held = decoder.decode(&msg).await.unwrap();
+        assert_eq!(held.states.len(), 1);
+        for snapshot in msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap()
+            .snapshots
+            .states
+            .values_mut()
+        {
+            change(snapshot);
+        }
+
+        let update = decoder.decode(&msg).await.unwrap();
+        let after = decoder
+            .decode(&load_test_msg("uniswap_v2_delta"))
+            .await
+            .unwrap();
+
+        assert!(update.states.is_empty());
+        assert!(update.new_pairs.is_empty());
+        assert_eq!(update.removed_pairs, held.new_pairs);
+        assert!(after.states.is_empty());
+        assert!(after.removed_pairs.is_empty());
+        let state = decoder.state.read().await;
+        assert!(state.states.is_empty());
+        assert!(state.components.is_empty());
     }
 
     #[rstest]
@@ -2305,6 +2366,134 @@ mod tests {
             .expect("decode failure");
 
         // The mock framework will assert that `delta_transition` was called exactly once
+    }
+
+    /// A failed delta reports the pool as removed. An undecodable snapshot that follows must not
+    /// report it a second time.
+    #[tokio::test]
+    async fn test_decode_removes_a_failed_pool_once() {
+        use tycho_common::models::blockchain::BlockAggregatedChanges;
+
+        let mut decoder = setup_decoder(true).await;
+        decoder.skip_state_decode_failures = true;
+        let mut msg = load_test_msg("uniswap_v2_snapshot");
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.removed_components.clear();
+        v2_msg.deltas = None;
+        let snapshots = v2_msg.snapshots.clone();
+        let pool_id = snapshots
+            .states
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        decoder.decode(&msg).await.unwrap();
+
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.snapshots.states.clear();
+        v2_msg.deltas = Some(BlockAggregatedChanges {
+            state_deltas: reserves_delta(&pool_id),
+            ..Default::default()
+        });
+        let failed = decoder.decode(&msg).await.unwrap();
+
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.deltas = None;
+        v2_msg.snapshots = snapshots;
+        for snapshot in v2_msg.snapshots.states.values_mut() {
+            snapshot
+                .state
+                .attributes
+                .remove("reserve0");
+        }
+        let after = decoder.decode(&msg).await.unwrap();
+
+        assert!(failed
+            .removed_pairs
+            .contains_key(&pool_id));
+        assert!(after.removed_pairs.is_empty());
+    }
+
+    /// A message that rejects a held pool and then fails reports nothing, so the decoder keeps the
+    /// pool and its next delta reaches the consumer.
+    #[tokio::test]
+    async fn test_decode_keeps_a_rejected_pool_when_the_message_fails() {
+        use tycho_common::models::{
+            blockchain::BlockAggregatedChanges, protocol::ProtocolComponentStateDelta,
+        };
+
+        let mut decoder = setup_decoder(true).await;
+        decoder.register_filter("uniswap_v2", |snapshot| {
+            !snapshot
+                .component
+                .static_attributes
+                .contains_key("unsupported")
+        });
+        let mut msg = load_test_msg("uniswap_v2_snapshot");
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.removed_components.clear();
+        v2_msg.deltas = None;
+        let states = &mut v2_msg.snapshots.states;
+        let (rejected, snapshot) = states.iter().next().unwrap();
+        let (rejected, mut other) = (rejected.clone(), snapshot.clone());
+        other.component.id = "0x02".to_string();
+        states.insert("0x02".to_string(), other);
+        decoder.decode(&msg).await.unwrap();
+
+        let reserves = |pool: &str, names: &[&str]| BlockAggregatedChanges {
+            state_deltas: HashMap::from([(
+                pool.to_string(),
+                ProtocolComponentStateDelta {
+                    component_id: pool.to_string(),
+                    updated_attributes: names
+                        .iter()
+                        .map(|name| (name.to_string(), Bytes::from(vec![7u8])))
+                        .collect(),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.snapshots.states.remove("0x02");
+        v2_msg
+            .snapshots
+            .states
+            .get_mut(&rejected)
+            .unwrap()
+            .component
+            .static_attributes
+            .insert("unsupported".to_string(), Bytes::new());
+        v2_msg.deltas = Some(reserves("0x02", &["reserve0"]));
+        decoder
+            .decode(&msg)
+            .await
+            .expect_err("the delta lacks a reserve");
+
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.snapshots.states.clear();
+        v2_msg.deltas = Some(reserves(&rejected, &["reserve0", "reserve1"]));
+        let update = decoder.decode(&msg).await.unwrap();
+
+        assert!(update.states.contains_key(&rejected));
     }
 
     /// The pending block's account deltas must reach the clone of every pool linked to a written
