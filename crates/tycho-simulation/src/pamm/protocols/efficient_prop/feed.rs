@@ -88,9 +88,10 @@ const MAX_WORD_LIFE: Duration = Duration::from_secs(30);
 /// quotes move with each post.
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// The same on BNB Chain, where a route reaches the next block only within about 350 ms of the
-/// head, and a head is seen at the first poll after it.
-const BNB_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// The same on Ethereum and BNB Chain, where a poll that finds nothing new asks the node its latest
+/// header alone. On BNB Chain a route reaches the next block only within about 350 ms of the head,
+/// and a head is seen at the first poll after it.
+const BUILDER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// What the desk list's and the state map's URLs are told of who asks, by default.
 const DEFAULT_USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
@@ -443,11 +444,11 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// The feed tuning a new builder on `chain` starts from: the feed polls every 250 ms, on BNB
-    /// Chain every 100 ms, gives a poll's requests 2 s, on BNB Chain 800 ms, and withdraws a
-    /// snapshot 4 s (`MAX_READ_LAG_SECS`) after its last refresh. A poll slower than the interval
-    /// is followed by the next as soon as it answers, so a slow node is read as often as it answers
-    /// and no more.
+    /// The feed tuning a new builder on `chain` starts from: the feed polls every 250 ms, on
+    /// Ethereum and BNB Chain every 100 ms, gives a poll's requests 2 s, on BNB Chain 800 ms, and
+    /// withdraws a snapshot 4 s (`MAX_READ_LAG_SECS`) after its last refresh. A poll slower than
+    /// the interval is followed by the next as soon as it answers, so a slow node is read as often
+    /// as it answers and no more.
     ///
     /// # The load on the node
     ///
@@ -540,7 +541,7 @@ impl EfficientPropFeedBuilder {
     /// an endpoint, set a longer `poll_interval` with [`Self::feed_config`].
     ///
     /// On Ethereum a poll that samples is four requests to the node and one POST to each state URL,
-    /// sent with the first: four POSTs a second to each URL at 250 ms. The first request is the
+    /// sent with the first: ten POSTs a second to each URL at 100 ms. The first request is the
     /// latest header (`eth_getBlockByNumber`), and every request after it names its block by that
     /// header's hash where the node answers it (EIP-1898), at the latest block or by its number
     /// where it does not. The node is asked as on Base, less BaseTime, and, before the doors, each
@@ -562,16 +563,16 @@ impl EfficientPropFeedBuilder {
     /// Between two blocks that is every poll but the ones a state URL answers a new update on, and
     /// each of those is the header and the doors' `eth_call`s alone. With more than eight approved
     /// desks a poll reads the words of the next eight until it has read each desk's at that head.
-    /// At BNB Chain's 100 ms the polls that find nothing changed make ten calls a second, and each
-    /// state URL is sent ten POSTs a second, on Ethereum four. The protocol's own API takes 20 a
-    /// second of one address for each chain. Two BNB Chain feeds behind one address use that up, so
-    /// a second one should ask five times a second (`poll_interval`). A URL that answers an
-    /// error is left alone for the seconds its `Retry-After` names, 300 s at most, else for a
-    /// second, twice as long after each error more, 30 s at most.
+    /// At 100 ms the polls that find nothing changed make ten calls a second, and each state URL is
+    /// sent ten POSTs a second. The protocol's own API takes 20 a second of one address for each
+    /// chain. Two feeds of a chain behind one address use that up, so a second one should ask five
+    /// times a second (`poll_interval`). A URL that answers an error is left alone for the seconds
+    /// its `Retry-After` names, 300 s at most, else for a second, twice as long after each error
+    /// more, 30 s at most.
     pub fn default_feed_config(chain: Chain) -> HttpFeedConfig {
         HttpFeedConfig {
-            poll_interval: if chain == Chain::Bsc {
-                BNB_POLL_INTERVAL
+            poll_interval: if matches!(chain, Chain::Ethereum | Chain::Bsc) {
+                BUILDER_POLL_INTERVAL
             } else {
                 DEFAULT_POLL_INTERVAL
             },
@@ -5228,11 +5229,11 @@ mod tests {
         assert_eq!(after_polls(&source, 3).await, ids([1, 2]));
     }
 
-    /// A new feed polls every 250 ms and gives a poll 2 s. On BNB Chain, where a side good for one
-    /// block alone must be published within about 300 ms of the head and one that carries within
-    /// about 750 ms, it polls every 100 ms and gives a poll 800 ms.
+    /// A new feed polls every 250 ms, on Ethereum every 100 ms, and gives a poll 2 s. On BNB Chain,
+    /// where a side good for one block alone must be published within about 300 ms of the head and
+    /// one that carries within about 750 ms, it polls every 100 ms and gives a poll 800 ms.
     #[rstest]
-    #[case::ethereum(Chain::Ethereum, 250, 2_000)]
+    #[case::ethereum(Chain::Ethereum, 100, 2_000)]
     #[case::base(Chain::Base, 250, 2_000)]
     #[case::arbitrum(Chain::Arbitrum, 250, 2_000)]
     #[case::robinhood(Chain::Robinhood, 250, 2_000)]

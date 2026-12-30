@@ -270,12 +270,13 @@
 //!
 //! A fill walks the listing's depth, so after another taker's fill the door quotes a larger input
 //! further down its ladder, at up to the next rung's offset less, until the next poll reads it: a
-//! poll interval (250 ms by default, 100 ms on BNB Chain), or up to the snapshot's age limit while
-//! polls fail. The feed watches no fill or post logs, so a book may quote that much over the door
-//! in that time: a route priced from it is paid that much less, within the caller's slippage, or
-//! reverts at the router's minimum output. A route sized near the side's limit can find less left
-//! than its input. The door fills an input whole or refuses it, so no slippage saves that route:
-//! sent direct it reverts, and through the fallback router it trades on the pool the solver named.
+//! poll interval (250 ms by default, 100 ms on Ethereum and BNB Chain), or up to the snapshot's age
+//! limit while polls fail. The feed watches no fill or post logs, so a book may quote that much
+//! over the door in that time: a route priced from it is paid that much less, within the caller's
+//! slippage, or reverts at the router's minimum output. A route sized near the side's limit can
+//! find less left than its input. The door fills an input whole or refuses it, so no slippage saves
+//! that route: sent direct it reverts, and through the fallback router it trades on the pool the
+//! solver named.
 //!
 //! Listings of one pool share what it holds and what it can borrow. Each has a book of its own
 //! whose samples reach what the pool can pay, and no book shows another's claim on it. Each
@@ -440,8 +441,8 @@
 //! another block or slot is dropped whichever URL answers it, and another URL's map for the next
 //! block at its slot is still read. A node whose latest block is more than two slots (one missed)
 //! and the lag allowance (4 s) behind the poll's start has stalled, and that poll fails as lagging,
-//! map or none: the feed logs it as a warning and backs off, as for any failed poll, at most 250 ms
-//! × 2³ = 2 s at the default tuning, under a slot. Where no map is used the poll asks no door and
+//! map or none: the feed logs it as a warning and backs off, as for any failed poll, at most 100 ms
+//! × 2³ = 0.8 s at the default tuning, under a slot. Where no map is used the poll asks no door and
 //! publishes only the last books that stand (below). It does not fail, so the feed does not back
 //! off, and the next poll reads the maps afresh. Such polls count under the outcome `no_state_map`
 //! of `efficient_prop_polls_total`, and a minute of them on end is warned of. Otherwise every later
