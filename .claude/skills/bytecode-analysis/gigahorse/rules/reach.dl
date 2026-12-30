@@ -2,14 +2,16 @@
 // constant under that key or is settled by an earlier test of the same value.
 //
 // An entry key is a 4-byte selector (calldata of at least 4 bytes that starts with it), "empty" (calldata of size 0) or
-// "other" (all other calldata: 1 to 3 bytes, or at least 4 bytes whose selector the code does not know, see
-// UNKNOWN_SELECTOR). The selector dispatcher is ordinary code: the selector variable is a constant of the key, so
-// constant pruning picks the path through it.
+// "other" (all other calldata: 1 to 3 bytes, or at least 4 bytes whose selector the code does not know). The selector
+// dispatcher is ordinary code: the selector variable is a constant of the key, or OTHER, so constant pruning picks the
+// path through it.
 //
 // One monotone fixpoint over (entry key, block) and (entry key, variable, possible value). A variable's value set holds
 // canonical hex values and the tokens
 //   TOP    anything,
-//   GE4    a value of CALLDATASIZE under every key but "empty": some size >= 4.
+//   GE4    a value of CALLDATASIZE under every key but "empty": some size >= 4,
+//   OTHER  the selector under the key "other": some selector that the code compares with nothing, or its difference
+//          from one the code knows, which is not zero.
 // An edge is followed when the value set of the condition allows it and no earlier test refutes it (RefutedEdge), so
 // pruning never negates a relation of the fixpoint: a missing "may be non-zero" fact is what prunes. Every variable
 // used in a reached block gets at least one value (TOP when nothing better is known); the Diag* relations at the end
@@ -20,11 +22,7 @@
 // flows.dl is the entry point of the library that holds the dominator relations.
 #include "../clientlib/flows.dl"
 
-#define IS_CONCRETE(x) x != "TOP", x != "GE4"
-// The selector of the key "other", which stands for all the selectors the code does not know. Code that tells such
-// selectors apart, for example by their range, is followed one way; a storage write the other ways lead to makes the
-// list partial (Partial_UnreachedWrite).
-#define UNKNOWN_SELECTOR "0x13371337"
+#define IS_CONCRETE(x) x != "TOP", x != "GE4", x != "OTHER"
 // "0x1a019e37" for the value "0x1a019e37", "0x00d8088a" for "0xd8088a".
 #define PAD_SELECTOR(val) cat("0x", cat(substr("00000000", 0, 10 - strlen(val)), substr(val, 2, 8)))
 
@@ -92,7 +90,7 @@ ContractSelector(val) :-
 .decl SelKey(key: symbol, val: symbol)
 SelKey(PAD_SELECTOR(val), val) :- ContractSelector(val).
 SelKey(key, val) :- EntryRequest(key), key != "empty", key != "all-public", val = @hex_normalized(key).
-SelKey("other", UNKNOWN_SELECTOR).
+SelKey("other", "OTHER").
 
 // Keys of calls with calldata.
 .decl DataKey(key: symbol)
@@ -183,7 +181,7 @@ RefutedEdge(b, edge) :-
 // Block `b` can be executed under the entry key `e`.
 .decl Reach(e: symbol, b: Block)
 
-// `v` can have the value `val` under the entry key `e`: a constant, TOP or GE4.
+// `v` can have the value `val` under the entry key `e`: a constant or a token.
 .decl May(e: symbol, v: Variable, val: symbol)
 
 // The JUMPI of block `b` can jump under the entry key `e`.
@@ -268,11 +266,26 @@ SelBinVals(e, r, op, x, y) :-
 May(e, r, val) :- SelBinVals(e, r, "SUB", x, y), val = @sub_256(x, y).
 May(e, r, val) :- SelBinVals(e, r, "XOR", x, y), val = @xor_256(x, y).
 
+// A selector the code does not know against a constant `y`: it equals no selector of the code, and nothing else is
+// known. The code of older compilers masks the selector with 0xffffffff.
+.decl OtherVals(e: symbol, r: Variable, op: Opcode, y: symbol)
+OtherVals(e, r, op, y) :-
+  Reach(e, b), (BinDef(b, op, r, a, c) ; BinDef(b, op, r, c, a)), May(e, a, "OTHER"), May(e, c, y), IS_CONCRETE(y).
+May(e, r, "0x0") :- OtherVals(e, r, "EQ", y), ContractSelector(y).
+May(e, r, "TOP") :- OtherVals(e, r, "EQ", y), !ContractSelector(y).
+May(e, r, "OTHER") :- OtherVals(e, r, "AND", "0xffffffff").
+May(e, r, "TOP") :- OtherVals(e, r, "AND", y), y != "0xffffffff".
+May(e, r, "TOP") :- OtherVals(e, r, op, _), (op = "LT" ; op = "GT" ; op = "OR").
+// The difference from a selector of the code is not zero.
+May(e, r, "OTHER") :-
+  Reach(e, b), (SelBinDef(b, _, r, a, c) ; SelBinDef(b, _, r, c, a)), May(e, a, "OTHER"), May(e, c, y), IS_CONCRETE(y).
+
 // A size of at least 4 against a constant c: decided when c is small enough.
 .decl Ge4Vals(e: symbol, r: Variable, op: Opcode, side: number, y: symbol)
 Ge4Vals(e, r, op, 0, y) :- Reach(e, b), BinDef(b, op, r, a, c), May(e, a, "GE4"), May(e, c, y), IS_CONCRETE(y).
 Ge4Vals(e, r, op, 1, y) :- Reach(e, b), BinDef(b, op, r, a, c), May(e, c, "GE4"), May(e, a, y), IS_CONCRETE(y).
-May(e, r, "TOP") :- Reach(e, b), BinDef(b, _, r, a, c), May(e, a, "GE4"), May(e, c, "GE4").
+May(e, r, "TOP") :-
+  Reach(e, b), BinDef(b, _, r, a, c), May(e, a, x), May(e, c, y), (x = "GE4" ; x = "OTHER"), (y = "GE4" ; y = "OTHER").
 May(e, r, "TOP") :- Ge4Vals(e, r, op, _, _), (op = "AND" ; op = "OR").
 // LT(size, c): 0 when c <= 4.  GT(c, size): 0 when c <= 4.
 May(e, r, "0x0") :- Ge4Vals(e, r, "LT", 0, y), @lt_256(y, "0x5") = "0x1".

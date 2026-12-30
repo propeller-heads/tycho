@@ -76,8 +76,7 @@ what the given entry keys can reach in one contract.
     its function returns or a jump was lost;
   - `<op> at <pc> reached under no entry key`: a storage write, or a call that runs other code on
     this storage, that neither the known selectors, `empty` nor `other` lead to, in any of the
-    copies the decompiler made of it. `other` is analysed with one selector the code does not know,
-    so code that tells such selectors apart ends up here;
+    copies the decompiler made of it;
   - `<reason> in <address>`: the reason holds for code that runs on this storage by DELEGATECALL
     and has no list of its own;
   - `lost edge at <pc>`: the jump at `pc` lacks a successor in the decompiler's output, and its

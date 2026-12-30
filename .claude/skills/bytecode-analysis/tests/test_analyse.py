@@ -150,7 +150,22 @@ class UnknownSelector(unittest.TestCase):
             decompiled = (Path(directory) / f"base-{address}.tac").read_text()
         self.assertEqual(bytecode, "0x5f3560e01c638000000010600f57005b600160055500\n")
         self.assertRegex(decompiled, r"(?m)^ *0x14: SSTORE .*  // 0x14$")
-        self.assertIn("SSTORE at 0x14 reached under no entry key", listed["contract"]["partial"])
+        self.assertEqual(listed["contract"]["partial"], ["no public functions"])
+
+    def test_writer_behind_a_range_and_a_known_selector(self):
+        # A hand-written contract. 0x11111111 and every selector above 0x80000000 write slot 5, the others read it.
+        # 0x00 the selector, by CALLDATALOAD(0) SHR 0xe0
+        # 0x05 DUP1 PUSH4 0x11111111 EQ PUSH1 0x1d JUMPI
+        # 0x0f PUSH4 0x80000000 LT PUSH1 0x1d JUMPI
+        # 0x18 SLOAD(5) POP STOP
+        # 0x1d JUMPDEST SSTORE(5, 1) STOP
+        code = "5f3560e01c" + "80631111111114601d57" + "638000000010601d57" + "6005545000" + "5b6001600555" + "00"
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "contract.hex"
+            file.write_text(code)
+            listed, _ = outputs_of_code(file, "ethereum", "0x" + "11" * 20, ("0x07a2d13a",))
+        self.assertEqual({read["id"]: read["writers"] for read in listed["reads"]}, {
+            "read:slot(0x5)": [{"selector": "0x11111111"}, {"selector": "other"}]})
 
 
 @needs_image
@@ -404,6 +419,17 @@ class CopiedWrite(unittest.TestCase):
         self.assertEqual([read["writers"] for read in listed["reads"]],
                          [[{"selector": "0x11111111"}, {"selector": "other"}]])
         self.assertEqual(listed["contract"]["partial"], ["no public functions"])
+
+    def test_no_reached_copy(self):
+        # 0x00 CALLDATASIZE PUSH1 0x09 JUMPI    with input: stops
+        # 0x04 CALLDATASIZE PUSH1 0x0b JUMPI    without input: does not jump
+        # 0x08 STOP   0x09 JUMPDEST STOP   0x0b JUMPDEST SSTORE(0, 1) STOP
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "contract.hex"
+            file.write_text("36600957" + "36600b57" + "00" + "5b00" + "5b60015f5500")
+            listed, _ = outputs_of_code(file, "ethereum", "0x" + "11" * 20, ("empty",))
+        self.assertEqual(listed["contract"]["partial"],
+                         ["no public functions", "SSTORE at 0xf reached under no entry key"])
 
 
 @needs_image

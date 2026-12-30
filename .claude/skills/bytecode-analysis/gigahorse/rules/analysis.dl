@@ -126,8 +126,6 @@ Diagnostic("public function not entered from the dispatcher", key) :- DiagPublic
 .decl Fatal(what: symbol, detail: symbol)
 Fatal("variable used without a value", cat(cat(k, " "), cat(s, cat(" ", v)))) :- DiagUseNoValue(k, s, v).
 Fatal("reached JUMPI with no feasible edge", cat(cat(k, " "), s)) :- DiagDeadJumpi(k, s).
-Fatal("the stand-in for unknown selectors is a selector of the contract", UNKNOWN_SELECTOR) :-
-  ContractSelector(UNKNOWN_SELECTOR).
 Fatal("non-canonical value", val) :- DiagNonCanonicalValue(val).
 Fatal("reached JUMPI without a pc", s) :- DiagUnmappedJumpi(s).
 Fatal("reached call without a pc", s) :- CallKey(s, _), !StmtPc(s, _).

@@ -53,7 +53,7 @@ TargetValue(pc, val) :- ExternalCall(s, _, target, _, _), CallKey(s, k), StmtPc(
 
 // The call at `pc` has a target that is not a constant: it can have a value that stands for several.
 .decl OpenTarget(pc: symbol)
-OpenTarget(pc) :- TargetValue(pc, val), (val = "TOP" ; val = "GE4").
+OpenTarget(pc) :- TargetValue(pc, val), (val = "TOP" ; val = "GE4" ; val = "OTHER").
 
 // The call at `pc` can have the constant `val` as its target. No code is at the zero address, so a zero next to an
 // unknown value is left out: it is the default of a variable that the code sets before the call.
