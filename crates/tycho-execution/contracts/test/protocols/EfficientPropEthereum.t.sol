@@ -110,7 +110,7 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
     uint256 sellOver;
     uint256 buyOver;
 
-    function setUp() public {
+    function setUp() public virtual {
         string memory rpc = vm.envOr("EFFICIENT_PROP_ETH_RPC", string(""));
         door = vm.envOr("EFFICIENT_PROP_ETH_DOOR", address(0));
         if (bytes(rpc).length == 0 || door == address(0)) {
@@ -130,6 +130,10 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
         sellOver = vm.envOr("EFFICIENT_PROP_ETH_SELL_OVER", BAND_OVER);
         buyOver = vm.envOr("EFFICIENT_PROP_ETH_BUY_OVER", BAND_OVER);
         vm.createSelectFork(rpc);
+        _readPair();
+    }
+
+    function _readPair() internal {
         base = IEfficientPropDoor(door).BASE();
         IPropAMM.TokenPair memory pair = IPropAMM(door).getPairs()[0];
         quoteToken = pair.token0 == base ? pair.token1 : pair.token0;
@@ -249,5 +253,50 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
         swapGas = gasBefore - gasleft();
         Address.verifyCallResult(success, result);
         amountOut = IERC20(tokenOut).balanceOf(RECEIVER) - balanceBefore;
+    }
+}
+
+/// @notice The same fills at a block in which a listing's quote stood: one that
+/// its pool pays with a further loan at Morpho Blue, and one that it pays from
+/// its own tokens by its own swap. What each spends in the executor, net of its
+/// refund, lies within a fifth of what tycho-simulation charges it. The loan
+/// spends less than its charge, in part as one earlier in the block had already
+/// added the market's interest. The other's pool held none of the token it
+/// takes: `FIRST_BALANCE_GAS`, which a pool that holds some doesn't pay, comes
+/// on top.
+contract EfficientPropDoorPinnedEthereumForkTest is
+    EfficientPropDoorEthereumForkTest
+{
+    uint256 constant FORK_BLOCK = 26_730_221;
+    address constant LISTING_DOOR = 0x375230cbF28B7F505ed3DC7D4AD26f0B1E7B2628;
+    /// tycho-simulation's charges on Ethereum: a further loan at Morpho Blue in
+    /// `efficient_prop/steps.rs`, and `own_tokens_route_gas` in `state.rs`.
+    uint256 constant MORPHO_FURTHER_LOAN_GAS = 550_000;
+    uint256 constant OWN_TOKENS_ROUTE_GAS = 255_000;
+    /// What the loan's fill earns back at its transaction's end.
+    uint256 constant LOAN_FILL_REFUND = 59_700;
+    /// What writing a balance from zero costs over writing a standing one:
+    /// 20,000 against 2,900.
+    uint256 constant FIRST_BALANCE_GAS = 17_100;
+    uint256 constant AMOUNT_IN = 0.1 ether;
+
+    function setUp() public override {
+        vm.createSelectFork(vm.rpcUrl("mainnet"), FORK_BLOCK);
+        door = LISTING_DOOR;
+        _readPair();
+        (baseIn, quoteIn) = (AMOUNT_IN, AMOUNT_IN);
+        (sellGas, sellOver) = _within(MORPHO_FURTHER_LOAN_GAS);
+        (buyGas, buyOver) = _within(OWN_TOKENS_ROUTE_GAS);
+        buyGas += FIRST_BALANCE_GAS;
+        (sellRefund, buyRefund) = (LOAN_FILL_REFUND, CUSTODY_FILL_REFUND);
+    }
+
+    /// The least a fill charged `charge` may spend, and how far over that.
+    function _within(uint256 charge)
+        internal
+        pure
+        returns (uint256 least, uint256 over)
+    {
+        return (charge * 4 / 5, charge * 2 / 5);
     }
 }

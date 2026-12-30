@@ -883,6 +883,8 @@ mod tests {
         models::{Solution, Strategy, Swap},
     };
 
+    use super::steps::{StepDesc, StepGasClass, StepOp, VenueKind};
+
     /// tycho-execution keys the generic pAMM encoder on the protocol system and reads the door
     /// from the attribute, keeping its own copy of each; this holds the two crates to one
     /// spelling.
@@ -998,6 +1000,18 @@ mod tests {
             solidity_u64(&direct, "EfficientPropEthereum.t.sol", "OWN_TOKENS_GAS"),
             super::state::OWN_TOKENS_GAS,
             "EfficientPropEthereum.t.sol OWN_TOKENS_GAS drifted from state::OWN_TOKENS_GAS"
+        );
+        assert_eq!(
+            solidity_u64(&direct, "EfficientPropEthereum.t.sol", "OWN_TOKENS_ROUTE_GAS"),
+            super::state::own_tokens_route_gas(Chain::Ethereum),
+            "EfficientPropEthereum.t.sol OWN_TOKENS_ROUTE_GAS drifted from own_tokens_route_gas"
+        );
+        let further_loan =
+            StepDesc { op: StepOp::BorrowOwing, kind: VenueKind::MorphoBlue, venue_id: 0 };
+        assert_eq!(
+            solidity_u64(&direct, "EfficientPropEthereum.t.sol", "MORPHO_FURTHER_LOAN_GAS"),
+            StepGasClass::OneStep(further_loan).gas(Chain::Ethereum, &[further_loan.kind]),
+            "EfficientPropEthereum.t.sol MORPHO_FURTHER_LOAN_GAS drifted from steps.rs"
         );
         assert_eq!(
             solidity_u64(&fallback, "EfficientPropFallbackEthereum.t.sol", "OWN_TOKENS_GAS"),
