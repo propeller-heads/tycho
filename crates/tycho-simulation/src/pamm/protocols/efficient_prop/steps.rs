@@ -312,9 +312,20 @@ impl VenueKind {
         }
     }
 
-    /// One lender step here ([`Steps`]) and two ([`Pairs`]) on `chain`. Aave V4 wasn't measured
-    /// with two and is charged as Aave V3, where each step costs less, and Morpho Blue with proofs
-    /// as Morpho Blue. A lender this build doesn't know is charged as Venus, the dearest measured.
+    /// The lender whose fills with two steps stand for this one's: Aave V3 for Aave V4, where each
+    /// step costs more, Morpho Blue for the one with proofs, and Venus, the dearest measured, for a
+    /// lender this build doesn't know.
+    const fn family(self) -> Self {
+        match self {
+            Self::MorphoBlue | Self::MorphoProof => Self::MorphoBlue,
+            Self::AaveV3 | Self::AaveV4(_) => Self::AaveV3,
+            Self::VenusCore | Self::Unknown(_) => Self::VenusCore,
+            Self::ListaMoolah => Self::ListaMoolah,
+        }
+    }
+
+    /// One lender step here ([`Steps`]) and two ([`Pairs`]) on `chain`: Aave V4's one step is its
+    /// own, all else that of its [`Self::family`].
     fn rows(self, chain: Chain) -> (&'static Steps, Pairs) {
         match self {
             Self::MorphoBlue | Self::MorphoProof => {
@@ -397,26 +408,26 @@ fn one_step_gas(chain: Chain, step: StepDesc) -> u64 {
     charge(steps[step.op as usize - 1])
 }
 
-/// What a fill with two lender steps is charged on `chain`: by the fill measured with both, or the
-/// dearer of the two alone and [`SECOND_STEP_GAS`].
+/// What a fill with two lender steps is charged on `chain`: the dearer of the two alone and
+/// [`SECOND_STEP_GAS`], or the fill measured with both at lenders of their [`VenueKind::family`]
+/// where that is more.
 fn two_step_gas(chain: Chain, first: StepDesc, second: StepDesc) -> u64 {
-    let measured = if first.kind == second.kind {
-        let (_, pairs) = first.kind.rows(chain);
+    let (one, two) = (first.kind.family(), second.kind.family());
+    let measured = if one == two {
+        let (_, pairs) = one.rows(chain);
         pairs
             .iter()
             .find(|&&(one, two, _)| (one, two) == (first.op, second.op))
             .map(|&(_, _, least)| least)
     } else {
-        let steps = ((first.op, first.kind), (second.op, second.kind));
+        let steps = ((first.op, one), (second.op, two));
         MORPHO_AND_AAVE
             .iter()
             .find(|&&(one, two, _)| (one, two) == steps)
             .map(|&(_, _, least)| least)
     };
-    measured.map_or_else(
-        || one_step_gas(chain, first).max(one_step_gas(chain, second)) + SECOND_STEP_GAS,
-        charge,
-    )
+    let dearer = one_step_gas(chain, first).max(one_step_gas(chain, second)) + SECOND_STEP_GAS;
+    measured.map_or(dearer, |least| charge(least).max(dearer))
 }
 
 /// What one swap adds to a transaction's gas limit on a pool that takes at most `max_steps` lender
@@ -631,6 +642,18 @@ impl StepGasClass {
             Self::OwnCoinsAfterLenderRead => 0,
             Self::OneStep(_) => 1,
             Self::TwoStep(_, _) => 2,
+        }
+    }
+
+    /// The lender of each step in the class, in the order they are made.
+    pub(super) fn lenders(self) -> [Option<(VenueKind, u8)>; 2] {
+        let lender = |step: StepDesc| Some((step.kind, step.venue_id));
+        match self {
+            Self::OwnCoinsCheapFill |
+            Self::OwnCoinsNoLenderRead |
+            Self::OwnCoinsAfterLenderRead => [None; 2],
+            Self::OneStep(step) => [lender(step), None],
+            Self::TwoStep(first, second) => [lender(first), lender(second)],
         }
     }
 
@@ -1747,14 +1770,29 @@ mod tests {
         }
     }
 
-    /// Two steps with Morpho Blue and Aave V3 are charged the least fill measured with both, in the
-    /// order they are made, rounded down to 5,000. Any other two at lenders of different kinds were
-    /// not measured together, not even where one table charges both kinds.
+    /// Two steps are charged the least fill measured with both, at lenders of their families and in
+    /// the order they are made, rounded down to 5,000, or the dearer of the two and 115,000 where
+    /// that is more or none was measured. Two spokes of Aave V4 are one family, and so are Morpho
+    /// Blue with proofs and without, and Venus and a lender not known.
     #[test]
-    fn two_steps_at_lenders_of_different_kinds_are_charged_by_the_two_or_by_the_dearer() {
-        let kinds = [0, 1, 2, 3, 4, 5, 6, 16, 17].map(|code| VenueKind::from_u8(code).unwrap());
+    fn two_steps_at_two_lenders_are_charged_by_their_families_or_by_the_dearer() {
+        // Each kind's code, and that of the one measured in its family.
+        let kinds = [
+            (0, 0),
+            (4, 0),
+            (1, 1),
+            (7, 1),
+            (16, 1),
+            (17, 1),
+            (2, 2),
+            (24, 2),
+            (5, 2),
+            (40, 2),
+            (3, 3),
+        ]
+        .map(|(code, of)| [code, of].map(|code| VenueKind::from_u8(code).unwrap()));
         for chain in CHAINS {
-            for (one, two) in kinds
+            for ([one, one_of], [two, two_of]) in kinds
                 .into_iter()
                 .flat_map(|one| kinds.map(|two| (one, two)))
             {
@@ -1765,21 +1803,21 @@ mod tests {
                     let dearer =
                         one_step_gas(chain, first).max(one_step_gas(chain, second)) + 115_000;
                     let charge = StepGasClass::TwoStep(first, second).gas(chain, &[one, two]);
-                    let measured = MORPHO_AND_AAVE
-                        .iter()
-                        .find(|(a, b, _)| {
-                            (*a, *b) == ((first.op, first.kind), (second.op, second.kind))
-                        });
-                    match measured {
-                        Some(&(_, _, least)) => {
-                            assert!(charge > dearer, "{first:?} {second:?} on {chain:?}");
-                            assert!(charge <= least && least - charge < 5_000);
-                        }
-                        None if one != two => {
-                            assert_eq!(charge, dearer, "{first:?} {second:?} on {chain:?}");
-                        }
-                        None => {}
-                    }
+                    let measured = if one_of == two_of {
+                        one_of
+                            .rows(chain)
+                            .1
+                            .iter()
+                            .find(|&&(a, b, _)| (a, b) == (first.op, second.op))
+                            .map(|&(_, _, least)| least)
+                    } else {
+                        MORPHO_AND_AAVE
+                            .iter()
+                            .find(|&&(a, b, _)| (a, b) == ((first.op, one_of), (second.op, two_of)))
+                            .map(|&(_, _, least)| least)
+                    };
+                    let least = measured.map_or(0, |least| least / 5_000 * 5_000);
+                    assert_eq!(charge, least.max(dearer), "{first:?} {second:?} on {chain:?}");
                 }
             }
         }
@@ -1793,7 +1831,17 @@ mod tests {
         assert_eq!(crossing(VenueKind::MorphoBlue, VenueKind::AaveV3), 1_000_000);
         assert_eq!(crossing(VenueKind::AaveV3, VenueKind::MorphoBlue), 925_000);
         // Repaid in full, then borrowed first.
-        for (one, two, charge) in [(0, 2, 1_815_000), (0, 5, 1_815_000), (1, 16, 1_055_000)] {
+        for (one, two, charge) in [
+            (0, 2, 1_815_000),
+            (0, 5, 1_815_000),
+            (17, 22, 1_175_000),
+            (1, 16, 1_175_000),
+            (0, 16, 1_055_000),
+            (0, 4, 775_000),
+            (4, 1, 1_000_000),
+            (2, 40, 2_410_000),
+            (5, 40, 2_410_000),
+        ] {
             let [one, two] = [one, two].map(|code| VenueKind::from_u8(code).unwrap());
             let steps = StepGasClass::TwoStep(
                 step(StepOp::RepayFullAndFree, one),

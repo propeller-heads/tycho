@@ -623,14 +623,15 @@
 //!
 //! # Filling a book
 //!
-//! The door fills an input whole or refuses it, so what the state hands a solver, a side's limit
-//! or the most it fills of a larger amount, is 100 parts per million under the largest size the
-//! door quoted, and the least size it quotes is as much over the listing's least fill: a split leg
-//! sized to either is still filled once the shares are rounded, where the leg is at least 0.03% of
-//! the route for each other leg of the split. The last leg takes what the others leave, so it
-//! collects the rounding of each. No margin covers a later hop. It is sent whatever the hop before
-//! it paid, and where that takes it past the largest size, or under the least fill, the door
-//! refuses it and the whole route reverts. A side quoted at one size alone is left out.
+//! The door fills an input whole or refuses it, so what the state hands a solver, a side's limit or
+//! the most it fills of a larger amount, is 100 parts per million under the largest size the door
+//! quoted, and the least size it quotes is as much over the listing's least fill, or about 0.8%
+//! where a bid that borrows whole is priced off the last poll's reach: a split leg sized to either
+//! is still filled once the shares are rounded, where the leg is at least 0.03% of the route for
+//! each other leg of the split. The last leg takes what the others leave, so it collects the
+//! rounding of each. No margin covers a later hop. It is sent whatever the hop before it paid, and
+//! where that takes it past the largest size, or under the least fill, the door refuses it and the
+//! whole route reverts. A side quoted at one size alone is left out.
 //!
 //! Two cases the samples do not cover, both bounded by the route's minimum output:
 //! - the map's time is its slot's start. Where that slot is missed after the poll and the update

@@ -3635,10 +3635,10 @@ impl DoorsReader {
     ///
     /// On a credit listing each size is asked of the front's `quoteFrom` with `PLAN_ONLY`, and
     /// those that decide of the door's quote beside it ([`SideAsk`]), and tagged by [`classify`] at
-    /// each: a size whose plan disagrees with the door at any moment is no sample, and one whose
-    /// path differs between two is left out ([`over_both`]). Its sides that may route are first
-    /// asked how far they reach at the read's block ([`Self::reaches`]), and are run custody sizes
-    /// then routed sizes ([`stepped`]), its custody sizes alone where its route is not quoted
+    /// each: a custody size whose plan disagrees with the door at any moment is no sample, and one
+    /// whose path differs between two is left out ([`over_both`]). Its sides that may route are
+    /// first asked how far they reach at the read's block ([`Self::reaches`]), and are run custody
+    /// sizes then routed sizes ([`stepped`]), its custody sizes alone where its route is not quoted
     /// ([`Self::pool_to_quote`], [`custody_run`]). Every door's pool is asked its views at the
     /// block ([`pool_views`]): a door they do not let be quoted is left out of the read, and no
     /// other door is.
@@ -4071,6 +4071,7 @@ impl DoorsReader {
                 if !ask.whole {
                     return (first, true, ends[s / 2].0, settled);
                 }
+                let holes = pool_plan.lenders.holes();
                 let samples: Vec<_> = first
                     .iter()
                     .enumerate()
@@ -4079,7 +4080,7 @@ impl DoorsReader {
                             later
                                 .iter()
                                 .try_fold(first, |least, there| {
-                                    Some(over_both(least, there.get(k)?.1?, self.chain))
+                                    Some(over_both(least, there.get(k)?.1?, self.chain, holes))
                                 })
                         });
                         (amount, least)
@@ -4515,11 +4516,12 @@ impl DoorsReader {
             }
             // The next block at each of its times: a size every one fills, at the least of their
             // outputs, since the block lands at one of them (see [`over_both`]).
+            let holes = plan.is_some_and(|plan| plan.lenders.holes());
             for other in others {
                 for ((_, here), (_, there)) in samples.iter_mut().zip(other) {
                     *here = here
                         .zip(there)
-                        .map(|(here, there)| over_both(here, there, self.chain));
+                        .map(|(here, there)| over_both(here, there, self.chain, holes));
                 }
             }
             if door.carries {
@@ -4533,7 +4535,7 @@ impl DoorsReader {
                             Some(here) => there
                                 .iter()
                                 .try_fold(*here, |least, there| {
-                                    Some(over_both(least, there[k].1?, self.chain))
+                                    Some(over_both(least, there[k].1?, self.chain, holes))
                                 })
                                 .map(Some),
                         })
@@ -4804,9 +4806,10 @@ impl DoorsReader {
         };
         // Over that least by the margin the state keeps under its largest size, for the same
         // reason ([`LIMIT_MARGIN`]): a split leg can arrive a little under the size it was planned
-        // at, and the front refuses it under the least. One priced off the last read's reach is
-        // over it by 1/128, for the price to have fallen since.
-        let margin = if side.fillable.is_zero() && reach.kept { KEPT_MARGIN } else { LIMIT_MARGIN };
+        // at, and the front refuses it under the least. A bid's priced off the last read's reach
+        // is over it by 1/128, for the price to have fallen since.
+        let margin =
+            if bid && side.fillable.is_zero() && reach.kept { KEPT_MARGIN } else { LIMIT_MARGIN };
         let floor = floor.saturating_add(floor.div_ceil(U256::from(margin)));
         let mut all = sizes(side.fillable, self.rungs, floor);
         // Where the route fills the whole depth, the most the side reports is that depth, and its
@@ -6034,12 +6037,16 @@ impl PoolQuotePlan {
     /// Whether the sizes that decide may stand for the others at `door` ([`SideAsk`]). Not where
     /// a print, a stock's checks or a safety hook can refuse any size at any time, where the pool
     /// may refuse one between two that it fills ([`StepsLenderScan::holes`]), nor where it names
-    /// no steps or a lender didn't answer.
+    /// no steps, or a lender is of a kind not known or didn't answer.
     fn settles(&self, door: &OpenDoor) -> bool {
         let lends = !door.credit ||
             (door.step_mode.uses_step_plans() &&
                 !self.lenders.holes() &&
-                !self.lenders.incomplete);
+                !self
+                    .lenders
+                    .reachable_kinds
+                    .iter()
+                    .any(|kind| matches!(kind, VenueKind::Unknown(_))));
         lends && !door.prints && !door.stock && self.hooks == Some(0)
     }
 
@@ -6347,7 +6354,9 @@ fn classify(
 }
 
 /// One size's fill over two moments: the lesser output where both take the same path and share
-/// the same `(path_bucket, step_count, resolved_gas)` window key.
+/// the same `(path_bucket, step_count, resolved_gas)` window key. Where the pool can refuse a size
+/// between two that it fills (`holes`), both have to go to the same lenders too: with a size paid
+/// at one lender first and at another later, one under it can be refused later.
 ///
 /// - Two 1-step ops that resolve to identical gas (such as `RepayFullAndFree` and `RepayPartial` on
 ///   the same lender) stay stable instead of dropping the sample. So does a swap from the pool's
@@ -6355,7 +6364,12 @@ fn classify(
 /// - When `(path, step_count, resolved_gas)` flips across the window, marks `unstable_step = true`
 ///   so the ladder skips that boundary point with a step break instead of truncating higher
 ///   liquidity (while legacy pools keep their exact zero-output routed sentinel).
-fn over_both(here: ClassifiedSample, there: ClassifiedSample, chain: Chain) -> ClassifiedSample {
+fn over_both(
+    here: ClassifiedSample,
+    there: ClassifiedSample,
+    chain: Chain,
+    holes: bool,
+) -> ClassifiedSample {
     let any_routed = here.path == FillPath::Route || there.path == FillPath::Route;
     if here.unstable_step || there.unstable_step {
         return ClassifiedSample {
@@ -6367,7 +6381,9 @@ fn over_both(here: ClassifiedSample, there: ClassifiedSample, chain: Chain) -> C
     }
     let same_step = match (here.step_class, there.step_class) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.window_key(chain) == b.window_key(chain),
+        (Some(a), Some(b)) => {
+            a.window_key(chain) == b.window_key(chain) && (!holes || a.lenders() == b.lenders())
+        }
         (Some(_), None) | (None, Some(_)) => false,
     };
     if here.path == there.path && same_step {
@@ -6669,7 +6685,7 @@ const REACH_PROBES: usize = 17;
 /// largest first ask is quoted to that ask, and one whose door refuses them all is quoted no route.
 const REACH_STEPS: u64 = 8;
 
-/// The part a side's least size lies over the least it fills, one in this many, where that is
+/// The part a bid's least size lies over the least it fills, one in this many, where that is
 /// reckoned at the last read's price ([`DoorsReader::side_sizes`]).
 const KEPT_MARGIN: u64 = 128;
 
@@ -7601,9 +7617,11 @@ mod tests {
         let without = sample(StepGasClass::OwnCoinsNoLenderRead);
         let after = sample(StepGasClass::OwnCoinsAfterLenderRead);
         for (here, there) in [(without, after), (after, without), (without, without)] {
-            assert_eq!(over_both(here, there, Chain::Bsc), without);
+            for holes in [false, true] {
+                assert_eq!(over_both(here, there, Chain::Bsc, holes), without);
+            }
         }
-        assert_eq!(over_both(after, after, Chain::Bsc), after);
+        assert_eq!(over_both(after, after, Chain::Bsc, true), after);
     }
 
     /// A narrow gap is asked about its middle alone, a wide one at its ends and its thirds, and a

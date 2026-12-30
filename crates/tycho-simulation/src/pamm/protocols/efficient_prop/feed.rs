@@ -10872,6 +10872,89 @@ mod tests {
                 assert!(asks[9..].iter().max() <= most, "{asks:?}");
             }
 
+            /// An ask's least size is in the quote token, which no price moves: a poll that takes
+            /// the last one's reach quotes it as low as one that searches it.
+            #[tokio::test]
+            async fn an_ask_keeps_its_least_size() {
+                let (polled, base, later_from_ms) = polled(Chain::Base, false).await;
+                let mut listing = case(0).listing(0, base, later_from_ms);
+                listing.ask.credit_route =
+                    Some((U256::ZERO, U256::from(900_000_000_000_000_000u64)));
+                listing.ask.custody_most = Some(U256::ZERO);
+                let mut least = Vec::new();
+                for head in 1..5 {
+                    let got = read(&polled, &listing, head).await;
+                    least.push(
+                        got.ask
+                            .iter()
+                            .find(|(_, output)| output.is_some())
+                            .unwrap()
+                            .0,
+                    );
+                }
+                assert_eq!(least, vec![least[0]; 4]);
+            }
+
+            /// Of two lenders of one kind and one pair the second can pay later what the first
+            /// pays at the read, and the pool refuse a size under it then. A book that lives until
+            /// then quotes nothing there, though each size asked fills at both, for one charge.
+            #[rstest]
+            #[case::a_word_stands(Chain::Base, false)]
+            #[case::ethereum(Chain::Ethereum, true)]
+            #[case::bnb_chain(Chain::Bsc, false)]
+            #[case::bnb_chain_carries(Chain::Bsc, true)]
+            #[tokio::test]
+            async fn a_size_refused_later_between_two_lenders_of_a_kind_is_not_quoted(
+                #[case] chain: Chain,
+                #[case] carry: bool,
+            ) {
+                let runs = |runs: &[(&str, &str)]| -> Vec<(String, String)> {
+                    runs.iter()
+                        .map(|&(up_to, paid)| (up_to.into(), paid.into()))
+                        .collect()
+                };
+                let ask = || runs(&[("", "5:0:2")]);
+                let lender = |pair, takes, out| Lender { pair, takes, out, kind: 0, flags: 5 };
+                let case = Case {
+                    name: "one lender hands over to the next".into(),
+                    lenders: vec![lender(0, 0, 1), lender(0, 0, 1), lender(1, 1, 0)],
+                    states: vec![State {
+                        own: ["2000000000000000000".into(), "2000000000".into()],
+                        now: [runs(&[("6000000000000000000", "5:0:0"), ("", "5:0:1")]), ask()],
+                        later: Some([
+                            runs(&[
+                                ("4298000000000000000", "5:0:0"),
+                                ("4302000000000000000", "none"),
+                                ("", "5:0:1"),
+                            ]),
+                            ask(),
+                        ]),
+                        flags: None,
+                    }],
+                };
+                let refused = U256::from(4_300_000_000_000_000_000u64);
+                let (polled, base, later_from_ms) = polled(chain, carry).await;
+                let listing = case.listing(0, base, later_from_ms);
+                let mut live_later = 0;
+                for head in 1..4 {
+                    let got = read(&polled, &listing, head).await;
+                    let credit = got.credit.as_ref().unwrap();
+                    let ladder = Ladder::of(
+                        &got.bid,
+                        credit.bid_route_from,
+                        credit.bid_rung_gas.as_ref(),
+                        credit.holes,
+                    );
+                    assert!(ladder.last().unwrap().0 > refused, "{head}: {:?}", got.bid);
+                    // A poll that asks a size refused later ends its book before then.
+                    if got.bid_until_ms > later_from_ms {
+                        live_later += 1;
+                        assert!(ladder.quote(refused).is_err(), "{head}: {:?}", got.bid);
+                    }
+                }
+                assert!(live_later > 0);
+            }
+
             /// The front's plan stands for the door at no size where it names another amount than
             /// the door: each such poll serves what the door quotes.
             #[tokio::test]
@@ -11113,7 +11196,8 @@ mod tests {
             }
 
             /// Every size is asked everything again after [`EVERY_SIZE`], and on each poll where
-            /// the pool has a safety hook or names no steps.
+            /// the pool has a safety hook or names no steps, or where a lender is of a kind not
+            /// known or didn't answer.
             #[rstest]
             #[case::a_moment_later(|_: &mut FakeListing| (), false, false)]
             #[case::ten_seconds_later(|_: &mut FakeListing| (), true, true)]
@@ -11124,6 +11208,32 @@ mod tests {
                 true
             )]
             #[case::no_steps(|listing: &mut FakeListing| listing.swap_steps = None, false, true)]
+            #[case::a_lender_not_known(
+                |listing: &mut FakeListing| listing.lenders.push(FakeLender {
+                    pair: 2,
+                    tokens: (0, 1),
+                    ..FakeLender::of(40)
+                }),
+                false,
+                true
+            )]
+            #[case::a_lender_unanswered(
+                |listing: &mut FakeListing| {
+                    listing.lenders.push(FakeLender { pair: 2, tokens: (0, 1), ..FakeLender::of(0) });
+                    listing.pool_answers = vec![(PoolView::Lender(2), None)];
+                },
+                false,
+                true
+            )]
+            #[case::a_further_lender_known(
+                |listing: &mut FakeListing| listing.lenders.push(FakeLender {
+                    pair: 2,
+                    tokens: (0, 1),
+                    ..FakeLender::of(0)
+                }),
+                false,
+                false
+            )]
             #[tokio::test]
             async fn every_size_is_asked_again(
                 #[case] change: fn(&mut FakeListing),

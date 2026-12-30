@@ -43,10 +43,10 @@ holds.
 
 A lender not measured is charged as the one it is built like: Morpho Blue with proofs as Morpho
 Blue, the forks of Aave V3 as Aave V3, the forks of Venus and Compound as Venus. Two steps at Aave
-V4 are charged as Aave V3's. One of a kind this module doesn't know is charged as Venus, the dearest
-measured. A pool that doesn't answer `swapSteps` doesn't say which step a size takes, so a size its
-lender pays is charged the least of that lender's column, and the least of theirs where several are
-open for the pair.
+V4 weren't measured: they are charged Aave V3's figure, or the dearer step and 115,000 where that is
+more. One of a kind this module doesn't know is charged as Venus, the dearest measured. A pool that
+doesn't answer `swapSteps` doesn't say which step a size takes, so a size its lender pays is charged
+the least of that lender's column, and the least of theirs where several are open for the pair.
 
 | Two lender steps, in the order made | Morpho Blue, Ethereum | Morpho Blue, other chains | Aave V3 | Venus |
 |---|---:|---:|---:|---:|
@@ -195,7 +195,8 @@ limit: with less gas the swap can fail.
 - Where both take the same number of lender steps, a size between them is quoted along the line
   between them and charged the lower of their two figures.
 - Nothing is quoted where the number of steps changes, or where a size between them was left out as
-  its number of steps or its charge changed within the book's life.
+  its number of steps or its charge changed within the book's life, or, on a pair with a Lista
+  lender or with two that lend, the lender of a step.
 - Lista's market leaves no loan under about 15 dollars. A pool can refuse a payback that would leave
   less: of a small loan, where the collateral left over doesn't cover the 15 dollars, or of any loan
   while the pool is stopped.
@@ -224,12 +225,12 @@ limit: with less gas the swap can fail.
   Those few are the ends of each run of sizes that the last poll saw paid in the same steps, and
   every size it saw in no run. Where one of them answers otherwise than that rests on, or the door
   another amount than the plan, the poll asks every size everything after them. Such a poll costs
-  both, about 190M gas at one moment and 290M at two by the reckoning below.
+  both, about 145M gas at one moment and 250M at two by the reckoning below, as it doesn't search.
 - Every size is asked everything on a listing's first poll, on the one after a poll that had to ask
-  every size after all, and at the latest 10 s after the last poll that did. Such a poll first
-  searches how far each side reaches. On the others the last poll's end stands for the search, and
-  the sizes around it are asked. A side with no route is searched on every poll, unless its door
-  reports the maker's whole depth.
+  every size after all without a search, and at the latest 10 s after the last poll that did. Such a
+  poll first searches how far each side reaches. On the others the last poll's end stands for the
+  search, and the sizes around it are asked. A side with no route is searched on every poll, unless
+  its door reports the maker's whole depth.
 - On every poll every size is asked everything for a listing that reads a price print or trades a
   tokenized stock, for a pool with a safety hook, a Lista lender, two lenders of one pair that lend,
   a lender of an unknown kind or one that didn't answer, or no `swapSteps`, and where a side's route
