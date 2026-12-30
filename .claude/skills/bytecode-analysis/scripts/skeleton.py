@@ -8,29 +8,48 @@ role, a hashed slot) is a PUSH32 as well: contracts with one skeleton can differ
 `constants` names every value they can differ in. The bytes are read as one opcode stream from
 offset 0, data sections included.
 
+The metadata that solc puts behind the code holds a hash of the sources and settings, which a changed
+comment changes. When the code ends in exactly one of the layouts of `METADATA`, that hash is a
+constant too. The compiler version next to it stays part of the skeleton.
+
 usage:
   skeleton.py <file with hex runtime bytecode>
 """
 
 import hashlib
+import re
 import sys
 from pathlib import Path
 
 PUSH1 = 0x60
 PUSH32 = 0x7F
+# The end of the code: a CBOR map with the hash, which is the group, and the compiler version, and its length.
+METADATA = re.compile(rb"\xa2\x64ipfs\x58\x22\x12\x20(.{32})\x64solc\x43.{3}\x00\x33\Z"
+                      rb"|\xa2\x65bzzr1\x58\x20(.{32})\x64solc\x43.{3}\x00\x32\Z", re.DOTALL)
 
 
 def constants(code: bytes) -> dict[int, bytes]:
-    """The operand of every PUSH32 by the pc of its opcode, shorter where the code ends in it."""
+    """The operand of every PUSH32 by the pc of its opcode, shorter where the code ends in it, and the hash in
+    the metadata by the offset of the byte before it."""
     found = {}
+    metadata = METADATA.search(code)
+    end = metadata_start(code)
     pc = 0
-    while pc < len(code):
+    while pc < end:
         opcode = code[pc]
         operand_len = opcode - PUSH1 + 1 if PUSH1 <= opcode <= PUSH32 else 0
         if opcode == PUSH32:
-            found[pc] = code[pc + 1:pc + 1 + operand_len]
+            found[pc] = code[pc + 1:min(pc + 1 + operand_len, end)]
         pc += 1 + operand_len
+    if metadata:
+        found[metadata.start(metadata.lastindex) - 1] = metadata[metadata.lastindex]
     return found
+
+
+def metadata_start(code: bytes) -> int:
+    """Where the metadata begins, the length of the code when it has none that is recognised."""
+    metadata = METADATA.search(code)
+    return metadata.start() if metadata else len(code)
 
 
 def skeleton(code: bytes) -> str:

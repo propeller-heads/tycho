@@ -98,6 +98,15 @@ class ExecutedEdgesAreFeasible(unittest.TestCase):
         self.check("ekubo_v3_core")
 
 
+class CodeInMetadata(unittest.TestCase):
+    def test_a_statement_behind_the_code_is_refused(self):
+        result = {"branches": [{"pc": "0x10"}], "calls": [], "env": [{"pc": "0x21"}],
+                  "reads": [{"sites": [{"pc": "0x20"}]}]}
+        with self.assertRaisesRegex(analyse.Unusable, "metadata, at pc 0x20, 0x21"):
+            analyse.refuse_code_in_metadata(result, 0x20)
+        analyse.refuse_code_in_metadata(result, 0x22)
+
+
 @needs_image
 class ZeroSelector(unittest.TestCase):
     """The swap of the Ekubo V3 core is `swap_6269342730()`, whose selector is 0x00000000 (`cast sig`).

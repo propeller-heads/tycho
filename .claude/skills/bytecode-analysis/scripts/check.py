@@ -439,7 +439,7 @@ class ListFile:
     address: str
     code_hash: str
     skeleton: str
-    # The operand of every PUSH32, by pc: what contracts with one skeleton can differ in.
+    # What contracts with one skeleton can differ in, by pc: the operands of PUSH32 and the hash in the metadata.
     constants: dict[int, int]
     partial: list[str]
     diagnostics: list[str]

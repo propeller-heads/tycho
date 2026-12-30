@@ -58,6 +58,7 @@ The script exits with 1 and writes nothing when
     feasible edge: the fixpoint lost a value, so code behind it is missing from the list;
   - a constant that is not in canonical hex form reached a comparison;
   - a reached JUMPI, call or environment read has no program counter;
+  - a listed statement is in the metadata that the compiler puts behind the code;
   - a requested selector has a public function in the decompiler's output that is not entered
     under that selector;
   - the toolchain failed: the image is missing, a run ended in an error, the client timed out, or
@@ -90,7 +91,7 @@ from typing import NoReturn
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from skeleton import code_hash, constants, parse_hex, skeleton  # noqa: E402
+from skeleton import code_hash, constants, metadata_start, parse_hex, skeleton  # noqa: E402
 
 GIGAHORSE_COMMIT = "e5a3a26a13bb6684bf66dad68a78546bbd623473"
 CLIENT_DIR = Path(__file__).resolve().parents[1] / "gigahorse" / "rules"
@@ -535,6 +536,13 @@ def list_file(relations: Relations, contract: dict) -> dict:
     }
 
 
+def refuse_code_in_metadata(result: dict, start: int):
+    """The skeleton leaves out the hash in the metadata, which holds only when nothing there is executed."""
+    sites = [*result["branches"], *result["calls"], *result["env"], *(s for r in result["reads"] for s in r["sites"])]
+    if inside := sorted(int(site["pc"], 16) for site in sites if int(site["pc"], 16) >= start):
+        raise Unusable(f"the code executes the compiler's metadata, at pc {', '.join(map(hex, inside))}")
+
+
 @dataclass
 class Analysis:
     result: dict  # the list file
@@ -558,7 +566,9 @@ def analyse(chain: str, address: str, block: int, code: bytes, keys: tuple[str, 
                     "constants": {hex(pc): "0x" + value.hex() for pc, value in constants(code).items()},
                     "gigahorse": gigahorse, "partial": partial}
         relations = Relations(relations_dir)
-        return Analysis(list_file(relations, contract), writes(relations), calls(relations, "DelegateSite"),
+        result = list_file(relations, contract)
+        refuse_code_in_metadata(result, metadata_start(code))
+        return Analysis(result, writes(relations), calls(relations, "DelegateSite"),
                         code, decompiled_code(relations, (relations_dir / "contract.tac").read_text()))
 
 
