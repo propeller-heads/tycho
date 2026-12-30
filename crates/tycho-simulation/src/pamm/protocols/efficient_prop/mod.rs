@@ -980,10 +980,11 @@ mod tests {
         value
     }
 
-    /// Holds the gas constants copied into the Solidity fork tests to the Rust constants they
-    /// mirror, by name, so a change on either side fails here.
+    /// Holds the gas constants copied into the Solidity tests to the Rust constants they mirror, by
+    /// name, so a change on either side fails here. CI leaves out this crate's tests with `fork` in
+    /// their names.
     #[test]
-    fn solidity_fork_tests_match_rust_gas_constants() {
+    fn solidity_gas_constants_match_the_rust_ones() {
         let contracts = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tycho-execution/contracts/test/protocols");
         let direct_path = contracts.join("EfficientPropEthereum.t.sol");
@@ -1050,11 +1051,18 @@ mod tests {
                     BigUint::ZERO,
                     vec![swap],
                 );
-                gas_estimator::estimate_gas_usage(&solution, Strategy::Single)
+                // The estimate without the leg's transfers and the router's own work, which are
+                // not the same for the two.
+                gas_estimator::estimate_gas_usage(&solution, Strategy::Single) -
+                    gas_estimator::estimate_transfer_overhead(
+                        protocol_system,
+                        &weth,
+                        &usdc,
+                        None,
+                        &Strategy::Single,
+                    )
             };
-            estimate(&format!("{FALLBACK_PREFIX}test")) -
-                estimate("test") -
-                BigUint::from(gas_estimator::FALLBACK_ROUTER_OVERHEAD_GAS)
+            estimate(super::FALLBACK_PROTOCOL_SYSTEM) - estimate(super::PROTOCOL_SYSTEM)
         };
         let v2_data = r#"{"fallback_protocol":"uniswap_v2","pair":"0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc","fee_bps":30}"#;
         let v3_data = r#"{"fallback_protocol":"uniswap_v3","pool":"0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"}"#;

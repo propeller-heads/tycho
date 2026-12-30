@@ -1713,7 +1713,7 @@ mod tests {
     #[case::venus(Chain::Bsc, 2, [1_315, 1_250, 1_260, 1_700, 1_475])]
     #[case::lista(Chain::Bsc, 3, [710, 670, 655, 780, 730])]
     #[case::morpho_blue_with_proofs(Chain::Arbitrum, 4, [420, 420, 390, 455, 455])]
-    #[case::a_fork_of_aave_v3(Chain::Base, 7, [725, 690, 695, 755, 675])]
+    #[case::built_like_aave_v3(Chain::Base, 7, [725, 690, 695, 755, 675])]
     #[case::the_last_of_them(Chain::Bsc, 15, [725, 690, 695, 755, 675])]
     #[case::of_compounds_design(Chain::Bsc, 24, [1_315, 1_250, 1_260, 1_700, 1_475])]
     #[case::unknown(Chain::Robinhood, 5, [1_315, 1_250, 1_260, 1_700, 1_475])]
