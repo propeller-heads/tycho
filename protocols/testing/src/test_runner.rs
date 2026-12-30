@@ -92,7 +92,8 @@ static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| 
         ("elysium-stockiumswap-v3", "ethereum-uniswap-v3-logs-only"),
         ("bsc-lista-v3", "ethereum-uniswap-v3-logs-only"),
         ("ethereum-lista-v3", "ethereum-uniswap-v3-logs-only"),
-        ("unichain-curve", "ethereum-curve"),
+        // unichain-curve is left out until its test can run on a Unichain node: see the header of
+        // ethereum-curve/integration_test_unichain_curve.tycho.yaml.
         ("base-curve", "ethereum-curve"),
         ("arbitrum-ramses-v3", "polygon-ramses-v3"),
         ("robinhood-ramses-v3", "polygon-ramses-v3"),
@@ -431,7 +432,7 @@ impl TestRunner {
             AdapterContractBuilder::new(evm_path.to_string_lossy().to_string());
 
         // Calculate config file path based on protocol. Clone protocols use their full name
-        // in the integration test filename (e.g. integration_test_unichain_curve.tycho.yaml).
+        // in the integration test filename (e.g. integration_test_base_curve.tycho.yaml).
         let config_file_name = if protocol != base_protocol {
             format!("integration_test_{}.tycho.yaml", protocol.replace('-', "_"))
         } else {
