@@ -38,7 +38,7 @@ contracts. Analyses can run in parallel; each may use 8 GB of memory, so start o
 Start at the executor and follow its calls:
 
 ```bash
-mise exec -- uv run --with pyyaml python -I .claude/skills/bytecode-analysis/scripts/analyse.py \
+uv run --script .claude/skills/bytecode-analysis/scripts/analyse.py \
   --chain <chain> --address <0x…> [--code <hex file>] --block <n> \
   --follow [--transaction <hash>]... [--examples <file>] --out <run>/bytecode
 ```
@@ -126,7 +126,7 @@ To look behind an entry of a list, take the first of these that answers the ques
 4. Run the check with the coverage file of every chain and close what it lists:
 
    ```bash
-   mise exec -- uv run --script .claude/skills/bytecode-analysis/scripts/check.py \
+   uv run --script .claude/skills/bytecode-analysis/scripts/check.py \
      --declaration protocols/testing/bytecode/<protocol_system>.yaml \
      --lists <run>/bytecode --coverage <run>/<chain>.coverage.json [--coverage …]
    ```
@@ -157,7 +157,7 @@ decision for every read, call, environment read and writer.
 
 ```bash
 cd .claude/skills/bytecode-analysis
-mise exec -- uv run --with pyyaml python -I -m unittest discover -s tests -t tests
+uv run --with pyyaml python -I -m unittest discover -s tests -t tests
 ```
 
 The tests of `analyse.py` run the decompiler on committed bytecode and compare the lists with

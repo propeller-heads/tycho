@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["pyyaml>=6,<7"]
+# ///
 """Write the list file of one contract: what the given entry keys can reach in its runtime bytecode.
 
 The bytecode is decompiled by Gigahorse in a container (image built by `gigahorse/build_image.sh`)
@@ -28,7 +32,7 @@ block. A target that is a constant of the code is followed, and so is one read f
 with the value the slot holds. A call to the caller goes to the contracts found to call the function. Any
 other target needs an example: a call that a transaction given
 with `--transaction` made at that place (the RPC has to support `debug_traceTransaction`), or an
-entry of `examples` in the YAML file given with `--examples` (which needs pyyaml), whose `excluded`
+entry of `examples` in the YAML file given with `--examples`, whose `excluded`
 names the contracts that are not entered. `formats.md` defines both under the declaration file. The
 calls that lack an example are printed at the end, and the exit code is 1.
 
@@ -80,6 +84,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NoReturn
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from skeleton import code_hash, constants, parse_hex, skeleton  # noqa: E402
@@ -594,7 +600,6 @@ class Contract:
 
 def load_examples(path: Path, chain: str) -> tuple[dict[tuple[str, str], set[Example]], set[str]]:
     """The examples of the chain by code address and pc, and the excluded addresses."""
-    import yaml
     try:
         root = yaml.safe_load(path.read_text()) or {}
         examples = collections.defaultdict(set)

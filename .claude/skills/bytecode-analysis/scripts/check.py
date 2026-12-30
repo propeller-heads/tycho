@@ -32,9 +32,8 @@ usage:
   uv run --script check.py --declaration protocols/testing/bytecode/<protocol_system>.yaml
                            --lists <dir> [--coverage <file>]... [--repo <root>]
 
-uv and python are pinned in the repo's `mise.toml`: prefix the command with `mise exec --` in a
-shell without mise activated. The protocol system is the declaration's file name. `--repo`
-defaults to the repository this script is in.
+The protocol system is the declaration's file name. `--repo` defaults to the repository this script
+is in.
 
 exit codes: 0 nothing is open; 1 an alarm, an open item, a failed decision or inputs that do not
 fit together; 2 a usage error or a malformed input file.
