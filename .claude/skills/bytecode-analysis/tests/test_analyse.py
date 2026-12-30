@@ -108,6 +108,30 @@ class CodeInMetadata(unittest.TestCase):
 
 
 @needs_image
+class WritesOfComputedSlots(unittest.TestCase):
+    """The pool of Aerodrome Slipstreams (CLPool.sol) keeps `Oracle.Observation[65535] observations` from slot 20 on.
+    `swap` and `increaseObservationCardinalityNext` write elements of it, and `burn` writes the position whose slot
+    `positions.get` returns."""
+
+    SWAP = "0x128acb08"
+    INITIALIZE = "0x2071d884"
+    INCREASE_CARDINALITY_NEXT = "0x32148f67"
+
+    def reads(self) -> dict[str, dict]:
+        return {read["id"]: read for read in analysed("slipstreams_pool", (self.SWAP,))["reads"]}
+
+    def test_an_element_of_a_large_fixed_array_is_named(self):
+        # The timestamp of an observation is in its lowest four bytes.
+        writers = {w["selector"] for w in self.reads()["read:array(0x14, 65535)[0:3]"]["writers"]}
+        self.assertLessEqual({self.SWAP, self.INCREASE_CARDINALITY_NEXT}, writers)
+
+    def test_writes_of_elements_and_positions_do_not_count_for_other_slots(self):
+        # `factory`, `token0` and `token1` are set by `initialize` only; `token0` and `token1` are in slots 1 and 2.
+        for slot in ("read:slot(0x0)[0:19]", "read:slot(0x1)[0:19]", "read:slot(0x2)[0:19]"):
+            self.assertEqual(self.reads()[slot]["writers"], [{"selector": self.INITIALIZE}])
+
+
+@needs_image
 class ZeroSelector(unittest.TestCase):
     """The swap of the Ekubo V3 core is `swap_6269342730()`, whose selector is 0x00000000 (`cast sig`).
     The recorded transactions are swaps that call it."""

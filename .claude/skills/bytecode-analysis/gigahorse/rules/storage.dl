@@ -9,6 +9,43 @@
 #include "code.dl"
 #include "reach.dl"
 
+// ------------------------------------------------------ slots of the model
+// More ways to compute a slot than Gigahorse's model has, as facts of its own relation.
+
+// An element of a fixed array of 256 elements or more: a constant slot plus an index that the code compares with the
+// array's size and reverts on. The model has the same rule for smaller sizes. A constant index is left out: the
+// decompiler shares one variable per constant, so the bound would reach every other use of it.
+Variable_StorageIndex(slot, $StaticArrayAccessIndex($ConstantIndex(base), @hex_to_number(size), index)) :-
+  Variable_StorageIndex(baseVar, $ConstantIndex(base)),
+  ADDFix(_, baseVar, index, slot),
+  !BasicVariable_Value(index, _),
+  LT(_, index, sizeVar, inBounds),
+  BasicVariable_Value(sizeVar, size),
+  "0x1" = @lt_256("0xff", size),
+  "0x1" = @lt_256(size, "0x7fffffff"),  // what `number` holds
+  JUMPI(jumpi, _, inBounds),
+  Statement_Block(jumpi, check),
+  FallthroughEdge(check, outOfBounds),
+  ThrowBlock(outOfBounds).
+
+// The variable that a private function returns at position `n` when it has only one there. With several, the model may
+// know the slot of one of them and not that the others exist.
+.decl OnlyReturned(function: Function, var: Variable, n: number)
+OnlyReturned(function, var, n) :- FormalReturnArgs(function, var, n), 1 = count : FormalReturnArgs(function, _, n).
+
+// The only private function a block calls.
+.decl OnlyCallee(caller: Block, function: Function)
+OnlyCallee(caller, function) :- CallGraphEdge(caller, function), 1 = count : CallGraphEdge(caller, _).
+
+// The slot of a mapping's value, or of a member of a struct in it, that a private function returns.
+Variable_StorageIndex(received, index) :-
+  Variable_StorageIndex(returned, index),
+  (index = $MappingAccessIndex(parent, key), key = key ; index = $OffsetIndex(parent, offset), offset = offset),
+  parent = parent,
+  OnlyReturned(function, returned, n),
+  OnlyCallee(caller, function),
+  ActualReturnArgs(caller, received, n).
+
 // ---------------------------------------------------------- construct names
 // slot(0x1)             the variable that fills slot 1
 // slot(0x1)[0:19]       bytes 0 to 19 of slot 1, byte 0 the least significant
