@@ -26,7 +26,7 @@
 
 // Names from the decompiler's signature database, for the keys it knows.
 .decl KeySignature(key: symbol, signature: symbol)
-KeySignature(key, signature) :- Listed(key), ConstantPossibleSigHash(_, key, signature), key != "0x00000000".
+KeySignature(key, signature) :- Listed(key), ConstantPossibleSigHash(_, key, signature).
 
 // ------------------------------------------------- reasons for a partial list
 

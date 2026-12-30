@@ -107,6 +107,9 @@ class ZeroSelector(unittest.TestCase):
         writers = {w["selector"] for r in analysed("ekubo_v3_core", (LOCK,))["reads"] for w in r["writers"]}
         self.assertIn("0x00000000", writers)
 
+    def test_it_is_not_named_like_the_fallback_function(self):
+        self.assertEqual(analysed("ekubo_v3_core", ("0x00000000",))["entrypoints"], {"0x00000000": None})
+
 
 @needs_image
 class UnknownSelector(unittest.TestCase):
