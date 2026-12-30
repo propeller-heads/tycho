@@ -163,7 +163,7 @@ copied one has several lines. `--follow` writes them for every contract it analy
 `<run>/bytecode/<chain>-call-tree.txt`, written by `analyse.py --follow`, for reading. One block per
 contract with its entry keys, and one line per call: the pc, the opcode, the target, the entry key
 the target is entered with, and where the target is known from (`constant`, the storage read,
-`transaction`, `example`). `can write the storage of` names code that no listed function reaches
+`caller` for a call back to a contract that calls the function, `transaction`, `example`). `can write the storage of` names code that no listed function reaches
 and that was analysed for its writers.
 
 ## Coverage file

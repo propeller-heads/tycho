@@ -22,7 +22,8 @@ file and needs no RPC.
 `--follow` also analyses the contracts the code calls, and the ones those call, and writes a list
 file for each and the calls to `<out>/<chain>-call-tree.txt`. All code and storage is read at one
 block. A target that is a constant of the code is followed, and so is one read from a storage slot,
-with the value the slot holds. Any other target needs an example: a call that a transaction given
+with the value the slot holds. A call to the caller goes to the contracts found to call the function; who
+calls the first contract is not known. Any other target needs an example: a call that a transaction given
 with `--transaction` made at that place (the RPC has to support `debug_traceTransaction`), or an
 entry of `examples` in the YAML file given with `--examples` (which needs pyyaml), whose `excluded`
 names the contracts that are not entered. `formats.md` defines both under the declaration file. The
@@ -564,11 +565,23 @@ class Example:
     origin: str
 
 
+UNKNOWN_CALLER = "unknown"  # of the first contract
+
+
 @dataclass
 class Contract:
-    """Code that a call reaches, and the entry keys it is entered with."""
-    keys: set[str] = field(default_factory=set)
-    storages: set[str] = field(default_factory=set)  # the accounts whose storage it runs on
+    """Code that a call reaches. `entered` has, by the account whose storage the code runs on and by the entry
+    key, the accounts that CALLER can be."""
+    entered: dict[str, dict[str, set[str]]] = field(
+        default_factory=lambda: collections.defaultdict(lambda: collections.defaultdict(set)))
+
+    @property
+    def keys(self) -> set[str]:
+        return set().union(*self.entered.values())
+
+    @property
+    def storages(self) -> set[str]:
+        return set(self.entered)
 
 
 def load_examples(path: Path, chain: str) -> tuple[dict[tuple[str, str], set[Example]], set[str]]:
@@ -637,7 +650,7 @@ class CallTree:
         self.chain, self.block, self.root, self.root_code = chain, block, root, root_code
         self.examples, self.excluded = examples, excluded
         self.contracts = collections.defaultdict(Contract)
-        self.contracts[root] = Contract(set(root_keys), {root})
+        self.contracts[root].entered[root].update({key: {UNKNOWN_CALLER} for key in root_keys})
         # The code that runs on the storage of an account, and with which entry keys.
         self.guests: dict[str, dict[str, set[str] | None]] = collections.defaultdict(dict)
         self.guests[root][root] = ALL_KEYS
@@ -689,10 +702,20 @@ class CallTree:
         """Adds what the listed functions of a contract call."""
         contract = self.contracts[address]
         for storage in sorted(contract.storages):
+            on_storage = contract.entered[storage]
             for site in self.analysis(address).result["calls"]:
+                reached = {k: on_storage.get(k, set()) | on_storage.get(ALL_PUBLIC, set()) for k in site["entrypoints"]
+                           if ALL_PUBLIC in on_storage or k in on_storage}
+                if not reached:
+                    continue
+                callers = set().union(*reached.values())
                 targets, open_sources = self.targets(address, site, storage)
+                if "CALLER" in open_sources:
+                    targets |= {Example(caller, None, "caller") for caller in callers - {UNKNOWN_CALLER}}
+                    if UNKNOWN_CALLER not in callers:
+                        open_sources.remove("CALLER")
                 sample = {e.key for e in targets if e.key}
-                keys = {site["selector"]} if site["selector"] else set(site["entrypoints"]) if site["forwards_input"] \
+                keys = {site["selector"]} if site["selector"] else set(reached) if site["forwards_input"] \
                     else set()
                 place = f"{address} call {site['pc']}: {site['op']} with "
                 if open_sources and not (address, site["pc"]) in self.examples:
@@ -714,8 +737,12 @@ class CallTree:
                         self.missing.add(f"{place}an unknown selector to {target}")
                         continue
                     runs_on = storage if site["op"] in SHARES_STORAGE else target
-                    self.contracts[target].keys |= entered
-                    self.contracts[target].storages.add(runs_on)
+                    for key in entered:
+                        if site["op"] != "DELEGATECALL":
+                            called_by = {storage}
+                        else:  # keeps the caller
+                            called_by = reached[key] if site["forwards_input"] and key in reached else callers
+                        self.contracts[target].entered[runs_on][key] |= called_by
                     if runs_on == target:
                         self.add_guest(runs_on, target, ALL_KEYS)
 
