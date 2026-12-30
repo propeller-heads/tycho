@@ -252,7 +252,7 @@ For unverified contracts, decompile/disassemble the runtime bytecode to recover 
 Why: Without the decompiled logic, names, guards and storage-layout assumptions in the PR can't be checked.
 Steps:
 1. `cast code <addr> --block <N>` (resolve proxies first).
-2. Decompile (Gigahorse / evmole-style / hevm, or Dedaub) to reconstructed Solidity; extract selectors and SLOAD/keccak patterns for mapping base slots.
+2. Decompile. For a contract on the path of a swap, `analyse.py` (`.claude/skills/bytecode-analysis/SKILL.md`) writes the decompiled code (`.tac`) and a list of its branches, storage reads with their writers, and calls. For any other contract use evmole, hevm or Dedaub, and extract selectors and the SLOAD/keccak patterns for mapping base slots.
 3. Confirm key points with an eth_call or debug_traceCall.
 4. Write findings as reconstructed code with 'inferred'/'traced' labels.
 Builds or runs the change: no
