@@ -20,7 +20,11 @@ compare against is listed with what a call with an unknown selector reaches. `--
 every selector the dispatcher compares the call data against, and `empty`. The code is read with
 `eth_getCode` from the RPC in the environment variable `RPC_URL` for ethereum and `<CHAIN>_RPC_URL`
 for any other chain, at `--block` or at the latest finalized block. `--code` reads the code from a
-file and needs no RPC.
+file, to be analysed under `--address`.
+
+`--entry` and `--all-public` list the one contract at `--address`; for a proxy, give the address of
+the implementation. The block is recorded in `contract.block` of the lists: pass it to further runs
+whose lists have to describe the same state.
 
 `--follow` starts at an executor and enters it as the router does: `swap` and `handleCallback` run on
 the router's storage, `handleCallback` whenever a contract calls the router back. The router's own
@@ -922,7 +926,10 @@ def main() -> None:
     print(path)
     problems = [f"{contract}: {why}" for contract, why in sorted(tree.failed.items())]
     if tree.missing:
-        problems.append("these calls need an example (--transaction or --examples):\n  "
+        problems.append("the targets of the calls below are not known. Find real swaps of the venue, through any "
+                        "router, and pass each with --transaction <hash>. For a call that no such swap makes, "
+                        "such as the executor's call to the pool, add an entry to `examples` in a YAML file "
+                        "(formats.md) and pass it with --examples.\n  "
                         + "\n  ".join(sorted(tree.missing)))
     if problems:
         fail("\n".join(problems))

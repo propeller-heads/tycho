@@ -35,53 +35,26 @@ contracts. Analyses can run in parallel; each may use 8 GB of memory, so start o
 
 ## Static lists
 
-Start at the executor and follow its calls:
-
-```bash
-uv run --script .claude/skills/bytecode-analysis/scripts/analyse.py \
-  --chain <chain> --address <0x…> [--code <hex file>] --block <n> \
-  --follow [--transaction <hash>]... [--examples <file>] --out <run>/bytecode
-```
-
-The command enters the executor as the router does: `swap` runs on the router's storage, and a call
-back to the router enters `handleCallback`. The router's own code is not analysed. An executor that
-is not deployed needs `--code` with its runtime bytecode, which its fixture in
-`protocols/testing/fixtures/` holds. The fixture is built for `EXECUTOR_ADDRESS`
-(`crates/tycho-test/src/execution/encoding.rs`), so pass that as `--address`. Use a fixture built
-with the constructor arguments of the chain you analyse:
+Start at our executor and follow its calls. Its runtime bytecode is in its fixture, which is built
+for the address `EXECUTOR_ADDRESS` (`crates/tycho-test/src/execution/encoding.rs`). Use a fixture
+built with the constructor arguments of the chain you analyse:
 
 ```bash
 jq -r .runtimeBytecode protocols/testing/fixtures/<Name>.runtime.json > <run>/executor.hex
+uv run --script .claude/skills/bytecode-analysis/scripts/analyse.py --follow \
+  --chain <chain> --address <EXECUTOR_ADDRESS> --code <run>/executor.hex --out <run>/bytecode
 ```
 
-The command analyses every contract a call can reach, reads the targets that are in storage at the
-block, and writes one list per contract and `<chain>-call-tree.txt`. It also finds the code that a
-contract runs on its own storage by DELEGATECALL, and adds what writes the storage there to the
-lists.
+This writes one list per contract a call can reach, and `<chain>-call-tree.txt`. When the
+command cannot find the target of a call, it does not analyse the called contract or anything that
+contract calls. It then exits with 1 and says what to add. Repeat it with the additions until it
+exits with 0.
 
-- A target that comes from the input or from memory needs an example. Give transactions of real
-  swaps with `--transaction` first: every call they made is an example. The command prints the calls
-  that still lack one and exits with 1. Add those to `examples` in the declaration file, with
-  `target: none` for a call that the venue does not make, and pass the file with `--examples`.
-- The executor's call to a pool that comes from the swap data needs an entry in `examples` unless a
-  given transaction went through this executor. Swaps through any router give the venue's own calls.
-- `excluded` in the same file stops the command at a contract, such as a traded token.
-- An example is one target the call can have. Another pool can run other code: the check reports code
-  that a test executed and no list describes.
-
-With `--entry` or `--all-public` in place of `--follow` the command lists one contract, any other
-than an executor included.
-
-- An **entry key** is the selector a call enters the contract with, or `empty` for a call
-  without input. `--follow` finds the keys of the contracts it reaches. Compare them with traces of
-  real swaps and quotes: the selector of every frame that enters a contract, callbacks included.
-  `--all-public` lists every selector instead.
-- Without `--follow`, analyse the code that runs: for a proxy, the implementation's address. For
-  bytecode that is not on chain, pass `--code <hex file>` with the
-  address it will be analysed under.
-- Which contracts: every contract in which a swap or a quote executes code, except a traded token
-  that the swap calls only through the standard ERC-20 selectors. Any other exclusion needs
-  evidence and is a decision for the person.
+Every contract in which a swap or a quote executes code needs a list, except a traded token that the
+swap calls only through the standard ERC-20 selectors. Any other exclusion needs evidence and is a
+decision for the person. List a contract that the command did not reach, such as a quoter, with
+`--entry <selector>` in place of `--follow`. The docstring of `analyse.py` describes this and every
+other argument.
 
 Read the result in this order:
 
