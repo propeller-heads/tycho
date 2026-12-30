@@ -76,10 +76,10 @@ impl PancakeswapClAlphaHookHandler {
     /// Whether a swap is sure to pass the gate, which opens once
     /// `0 < poolStartedTimestamp[id] <= block.timestamp`.
     ///
-    /// The comparison is strict because the execution timestamp is projected: on BSC it is the
-    /// last block's timestamp plus one second, but about two blocks share each second, so the
-    /// block a quote lands in can still carry the last block's timestamp. A strict comparison
-    /// opens the pool only once that block has reached the start time.
+    /// The comparison is strict because the execution timestamp is projected: on BSC about two
+    /// blocks share each second, and the projection can be a second ahead of the block a quote
+    /// lands in. A strict comparison opens the pool only once that block has reached the start
+    /// time.
     pub fn is_open(&self) -> bool {
         self.start_timestamp > 0 && self.start_timestamp < self.execution_timestamp
     }

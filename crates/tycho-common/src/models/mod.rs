@@ -9,8 +9,8 @@ use std::{collections::HashMap, fmt::Display, str::FromStr};
 
 pub use blockchain::{BlockChanges, TxWithContractChanges};
 use chain_config::{
-    chain_registry, ChainConfigError, ChainConfigRegistry, CustomChainConfig, CustomChainId,
-    TvlThresholdTier,
+    chain_registry, BlockInterval, BlockTiming, ChainConfigError, ChainConfigRegistry,
+    CustomChainConfig, CustomChainId, TvlThresholdTier,
 };
 use deepsize::DeepSizeOf;
 use serde::{Deserialize, Serialize};
@@ -657,32 +657,56 @@ impl Chain {
         })
     }
 
-    /// Returns the expected block time in seconds for the chain. Panics if a custom chain has no
-    /// registered config; use [`Chain::try_block_time_secs`] for a non-panicking variant.
-    pub fn block_time_secs(&self) -> u64 {
-        expect_registered(self.try_block_time_secs())
+    /// How the chain spaces its blocks in time. Panics if a custom chain has no registered config;
+    /// use [`Chain::try_block_timing`] for a non-panicking variant.
+    pub fn block_timing(&self) -> BlockTiming {
+        expect_registered(self.try_block_timing())
     }
 
-    /// Like [`Chain::block_time_secs`] but returns [`ChainConfigError::UnknownChain`] when a custom
+    /// Like [`Chain::block_timing`] but returns [`ChainConfigError::UnknownChain`] when a custom
     /// chain has no registered config.
-    pub fn try_block_time_secs(&self) -> Result<u64, ChainConfigError> {
+    pub fn try_block_timing(&self) -> Result<BlockTiming, ChainConfigError> {
+        // Each arm builds its timing in a `const` block, so an interval out of range fails the
+        // build.
+        const fn exact(millis: u64) -> BlockTiming {
+            BlockTiming::Exact { interval: BlockInterval::from_millis(millis) }
+        }
+        const fn slotted(millis: u64) -> BlockTiming {
+            BlockTiming::Slotted { interval: BlockInterval::from_millis(millis) }
+        }
+        const fn minimum(millis: u64) -> BlockTiming {
+            BlockTiming::Minimum { interval: BlockInterval::from_millis(millis) }
+        }
+        const fn variable(millis: u64) -> BlockTiming {
+            BlockTiming::Variable { average: BlockInterval::from_millis(millis) }
+        }
         Ok(match self {
-            Chain::Ethereum => 12,
-            Chain::Starknet => 2,
-            Chain::ZkSync => 3,
-            Chain::Arbitrum => 1,
-            // Base produces 200 ms blocks; same integer-second ceiling.
-            Chain::Base => 1,
-            Chain::Bsc => 1,
-            Chain::Unichain => 1,
-            Chain::Polygon => 2,
-            Chain::Plasma => 1,
-            Chain::Robinhood => 1,
-            // Arc produces sub-second blocks; integer-second APIs use the one-second ceiling.
-            Chain::Arc => 1,
-            // Elysium produces 100 ms blocks; same integer-second ceiling.
-            Chain::Elysium => 1,
-            Chain::Custom(id) => try_resolve_custom(id, chain_registry())?.block_time_secs,
+            // Beacon chain: genesis time plus the slot times 12 s; a slot can stay empty.
+            Chain::Ethereum => const { slotted(12_000) },
+            // OP Stack: genesis time plus the block number times the block time, 200 ms since the
+            // Denim upgrade.
+            Chain::Base => const { exact(200) },
+            // OP Stack, as Base.
+            Chain::Unichain => const { exact(1_000) },
+            // Bor: the parent's timestamp plus the period, later for a backup producer.
+            Chain::Polygon => const { minimum(1_500) },
+            // BEP-520 (millisecond timestamps) and BEP-619 (450 ms blocks), later for an
+            // out-of-turn validator.
+            Chain::Bsc => const { minimum(450) },
+            // Arc: the proposer stamps the parent's time plus the target block time on a sub-second
+            // lattice, and re-anchors to its clock, later, after a failed round (circlefin/arc-node
+            // crates/malachite-app/src/schedule.rs, ADR-0007).
+            Chain::Arc => const { minimum(500) },
+            // Plasma: no documented rule; mainnet headers are 1 s apart but for late episodes,
+            // never early (sampled 2026-12-14).
+            Chain::Plasma => const { minimum(1_000) },
+            // Averages over 3,000 consecutive headers each, sampled in December 2026.
+            Chain::Starknet => const { variable(1_680) },
+            Chain::ZkSync => const { variable(4_740) },
+            Chain::Arbitrum => const { variable(272) },
+            Chain::Robinhood => const { variable(101) },
+            Chain::Elysium => const { variable(101) },
+            Chain::Custom(id) => try_resolve_custom(id, chain_registry())?.block_timing,
         })
     }
 }
@@ -864,7 +888,7 @@ mod tests {
         CustomChainConfig::try_new(
             "testchain",
             9999,
-            5,
+            BlockTiming::Minimum { interval: BlockInterval::from_millis(5000) },
             ChainTokenConfig::try_new("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "TST", 18)
                 .unwrap(),
             ChainTokenConfig::try_new("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "WTST", 18)
@@ -928,7 +952,10 @@ mod tests {
         init_test_registry();
         let chain = Chain::custom("testchain").unwrap();
         assert_eq!(chain.try_id().unwrap(), 9999);
-        assert_eq!(chain.try_block_time_secs().unwrap(), 5);
+        assert_eq!(
+            chain.try_block_timing().unwrap(),
+            BlockTiming::Minimum { interval: BlockInterval::from_millis(5000) }
+        );
         assert_eq!(
             chain
                 .try_default_tvl_threshold(TvlThresholdTier::Low)
@@ -1010,7 +1037,7 @@ mod tests {
         let config = CustomChainConfig::try_new(
             "nativeonly",
             9998,
-            5,
+            BlockTiming::Minimum { interval: BlockInterval::from_millis(5000) },
             ChainTokenConfig::try_new(address, "TST", 18).unwrap(),
             ChainTokenConfig::try_new(address, "WTST", 18).unwrap(),
             TvlThresholds::new(50.0, 500.0),
@@ -1078,16 +1105,6 @@ mod tests {
     }
 
     #[test]
-    fn test_robinhood_block_time_secs() {
-        assert_eq!(Chain::Robinhood.block_time_secs(), 1);
-    }
-
-    #[test]
-    fn test_base_block_time_secs() {
-        assert_eq!(Chain::Base.block_time_secs(), 1);
-    }
-
-    #[test]
     fn test_arc_chain_identity_and_dto_round_trip() {
         assert_eq!(Chain::Arc.id(), 5042);
         assert_eq!(Chain::Arc.to_string(), "arc");
@@ -1118,7 +1135,6 @@ mod tests {
             Bytes::from_str("0x3600000000000000000000000000000000000000").unwrap()
         );
 
-        assert_eq!(Chain::Arc.block_time_secs(), 1);
         assert_eq!(Chain::Arc.default_tvl_threshold(TvlThresholdTier::Low), 20_000.0);
         assert_eq!(Chain::Arc.default_tvl_threshold(TvlThresholdTier::Medium), 200_000.0);
     }
@@ -1175,7 +1191,6 @@ mod tests {
         assert!(matches!(asset, NativeAsset::Wrapper { .. }));
         assert_eq!(asset.representations().count(), 2);
 
-        assert_eq!(Chain::Elysium.block_time_secs(), 1);
         assert_eq!(Chain::Elysium.default_tvl_threshold(TvlThresholdTier::Low), 250.0);
         assert_eq!(Chain::Elysium.default_tvl_threshold(TvlThresholdTier::Medium), 2_500.0);
     }

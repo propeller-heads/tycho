@@ -60,6 +60,9 @@ pub struct LiquidityChanges {
 pub struct Events {
     #[prost(message, repeated, tag="1")]
     pub pool_events: ::prost::alloc::vec::Vec<events::PoolEvent>,
+    /// What the pools' token balances moved by, from the tokens' own events, by increasing ordinal.
+    #[prost(message, repeated, tag="2")]
+    pub balance_deltas: ::prost::alloc::vec::Vec<::tycho_substreams::prelude::BalanceDelta>,
 }
 /// Nested message and enum types in `Events`.
 pub mod events {

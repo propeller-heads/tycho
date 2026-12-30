@@ -2,7 +2,7 @@
 
 Manual monitor proving that Titan pAMM live state overrides reprice pools **mid-block**.
 
-It subscribes to a Tycho stream for pAMM protocols (FermiSwap and bopAMM by default), shares the
+It subscribes to a Tycho stream for pAMM protocols (FermiSwap by default), shares the
 production
 Titan override provider between the pools and the monitor (one WebSocket connection), and re-quotes
 every pool each time a Titan frame arrives. Because `EVMPoolState` resolves the latest override

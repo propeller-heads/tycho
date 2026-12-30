@@ -533,5 +533,5 @@ Robinhood fork, so `forge test` catches drift if the Robinhood executor changes.
 `(Elysium, uniswap_v4_hooks)` (`CHAIN_SPECIFIC_EXECUTORS` in `src/execution.rs`). Like every
 fixture it is built with the Foundry profile's compiler settings, so its bytecode differs from a
 deployment built with other settings (the Elysium executor at
-`0x74145BbB8F3E51f7138eD3F7C96dFb3d56F784b5` was built by Hardhat with 1000 optimizer runs) while
+`0xBA0c57BAE15Fb564Cb415CEe6b7D1a5c50af4Bfa` was built by Hardhat with 1000 optimizer runs) while
 the source is the same.

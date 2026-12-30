@@ -10,11 +10,11 @@ tests:
   - name: test_weth_cost_pool
     # PoolCreated, Initialize and the first Mint all land in the creation transaction.
     start_block: 52907861
-    # Stop once Swap, Burn, and Collect have all been emitted at least once:
-    #   Swap:    block 52908455
-    #   Burn:    block 52911521
-    #   Collect: block 52911521
-    stop_block: 52911521
+    # Covers the pool's first 50 swaps. In the one at block 52909639 the pool received 1 wei more COST
+    # than its Swap event reports, so the balance check fails if balances follow the pool's events.
+    # Block 52911521 burns all the liquidity, which leaves nothing to simulate; the Polygon test
+    # covers Burn and Collect.
+    stop_block: 52911500
     expected_components:
       - id: "0x009c0a025ae15204b1a76ad409b73e6bc7456486"
         tokens:

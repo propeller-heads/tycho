@@ -169,8 +169,7 @@ What to expect from the venue:
 #### LiquidFi swaps <a href="#liquidfi-swaps" id="liquidfi-swaps"></a>
 
 LiquidFi (`pamm:liquidfi`, PancakeSwap's pAMM on BSC and Base) needs no `user_data`. As with the other pAMMs, a swap
-carries no minimum of its own: the route's `min_amount_out` is the price check. Its executor is not deployed yet: until
-`config/executor_addresses.json` lists it, encoding a LiquidFi swap fails for want of an executor.
+carries no minimum of its own: the route's `min_amount_out` is the price check.
 
 A feed set up with discount vouchers puts one per direction in the component's static attributes
 (`voucher:<sold token>`), and its quotes for that direction include the discount. The encoder appends the voucher to the

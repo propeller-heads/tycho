@@ -220,10 +220,7 @@ pub trait ExtractorExtension: Send + Sync {
     /// Process a revert
     async fn process_revert(&mut self, target_block: &BlockHash) -> Result<(), ExtractionError>;
 
-    /// Returns the approximate size of the internal cache used by this extension, in bytes.
-    fn cache_size(&self) -> usize;
-
-    /// Emits granular cache metrics (per-sub-cache size, key counts, top tracked contracts).
+    /// Emits cache metrics (per-sub-cache key counts, top tracked contracts).
     fn emit_cache_metrics(&self, _chain: &str, _extractor: &str) {}
 }
 

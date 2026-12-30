@@ -50,7 +50,7 @@ const MAX_CONCURRENT_BATCHES: usize = 4;
 /// `router_overwrites_data` decides which contracts are simulated as deployed and which are
 /// overwritten — see [`RouterOverwritesData`]; its default simulates everything as deployed.
 ///
-/// The balance, allowance, router and FermiSwap/BopAMM overwrites apply first; an Angstrom hook's
+/// The balance, allowance, router and FermiSwap overwrites apply first; an Angstrom hook's
 /// overwrites come after them and replace that account's entry whole. Each input's own
 /// [`account_overwrites`](TychoExecutionInput::account_overwrites) are merged in last, to that
 /// simulation only. An empty `execution_info` returns no results.
@@ -78,7 +78,7 @@ pub async fn simulate_swap_transaction(
 
 /// [`simulate_swap_transaction`], but on the state `block` was built on — its parent's — with
 /// `block`'s number and timestamp: the call a client makes before `block` exists, such as one
-/// simulating a quote for the block a builder is building. The FermiSwap and BopAMM registry lanes
+/// simulating a quote for the block a builder is building. The FermiSwap registry lanes
 /// are read from the parent's state too. A pending block, whose hash is zero, simulates on the
 /// pending state as [`simulate_swap_transaction`] does.
 pub async fn simulate_swap_transaction_before_block(
@@ -97,25 +97,25 @@ pub async fn simulate_swap_transaction_before_block(
     .await
 }
 
-/// [`simulate_swap_transaction`], but in the context of the block after `block`: the next number,
-/// and a timestamp `block_time_secs` later. A swap quoted on `block`'s state executes there at the
+/// [`simulate_swap_transaction`], but in the context of the block after `block`, at `timestamp`:
+/// that block's Unix timestamp, in seconds. A swap quoted on `block`'s state executes there at the
 /// earliest, and the tycho-simulation decoder prices states that implement
-/// `ProtocolSim::apply_block` for that block, so their time-dependent quotes are compared against
-/// the execution they predict. A pending block, whose hash is zero, simulates on the pending state
-/// as [`simulate_swap_transaction`] does.
+/// `ProtocolSim::apply_block` for that block (`Update::execution_block`), so passing its timestamp
+/// compares their time-dependent quotes against the execution they predict. A pending block, whose
+/// hash is zero, simulates on the pending state as [`simulate_swap_transaction`] does.
 pub async fn simulate_swap_transaction_next_block(
     rpc_tools: &RPCTools,
     execution_info: HashMap<String, TychoExecutionInput>,
     block: &Block,
     router_overwrites_data: RouterOverwritesData,
-    block_time_secs: u64,
+    timestamp: u64,
 ) -> SwapSimulationResult {
     simulate_swap_transaction_on(
         rpc_tools,
         execution_info,
         block,
         router_overwrites_data,
-        SimulationBase::NextBlock { block_time_secs },
+        SimulationBase::NextBlock { timestamp },
     )
     .await
 }
@@ -173,23 +173,6 @@ async fn simulate_swap_transaction_on(
                 block,
                 base.state_block_id(block),
                 &fermiswap_pairs,
-            )
-            .await
-            .map_err(|e| (e, None, None))?,
-        )
-    };
-
-    let bopamm_asset_ids =
-        collect_bopamm_asset_ids(&execution_info).map_err(|e| (e, None, None))?;
-    let bopamm_overwrites = if bopamm_asset_ids.is_empty() {
-        None
-    } else {
-        Some(
-            encoding::setup_bopamm_overwrites(
-                rpc_tools,
-                block,
-                base.state_block_id(block),
-                &bopamm_asset_ids,
             )
             .await
             .map_err(|e| (e, None, None))?,
@@ -270,14 +253,9 @@ async fn simulate_swap_transaction_on(
         }
         let state_overwrites = match state_overwrites(
             user_overwrites,
-            [
-                Some(&router_overwrites),
-                fermiswap_overwrites.as_ref(),
-                bopamm_overwrites.as_ref(),
-                angstrom_overwrites.as_ref(),
-            ]
-            .into_iter()
-            .flatten(),
+            [Some(&router_overwrites), fermiswap_overwrites.as_ref(), angstrom_overwrites.as_ref()]
+                .into_iter()
+                .flatten(),
             info.account_overwrites.as_ref(),
         ) {
             Ok(state_overwrites) => state_overwrites,
@@ -540,34 +518,6 @@ fn collect_fermiswap_pairs(
     }
 
     Ok(pairs.into_iter().collect())
-}
-
-fn collect_bopamm_asset_ids(
-    execution_info: &HashMap<String, TychoExecutionInput>,
-) -> miette::Result<Vec<U256>> {
-    let mut asset_ids = HashSet::new();
-
-    for info in execution_info.values() {
-        for swap in info.solution.swaps() {
-            let component = swap.component();
-            if component.protocol_system != "vm:bopamm" {
-                continue;
-            }
-
-            let asset_id = component
-                .static_attributes
-                .get("asset_id")
-                .ok_or_else(|| {
-                    miette!(
-                        "BopAMM component {:?} is missing the asset_id static attribute",
-                        component.id
-                    )
-                })?;
-            asset_ids.insert(U256::from_be_slice(asset_id.as_ref()));
-        }
-    }
-
-    Ok(asset_ids.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -926,15 +876,15 @@ mod tests {
         assert_eq!(call, (BlockId::from(PARENT_HASH), Some(number_and_time())));
     }
 
-    /// In the block after a mined block, a simulation reads the mined block's state with the next
-    /// number and a timestamp one block time later.
+    /// In the block after a mined block, a simulation reads the mined block's state with the
+    /// execution block's number and timestamp.
     #[tokio::test]
-    async fn in_the_next_block_the_simulation_reads_the_state_one_block_time_later() {
-        let call = traced_call(SimulationBase::NextBlock { block_time_secs: 2 }, true).await;
+    async fn in_the_next_block_the_simulation_runs_in_the_execution_block() {
+        let call = traced_call(SimulationBase::NextBlock { timestamp: TIMESTAMP + 1 }, true).await;
 
         let next_block = BlockOverrides {
             number: Some(U256::from(NUMBER + 1)),
-            time: Some(TIMESTAMP + 2),
+            time: Some(TIMESTAMP + 1),
             ..Default::default()
         };
         assert_eq!(call, (BlockId::from(NUMBER), Some(next_block)));
@@ -945,7 +895,7 @@ mod tests {
     async fn a_pending_block_reads_the_pending_state_whatever_the_base() {
         let after = traced_call(SimulationBase::AfterBlock, false).await;
         let before = traced_call(SimulationBase::BeforeBlock, false).await;
-        let next = traced_call(SimulationBase::NextBlock { block_time_secs: 2 }, false).await;
+        let next = traced_call(SimulationBase::NextBlock { timestamp: TIMESTAMP + 1 }, false).await;
 
         let pending = (BlockId::from(BlockNumberOrTag::Pending), None);
         assert_eq!(after, pending);

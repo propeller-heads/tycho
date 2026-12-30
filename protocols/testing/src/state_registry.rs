@@ -4,12 +4,14 @@ use tycho_simulation::{
         protocol::{
             aero_basic::state::AeroBasicState,
             aerodrome_slipstreams::state::AerodromeSlipstreamsState,
+            aerodrome_v1::state::AerodromeV1State,
             biconomy::BiconomyState,
             curve::CurveState,
             dodo_amm_v2::state::DodoAmmV2State,
             dollarstore::state::DollarStoreState,
             ekubo::state::EkuboState,
             ekubo_v3::state::EkuboV3State,
+            erc4626::state::ERC4626State,
             etherfi::state::EtherfiState,
             filters::{curve_filter, ekubo_v3_extension_filter},
             fluid::FluidV1,
@@ -71,13 +73,14 @@ pub fn register_protocol(
             decoder_context,
         ),
         "uniswap_v3" | "pancakeswap_v3" | "sushiswap_v3" | "robinswap_v3" | "gigadex_v3" |
-        "swaphood_v3" | "kleos_v3" | "elyspump_v3" | "stockiumswap_v3" => stream_builder
-            .exchange_with_decoder_context::<UniswapV3State>(
-            protocol_system,
-            tvl_filter,
-            None,
-            decoder_context,
-        ),
+        "swaphood_v3" | "kleos_v3" | "elyspump_v3" | "stockiumswap_v3" | "lista_v3" => {
+            stream_builder.exchange_with_decoder_context::<UniswapV3State>(
+                protocol_system,
+                tvl_filter,
+                None,
+                decoder_context,
+            )
+        }
         "ramses_v3" => stream_builder.exchange_with_decoder_context::<RamsesV3State>(
             protocol_system,
             tvl_filter,
@@ -111,6 +114,12 @@ pub fn register_protocol(
                 decoder_context,
             ),
         "fluid_v1" => stream_builder.exchange_with_decoder_context::<FluidV1>(
+            protocol_system,
+            tvl_filter,
+            None,
+            decoder_context,
+        ),
+        "erc4626" => stream_builder.exchange_with_decoder_context::<ERC4626State>(
             protocol_system,
             tvl_filter,
             None,
@@ -165,6 +174,12 @@ pub fn register_protocol(
                 None,
                 decoder_context,
             ),
+        "aerodrome_v1" => stream_builder.exchange_with_decoder_context::<AerodromeV1State>(
+            protocol_system,
+            tvl_filter,
+            None,
+            decoder_context,
+        ),
         "aero_basic" => stream_builder.exchange_with_decoder_context::<AeroBasicState>(
             protocol_system,
             tvl_filter,

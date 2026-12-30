@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use tracing::{debug, info};
+use tracing::debug;
 use tycho_client::feed::synchronizer::ComponentWithState;
 use tycho_common::Bytes;
 
@@ -71,30 +71,12 @@ pub fn uniswap_v4_non_angstrom_hook_pool_filter(component: &ComponentWithState) 
     !uniswap_v4_angstrom_hook_pool_filter(component)
 }
 
-/// Filters out pools that rely on ERC4626 in Balancer V3
-pub fn balancer_v3_pool_filter(component: &ComponentWithState) -> bool {
-    if let Some(erc4626) = component
-        .component
-        .static_attributes
-        .get("erc4626")
-    {
-        if erc4626.to_vec() == [1u8] {
-            info!(
-                "Filtering out Balancer V3 pool {} because it uses ERC4626",
-                component.component.id
-            );
-            return false;
-        }
-    }
-    true
-}
-
 /// Drops Fluid V1 pools on Ethereum that must not be quoted.
 ///
 /// Ethereum only: Fluid deploys its dexes at the same addresses on every chain, and on Arbitrum
 /// most of these addresses are live pools.
 pub fn fluid_v1_paused_pools_filter(component: &ComponentWithState) -> bool {
-    const PAUSED_POOLS: [&str; 7] = [
+    const PAUSED_POOLS: [&str; 6] = [
         // The components below are properly paused by substreams but the way indexer
         // handles tracing atm wrongly paused all components due to tracing failure. The
         // failure is unrelated to any issues with the protocol itself.
@@ -108,9 +90,6 @@ pub fn fluid_v1_paused_pools_filter(component: &ComponentWithState) -> bool {
         // Fluid governance unpaused swaps on this pool, but the pool storage is empty on chain.
         // Keep it blocked until a swap through it is confirmed.
         "0xba9ed8ae94c70ef9aa2cd1045ed473aaa405c6c7",
-        // Swaps paused by Fluid governance on the ETH/USDC pool: a swap through it reverts with
-        // DexT1__SwapAndArbitragePaused.
-        "0x836951eb21f3df98273517b7249dceff270d34bf",
     ];
 
     !PAUSED_POOLS.contains(
@@ -292,8 +271,11 @@ fn has_unsupported_asset_type(attrs: &HashMap<String, Bytes>) -> bool {
 /// decode them exactly like the vaults listed below. They stay because consumers route through
 /// them, and each one is a whole leg rather than depth — a vault converts at a fixed rate at any
 /// size up to its caps — so excluding one takes USDS/sUSDS, USDC/sUSDC or WETH/spETH out of the
-/// graph outright. The fix belongs in the substreams: emit an entrypoint per rate getter, so the
-/// slot is captured whichever branch a conversion takes.
+/// graph outright. ethereum-erc4626 v0.2.0 fixes this with an entrypoint per vault reading its
+/// rate (`vsr()`, `ssr()`, under `extra_entrypoints` in its `params.json`), so the slot is
+/// captured whichever branch a conversion takes. Extra entrypoints are emitted only at a vault's
+/// first interaction, so the fix reaches an indexer only with its full resync on v0.2.0. Remove
+/// this filter once every indexer consumers read from runs it.
 pub fn erc4626_filter(component: &ComponentWithState) -> bool {
     const UNSUPPORTED_POOLS: [&str; 2] = [
         // Spark Vault V2 (spUSDC, spUSDT). Their rate is `nowChi()`, which reads `vsr` (slot 4)

@@ -1,6 +1,6 @@
 //! Manual monitor proving that Titan pAMM live overrides reprice pools *mid-block*.
 //!
-//! Subscribes to a Tycho stream for pAMM protocols (FermiSwap and bopAMM by default), shares the
+//! Subscribes to a Tycho stream for pAMM protocols (FermiSwap by default), shares the
 //! production
 //! Titan override provider between the pools and this monitor, and re-quotes every pool each time
 //! a Titan frame arrives. Quotes that change between two Tycho block updates demonstrate that
@@ -51,7 +51,7 @@ struct Cli {
     api_key: String,
 
     /// pAMM protocol systems to monitor.
-    #[arg(long, value_delimiter = ',', default_value = "vm:fermiswap,vm:bopamm")]
+    #[arg(long, value_delimiter = ',', default_value = "vm:fermiswap")]
     protocols: Vec<String>,
 
     /// TVL threshold (in native token units) for component tracking.

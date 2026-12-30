@@ -22,8 +22,8 @@ const UNISWAP_V4_BYTECODE_JSON: &str = include_str!("../fixtures/UniswapV4.runti
 const UNISWAP_V4_ANGSTROM_BYTECODE_JSON: &str =
     include_str!("../fixtures/UniswapV4Angstrom.runtime.json");
 const AERO_BASIC_BYTECODE_JSON: &str = include_str!("../fixtures/AeroBasic.runtime.json");
+const AERODROME_V1_BYTECODE_JSON: &str = include_str!("../fixtures/AerodromeV1.runtime.json");
 const BALANCER_V2_BYTECODE_JSON: &str = include_str!("../fixtures/BalancerV2.runtime.json");
-const BALANCER_V3_BYTECODE_JSON: &str = include_str!("../fixtures/BalancerV3.runtime.json");
 const CURVE_BYTECODE_JSON: &str = include_str!("../fixtures/Curve.runtime.json");
 const DODO_AMM_V2_ARBITRUM_BYTECODE_JSON: &str =
     include_str!("../fixtures/DodoAmmV2Arbitrum.runtime.json");
@@ -39,6 +39,7 @@ const MAVERICK_V2_BYTECODE_JSON: &str = include_str!("../fixtures/MaverickV2.run
 const EKUBO_V3_BYTECODE_JSON: &str = include_str!("../fixtures/EkuboV3.runtime.json");
 const EKUBO_V3_ROBINHOOD_BYTECODE_JSON: &str =
     include_str!("../fixtures/EkuboV3Robinhood.runtime.json");
+const ERC4626_BYTECODE_JSON: &str = include_str!("../fixtures/ERC4626.runtime.json");
 const UNISWAP_V4_ROBINHOOD_BYTECODE_JSON: &str =
     include_str!("../fixtures/UniswapV4Robinhood.runtime.json");
 const UNISWAP_V4_ELYSIUM_BYTECODE_JSON: &str =
@@ -47,6 +48,7 @@ const FLUIDV1_BYTECODE_JSON: &str = include_str!("../fixtures/FluidV1.runtime.js
 const LIQUIDITYPARTY_BYTECODE_JSON: &str = include_str!("../fixtures/LiquidityParty.runtime.json");
 const BICONOMY_BYTECODE_JSON: &str = include_str!("../fixtures/Biconomy.runtime.json");
 const LUNARBASE_BYTECODE_JSON: &str = include_str!("../fixtures/LunarBase.runtime.json");
+const ROCKETPOOL_BYTECODE_JSON: &str = include_str!("../fixtures/Rocketpool.runtime.json");
 const SKY_BYTECODE_JSON: &str = include_str!("../fixtures/Sky.runtime.json");
 const SLIPSTREAMS_BYTECODE_JSON: &str = include_str!("../fixtures/Slipstreams.runtime.json");
 const LIDO_V4_BYTECODE_JSON: &str = include_str!("../fixtures/LidoV4.runtime.json");
@@ -60,33 +62,39 @@ static EXECUTOR_MAPPING: LazyLock<HashMap<&'static str, &'static str>> = LazyLoc
     let mut map = HashMap::new();
     map.insert("uniswap_v2", UNISWAP_V2_BYTECODE_JSON);
     map.insert("sushiswap", UNISWAP_V2_BYTECODE_JSON);
+    map.insert("sushiswap_v2", UNISWAP_V2_BYTECODE_JSON);
     map.insert("ring_swap_v2", RING_SWAP_V2_BYTECODE_JSON);
     map.insert("pancakeswap_v2", UNISWAP_V2_BYTECODE_JSON);
     map.insert("uniswap_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("pancakeswap_v3", UNISWAP_V3_BYTECODE_JSON);
+    map.insert("sushiswap_v3", UNISWAP_V3_BYTECODE_JSON);
+    map.insert("robinswap_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("gigadex_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("swaphood_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("kleos_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("elyspump_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("stockiumswap_v3", UNISWAP_V3_BYTECODE_JSON);
+    map.insert("lista_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("ramses_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("uniswap_v4", UNISWAP_V4_BYTECODE_JSON);
     // If you would like to test any other hook, replace this bytecode with the
     // desired hook bytecode
     map.insert("uniswap_v4_hooks", UNISWAP_V4_ANGSTROM_BYTECODE_JSON);
     map.insert("vm:balancer_v2", BALANCER_V2_BYTECODE_JSON);
-    map.insert("vm:balancer_v3", BALANCER_V3_BYTECODE_JSON);
     map.insert("vm:curve", CURVE_BYTECODE_JSON);
     map.insert("dollarstore", DOLLARSTORE_BYTECODE_JSON);
     map.insert("vm:fermiswap", FERMISWAP_BYTECODE_JSON);
     map.insert("vm:maverick_v2", MAVERICK_V2_BYTECODE_JSON);
     map.insert("ekubo_v3", EKUBO_V3_BYTECODE_JSON);
+    map.insert("erc4626", ERC4626_BYTECODE_JSON);
     map.insert("fluid_v1", FLUIDV1_BYTECODE_JSON);
     map.insert("vm:liquidityparty", LIQUIDITYPARTY_BYTECODE_JSON);
     map.insert("lunarbase", LUNARBASE_BYTECODE_JSON);
     map.insert("biconomy", BICONOMY_BYTECODE_JSON);
+    map.insert("rocketpool", ROCKETPOOL_BYTECODE_JSON);
     map.insert("sky", SKY_BYTECODE_JSON);
     map.insert("aerodrome_slipstreams", SLIPSTREAMS_BYTECODE_JSON);
+    map.insert("aerodrome_v1", AERODROME_V1_BYTECODE_JSON);
     map.insert("aero_basic", AERO_BASIC_BYTECODE_JSON);
     map.insert("aero_cl", SLIPSTREAMS_BYTECODE_JSON);
     map.insert("lido_v4", LIDO_V4_BYTECODE_JSON);

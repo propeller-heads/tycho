@@ -78,6 +78,11 @@ pub fn initialize_metrics() {
         "Total number of protocol updates skipped due to being behind current block"
     );
     describe_counter!(
+        "tycho_integration_next_block_swaps_unpriced_total",
+        "Next-block swaps not simulated because their update is priced for another block than the \
+         next, by protocol"
+    );
+    describe_counter!(
         "tycho_integration_protocol_updates_sampled_out_total",
         "Protocol updates whose state was ingested but not tested, by --test-every-n-updates"
     );
@@ -345,6 +350,16 @@ pub fn mark_protocol_stale(protocol: &str) {
 /// Record when a protocol update is skipped because it's behind the current block
 pub fn record_protocol_update_skipped() {
     counter!("tycho_integration_protocol_updates_skipped_total").increment(1);
+}
+
+/// Record a next-block swap of `protocol` not simulated because its update is priced for another
+/// block than the one after it.
+pub fn record_next_block_swap_unpriced(protocol: &str) {
+    counter!(
+        "tycho_integration_next_block_swaps_unpriced_total",
+        "protocol" => protocol.to_string()
+    )
+    .increment(1);
 }
 
 /// Record a protocol update not selected by `--test-every-n-updates` sampling.

@@ -320,7 +320,7 @@ Deltas include the following few special attributes:
 * `new_tokens`: Token metadata of all newly created components.
 * `component_balances`: Balances changes are emitted for every tracked protocol component.
 * `component_tvl`: If there was a balance change in a tracked component, the new tvl for the component is emitted.
-* `account_balances`: For protocols that need the balance (both native and ERC-20) of accounts tracked for the simulation package (like BalancerV3 which needs the Vault balances), the updated balances are emitted.
+* `account_balances`: For protocols that need the balance (both native and ERC-20) of accounts tracked for the simulation package, the updated balances are emitted.
 * `paused_components`: Components that Tycho paused since the previous message. Tycho-client removes the tracked ones and lists them in `removed_components`.
 * `unpaused_components`: Components that Tycho unpaused since the previous message. Tycho-client tracks them again if they pass your filter, and sends a snapshot for each.
 
