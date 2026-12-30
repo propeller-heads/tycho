@@ -19,7 +19,7 @@ use crate::BytesCodec;
 // Common test block constants
 pub const TEST_BLOCK_NUMBER: u64 = 23475728;
 pub const TEST_BLOCK_HASH: &str =
-    "0x7f70ac678819e24c4947a3a95fdab886083892a18ba1a962ebaac31455584042";
+    "0xf88f7f6bf01b7e5eb91cb561e39dd08d0a8c5a285cdf93f7ced35f029ddf7f07";
 
 // Common Ethereum mainnet contract addresses for testing
 pub const BALANCER_VAULT_STR: &str = "0xba12222222228d8ba445958a75a0704d566bf2c8";
@@ -43,9 +43,9 @@ pub const ARB_ARB_HOLDER_ADDR: &str = "0x92c63d0e701CAAe670C9415d91C474F686298f0
 // Common token addresses array
 pub const TOKEN_ADDRESSES: [&str; 5] = [BALANCER_VAULT_STR, STETH_STR, DAI_STR, WBTC_STR, USDC_STR];
 
-// Contract-specific test constants for expected slot counts at TEST_BLOCK_NUMBER
-pub const BALANCER_VAULT_EXPECTED_SLOTS: usize = 47690;
-pub const STETH_EXPECTED_SLOTS: usize = 789526;
+// Contract-specific test constants for expected slot counts at the end of TEST_BLOCK_NUMBER
+pub const BALANCER_VAULT_EXPECTED_SLOTS: usize = 50517;
+pub const STETH_EXPECTED_SLOTS: usize = 976691;
 
 // Known token holders for testing (addresses with large balances)
 // Using USV4 pool manager as a holder with known large balances
