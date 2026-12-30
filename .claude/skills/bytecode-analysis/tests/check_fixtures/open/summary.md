@@ -44,15 +44,15 @@
 ### Open
 
 - `branch:0x64/fallthrough` (guard, reverts on fallthrough with `Pool/zero-amount`): closes with a traced call that executes it or `accepted: <reason>` under `branches`
-- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): closes with `tracked: attribute:<name>`, `tracked: storage` or `accepted: <reason>`
+- `read:mapping(0x2)[0:31]` (mapping, read at pc 0xa0, written by `0x1a019e37`): closes with `tracked: attribute:<name>`, `tracked: storage` or `accepted: <reason>`
   - traced mapping keys, as slot[key]: `0x2[0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1]`, `0x2[0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2]`
-- `read:mapping(mapping(0x3))+1` (mapping, read at pc 0xb4, written by `empty`, `other`): closes with `tracked: attribute:<name>`, `tracked: storage` or `accepted: <reason>`
+- `read:mapping(mapping(0x3))+1[0:31]` (mapping, read at pc 0xb4, written by `empty`, `other`): closes with `tracked: attribute:<name>`, `tracked: storage` or `accepted: <reason>`
 - `read:slot(0x1)[0:19]` (slot, read at pc 0x96, written by `0x03fa0d0b`): `constant: true` fails: the read is written by `0x03fa0d0b`
-- `read:slot(0x7)` (slot, read at pc 0xaa, no writers): closes with `tracked: attribute:<name>`, `tracked: storage`, `constant: true` or `accepted: <reason>`
+- `read:slot(0x7)[0:31]` (slot, read at pc 0xaa, no writers): closes with `tracked: attribute:<name>`, `tracked: storage`, `constant: true` or `accepted: <reason>`
 - `call:0x258` (CALL at pc 0x258, constant target `0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2` or an unknown one, `transfer(address,uint256)`, traced to `0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1`, `0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2`): `0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2` is neither declared nor excluded on base; closes with a declared or excluded target or a reason under `calls`
-- `writer:mapping(0x2)/0x1a019e37` (in the contract's own code): closes with a reason under the slot's `writers`
-- `writer:mapping(mapping(0x3))+1/empty` (in the contract's own code): closes with a reason under the slot's `writers`
-- `writer:mapping(mapping(0x3))+1/other` (in the contract's own code): closes with a reason under the slot's `writers`
+- `writer:mapping(0x2)[0:31]/0x1a019e37` (in the contract's own code): closes with a reason under the slot's `writers`
+- `writer:mapping(mapping(0x3))+1[0:31]/empty` (in the contract's own code): closes with a reason under the slot's `writers`
+- `writer:mapping(mapping(0x3))+1[0:31]/other` (in the contract's own code): closes with a reason under the slot's `writers`
 - `writer:slot(0x1)[0:19]/0x03fa0d0b` (in the contract's own code): closes with a reason under the slot's `writers`
 
 ### Decision problems

@@ -102,10 +102,8 @@ ConstructBytes(cons, cons, 0, 31) :- ArrayStructure(cons).
 
 // The list file's name and kind of the variable `cons` in the storage `loc`.
 .decl ConstructName(loc: StorageLocation, cons: StorageConstruct, name: symbol, kind: symbol)
-ConstructName($Storage(), cons, name, kind) :-
-  ConstructBytes(cons, unit, 0, 31), cons = $Variable(unit), VariableName(unit, name, kind).
 ConstructName($Storage(), cons, cat(name, bytes), kind) :-
-  cons = $TightlyPackedVariable(unit, low, high), ConstructBytes(cons, unit, low, high), VariableName(unit, name, kind),
+  ConstructBytes(cons, unit, low, high), VariableName(unit, name, kind), !ArrayStructure(cons),
   bytes = cat("[", cat(to_string(low), cat(":", cat(to_string(high), "]")))).
 ConstructName($Storage(), cons, cat(name, ".length"), "array") :-
   ConstructBytes(cons, cons, 0, 31), StructureName(cons, name, _).

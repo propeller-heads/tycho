@@ -205,7 +205,7 @@ class SummaryTest(CheckCase):
     def test_constant_is_refused_on_a_partial_list(self):
         self.make_partial("fallback mode")
         self.declare("    env:\n", "    partial:\n      fallback mode: compared with the verified source\n    env:\n")
-        self.assert_open_item("- `read:slot(0x7)` (slot, read at pc 0xaa, no writers): `constant: true` fails: "
+        self.assert_open_item("- `read:slot(0x7)[0:31]` (slot, read at pc 0xaa, no writers): `constant: true` fails: "
                               "the list is partial, a writer may be missing from it")
 
     def test_unknown_fields_of_a_list_are_ignored(self):
@@ -486,7 +486,7 @@ class ReadDecisionTest(CheckCase):
             data["indexed_contracts"] = [POOL_A]
 
         self.edit("coverage.json", change)
-        self.assert_open_item(f"- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): "
+        self.assert_open_item(f"- `read:mapping(0x2)[0:31]` (mapping, read at pc 0xa0, written by `0x1a019e37`): "
                               f"`tracked: storage` fails: the read used the storage of `{POOL_B}`, which the run's "
                               "`indexed_contracts` lacks")
 
@@ -495,7 +495,7 @@ class ReadDecisionTest(CheckCase):
             data["reads"] = [r for r in data["reads"] if r["pc"] != "0xa0"]
 
         self.edit("coverage.json", change)
-        self.assert_open_item("- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): "
+        self.assert_open_item("- `read:mapping(0x2)[0:31]` (mapping, read at pc 0xa0, written by `0x1a019e37`): "
                               "`tracked: storage` fails: no traced call executed the read at pc 0xa0")
 
     def test_tracked_with_another_value(self):
@@ -541,14 +541,14 @@ class ReadDecisionTest(CheckCase):
     def test_a_read_of_the_whole_slot_next_to_reads_of_its_parts(self):
         def add_whole_read(data):
             whole = json.loads(json.dumps(data["reads"][0]))
-            data["reads"].append(whole | {"id": "read:slot(0x1)"})
+            data["reads"].append(whole | {"id": "read:slot(0x1)[0:31]"})
 
         self.edit_pools(add_whole_read)
         self.declare("tracked: attribute:pocket",
                      'tracked: { "[0:19]": attribute:pocket }\n        accepted: { "[0:31]": only written back }')
         code, out, _ = self.check()
         self.assertEqual(code, 0, out)
-        self.assertIn("- `read:slot(0x1)` (slot, read at pc 0x96, written by `0x03fa0d0b`): only written back",
+        self.assertIn("- `read:slot(0x1)[0:31]` (slot, read at pc 0x96, written by `0x03fa0d0b`): only written back",
                       out.splitlines())
 
     def test_open_branches_by_source_line(self):
@@ -595,7 +595,7 @@ class ReadDecisionTest(CheckCase):
 
     def test_undecided_read(self):
         self.declare("      slot(0x7):\n        constant: true\n", "")
-        self.assert_open_item("- `read:slot(0x7)` (slot, read at pc 0xaa, no writers): closes with "
+        self.assert_open_item("- `read:slot(0x7)[0:31]` (slot, read at pc 0xaa, no writers): closes with "
                               "`tracked: attribute:<name>`, `tracked: storage`, `constant: true` or "
                               "`accepted: <reason>`")
 
@@ -620,7 +620,7 @@ class TransientTest(CheckCase):
 class MappingKeyTest(CheckCase):
     """The hashes are the output of `cast keccak` for the 64 bytes named in each test."""
 
-    ACCEPTED = "- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): indexed"
+    ACCEPTED = "- `read:mapping(0x2)[0:31]` (mapping, read at pc 0xa0, written by `0x1a019e37`): indexed"
 
     def test_more_than_three_keys_are_counted(self):
         # keccak(key . 2) for the keys 0x11, 0x22 and 0x33, each key and the slot padded to 32 bytes.
@@ -657,7 +657,7 @@ class MappingKeyTest(CheckCase):
         code, out, _ = self.check()
         self.assertEqual(code, 0)
         lines = out.splitlines()
-        accepted = ("- `read:mapping(mapping(0x3))+1` (mapping, read at pc 0xb4, written "
+        accepted = ("- `read:mapping(mapping(0x3))+1[0:31]` (mapping, read at pc 0xb4, written "
                     "by `empty`, `other`): an allowance that only a withdrawal spends")
         self.assertEqual(lines[lines.index(accepted) + 1],
                          f"  - traced mapping keys, as slot[key]: `0x3[{TOKEN_X}][0x7]`")
@@ -686,7 +686,7 @@ class MappingKeyTest(CheckCase):
         code, out, _ = self.check()
         self.assertEqual(code, 0)
         lines = out.splitlines()
-        self.assertTrue(lines[lines.index(self.ACCEPTED) + 1].startswith("- `read:mapping(mapping(0x3))+1`"))
+        self.assertTrue(lines[lines.index(self.ACCEPTED) + 1].startswith("- `read:mapping(mapping(0x3))+1[0:31]`"))
 
     def test_decided_read_shows_no_keys(self):
         code, out, _ = self.check()
@@ -824,7 +824,7 @@ class CoverageRequirementTest(CheckCase):
                                       "- coverage on base: not measured, no harness test file"])
         no_run = "fails: it is checked against a coverage file, and none was given"
         for line in (
-            f"- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): `tracked: storage` {no_run}",
+            f"- `read:mapping(0x2)[0:31]` (mapping, read at pc 0xa0, written by `0x1a019e37`): `tracked: storage` {no_run}",
             "- `read:slot(0x1)[0:19]` (slot, read at pc 0x96, written by `0x03fa0d0b`): `tracked: attribute:pocket` "
             + no_run,
             "- `call:0x32` (CALL at pc 0x32, `swap(uint256)`): the code does not fix the target, and no traced call "
@@ -845,7 +845,7 @@ class CoverageRequirementTest(CheckCase):
         self.assertEqual(code, 1)
         lines = out.splitlines()
         self.assertIn("- result: open (0 alarms, 1 open item, 0 decision problems)", lines)
-        self.assertIn("- `read:slot(0x7)` (slot, read at pc 0xaa, no writers): closes with `constant: true` or "
+        self.assertIn("- `read:slot(0x7)[0:31]` (slot, read at pc 0xaa, no writers): closes with `constant: true` or "
                       "`accepted: <reason>`", lines)
         self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 1 accepted, 0 open, 6 not measured, 2 ruled out",
                       lines)
@@ -1032,7 +1032,7 @@ class VersionsTest(CheckCase):
 
         self.edit(POOL_B_LIST, change)
         self.assert_open_item(
-            "- `read:slot(0x7)` (slot, read at pc 0xaa, written by `0x11111111`): `constant: true` fails: the read is "
+            "- `read:slot(0x7)[0:31]` (slot, read at pc 0xaa, written by `0x11111111`): `constant: true` fails: the read is "
             "written by `0x11111111`", "- result: open (0 alarms, 2 open items, 0 decision problems)")
 
     def test_writer_in_the_code_of_another_contract(self):

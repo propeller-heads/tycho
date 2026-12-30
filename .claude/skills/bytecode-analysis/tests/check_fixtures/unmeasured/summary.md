@@ -41,15 +41,15 @@
 
 - `branch:0x64/fallthrough` (guard, reverts on fallthrough with `Pool/zero-amount`): the simulation rejects a zero amount before a swap is encoded
 - `branch:0x12c/fallthrough` (guard, reverts on fallthrough with `Pool/amount-too-low`): the executor passes a minimum of zero
-- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): the balances are indexed as storage
-- `read:mapping(mapping(0x3))+1` (mapping, read at pc 0xb4, written by `empty`, `other`): an allowance that only a withdrawal spends
+- `read:mapping(0x2)[0:31]` (mapping, read at pc 0xa0, written by `0x1a019e37`): the balances are indexed as storage
+- `read:mapping(mapping(0x3))+1[0:31]` (mapping, read at pc 0xb4, written by `empty`, `other`): an allowance that only a withdrawal spends
 - `read:slot(0x1)[0:19]` (slot, read at pc 0x96, written by `0x03fa0d0b`): indexed as the attribute pocket
 - `call:0x1f4` (STATICCALL at pc 0x1f4, constant target `0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1`, `getConversionRate()`): the oracle returns a fixed rate
 - `call:0x258` (CALL at pc 0x258, constant target `0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2` or an unknown one, `transfer(address,uint256)`): transfers of the traded tokens
 - `env:CALLER@0x8c` (CALLER at pc 0x8c): the caller is the router, which holds the input tokens
-- `writer:mapping(0x2)/0x1a019e37` (in the contract's own code): the swap writes the balances, which the indexer tracks as storage
-- `writer:mapping(mapping(0x3))+1/empty` (in the contract's own code): only the router sends a call without input
-- `writer:mapping(mapping(0x3))+1/other` (in the contract's own code): reached by no selector that the indexer has to follow
+- `writer:mapping(0x2)[0:31]/0x1a019e37` (in the contract's own code): the swap writes the balances, which the indexer tracks as storage
+- `writer:mapping(mapping(0x3))+1[0:31]/empty` (in the contract's own code): only the router sends a call without input
+- `writer:mapping(mapping(0x3))+1[0:31]/other` (in the contract's own code): reached by no selector that the indexer has to follow
 - `writer:slot(0x1)[0:19]/0x03fa0d0b` (`setPocket(address)`, in the contract's own code): indexed from the event the setter emits
 
 ### Exempt panics, for information

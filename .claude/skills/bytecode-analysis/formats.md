@@ -118,11 +118,12 @@ what the given entry keys can reach in one contract.
   reverting edge ends in a single revert whose `Error(string)` is a constant of the code.
 - `reads` holds one entry per storage construct read (SLOAD or TLOAD) from an entry key. A
   construct is a variable of the storage layout, and `id` names it, stable across runs of the
-  same skeleton: `slot(0x1)` is the variable that fills slot 1, `slot(0x1)[0:19]` bytes 0 to 19
-  of that slot (byte 0 the least significant), `mapping(0x3)` the values of the mapping at slot 3
-  whatever the key, `mapping(mapping(0x3))` the values of its inner mappings, `array(0x5)` the
-  elements of the dynamic array at slot 5 and `array(0x5).length` its length, `array(0x5, 4)` the
-  elements of an array of 4, `mapping(0x3)+1` the member one slot into a struct value, and
+  same skeleton: a name and the bytes read (byte 0 the least significant). `slot(0x1)[0:19]` are
+  bytes 0 to 19 of slot 1, `slot(0x1)[0:31]` is all of it. In place of `slot(0x1)`, `mapping(0x3)`
+  names the values of the mapping at slot 3 whatever the key, `mapping(mapping(0x3))` the values of
+  its inner mappings, `array(0x5)` the elements of the dynamic array at slot 5, `array(0x5, 4)` the
+  elements of an array of 4, and `mapping(0x3)+1` the member one slot into a struct value.
+  `array(0x5).length` is the length of the array, without a byte range, and
   `transient.` in front marks transient storage. `kind` is `slot`, `mapping`, `array` or
   `unmodelled` (the decompiler could not name the construct; one entry per site, `id`
   `read:unmodelled@<pc>`).
@@ -256,9 +257,8 @@ For its reads give one of these, for all of them or per byte range (`"[0:11]": <
 - `constant: true`: the read must have no writers, and the list must not be partial;
 - `accepted: <reason>`.
 
-`"[0:31]"` names the read without a byte range, next to those of single bytes. Code that changes a
-part of a slot reads all of it to write the rest back, and the list shows that as such a read. It
-can be accepted when at none of its sites the value goes anywhere but into that write:
+Code that changes a part of a slot reads all of it to write the rest back, and the list shows that as
+a read of `"[0:31]"` next to those of single bytes. It can be accepted when at none of its sites the value goes anywhere but into that write:
 
 ```yaml
 slot(0x6):

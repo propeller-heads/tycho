@@ -177,7 +177,7 @@ class UnknownSelector(unittest.TestCase):
         code = "5f3560e01c" + "80631111111114601d57" + "638000000010601d57" + "6005545000" + "5b6001600555" + "00"
         listed = analysis_of(code, ("0x07a2d13a",)).result
         self.assertEqual({read["id"]: read["writers"] for read in listed["reads"]}, {
-            "read:slot(0x5)": [{"selector": "0x11111111"}, {"selector": "other"}]})
+            "read:slot(0x5)[0:31]": [{"selector": "0x11111111"}, {"selector": "other"}]})
 
 
 @needs_image
@@ -288,7 +288,7 @@ class Psm3Storage(unittest.TestCase):
         # (0x8340f549) adds to shares[receiver] and withdraw (0xd9caed12) subtracts from
         # shares[msg.sender].
         read, = analysed("psm3", ("0xce7c2ac2",))["reads"]
-        self.assertEqual(read["id"], "read:mapping(0x3)")
+        self.assertEqual(read["id"], "read:mapping(0x3)[0:31]")
         self.assertEqual(read["kind"], "mapping")
         self.assertEqual(read["writers"], [{"selector": "0x8340f549"},
                                            {"selector": "0xd9caed12"}])
@@ -403,7 +403,7 @@ class InputLength(unittest.TestCase):
         code = "3615601a57" + "60043610601457" + "5f5450" "60015450" "00" + "5b60015f5500" + "5b600160015500"
         listed = analysis_of(code, ("0x11111111",)).result
         self.assertEqual({read["id"]: read["writers"] for read in listed["reads"]}, {
-            "read:slot(0x0)": [{"selector": "other"}], "read:slot(0x1)": [{"selector": "empty"}]})
+            "read:slot(0x0)[0:31]": [{"selector": "other"}], "read:slot(0x1)[0:31]": [{"selector": "empty"}]})
 
 
 @needs_image
@@ -683,17 +683,17 @@ class Join(unittest.TestCase):
         "Partial_UnreachedWrite": "SSTORE\t0x514\nDELEGATECALL\t0x3b6\n",
         # slot(0x1) is read at two pcs. 0xbbbbbbbb writes it and 0xcccccccc bytes of it.
         # `other` writes slot 9, which only the unmodelled read can be a read of.
-        "ReadSite": "read:slot(0x1)\tslot\t0x3c\tSLOAD\t0xaaaaaaaa\n"
-                         "read:slot(0x1)\tslot\t0x3c\tSLOAD\tempty\n"
-                         "read:slot(0x1)\tslot\t0x3d\tSLOAD\t0xaaaaaaaa\n"
-                         "read:mapping(mapping(0x2))\tmapping\t0x3e\tSLOAD\tempty\n"
+        "ReadSite": "read:slot(0x1)[0:31]\tslot\t0x3c\tSLOAD\t0xaaaaaaaa\n"
+                         "read:slot(0x1)[0:31]\tslot\t0x3c\tSLOAD\tempty\n"
+                         "read:slot(0x1)[0:31]\tslot\t0x3d\tSLOAD\t0xaaaaaaaa\n"
+                         "read:mapping(mapping(0x2))[0:31]\tmapping\t0x3e\tSLOAD\tempty\n"
                          "read:unmodelled@0x3f\tunmodelled\t0x3f\tTLOAD\tempty\n",
-        "Write": "slot(0x1)\t0xbbbbbbbb\nslot(0x1)[0:19]\t0xcccccccc\nslot(0x9)\tother\n",
+        "Write": "slot(0x1)[0:31]\t0xbbbbbbbb\nslot(0x1)[0:19]\t0xcccccccc\nslot(0x9)[0:31]\tother\n",
         # Call 80 has one target. Call 81 has two and others the code does not fix.
         "CallSite": "0x50\tSTATICCALL\t0xaaaaaaaa\n0x50\tSTATICCALL\tempty\n0x51\tCALL\t0xaaaaaaaa\n",
         "CallTarget": "0x50\t0x" + "11" * 20 + "\n0x51\tunknown\n"
                            "0x51\t0x" + "33" * 20 + "\n0x51\t0x" + "22" * 20 + "\n",
-        "TargetSource": "0x51\tread:slot(0x1)\n0x51\tCALLDATALOAD\n",
+        "TargetSource": "0x51\tread:slot(0x1)[0:31]\n0x51\tCALLDATALOAD\n",
         "ForwardsInput": "",
         "CallSelector": "0x50\t0x70a08231\n0x51\t0xa9059cbb\n",
         "SelectorSignature": "0x70a08231\tbalanceOf(address)\n"
@@ -729,9 +729,9 @@ class Join(unittest.TestCase):
                  "feasible": {"0xaaaaaaaa": ["taken", "fallthrough"], "empty": ["taken"]}},
             ],
             "reads": [
-                {"id": "read:mapping(mapping(0x2))", "kind": "mapping",
+                {"id": "read:mapping(mapping(0x2))[0:31]", "kind": "mapping",
                  "sites": [{"pc": "0x3e", "op": "SLOAD", "entrypoints": ["empty"]}], "writers": []},
-                {"id": "read:slot(0x1)", "kind": "slot",
+                {"id": "read:slot(0x1)[0:31]", "kind": "slot",
                  "sites": [{"pc": "0x3c", "op": "SLOAD", "entrypoints": ["0xaaaaaaaa", "empty"]},
                            {"pc": "0x3d", "op": "SLOAD", "entrypoints": ["0xaaaaaaaa"]}],
                  "writers": [{"selector": "0xbbbbbbbb"},
@@ -747,7 +747,7 @@ class Join(unittest.TestCase):
                  "signature": "balanceOf(address)", "forwards_input": False},
                 {"id": "call:0x51", "pc": "0x51", "op": "CALL", "entrypoints": ["0xaaaaaaaa"],
                  "targets": ["0x" + "22" * 20, "0x" + "33" * 20, "unknown"],
-                 "unknown_from": ["CALLDATALOAD", "read:slot(0x1)"],
+                 "unknown_from": ["CALLDATALOAD", "read:slot(0x1)[0:31]"],
                  "selector": "0xa9059cbb", "signature": None, "forwards_input": False},
             ],
             "env": [
@@ -807,9 +807,9 @@ class FollowedCalls(unittest.TestCase):
                                                  keys=[self.SWAP, "other"])],
             self.IMPLEMENTATION: [self.call(30, "DELEGATECALL", [], [self.ADMIN], forwards=True, keys=["other"])],
             self.ADMIN: []}
-        self.reads = {self.IMPLEMENTATION: ["read:slot(0x1)"]}
+        self.reads = {self.IMPLEMENTATION: ["read:slot(0x1)[0:31]"]}
         self.writes = {self.ADMIN: [analyse.Write("slot(0x1)[0:3]", self.SET_FEE),
-                                    analyse.Write("slot(0x2)", "0x33333333")]}
+                                    analyse.Write("slot(0x2)[0:31]", "0x33333333")]}
         # The implementation's address, above it 12 bytes of another variable.
         self.slots = {(self.POOL, 5): int("0xff" + "00" * 11 + self.IMPLEMENTATION[2:], 16)}
         self.excluded, self.unusable, self.partial = set(), set(), {}
@@ -915,7 +915,7 @@ class FollowedCalls(unittest.TestCase):
         self.assertNotIn(self.HANDLE_CALLBACK, self.tree().contracts[self.ROOT].keys)
 
     def test_storage_of_the_router_makes_the_list_partial(self):
-        self.reads[self.ROOT] = ["read:slot(0x1)"]
+        self.reads[self.ROOT] = ["read:slot(0x1)[0:31]"]
         self.assertEqual(self.tree(self.pool()).list_of(self.ROOT)["contract"]["partial"],
                          ["writers in the router not listed"])
 
