@@ -177,10 +177,6 @@ Trusted(v) :-
 .decl TrustedValue(v: Variable, val: symbol)
 TrustedValue(v, val) :- Trusted(v), Variable_Value(v, raw), val = @hex_normalized(raw).
 
-// `v` has several trusted values.
-.decl MultiConst(v: Variable)
-MultiConst(v) :- TrustedValue(v, x), TrustedValue(v, y), x != y.
-
 // `v` always has the constant value `val`.
 .decl Const1(v: Variable, val: symbol)
-Const1(v, val) :- TrustedValue(v, val), !MultiConst(v).
+Const1(v, val) :- TrustedValue(v, val), 1 = count : { TrustedValue(v, _) }.
