@@ -551,6 +551,31 @@ class ReadDecisionTest(CheckCase):
         self.assertIn("- `read:slot(0x1)` (slot, read at pc 0x96, written by `0x03fa0d0b`): only written back",
                       out.splitlines())
 
+    def test_open_branches_by_source_line(self):
+        line = "Pool.sol:12 require(amount != 0 && amount >= minimum);"
+
+        def add_lines(data):
+            data["branches"][0]["source"] = line
+            data["branches"][2]["source"] = line
+            data["reads"][0]["sites"][0]["source"] = "Pool.sol:20 address pocket_ = pocket;"
+            data["calls"][0]["source"] = "Oracle.sol:7 return oracle.getConversionRate();"
+
+        self.edit(POOL_LIST, add_lines)  # the other version is not verified
+        self.use_declaration("closed")
+        self.declare("[0x64/fallthrough]", "[]")
+        self.declare("[0x12c/fallthrough]", "[]")
+        self.declare("        tracked: attribute:pocket\n", "")
+        code, out, _ = self.check()
+        self.assertEqual(code, 1)
+        lines = out.splitlines()
+        self.assertIn("- result: open (0 alarms, 3 open items, 0 decision problems)", lines)
+        at = lines.index("### Open branches by source line")
+        self.assertEqual(lines[at + 2], f"- `{line}`: `0x64/fallthrough` reverts, `0x12c/fallthrough` reverts")
+        self.assertIn("- `read:slot(0x1)[0:19]` (slot, read at pc 0x96 in `Pool.sol:20`, written by `0x03fa0d0b`): closes "
+                      "with `tracked: attribute:<name>`, `tracked: storage` or `accepted: <reason>`", lines)
+        self.assertNotIn("branch:0x64", out)
+        self.assertIn("`call:0x1f4` (STATICCALL at pc 0x1f4 in `Oracle.sol:7`, `getConversionRate()`)", out)
+
     def test_the_whole_slot_does_not_stand_for_its_parts(self):
         self.declare("tracked: attribute:pocket", 'accepted: { "[0:31]": only written back }')
         code, out, _ = self.check()

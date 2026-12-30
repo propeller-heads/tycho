@@ -143,6 +143,10 @@ what the given entry keys can reach in one contract.
   the selector is null or the database has none or several names for it. A null `selector` says
   that the analysis found no single constant, not that the value varies. What the call passes, and
   which place passes what, is in the source or a trace.
+- `source` is given for a branch, a site of a read, a call and an entry of `env` when the contract is
+  verified on Sourcify: the file, the line and its text (`PSM3.sol:120 require(amountIn != 0, …);`).
+  The line of a dispatcher or an ABI check is that of the contract. A helper has its own line, not
+  that of its caller. The check groups open branches by it.
 - `env` holds one entry per reachable read of the caller, the origin, the block, the gas left, the
   contract's own address or balance, or another account's code or balance: `op` is CALLER, ORIGIN,
   ADDRESS, BALANCE, SELFBALANCE, EXTCODESIZE, EXTCODEHASH, EXTCODECOPY, TIMESTAMP, NUMBER, COINBASE,

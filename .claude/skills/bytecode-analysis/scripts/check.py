@@ -368,6 +368,7 @@ class Branch:
     panic: list[str]
     reason: str | None
     feasible: dict[str, list[str]]
+    source: str | None
 
     def exempt(self) -> bool:
         return bool(self.panic) and all(code in EXEMPT_PANICS for code in self.panic)
@@ -378,6 +379,7 @@ class Site:
     pc: int
     op: str
     entrypoints: list[str]
+    source: str | None
 
 
 @dataclass(frozen=True)
@@ -413,6 +415,7 @@ class Call:
     targets: list[str]
     selector: str | None
     signature: str | None
+    source: str | None
 
     def constant_targets(self) -> list[str]:
         return [target for target in self.targets if target != UNKNOWN_TARGET]
@@ -433,6 +436,7 @@ class Env:
     id: str
     pc: int
     op: str
+    source: str | None
 
 
 @dataclass
@@ -462,6 +466,11 @@ def load_json(path: Path) -> View:
         raise InputError(f"{path}: not valid JSON: {e}") from e
 
 
+def source_of(record: View) -> str | None:
+    source = record.find("source")
+    return source.text() if source else None
+
+
 def load_list(path: Path) -> ListFile:
     root = load_json(path)
     contract = root.at("contract")
@@ -488,6 +497,7 @@ def load_list(path: Path) -> ListFile:
             panic=[code.text() for code in panic.each()] if is_guard and panic else [],
             reason=reason.text() if reason else None,
             feasible=feasible,
+            source=source_of(b),
         ))
 
     reads = []
@@ -495,7 +505,8 @@ def load_list(path: Path) -> ListFile:
         read_id = r.at("id").text()
         if not read_id.startswith("read:"):
             r.at("id").fail(f"expected an id starting with `read:`, found `{read_id}`")
-        sites = [Site(s.at("pc").pc(), s.at("op").text(), [k.entry_key() for k in s.at("entrypoints").each()])
+        sites = [Site(s.at("pc").pc(), s.at("op").text(), [k.entry_key() for k in s.at("entrypoints").each()],
+                      source_of(s))
                  for s in r.at("sites").each()]
         writers = []
         for w in r.at("writers").each():
@@ -512,9 +523,10 @@ def load_list(path: Path) -> ListFile:
             targets=[UNKNOWN_TARGET if t.value == UNKNOWN_TARGET else t.address() for t in c.at("targets").each()],
             selector=selector.selector() if selector else None,
             signature=signature.text() if signature else None,
+            source=source_of(c),
         ))
 
-    env = [Env(e.at("id").text(), e.at("pc").pc(), e.at("op").text()) for e in root.at("env").each()]
+    env = [Env(e.at("id").text(), e.at("pc").pc(), e.at("op").text(), source_of(e)) for e in root.at("env").each()]
 
     for pc, count in collections.Counter(b.pc for b in branches).items():
         if count > 1:
@@ -549,6 +561,11 @@ def agreed(values: list):
     return values[0] if all(value == values[0] for value in values) else None
 
 
+def known_source(records) -> str | None:
+    """The source line of the versions of one record: they share the code, and not each has to be verified."""
+    return next((record.source for record in records if record.source), None)
+
+
 def grouped(records, key) -> list[list]:
     groups = collections.defaultdict(list)
     for record in records:
@@ -573,7 +590,8 @@ def merge_versions(versions: list[ListFile]) -> ListFile:
         branches=[merge_branch(same) for same in grouped((b for v in versions for b in v.branches), lambda b: b.pc)],
         reads=[merge_read(same) for same in grouped((r for v in versions for r in v.reads), lambda r: r.id)],
         calls=[merge_call(same) for same in grouped((c for v in versions for c in v.calls), lambda c: c.id)],
-        env=[same[0] for same in grouped((e for v in versions for e in v.env), lambda e: e.id)],
+        env=[dataclasses.replace(same[0], source=known_source(same))
+             for same in grouped((e for v in versions for e in v.env), lambda e: e.id)],
     )
 
 
@@ -588,13 +606,14 @@ def merge_branch(same: list[Branch]) -> Branch:
         reason=agreed([b.reason for b in same]) if reverts_on else None,
         feasible={key: [edge for edge in EDGES if any(edge in b.feasible.get(key, []) for b in same)]
                   for key in union(b.feasible for b in same)},
+        source=known_source(same),
     )
 
 
 def merge_read(same: list[Read]) -> Read:
     return dataclasses.replace(
         same[0],
-        sites=[Site(sites[0].pc, sites[0].op, union(s.entrypoints for s in sites))
+        sites=[Site(sites[0].pc, sites[0].op, union(s.entrypoints for s in sites), known_source(sites))
                for sites in grouped((s for r in same for s in r.sites), lambda s: s.pc)],
         writers=union(r.writers for r in same),
     )
@@ -607,6 +626,7 @@ def merge_call(same: list[Call]) -> Call:
         targets=sorted(union(c.targets for c in same)),
         selector=agreed([c.selector for c in same]),
         signature=agreed([c.signature for c in same]),
+        source=known_source(same),
     )
 
 
@@ -927,9 +947,15 @@ def known_contracts(declaration: Declaration, chain: str, lists: dict[str, list[
     return known | {address: f"excluded, {reason}" for address, reason in declaration.excluded_on(chain).items()}
 
 
+def in_source(records) -> str:
+    """Where the source has the records, without the text of the lines."""
+    places = union([record.source.split(" ")[0]] for record in records if record.source)
+    return f" in {ticks(places)}" if places else ""
+
+
 def call_item(call: Call, chain: str, known: dict[str, str], traced: Traced | None) -> Item:
     reached = sorted(traced.call_targets.get(call.pc, ())) if traced else []
-    site = f"{call.op} at pc {call.pc:#x}"
+    site = f"{call.op} at pc {call.pc:#x}{in_source([call])}"
     about = ", ".join(filter(None, [site, call.describe()]))
     if traced is not None:
         about += f", traced to {ticks(reached)}" if reached else ", not traced"
@@ -973,7 +999,7 @@ def entry_items(found: ListFile, known: dict[str, str], traced: Traced | None) -
 
     reads = sorted(found.reads, key=lambda r: r.id)
     for read in reads:
-        pcs = ", ".join(hex(pc) for pc in sorted({s.pc for s in read.sites}))
+        pcs = ", ".join(hex(pc) for pc in sorted({s.pc for s in read.sites})) + in_source(read.sites)
         writers = ticks(sorted({w.selector for w in read.writers}))
         kind = "transient" if read.transient() else "read"
         names = [f"{kind}:{name}" for name in read.names()]
@@ -981,7 +1007,7 @@ def entry_items(found: ListFile, known: dict[str, str], traced: Traced | None) -
                           (f"written by {writers}" if read.writers else "no writers"), read, names))
 
     items += [call_item(call, found.chain, known, traced) for call in sorted(found.calls, key=lambda c: (c.pc, c.id))]
-    items += [Item(env.id, "env", f"{env.op} at pc {env.pc:#x}", env, [env.id])
+    items += [Item(env.id, "env", f"{env.op} at pc {env.pc:#x}{in_source([env])}", env, [env.id])
               for env in sorted(found.env, key=lambda e: (e.pc, e.id))]
 
     for read in (read for read in reads if not read.transient()):
@@ -1188,14 +1214,25 @@ def render_entry(chain: str, entry: CodeEntry, found: ListFile, result: EntryRes
             return item.note
         return (f"{item.note}; " if item.note else "") + closing(item, found, traced)
 
+    def by_line(items: list[Item]) -> list[str]:
+        """One entry per source line, with the edges as `items` of the declaration names them."""
+        return [f"`{same[0].record.source}`: " + ", ".join(
+                    f"`{i.id.removeprefix('branch:')}`" + (" reverts" if i.id.endswith(f"/{i.record.reverts_on}") else "")
+                    for i in same)
+                for same in grouped(items, lambda i: i.record.source)]
+
+    located = [i for i in result.items if i.kind == "branch" and i.record.source]
+    section("Open branches by source line", by_line([i for i in located if not i.closed]))
     section("Open", [f"`{i.id}` ({i.about}): {open_text(i)}{detail(i)}"
-                     for i in result.items if not i.closed])
+                     for i in result.items if not i.closed and i not in located])
     section("Decision problems", [f"`{p.item}`: {p.text}" for p in result.problems])
     section("Accepted", [f"`{i.id}` ({i.about}): {i.note}{detail(i)}" for i in result.items if i.closed == "accepted"])
     section("Settled calls, for information", [f"`{i.id}` ({i.about}): {i.note}" for i in result.items
                                                if i.closed == "settled"])
     section("Exempt panics, for information", [f"`{i.id}` ({i.about})" for i in result.items if i.closed == "panic"])
-    section("Not measured, for information", [f"`{i.id}` ({i.about})" for i in result.items if i.closed == "unmeasured"])
+    section("Branches not measured, by source line", by_line([i for i in located if i.closed == "unmeasured"]))
+    section("Not measured, for information", [f"`{i.id}` ({i.about})" for i in result.items
+                                              if i.closed == "unmeasured" and i not in located])
     return lines
 
 

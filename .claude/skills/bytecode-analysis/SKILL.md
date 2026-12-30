@@ -96,7 +96,9 @@ Read the result in this order:
 
 To look behind an entry of a list, take the first of these that answers the question:
 
-1. The verified source.
+1. The verified source. `source` of an entry names the line when the contract is verified on
+   Sourcify. For one that is verified elsewhere, compile it with the same compiler and settings and
+   follow the source map of the runtime bytecode.
 2. `<chain>-<address>.tac`, the code as the decompiler sees it: blocks of single steps with named
    values, and the blocks before and after each. The `pc` of the lists stands at the end of a line,
    as the decompiler renumbers what it copies or moves. Search for it, do not read the file from

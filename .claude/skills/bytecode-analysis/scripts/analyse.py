@@ -35,6 +35,9 @@ An example adds to what is found without it. `excluded` in the declaration file 
 that are not entered. `formats.md` defines both files. The calls that lack an example are printed at
 the end, and the exit code is 1.
 
+The entries of a contract that is verified on Sourcify have the line of the source they come from
+(`source`). This sends the addresses of the contracts to Sourcify.
+
 An entry key is a 4-byte selector (`0x1a019e37`) or `empty`. A selector the dispatcher does not
 compare against is listed with what a call with an unknown selector reaches.
 
@@ -92,6 +95,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from skeleton import code_hash, constants, metadata_start, parse_hex, skeleton  # noqa: E402
+from source_lines import NoSource, fetch, source_lines  # noqa: E402
 
 GIGAHORSE_COMMIT = "e5a3a26a13bb6684bf66dad68a78546bbd623473"
 CLIENT_DIR = Path(__file__).resolve().parents[1] / "gigahorse" / "rules"
@@ -872,6 +876,23 @@ class CallTree:
 
 # ---------------------------------------------------------------------------------------- main
 
+def add_source_lines(result: dict, lines: dict[int, str]):
+    """Adds `source` to every record with a pc that comes from a line of the source."""
+    sites = [site for read in result["reads"] for site in read["sites"]]
+    for record in [*result["branches"], *sites, *result["calls"], *result["env"]]:
+        if line := lines.get(int(record["pc"], 16)):
+            record["source"] = line
+
+
+def lines_of(chain: str, address: str, code: bytes) -> dict[int, str]:
+    """The source lines of a contract, none when Sourcify does not have them."""
+    try:
+        return source_lines(fetch(int(rpc(rpc_url(chain), "eth_chainId", []), 16), address), code)
+    except NoSource as e:
+        print(f"analyse.py: no source lines for {address}: {e}", file=sys.stderr)
+        return {}
+
+
 def write_list(out: Path, result: dict):
     path = out / f"{result['contract']['chain']}-{result['contract']['address']}.json"
     path.write_text(json.dumps(result, indent=1) + "\n")
@@ -921,7 +942,9 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     for contract in sorted(tree.contracts):
         if contract not in tree.failed:
-            write_list(args.out, tree.list_of(contract))
+            result = tree.list_of(contract)
+            add_source_lines(result, lines_of(args.chain, contract, tree.code(contract)))
+            write_list(args.out, result)
     for contract in sorted({*tree.contracts, *(guest for guests in tree.guests.values() for guest in guests)}):
         if analysis := tree.analysis(contract):
             write_code(args.out, args.chain, contract, analysis)
