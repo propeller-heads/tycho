@@ -10,7 +10,7 @@ offset 0, data sections included.
 
 The metadata that solc puts behind the code holds a hash of the sources and settings, which a changed
 comment changes. When the code ends in exactly one of the layouts of `METADATA`, that hash is a
-constant too. The compiler version next to it stays part of the skeleton.
+constant too, and so is the compiler version next to it.
 
 usage:
   skeleton.py <file with hex runtime bytecode>
@@ -23,14 +23,14 @@ from pathlib import Path
 
 PUSH1 = 0x60
 PUSH32 = 0x7F
-# The end of the code: a CBOR map with the hash, which is the group, and the compiler version, and its length.
-METADATA = re.compile(rb"\xa2\x64ipfs\x58\x22\x12\x20(.{32})\x64solc\x43.{3}\x00\x33\Z"
-                      rb"|\xa2\x65bzzr1\x58\x20(.{32})\x64solc\x43.{3}\x00\x32\Z", re.DOTALL)
+# The end of the code: a CBOR map with the hash and the compiler version, which are the groups, and its length.
+METADATA = re.compile(rb"\xa2(?:\x64ipfs\x58\x22\x12\x20|\x65bzzr1\x58\x20)(.{32})\x64solc\x43(.{3})\x00[\x32\x33]\Z",
+                      re.DOTALL)
 
 
 def constants(code: bytes) -> dict[int, bytes]:
-    """The operand of every PUSH32 by the pc of its opcode, shorter where the code ends in it, and the hash in
-    the metadata by the offset of the byte before it."""
+    """The operand of every PUSH32 by the pc of its opcode, shorter where the code ends in it, and the hash and
+    the compiler version in the metadata by the offset of the byte before each."""
     found = {}
     metadata = METADATA.search(code)
     end = metadata_start(code)
@@ -42,7 +42,7 @@ def constants(code: bytes) -> dict[int, bytes]:
             found[pc] = code[pc + 1:min(pc + 1 + operand_len, end)]
         pc += 1 + operand_len
     if metadata:
-        found[metadata.start(metadata.lastindex) - 1] = metadata[metadata.lastindex]
+        found |= {metadata.start(group) - 1: metadata[group] for group in (1, 2)}
     return found
 
 

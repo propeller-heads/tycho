@@ -35,21 +35,17 @@ class SkeletonTest(unittest.TestCase):
         # The 7f at offset 1 is the operand of a PUSH1, the PUSH32 is at offset 2.
         self.assertEqual(constants(parse_hex("607f7f" + "bb" * 32 + "00")), {2: b"\xbb" * 32})
 
-    def test_the_hash_in_the_metadata_is_masked(self):
-        # STOP, INVALID and the metadata of solc 0.8.20 (ipfs) and 0.5.16 (bzzr1), hashed with 32 zero bytes for the hash.
+    def test_the_hash_and_the_compiler_version_in_the_metadata_are_masked(self):
+        # STOP, INVALID and the metadata of solc 0.8.20 (ipfs) and 0.5.16 (bzzr1), hashed with zero bytes for the hash
+        # and the version.
         # A 7f in the hash is no PUSH32.
         ipfs = "00fea2646970667358221220" + "7f" * 32 + "64736f6c63430008140033"
         self.assertEqual(skeleton(parse_hex(ipfs)),
-                         "0x6dcd4a4c93368929bb6e85ffb311a91e46cb80aa3c29d455c99ea680a9afd657")
-        self.assertEqual(constants(parse_hex(ipfs)), {11: b"\x7f" * 32})
+                         "0x1dfe8d0a2c8963088ed93e7bb259689703b3076e71e19524b57c178a807274f0")
+        self.assertEqual(constants(parse_hex(ipfs)), {11: b"\x7f" * 32, 49: b"\x00\x08\x14"})
         self.assertEqual(metadata_start(parse_hex(ipfs)), 2)
         self.assertEqual(skeleton(parse_hex("00fea265627a7a72315820" + "bb" * 32 + "64736f6c63430005100032")),
-                         "0xcffb4b54ab64b7259ade2118aa00af665f41d62b4471ea589c3931a2195016a1")
-
-    def test_metadata_of_other_compiler_versions_differs(self):
-        metadata = "00fea2646970667358221220" + "aa" * 32 + "64736f6c6343000814"
-        self.assertNotEqual(skeleton(parse_hex(metadata + "0033")),
-                            skeleton(parse_hex(metadata.removesuffix("14") + "150033")))
+                         "0xa5c9cb93d6645ed1e927ba556da6957ff83c96ff8774deceb4d221a50fc00e8e")
 
     def test_what_only_resembles_metadata_is_kept(self):
         # The same bytes with another length at the end, and with a byte behind them.

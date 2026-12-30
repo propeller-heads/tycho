@@ -12,7 +12,7 @@ Conventions shared by all three:
   or `empty` for a call with no input.
 - An **edge** of a JUMPI is `taken` or `fallthrough`.
 - The **skeleton** of a contract is the SHA-256 of its runtime bytecode with every PUSH32 operand
-  replaced by zero bytes, and so the hash of the sources in the metadata that solc puts at the end.
+  replaced by zero bytes, and so the source hash and the compiler version in the metadata of solc.
   Solidity compiles an immutable to a PUSH32, so deployments that differ only in immutables share a
   skeleton and with it every `pc`. They are **versions** of one code.
 
@@ -89,8 +89,8 @@ what the given entry keys can reach in one contract.
   - `writers in <address> not listed`: the analysis failed for such code.
 - `contract.code_hash` is the SHA-256 of the runtime bytecode. Contracts with one hash are the same
   version and need one list between them. `contract.constants` holds the operand of every PUSH32 by
-  its `pc`, and the hash in the metadata by the position before it: versions with one skeleton
-  differ in these values and in nothing else.
+  its `pc`, and the hash and the compiler version in the metadata by the position before each:
+  versions with one skeleton differ in these values and in nothing else.
 - `contract.unreferenced_unreachable_blocks` lists the pcs of the other blocks the decompiler
   found no path to. It is information, the list is complete without them.
 - `contract.diagnostics` lists the places where the list is complete but wider than the code:
