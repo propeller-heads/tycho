@@ -1,6 +1,6 @@
 ---
 name: bytecode-analysis
-description: List what a contract's runtime bytecode can do on the path of a swap (branches, storage reads and their writers, calls, environment reads), and check that a protocol-testing range run executed every branch or that what it left out is decided in the protocol's declaration file. Works on bytecode only, verified source or not. Use when integrating a venue (tycho-integrate calls it), or when asked what a swap on a contract depends on, which branches a test range misses, or to update protocols/testing/bytecode/<protocol_system>.yaml.
+description: List what the contracts on the path of a swap can do, starting at our executor and following its calls (branches, storage reads and their writers, calls, environment reads), and check that a protocol-testing range run executed every branch or that what it left out is decided in the protocol's declaration file. Works on bytecode only, verified source or not. Use when integrating a venue (tycho-integrate calls it), or when asked what a swap on a contract depends on, which branches a test range misses, or to update protocols/testing/bytecode/<protocol_system>.yaml.
 ---
 
 # bytecode-analysis
@@ -45,7 +45,14 @@ mise exec -- uv run --with pyyaml python -I .claude/skills/bytecode-analysis/scr
 
 The command enters the executor as the router does: `swap` runs on the router's storage, and a call
 back to the router enters `handleCallback`. The router's own code is not analysed. An executor that
-is not deployed needs `--code` with its runtime bytecode.
+is not deployed needs `--code` with its runtime bytecode, which its fixture in
+`protocols/testing/fixtures/` holds. The fixture is built for `EXECUTOR_ADDRESS`
+(`crates/tycho-test/src/execution/encoding.rs`), so pass that as `--address`. Use a fixture built
+with the constructor arguments of the chain you analyse:
+
+```bash
+jq -r .runtimeBytecode protocols/testing/fixtures/<Name>.runtime.json > <run>/executor.hex
+```
 
 The command analyses every contract a call can reach, reads the targets that are in storage at the
 block, and writes one list per contract and `<chain>-call-tree.txt`. It also finds the code that a
@@ -56,6 +63,8 @@ lists.
   swaps with `--transaction` first: every call they made is an example. The command prints the calls
   that still lack one and exits with 1. Add those to `examples` in the declaration file, with
   `target: none` for a call that the venue does not make, and pass the file with `--examples`.
+- The executor's call to a pool that comes from the swap data needs an entry in `examples` unless a
+  given transaction went through this executor. Swaps through any router give the venue's own calls.
 - `excluded` in the same file stops the command at a contract, such as a traded token.
 - An example is one target the call can have. Another pool can run other code: the check reports code
   that a test executed and no list describes.
