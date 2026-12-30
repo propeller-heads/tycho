@@ -9,6 +9,7 @@ import {
     IERC20Metadata
 } from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {Constants} from "../Constants.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {IExecutor} from "@interfaces/IExecutor.sol";
@@ -57,12 +58,6 @@ contract EfficientPropDoorFallbackEthereumForkTest is TestUtils, Constants {
     uint256 constant FALLBACK_ROUTER_OVERHEAD_GAS = 40_000;
     uint256 constant FALLBACK_V2_QUOTE_GAS = 8000;
     uint256 constant FALLBACK_V3_QUOTE_GAS = 30_000;
-    /// The most a fill at the door earned back at its transaction's end in
-    /// real transactions on the fork, measured on 24 November 2026 on an
-    /// earlier build of the front, through another executor and router than
-    /// `EXECUTOR` and its own (the router's and the door's balance of the
-    /// input written and cleared, and the guard).
-    uint256 constant DOOR_BRANCH_REFUND = 39_335;
     /// How far this frame's metering has come in under a real transaction's,
     /// as in `EfficientPropEthereum.t.sol`.
     uint256 constant BAND_UNDER = 600;
@@ -120,7 +115,8 @@ contract EfficientPropDoorFallbackEthereumForkTest is TestUtils, Constants {
         deal(tokenOut, RECEIVER, 10 ** IERC20Metadata(tokenOut).decimals());
 
         uint256 beforeSwap = vm.snapshotState();
-        (uint256 amountOut, uint256 swapGas) = this.hop(data, amountIn);
+        (uint256 amountOut, uint256 swapGas, uint256 refund) =
+            this.hop(data, amountIn);
         uint256 poolHeld = IERC20(tokenIn).balanceOf(pool);
         vm.revertToState(beforeSwap);
         // The balance before the swap is read after it: read first, it would
@@ -153,15 +149,17 @@ contract EfficientPropDoorFallbackEthereumForkTest is TestUtils, Constants {
         assertEq(poolTook, 0);
         uint256 charged = OWN_TOKENS_GAS + FALLBACK_ROUTER_OVERHEAD_GAS
             + (v2FeeBps == 0 ? FALLBACK_V3_QUOTE_GAS : FALLBACK_V2_QUOTE_GAS);
-        assertGe(swapGas + BAND_UNDER, charged + DOOR_BRANCH_REFUND);
+        assertGe(swapGas + BAND_UNDER, charged + refund);
     }
 
     /// The router's hop around the executor, as `Dispatcher` makes it and as
     /// `EfficientPropEthereum.t.sol` meters it: here the executor names the
-    /// fallback router as the address the input is sent to.
+    /// fallback router as the address the input is sent to. `refund` is the gas
+    /// that the slots the swap clears earn back at its transaction's end, where
+    /// at most a fifth of the gas used is refunded.
     function hop(bytes calldata data, uint256 amountIn)
         external
-        returns (uint256 amountOut, uint256 swapGas)
+        returns (uint256 amountOut, uint256 swapGas, uint256 refund)
     {
         bytes memory answer = Address.functionStaticCall(
             EXECUTOR, abi.encodeCall(IExecutor.getTransferData, (data))
@@ -177,6 +175,7 @@ contract EfficientPropDoorFallbackEthereumForkTest is TestUtils, Constants {
             abi.encodeCall(IExecutor.swap, (amountIn, data, RECEIVER))
         );
         swapGas = gasBefore - gasleft();
+        refund = SafeCast.toUint256(vm.lastCallGas().gasRefunded);
         Address.verifyCallResult(success, result);
         amountOut = IERC20(tokenOut).balanceOf(RECEIVER) - balanceBefore;
     }
