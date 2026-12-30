@@ -388,4 +388,4 @@ fn decode_v3_1(call: &Call) -> Option<Result<SwapCall, String>> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

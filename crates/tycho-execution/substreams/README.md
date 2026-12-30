@@ -25,6 +25,23 @@ recipient), `fee_config_events` (FeeCalculator admin events and fee-calculator r
 SubsidyPayer did with each signed subsidy), and `router_call_errors` (selector-matched calls
 that could not be decoded safely).
 
+### Watermarks through a wrapper
+
+The watermark is the bytes a caller appends after the ABI-encoded arguments of a swap call. A
+wrapper such as InBlock takes a router swap ABI, then calls the router with calldata it rebuilds,
+so the router call carries no watermark: the caller's watermark is on the call into the wrapper.
+A router call without a watermark of its own takes it from there. Walking up from the router
+call, the first frame run in the context of the router's caller (a delegatecall into its
+implementation or a library, or the call into the caller itself) whose calldata is a swap of any
+router generation's ABI supplies it. That calldata is what makes the caller a wrapper, so no list
+of wrappers is configured, and wrapper logic a smart account runs by delegatecall counts the same
+way. The walk passes only delegatecalls in the caller's context and ends at the call into the
+caller, so a sibling swap in the same transaction never lends its watermark. The wrapper's call is
+not a trade, and a router calling a router lends nothing: both calls are trades with their own
+watermarks. A frame whose selector is a swap entry point but whose arguments do not decode is
+written to `router_call_errors` with stage `wrapper_calldata`, at that frame's call index, and the
+trade is stored without a watermark.
+
 ### Discarded calls
 
 A caller can quote the router on chain: call it, read the return value, then revert to throw the

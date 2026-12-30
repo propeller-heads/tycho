@@ -22,6 +22,9 @@ pub enum RouterVersion {
 }
 
 impl RouterVersion {
+    pub const ALL: [RouterVersion; 3] =
+        [RouterVersion::V2, RouterVersion::V3_0, RouterVersion::V3_1];
+
     pub fn as_str(self) -> &'static str {
         match self {
             RouterVersion::V2 => "v2",
