@@ -104,10 +104,11 @@ under `RUN/fork/`; it edits no repository code.
 Then spawn a second fresh subagent to break the spec: give it `SPEC.md`, the same knowledge
 sections and the executor's fork tests, and ask it to rerun the evidence of every critical claim and
 to look for a block, a direction, a component or an admin-reachable configuration where the claim
-fails, and for a slot the swap or quote reads that the read set leaves out. Give it `RUN/bytecode/`
-too, and ask it to attack every contract the spec leaves out of the static lists (a call into it
-with a selector outside the standard ERC-20 set, or behaviour of it the quote depends on) and to
-look for a listed read, writer, call site or environment read that the spec does not account for.
+fails, and for a slot that only the quote reads and the read set leaves out. Give it `RUN/bytecode/`
+and `.claude/skills/bytecode-analysis/formats.md` too, and ask it to attack every contract the spec
+leaves out of the static lists (a call into it with a selector outside the standard ERC-20 set, or
+behaviour of it the quote depends on) and to look for a listed read, writer, call site or
+environment read that the spec does not account for.
 Refuted claims go back to research once; anything still contested is marked so in SPEC.md as an open
 risk.
 
@@ -232,8 +233,9 @@ Show the person each hit, with its reason. A hit that only carries out what they
    order: a test case that executes the edge (for a guard's reverting edge that is only the swap
    past a `hard` limit in strict mode), a `tracked` or `constant` decision where its
    mechanical check holds, and `accepted` with a reason only for what is left. Then spawn a fresh
-   subagent with the check's summary, the lists and SPEC.md, and ask it to refute each `accepted`
-   reason and each exclusion with evidence; a refuted one goes back to a test case or to the person.
+   subagent with the check's summary, the lists, `.claude/skills/bytecode-analysis/formats.md` and
+   SPEC.md, and ask it to refute each `accepted` reason and each exclusion with evidence; a refuted
+   one goes back to a test case or to the person.
    An integration without a range run gets the lists and the declaration file, and the check reports
    its coverage as not measured.
 5. A fresh `/tycho-review integrate/<slug> --spec RUN/DESIGN.md` of the whole branch, from a context

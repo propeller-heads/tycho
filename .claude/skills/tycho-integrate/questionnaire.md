@@ -64,11 +64,13 @@ Pitfalls that burned earlier integrations:
    a real swap's settlement in every direction (`debug_traceCall` / `debug_traceTransaction` with
    `prestateTracer`), and list every account and storage slot they read as
    a `read_set` table: chain, address, slot or getter, what it holds, and either what tracks it (an
-   attribute, a balance, VM storage) or why nothing needs to (immutable, constant). Then, for every
-   configuration an admin or a mutation surface can reach (§8: a custodian moved, paused, a fee or
-   oracle changed, a role granted), set it up on an anvil fork, trace the same quote and swap
-   again, and add the slots that path reads. A slot read only in such a configuration is still in
-   the table. For each piece of state, where it lives and what changes it.
+   attribute, a balance, VM storage) or why nothing needs to (immutable, constant). The lists of
+   §7a add what a swap reads in the configurations no trace shows. They do not cover code that only
+   a quote runs, Vyper contracts, and what a partial list leaves out. There, for every configuration
+   an admin or a mutation surface can reach (§8: a custodian moved, paused, a fee or oracle changed,
+   a role granted), set it up on an anvil fork, trace the same quote and swap again, and add the
+   slots that path reads. A slot read only in such a configuration is still in the table. For each
+   piece of state, where it lives and what changes it.
 7a. **Static lists**: what the code can do, next to what the traces of §7 saw it do. Run
    `analyse.py` (`.claude/skills/bytecode-analysis/SKILL.md` § Static lists) from our executor, once
    per chain, with the code of its runtime-bytecode fixture and the swap transactions of §7 as
@@ -88,7 +90,8 @@ Pitfalls that burned earlier integrations:
    - a list marked partial is reported as partial, with its reason.
 8. **Mutation surfaces**: every way that state changes (swaps, liquidity, fee or config writes,
    pause, upgrade, admin keys): who can trigger it, its signal (event, or storage write only), and
-   blocks where it fired.
+   blocks where it fired. Start from the `writers` in the lists of §7a. Add what these do not hold:
+   the writers of state that only a quote reads, of Vyper contracts and of contracts left out.
 9. **Components and dependencies**: what one component is, how components are discovered (factory
    event, config write, registry), the id format, tokens, attributes, and the directions each
    trades. Every contract a quote calls that the package never sees created (deployed before the
@@ -118,10 +121,9 @@ Pitfalls that burned earlier integrations:
     sample, not a measured quantity.
 12. **Test range**: a block range on one chain that meets this skill's own coverage target, which
     the harness does not check: at least 20 blocks in which an expected component changes, every
-    expected component changing in at least 2 blocks, at least 100 execution checks in total and 10
-    per component, every tradable direction quoted. Report the counts the range reaches. Count the
-    venue's events on chain to pick it. With too little activity, write a fork setup script that
-    creates the state on an anvil fork, and say so.
+    expected component changing in at least 2 blocks, every tradable direction quoted. Report the
+    counts the range reaches. Count the venue's events on chain to pick it. With too little
+    activity, write a fork setup script that creates the state on an anvil fork, and say so.
 13. **Nearest integrated sibling** on main and the differences from it.
 14. **Other implementations**: open-source aggregator code (`kyberswap-dex-lib`,
     `paraswap-dex-lib`, others) for this venue, with each repo's license. A lead, not evidence.
