@@ -1,8 +1,17 @@
 # Research questionnaire
 
 Write `SPEC.md`: every fact the three layers depend on, each with evidence anyone can rerun. A
-person approves the spec before any code is written, and nothing downstream catches a wrong model
-of the venue, so the spec has to let a reviewer check the protocol without reading its contracts.
+person approves the spec before the design and every layer but the executor, and nothing downstream
+catches a wrong model of the venue, so the spec has to let a reviewer check the protocol without
+reading its contracts.
+
+## Two passes
+
+- **Scope pass**, before the executor is built: questions 1 to 4, 6, 13 and 14. It settles what the
+  executor calls and whether the integration is worth building. List what could rule it out under
+  Open risks.
+- **Full pass**, with the executor and its fork tests at hand: questions 5, 7 to 12 and 15, and
+  corrections to the answers of the scope pass.
 
 ## Evidence
 
@@ -60,14 +69,17 @@ Pitfalls that burned earlier integrations:
    oracle changed, a role granted), set it up on an anvil fork, trace the same quote and swap
    again, and add the slots that path reads. A slot read only in such a configuration is still in
    the table. For each piece of state, where it lives and what changes it.
-7a. **Static lists**: what the code can do, next to what the traces of §7 saw it do. Run
-   `analyse.py --follow` (`.claude/skills/bytecode-analysis/SKILL.md`) from the contract our executor
-   will call, or from the executor once it exists, with the transactions of §7 as examples, and keep
-   the lists under `RUN/bytecode/`. Every contract of §1 in which a quote or a swap executes code has
-   a list, with the entry keys the traced calls entered; analyse one that the command did not reach
-   separately, and say why it was not reached. A contract is left out only when it is a traded token
-   that the swap calls solely through the standard ERC-20 selectors; propose any other exclusion
-   with its evidence. Then reconcile the lists with the rest of the spec:
+7a. **Static lists**: what the code can do, next to what the traces of §7 saw it do. Run `analyse.py
+   --follow` (`.claude/skills/bytecode-analysis/SKILL.md` § Static lists) from our executor, once
+   per chain, with the code of its runtime-bytecode fixture and the swap transactions of §7 as
+   examples, and keep the lists under `RUN/bytecode/`. A quote function that the swap does not use
+   is not reached from the executor: when the simulation runs one (a VM adapter, a quoter), list its
+   contract, and each one it calls that has no list, with `--entry <selector>`. Every contract of §1
+   in which a quote or a swap executes code has a list, with the entry keys the traced calls
+   entered; analyse one that the command did not reach separately, and say why it was not reached. A
+   contract is left out only when it is a traded token that the swap calls solely through the
+   standard ERC-20 selectors; propose any other exclusion with its evidence. Then reconcile the
+   lists with the rest of the spec:
    - every slot of the read set belongs to a listed read, and a listed read that no trace touched
      is a row of the read set too, marked as not exercised, with the configuration that reaches it
      when you can find one;
