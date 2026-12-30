@@ -304,8 +304,8 @@ impl FreshnessTracker {
     /// (see [`RejectReason`]) or carries no book of a served pAMM that prices an admitted pair.
     ///
     /// One book carries both directions of its pair, so a venue needs only one book per pair. If
-    /// a message carries several for one pair anyway (a stream anomaly, never observed), the last
-    /// in stream order is the one served, with its own quote sequence (see [`served_pairs`]).
+    /// a message carries several for one pair anyway (a stream anomaly, never observed), one of
+    /// them is served, with its own quote sequence (see [`served_pairs`]).
     pub(super) fn on_price_level_message(
         &mut self,
         message: TitanPriceLevelMessage,
@@ -661,6 +661,8 @@ fn group_by_venue(books: Vec<TitanBook>) -> Vec<(Bytes, Vec<TitanBook>)> {
 /// sequence the book that quoted them was priced at.
 struct ServedPair {
     quotes: PairQuotes,
+    /// The address Titan streamed the book under, which names the entries it was priced on.
+    quote_address: Bytes,
     quote_sequence: Option<u128>,
 }
 
@@ -701,8 +703,9 @@ fn quote_sequence_of(book: &TitanBook, slot: Option<u64>) -> Option<u128> {
 /// The pairs one venue's books price, in the stream order of each pair's first book.
 ///
 /// One book carries both directions of its pair, so a venue needs only one book per pair. A
-/// message carrying several for one pair is a stream anomaly, never observed: the last book's
-/// quotes and quote sequence are served together, and the case is counted.
+/// message carrying several for one pair is a stream anomaly, never observed, and is counted. The
+/// last book of one quote address is served. Of two quote addresses of one venue, the book with
+/// the later quote sequence is, and the last one when they name the same.
 fn served_pairs(
     books: &[TitanBook],
     tokens: &HashMap<Bytes, Token>,
@@ -716,11 +719,16 @@ fn served_pairs(
         };
         let quote_sequence = quote_sequence_of(book, slot);
         let key = (quotes.token0.clone(), quotes.token1.clone());
-        let pair = ServedPair { quotes, quote_sequence };
+        let pair = ServedPair { quotes, quote_address: book.quote_address.clone(), quote_sequence };
         match positions.get(&key) {
             Some(&position) => {
                 telemetry::record_duplicate_books();
-                pairs[position] = pair;
+                let held = &mut pairs[position];
+                if held.quote_address == pair.quote_address ||
+                    pair.quote_sequence >= held.quote_sequence
+                {
+                    *held = pair;
+                }
             }
             None => {
                 positions.insert(key, pairs.len());
@@ -746,7 +754,9 @@ fn find_overrides(
         telemetry::record_override_match(venue_name, MatchOutcome::NoQuoteSequence);
         return None;
     };
-    let Some(found) = buffer.find(venue, &pair.quotes.token0, &pair.quotes.token1, sequence) else {
+    let Some(found) =
+        buffer.find(venue, &pair.quote_address, &pair.quotes.token0, &pair.quotes.token1, sequence)
+    else {
         telemetry::record_override_match(venue_name, MatchOutcome::NoneInSlot);
         tracing::debug!(
             venue = venue_name,
@@ -2815,6 +2825,64 @@ mod tests {
             .expect("overrides");
         assert_eq!(overrides.accounts[&address(SYNTHETIC_ACCOUNT)].nonce, Some(1));
         assert_eq!(counter_value(&snapshot, DUPLICATE_BOOKS_TOTAL, &[]), 1);
+    }
+
+    /// The quote address Metric streams most of its books under.
+    const METRIC_STREAMED: &str = "0xe844701934d9c6085b292e428f41b911cc0b3872";
+
+    fn metric() -> PriceLevelStreamConfig {
+        PriceLevelStreamConfig::new("metric", address(METRIC), BigUint::from(280_000u64))
+    }
+
+    /// A pair that moves from one of a venue's quote addresses to another stays one component,
+    /// and its state carries the entry of the address that quoted it.
+    #[test]
+    fn a_pair_that_changes_quote_address_stays_one_component() {
+        let clock = Clock::based_at(WHOLE_SECOND_NANOS);
+        let mut tracker = tracker_serving(vec![metric()], false);
+        tracker.on_quote_stream_message(quote_stream_message(&[
+            override_entry(METRIC_STREAMED, WHOLE_SECOND_NANOS, 1, &[(WETH, USDC, SEQUENCE)]),
+            override_entry(METRIC_SECOND_SOURCE, WHOLE_SECOND_NANOS, 2, &[(WETH, USDC, SEQUENCE)]),
+        ]));
+        let id = pair_id(METRIC, WETH, USDC);
+
+        for (quote_address, nonce, new_pairs) in
+            [(METRIC_STREAMED, 1, 1), (METRIC_SECOND_SOURCE, 2, 0)]
+        {
+            let books = vec![book_at_sequence(quote_address, "WETH", "USDC", 3_000.0, SEQUENCE)];
+            let update = tracker
+                .on_price_level_message(captured_slot_message(books), clock.after(Duration::ZERO))
+                .expect("update expected");
+
+            assert_eq!(update.new_pairs.len(), new_pairs, "{quote_address}");
+            let overrides = state_at(&update, &id)
+                .simulation_overrides()
+                .expect("overrides");
+            assert_eq!(overrides.accounts[&address(SYNTHETIC_ACCOUNT)].nonce, Some(nonce));
+        }
+    }
+
+    /// When two quote addresses of one venue quote a pair in one message, the book with the later
+    /// quote sequence is served, whichever comes first in the stream.
+    #[rstest]
+    #[case::later_book_first(SEQUENCE + 5, SEQUENCE, 3_000)]
+    #[case::later_book_last(SEQUENCE, SEQUENCE + 5, 3_100)]
+    fn of_two_quote_addresses_the_later_book_is_served(
+        #[case] main: u128,
+        #[case] second: u128,
+        #[case] expected: u64,
+    ) {
+        let books = [
+            book_at_sequence(METRIC_STREAMED, "WETH", "USDC", 3_000.0, main),
+            book_at_sequence(METRIC_SECOND_SOURCE, "WETH", "USDC", 3_100.0, second),
+        ];
+
+        let pairs = served_pairs(&books, &tokens(), Some(CAPTURED_SLOT));
+
+        assert_eq!(pairs.len(), 1);
+        let served = if expected == 3_000 { METRIC_STREAMED } else { METRIC_SECOND_SOURCE };
+        assert_eq!(pairs[0].quote_address, address(served));
+        assert_eq!(pairs[0].quote_sequence, Some(SEQUENCE + 5));
     }
 
     /// A venue entry the validation refuses whole costs that entry and nothing else: the rest of

@@ -17,14 +17,14 @@
 //! A venue can read the state of more than one quote address. An entry's `pricedAddresses` lists
 //! every venue whose swaps read that entry's state, so the buffer stores the entry under each
 //! listed venue the stream serves, and `find` merges the matching entries of the other quote
-//! addresses into the venue's own entry. The venue's own entry wins wherever two of them set the
-//! same value. Another quote address's entry matches by the same rule as the venue's own, so it
-//! merges only when its quote sequence is at or below the book's. `find` compares the numbers
-//! only, and cannot tell whether that quote address counts on the venue's counter: in the
-//! 2026-10-21 recording, `0x6dca2500…` named Metric's router but numbered its quote sequences by
-//! the millisecond, so none of its entries ever sat at or below a Metric book's quote sequence.
-//! That cost nothing: on 2026-10-22, none of 16 traced Metric WETH/USDT swaps read the one storage
-//! slot its entries set. `find` reports the quote addresses it skips this way.
+//! addresses into the entry of the quote address the book was streamed under. That entry wins
+//! wherever two of them set the same value. Another quote address's entry matches by the same rule
+//! as the venue's own, so it merges only when its quote sequence is at or below the book's. `find`
+//! compares the numbers only, and cannot tell whether that quote address counts on the venue's
+//! counter: in the 2026-10-21 recording, `0x6dca2500…` named Metric's router but numbered its quote
+//! sequences by the millisecond, so none of its entries ever sat at or below a Metric book's quote
+//! sequence. That cost nothing: on 2026-10-22, none of 16 traced Metric WETH/USDT swaps read the
+//! one storage slot its entries set. `find` reports the quote addresses it skips this way.
 //!
 //! The buffer reads no clock. A quote sequence carries its beacon slot in its high 64 bits, and a
 //! book only matches an entry of its own slot, so the buffer keeps only the slots a book can still
@@ -244,13 +244,43 @@ impl PairKey {
 /// One entry, as the buffer holds it under one venue and pair.
 #[derive(Debug, Clone)]
 struct Held {
-    /// The quote address Titan streamed the entry under, after alias normalization: the venue
-    /// itself, or another quote address whose `pricedAddresses` list the venue.
+    /// The quote address Titan streamed the entry under, not normalized: one venue can publish
+    /// under several, each with the state of its own books.
     source: Bytes,
     sequence: u128,
     overrides: Arc<PammSimulationOverrides>,
     /// [`PammSimulationOverrides::size`] of `overrides`, counted once per copy.
     size: usize,
+}
+
+/// The quote address among `newest` whose entry a book of `venue` streamed under `quote_address`
+/// was priced on: that address itself.
+///
+/// The two sockets can name a venue differently, one by its public identity and the other by an
+/// alias, so an entry under the public identity stands in for any alias, and a book under the
+/// public identity takes the newest entry of the venue's aliases. An entry of one alias never
+/// stands in for another's, because each carries the state of its own books.
+fn own_source<'a>(
+    newest: &BTreeMap<&'a Bytes, &'a Held>,
+    venue: &Bytes,
+    quote_address: &Bytes,
+) -> Option<&'a Bytes> {
+    let held = |address: &Bytes| {
+        newest
+            .get_key_value(address)
+            .map(|(source, _)| *source)
+    };
+    held(quote_address)
+        .or_else(|| held(venue))
+        .or_else(|| {
+            newest
+                .iter()
+                .filter(|(source, _)| {
+                    quote_address == venue && canonical_pamm_address(source) == *venue
+                })
+                .max_by_key(|(_, entry)| entry.sequence)
+                .map(|(source, _)| *source)
+        })
 }
 
 /// The venue entries of the quote stream, held until the books that name them arrive.
@@ -293,7 +323,6 @@ impl OverrideBuffer {
         is_served: impl Fn(&Bytes) -> bool,
         events: &mut BufferEvents,
     ) {
-        let source = canonical_pamm_address(&entry.quote_address);
         let mut venues: Vec<Bytes> = Vec::new();
         for address in [&entry.quote_address]
             .into_iter()
@@ -327,7 +356,7 @@ impl OverrideBuffer {
             }
             for venue in &venues {
                 let held = Held {
-                    source: source.clone(),
+                    source: entry.quote_address.clone(),
                     sequence: pair.sequence,
                     overrides: overrides.clone(),
                     size,
@@ -345,9 +374,12 @@ impl OverrideBuffer {
         self.retain_window(slot, events);
     }
 
-    /// The overrides to attach to a book of `venue` pricing `token_a`/`token_b` at `sequence`, or
-    /// `None` when the venue's own entries carry nothing for that pair in the book's slot at or
-    /// below `sequence`.
+    /// The overrides to attach to a book of `venue`, streamed under `quote_address` and pricing
+    /// `token_a`/`token_b` at `sequence`, or `None` when the book's own entries carry nothing for
+    /// that pair in the book's slot at or below `sequence`.
+    ///
+    /// The book's own entries are those of its quote address (see [`own_source`]). The entries of
+    /// every other quote address the venue reads, its other aliases included, only complete them.
     ///
     /// From each quote address's entries it takes the one with the highest quote sequence at or
     /// below the book's. The buffer holds one entry per quote address and quote sequence, so
@@ -355,6 +387,7 @@ impl OverrideBuffer {
     pub(super) fn find(
         &self,
         venue: &Bytes,
+        quote_address: &Bytes,
         token_a: &Bytes,
         token_b: &Bytes,
         sequence: u128,
@@ -381,10 +414,11 @@ impl OverrideBuffer {
                 })
                 .or_insert(entry);
         }
-        let own = newest.remove(venue)?;
+        let own_source = own_source(&newest, venue, quote_address)?;
+        let own = newest.remove(own_source)?;
         let skipped_sources = in_slot
             .iter()
-            .filter(|source| **source != venue && !newest.contains_key(*source))
+            .filter(|source| **source != own_source && !newest.contains_key(*source))
             .count();
         let overrides = if newest.is_empty() {
             own.overrides.clone()
@@ -523,6 +557,8 @@ mod tests {
     const METRIC: &str = "0x99ab7c1c5eab47801f7937075998527a550fba8a";
     /// The second quote address whose `pricedAddresses` list Metric's router.
     const METRIC_SECOND_SOURCE: &str = "0x30a88bf894d1b806125a23ebf23d715496fd7102";
+    /// The quote address Metric streams most of its books under.
+    const METRIC_STREAMED: &str = "0xe844701934d9c6085b292e428f41b911cc0b3872";
     /// The quote sequence the captured Metric entry priced all eight of its pairs at.
     const METRIC_SEQUENCE: u128 = 284_836_027_668_196_596_826_243_146;
 
@@ -606,7 +642,8 @@ mod tests {
     }
 
     fn find(buffer: &OverrideBuffer, sequence: u128) -> Option<Found> {
-        buffer.find(&address(VENUE), &address(WBTC), &address(USDC), sequence)
+        let venue = address(VENUE);
+        buffer.find(&venue, &venue, &address(WBTC), &address(USDC), sequence)
     }
 
     /// The nonce the found overrides set, which is what tells two synthetic entries apart.
@@ -623,7 +660,13 @@ mod tests {
         let buffer = captured_buffer();
 
         let found = buffer
-            .find(&address(GOLIATH), &address(WETH), &address(USDC), GOLIATH_SEQUENCE)
+            .find(
+                &address(GOLIATH),
+                &address(GOLIATH),
+                &address(WETH),
+                &address(USDC),
+                GOLIATH_SEQUENCE,
+            )
             .expect("the Goliath entry");
 
         assert!(found.same_sequence);
@@ -639,6 +682,7 @@ mod tests {
         store(&mut buffer, entry(VENUE, BUILT_AT, 1, 1, &pairs));
 
         let reversed = buffer.find(
+            &address(VENUE),
             &address(VENUE),
             &address(USDC),
             &address(WBTC),
@@ -816,10 +860,12 @@ mod tests {
     #[test]
     fn the_captured_metric_entries_merge() {
         let buffer = captured_buffer();
-        let metric = address(METRIC);
+        let (metric, streamed) = (address(METRIC), address(METRIC_STREAMED));
 
-        let merged = buffer.find(&metric, &address(WETH), &address(USDC), METRIC_SEQUENCE);
-        let alone = buffer.find(&metric, &address(USDC), &address(USDT), METRIC_SEQUENCE);
+        let merged =
+            buffer.find(&metric, &streamed, &address(WETH), &address(USDC), METRIC_SEQUENCE);
+        let alone =
+            buffer.find(&metric, &streamed, &address(USDC), &address(USDT), METRIC_SEQUENCE);
 
         let merged = merged.expect("Metric's WETH/USDC");
         assert_eq!(merged.merged_sources, 1);
@@ -834,6 +880,54 @@ mod tests {
                 .merged_sources,
             0
         );
+    }
+
+    /// Metric publishes under several quote addresses, each with the state of its own books. A
+    /// book's own entry is the one of the address it was streamed under, whichever that is, and
+    /// the other address only completes it.
+    #[rstest::rstest]
+    #[case::the_main_address(METRIC_STREAMED, 1)]
+    #[case::the_second_address(METRIC_SECOND_SOURCE, 2)]
+    fn a_book_takes_the_entry_of_its_own_quote_address(
+        #[case] quote_address: &str,
+        #[case] expected: u64,
+    ) {
+        let book = sequence(CAPTURED_SLOT, 7);
+        let pairs = [(WBTC, USDC, book)];
+        let mut buffer = OverrideBuffer::default();
+        store(&mut buffer, entry(METRIC_STREAMED, BUILT_AT, 1, 1, &pairs));
+        store(&mut buffer, entry(METRIC_SECOND_SOURCE, BUILT_AT, 2, 2, &pairs));
+
+        let found = buffer
+            .find(&address(METRIC), &address(quote_address), &address(WBTC), &address(USDC), book)
+            .expect("found");
+
+        assert_eq!(nonce_of(&found), expected);
+        assert_eq!(found.merged_sources, 1);
+    }
+
+    /// One alias's entry never stands in for another's, because it carries the state of other
+    /// books. A book under the venue's public identity takes any alias's entry.
+    #[rstest::rstest]
+    #[case::another_alias(METRIC_SECOND_SOURCE, false)]
+    #[case::the_public_identity(METRIC, true)]
+    fn an_alias_entry_stands_in_only_for_the_public_identity(
+        #[case] quote_address: &str,
+        #[case] expected: bool,
+    ) {
+        let book = sequence(CAPTURED_SLOT, 7);
+        let mut buffer = OverrideBuffer::default();
+        store(&mut buffer, entry(METRIC_STREAMED, BUILT_AT, 1, 1, &[(WBTC, USDC, book)]));
+
+        let found = buffer.find(
+            &address(METRIC),
+            &address(quote_address),
+            &address(WBTC),
+            &address(USDC),
+            book,
+        );
+
+        assert_eq!(found.is_some(), expected);
     }
 
     /// The window holds the latest message's slot and one slot either side: moving it drops the
