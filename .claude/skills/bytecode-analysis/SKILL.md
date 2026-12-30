@@ -108,8 +108,8 @@ Both are written also for code that has no list because only its writers matter.
    The calls of the run are examples, so every pool it swapped on gets a list, and the code comes
    from the file, the executor's included. A function that a swap can call and no test entered is
    listed too: its branches are open in the check.
-3. Write `protocols/testing/bytecode/<protocol_system>.yaml`: one `code` entry per skeleton in
-   scope and one `excluded` entry per contract left out.
+3. Write `protocols/testing/bytecode/<protocol_system>.yaml` (`formats.md` § Declaration file): one
+   `code` entry per skeleton in scope and, by chain, one `excluded` entry per contract left out.
 4. Run the check with the coverage file of every chain and close what it lists:
 
    ```bash
@@ -126,7 +126,7 @@ Both are written also for code that has no list because only its writers matter.
      call it and which event it emits, before deciding how the integration follows the change.
      Without verified source, take both from the `.tac` file and past transactions.
    - An **open item** closes, in this order of preference: by a test case that executes it; by a
-     decision the check verifies (`tracked`, `constant`, `target`); by `accepted` with a reason. The
+     decision the check verifies (`tracked`, `constant`); by `accepted` with a reason. The
      only swap the harness expects to fail is the one past a `hard` limit in strict mode, so the
      reverting edge of any other guard usually needs an `accepted` reason. An `accepted` decision
      and an `excluded` entry are shown to the person like a relaxed test.
@@ -144,7 +144,7 @@ decision for every read, call, environment read and writer.
 
 ```bash
 cd .claude/skills/bytecode-analysis
-uv run --with pyyaml python -I -m unittest discover -s tests -t tests
+uv run --with pyyaml --with pycryptodome python -I -m unittest discover -s tests -t tests
 ```
 
 The tests of `analyse.py` run the decompiler on committed bytecode and compare the lists with

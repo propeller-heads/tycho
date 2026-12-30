@@ -982,20 +982,20 @@ class Examples(unittest.TestCase):
 
     def test_only_the_chain_is_read(self):
         examples, excluded = self.load(
-            f'examples:\n'
-            f'  - {{ chain: base, code: "{self.A}", call: 0x211, target: "{self.B}", key: "0x022c0d9f" }}\n'
-            f'  - {{ chain: base, code: "{self.A}", call: 0x212, target: none }}\n'
-            f'  - {{ chain: ethereum, code: "{self.A}", call: 14, target: "{self.B}" }}\n'
-            f'excluded:\n  - {{ chain: base, address: "{self.B}", reason: token }}\n')
+            f'examples:\n  base:\n'
+            f'    - {{ code: "{self.A}", call: 0x211, target: "{self.B}", key: "0x022c0d9f" }}\n'
+            f'    - {{ code: "{self.A}", call: 0x212, target: none }}\n'
+            f'  ethereum:\n    - {{ code: "{self.A}", call: 14, target: "{self.B}" }}\n'
+            f'excluded:\n  base:\n    "{self.B}": token\n  ethereum:\n    "{self.A}": token\n')
         self.assertEqual(examples, {(self.A, "0x211"): {analyse.Example(self.B, "0x022c0d9f", "example")},
                                     (self.A, "0x212"): {analyse.Example("none", None, "example")}})
         self.assertEqual(excluded, {self.B})
 
     def test_malformed_example_is_an_error(self):
-        for entry in ('{ chain: base, code: "0x12", call: 1, target: none }', '{ chain: base, call: 1, target: none }',
-                      f'{{ chain: base, code: "{self.A}", call: 1, target: none, selector: "0x022c0d9f" }}'):
+        for entry in ('{ code: "0x12", call: 1, target: none }', '{ call: 1, target: none }',
+                      f'{{ code: "{self.A}", call: 1, target: none, selector: "0x022c0d9f" }}'):
             with self.subTest(entry), self.assertRaises(SystemExit):
-                self.load(f"examples:\n  - {entry}\n")
+                self.load(f"examples:\n  base:\n    - {entry}\n")
 
     def coverage(self, chain: str):
         with tempfile.TemporaryDirectory() as directory:

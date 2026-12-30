@@ -605,18 +605,17 @@ def read_declaration(path: Path, chain: str) -> tuple[dict[tuple[str, str], set[
     try:
         root = yaml.safe_load(path.read_text()) or {}
         examples = collections.defaultdict(set)
-        for entry in root.get("examples") or []:
-            if unknown := entry.keys() - {"chain", "code", "call", "target", "key"}:
+        for entry in (root.get("examples") or {}).get(chain) or []:
+            if unknown := entry.keys() - {"code", "call", "target", "key"}:
                 raise ValueError(f"unknown field {', '.join(sorted(unknown))} in an example")
             key = entry.get("key")
             target = "0x" + "0" * 40 if entry["target"] == NO_TARGET else entry["target"]
             for value, pattern in ((entry["code"], ADDRESS), (target, ADDRESS), (key or "empty", KEY)):
                 if not isinstance(value, str) or not pattern.fullmatch(value.lower()):
                     raise ValueError(f"expected an address or an entry key in quotes, found {value!r} in an example")
-            if entry["chain"] == chain:
-                examples[entry["code"].lower(), hex(int(str(entry["call"]), 0))].add(
-                    Example(entry["target"].lower(), key and key.lower(), "example"))
-        excluded = {entry["address"].lower() for entry in root.get("excluded") or [] if entry["chain"] == chain}
+            examples[entry["code"].lower(), hex(int(str(entry["call"]), 0))].add(
+                Example(entry["target"].lower(), key and key.lower(), "example"))
+        excluded = {address.lower() for address in (root.get("excluded") or {}).get(chain) or {}}
     except (OSError, yaml.YAMLError, KeyError, ValueError, AttributeError, TypeError) as e:
         fail(f"{path}: {type(e).__name__}: {e}")
     return examples, excluded

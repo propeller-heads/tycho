@@ -6,18 +6,20 @@
 ## executor on base
 
 - skeleton `0xa53324f05bb72c36c43c6c3af7951c703ce0a576df8a073b7ad431edabd659da`, analysed at `0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1`
+- functions: `0x01020304` `swap(uint256,bytes)`
 - branch edges: 2 feasible, 0 panic-exempt, 0 accepted, 0 open, 2 not measured, 0 ruled out
-- reads: 2 decided, 0 open
+- reads: 0 decided, 0 open
+- transient reads: 2 decided, 0 open
 - calls: 2 decided, 0 open
 - env: 0 decided, 0 open
-- writers: 1 decided, 0 open
+- writers: 0 decided, 0 open
 
 ### Accepted
 
-- `read:transient.array(0x5, 4)` (array, read at pc 0x1e, written by `0x01020304`): scratch values that the executor writes before it reads them
+- `transient:array(0x5, 4)` (array, read at pc 0x1e, written by `0x01020304`): scratch values that the executor writes before it reads them
+- `transient:unmodelled@0x14` (unmodelled, read at pc 0x14, no writers): flag that the router sets and clears within one call
 - `call:0x32` (CALL at pc 0x32, `swap(uint256)`): the encoder only ever passes a pool of the component
 - `call:0x3c` (CALL at pc 0x3c): callback path that the encoder never selects
-- `writer:transient.array(0x5, 4)/0x01020304` (in the contract's own code): written and read within the same swap
 
 ### Not measured, for information
 
@@ -27,8 +29,10 @@
 ## pool on base
 
 - skeleton `0x1bcacc8e11afbf0ce76e1326b4fa40b7ad941917b652defe7bda194f95518e8f`, analysed at `0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1`, `0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2`
+- functions: `0x1a019e37` `swap(uint256)`, `0x2e1a7d4d` `withdraw(uint256)`
 - branch edges: 8 feasible, 1 panic-exempt, 2 accepted, 0 open, 5 not measured, 2 ruled out
 - reads: 4 decided, 0 open
+- transient reads: 0 decided, 0 open
 - calls: 2 decided, 0 open
 - env: 1 decided, 0 open
 - writers: 4 decided, 0 open
@@ -46,7 +50,7 @@
 - `writer:mapping(0x2)/0x1a019e37` (in the contract's own code): the swap writes the balances, which the indexer tracks as storage
 - `writer:mapping(mapping(0x3))+1/empty` (in the contract's own code): only the router sends a call without input
 - `writer:mapping(mapping(0x3))+1/other` (in the contract's own code): reached by no selector that the indexer has to follow
-- `writer:slot(0x1)[0:19]/0x03fa0d0b` (in the contract's own code): indexed from the event the setter emits
+- `writer:slot(0x1)[0:19]/0x03fa0d0b` (`setPocket(address)`, in the contract's own code): indexed from the event the setter emits
 
 ### Exempt panics, for information
 

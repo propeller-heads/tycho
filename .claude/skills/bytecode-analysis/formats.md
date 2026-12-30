@@ -204,29 +204,59 @@ a limit is, so read those values before accepting anything for all versions.
 code:
   - name: pool
     skeleton: "0x…"
-    entrypoints: ["0x1a019e37"]
-    decisions:
-      - item: branch:0x1e61/taken
-        accepted: the executor encodes the call with abi.encodeCall
-      - item: branch:0x1353/taken
-        accepted: the executor encodes only the PSM's own three tokens
-      - item: read:slot(0x1)[0:19]
+    branches:
+      - accepted: the executor encodes the call with abi.encodeCall
+        items: [0x1dec/fallthrough, 0x1e61/fallthrough]
+    state:
+      slot(0x1):
         tracked: attribute:pocket
-      - item: read:slot(0x7)
+        writers:
+          setPocket(address): indexed from the PocketSet event, tested at block 12345678
+      slot(0x7):
         constant: true
-      - item: call:0x19d2
-        target: rate-provider
-      - item: env:CALLER@0x15f3
-        accepted: the caller is the router, which holds the input tokens
-      - item: writer:slot(0x1)[0:19]/0x03fa0d0b
-        accepted: indexed from the PocketSet event, tested at block 12345678
+    env:
+      CALLER@0x15f3: the caller is the router, which holds the input tokens
   - name: rate-provider
     skeleton: "0x…"
-    entrypoints: ["0xf36089ec"]
-    decisions: []
+    state:
+      slot(0x1):
+        tracked:
+          "[0:11]": attribute:ssr
+          "[12:26]": attribute:chi
+        writers:
+          setSUSDSData((uint96,uint120,uint40)): indexed from the SetSUSDSData event
 excluded:
-  - { chain: base, address: "0x…", reason: "traded token, the swap only needs its transfers" }
+  base:
+    "0x…": traded token, the swap only needs its transfers
 ```
+
+`name` is free, `skeleton` is `contract.skeleton` of the list. Every other section of an entry is
+optional and closes one kind of item:
+
+| Section | Closes | With |
+|---|---|---|
+| `partial` | every entry of `contract.partial` | the reason why nothing the swap uses is missing |
+| `branches` | a feasible edge, `<pc>/taken` or `<pc>/fallthrough`, that no traced call executed | one reason for all edges in `items` |
+| `state` | the reads of a storage construct, and under `writers` each function that can write it | see below |
+| `transient` | the reads of a construct of transient storage (`slot(0x0): <reason>`) | a reason, which says what can write it earlier in the transaction |
+| `calls` | a call with a target that is not known, or is neither declared nor excluded (`"0x3c": <reason>`) | a reason |
+| `env` | an environment read, `<op>@<pc>` | a reason |
+
+A construct is named as in the `id` of the list, without `read:`, `transient.` and the byte range.
+For its reads give one of these, for all of them or per byte range (`"[0:11]": <value>`):
+
+- `tracked: attribute:<name>`: the name must be in the coverage file's `attributes`;
+- `tracked: storage`: every account that executed the read must be in `indexed_contracts`;
+- `constant: true`: the read must have no writers, and the list must not be partial;
+- `accepted: <reason>`.
+
+A key of `writers` is the function's signature, or its selector when the signature is not known, or
+`empty` or `other`.
+
+A call needs no entry when every target that the code fixes or a traced call reached is declared,
+excluded or a contract of the harness, such as the router. The summary lists those targets.
+
+Quote addresses, selectors and the pcs of `calls`: YAML reads them as numbers otherwise.
 
 `examples` and `excluded` are the parts that `analyse.py --declaration` reads, so a file with these
 two is enough for an analysis without a protocol system. In an example, `code` and `call` are the
@@ -236,20 +266,10 @@ what is analysed. An example is one address the call can have, not all of them:
 
 ```yaml
 examples:
-  - { chain: base, code: "0x…", call: 0x4d2, target: "0x…", key: "0x022c0d9f" }
-  - { chain: base, code: "0x…", call: 0x162e, target: none }
+  base:
+    - { code: "0x…", call: 0x4d2, target: "0x…", key: "0x022c0d9f" }
+    - { code: "0x…", call: 0x162e, target: none }
 ```
-
-Items and the decisions that close them:
-
-| Item | Closed without a decision when | Decisions |
-|---|---|---|
-| `partial:<reason>`, for every entry of `contract.partial` | never | `accepted: <reason>`: why nothing the swap uses is missing |
-| `branch:<pc>/<edge>`, for every feasible edge | a traced call executed the edge, or it is the reverting edge of a guard whose panics are all exempt | `accepted: <reason>` |
-| `read:…` | never | `tracked: attribute:<name>` (the name must be in the coverage file's `attributes`), `tracked: storage` (every account that executed the read must be in `indexed_contracts`), `constant: true` (the read must have no writers, and the list must not be partial), `accepted: <reason>` |
-| `call:<pc>` | never | `target: <name of a code entry>`, `target: [<name>, …]` for a call that reaches several, such as one per chain, or `target: excluded` (every target the traced calls reached from this site, and the constant target when there is one, must have the skeleton of a named entry or be an excluded address), `accepted: <reason>` |
-| `env:<op>@<pc>` | never | `accepted: <reason>` |
-| `writer:<read id>/<selector>` | never | `accepted: <reason>` |
 
 A panic is exempt when it says nothing about the swap: memory allocation (0x41), enum conversion
 (0x21), storage encoding (0x22), pop from an empty array (0x31), an uninitialised function pointer
@@ -257,6 +277,6 @@ A panic is exempt when it says nothing about the swap: memory allocation (0x41),
 (0x12), an array index (0x32) or an assertion (0x1) can be a limit of the venue that a quote has to
 respect, and needs a test or a decision like any other revert.
 
-A decision for an item that does not exist, or for a branch edge that a traced call executed, fails
-the check when that is so on every chain of the entry: the file holds what is left over and nothing
-else.
+A decision for an item that does not exist, for a branch edge that a traced call executed or for a
+call that needs none fails the check when that is so on every chain of the entry: the file holds
+what is left over and nothing else.

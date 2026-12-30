@@ -230,7 +230,7 @@ Show the person each hit, with its reason. A hit that only carries out what they
    `--coverage`, write the static lists again from its coverage file, and write
    `protocols/testing/bytecode/<protocol_system>.yaml`. Close what `check.py` leaves open in this
    order: a test case that executes the edge (for a guard's reverting edge that is only the swap
-   past a `hard` limit in strict mode), a `tracked`, `constant` or `target` decision where its
+   past a `hard` limit in strict mode), a `tracked` or `constant` decision where its
    mechanical check holds, and `accepted` with a reason only for what is left. Then spawn a fresh
    subagent with the check's summary, the lists and SPEC.md, and ask it to refute each `accepted`
    reason and each exclusion with evidence; a refuted one goes back to a test case or to the person.

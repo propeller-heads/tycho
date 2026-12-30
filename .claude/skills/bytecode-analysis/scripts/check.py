@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["pyyaml>=6,<7"]
+# dependencies = ["pyyaml>=6,<7", "pycryptodome>=3.20,<4"]
 # ///
 """Check a protocol system's bytecode declaration against the list files and the coverage files.
 
@@ -18,15 +18,16 @@ chain, and their conditions have to hold on each of them.
 
 The checks, in order:
 
-1. The inputs agree: every list file has the skeleton and the entry keys of a code entry, every
-   code entry has a list file, entry names and skeletons are unique.
+1. The inputs agree: every list file has the skeleton of a code entry, every code entry has a list
+   file, entry names and skeletons are unique.
 2. A coverage file is required for every chain of a harness test file of the protocol system
    (`<repo>/protocols/substreams/*/integration_test*.tycho.yaml`).
 3. Every coverage file is of a passed run of this protocol system, one per chain, and every
    version of declared code it executed has a list file of that chain.
 4. Alarms: what a run executed and the list of that version does not allow.
 5. Every item of the lists is closed by the run or by a decision whose condition holds, and every
-   decision names an item that is open without it on at least one chain.
+   decision names an item that is open without it on at least one chain. A call is closed when all
+   its targets are declared or excluded.
 
 usage:
   uv run --script check.py --declaration protocols/testing/bytecode/<protocol_system>.yaml
@@ -51,6 +52,7 @@ from pathlib import Path
 from typing import NoReturn
 
 import yaml
+from Crypto.Hash import keccak
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from skeleton import code_hash, skeleton  # noqa: E402
@@ -72,16 +74,20 @@ OTHER_KEY = "other"
 MAPPING_SLOT_INPUT = 64  # bytes hashed for the slot of a mapping value: the key, then the mapping's slot
 SHOWN_MAPPING_KEYS = 3
 EXECUTOR_ROLE = "executor"
-EXCLUDED_TARGET = "excluded"
 UNKNOWN_TARGET = "unknown"
-DECISION_KEYS = ("accepted", "tracked", "constant", "target")
-DECISION_KEYS_OF = {
-    "partial": ("accepted",),
-    "branch": ("accepted",),
-    "read": ("tracked", "constant", "accepted"),
-    "call": ("target", "accepted"),
-    "env": ("accepted",),
-    "writer": ("accepted",),
+BYTE_RANGE = re.compile(r"\[[0-9]+:[0-9]+\]")
+SIGNATURE = re.compile(r"[A-Za-z_$][\w$]*\([\w$,()\[\]]*\)")
+BRANCH_EDGE = re.compile(r"0x(0|[1-9a-f][0-9a-f]*)/(taken|fallthrough)")
+STATE_DECISIONS = ("tracked", "constant", "accepted")
+# Where the declaration takes the reason that closes an item, by the item's kind.
+REASON_AT = {
+    "partial": "a reason under `partial`",
+    "branch": "`accepted: <reason>` under `branches`",
+    "read": "`accepted: <reason>`",
+    "transient": "a reason under `transient`",
+    "call": "a reason under `calls`",
+    "env": "a reason under `env`",
+    "writer": "a reason under the slot's `writers`",
 }
 # The codes of Solidity's Panic(uint256). A check for one of the first kind can be a limit of the
 # venue that a quote has to respect; one of the second kind says nothing about the swap.
@@ -144,8 +150,18 @@ class View:
     def pairs(self) -> list[tuple[str, "View"]]:
         return [(str(k), View(self.file, join(self.name, str(k)), v)) for k, v in self._mapping().items()]
 
+    def entries(self) -> list[tuple["View", "View"]]:
+        """The keys and the values of a mapping, a key with the name of its value."""
+        return [(View(self.file, join(self.name, str(k)), k), View(self.file, join(self.name, str(k)), v))
+                for k, v in self._mapping().items()]
+
+    def optional(self, key: str) -> list[tuple["View", "View"]]:
+        """The entries of the mapping at `key`, none when it is absent."""
+        found = self.find(key)
+        return found.entries() if found else []
+
     def text(self) -> str:
-        if not isinstance(self.value, str) or not self.value:
+        if not isinstance(self.value, str) or not self.value.strip():
             self.fail(f"expected non-empty text, found {describe(self.value)}")
         return self.value
 
@@ -194,6 +210,26 @@ class View:
     def word(self) -> int:
         return int(self._hex(WORD, "a value of at most 32 bytes"), 16)
 
+    def tracked(self) -> str:
+        if self.value != "storage" and not re.fullmatch(r"attribute:.+", str(self.value)):
+            self.fail(f"expected `storage` or `attribute:<name>`, found {describe(self.value)}")
+        return self.value
+
+    def true(self) -> bool:
+        if self.value is not True:
+            self.fail(f"expected true, found {describe(self.value)}")
+        return True
+
+    def byte_range(self) -> str:
+        if not isinstance(self.value, str) or not BYTE_RANGE.fullmatch(self.value):
+            self.fail(f"expected a byte range such as `\"[0:19]\"`, found {describe(self.value)}")
+        return self.value
+
+    def branch_edge(self) -> str:
+        if not isinstance(self.value, str) or not BRANCH_EDGE.fullmatch(self.value):
+            self.fail(f"expected an edge such as `0x64/taken`, found {describe(self.value)}")
+        return self.value
+
     def edge(self) -> str:
         if self.value not in EDGES:
             self.fail(f"expected `taken` or `fallthrough`, found {describe(self.value)}")
@@ -219,41 +255,73 @@ def describe(value) -> str:
 # ---------------------------------------------------------------------------- declaration file
 
 
+class UniqueKeyLoader(yaml.SafeLoader):
+    """Refuses a mapping with a repeated key, of which YAML keeps the last value only."""
+
+    def construct_mapping(self, node, deep=False):
+        keys = [self.construct_object(key, deep=True) for key, _ in node.value]
+        for (key_node, _), key in zip(node.value, keys):
+            if keys.count(key) > 1:
+                raise yaml.constructor.ConstructorError(None, None, f"the key `{key}` occurs more than once",
+                                                        key_node.start_mark)
+        return super().construct_mapping(node, deep)
+
+
 @dataclass
 class Decision:
-    """One entry of `decisions`: the item it names and every other key it carries."""
+    """What the declaration says about an item, or about the reads of a slot or their writers together."""
 
     item: str
-    keys: dict
+    key: str  # accepted, tracked or constant
+    value: str | bool
+    signature: str | None = None  # of a writer that is declared with it
 
 
 @dataclass
 class CodeEntry:
     name: str
     skeleton: str
-    entrypoints: list[str]
     decisions: list[Decision]
-
-
-@dataclass
-class Excluded:
-    chain: str
-    address: str
-    reason: str
 
 
 @dataclass
 class Declaration:
     code: list[CodeEntry]
-    excluded: list[Excluded]
+    excluded: dict[str, dict[str, str]]  # by chain, the reason by address
 
-    def excluded_on(self, chain: str) -> set[str]:
-        return {e.address for e in self.excluded if e.chain == chain}
+    def excluded_on(self, chain: str) -> dict[str, str]:
+        return self.excluded.get(chain, {})
+
+
+def selector_of(signature: str) -> str:
+    return "0x" + keccak.new(digest_bits=256, data=signature.encode()).hexdigest()[:8]
+
+
+def state_decisions(construct: str, slot: View) -> list[Decision]:
+    """The decisions about a slot or another storage construct: a value for all its reads, or one per byte range."""
+    slot.only(*STATE_DECISIONS, "writers")
+    parse = {"tracked": View.tracked, "constant": View.true, "accepted": View.text}
+    given = [(key, view) for key in STATE_DECISIONS if (view := slot.find(key))]
+    if len(given) > 1 and not all(isinstance(view.value, dict) for _, view in given):
+        slot.fail(f"{ticks([key for key, _ in given], ' and ')} need byte ranges, `\"[0:19]\": <value>`, "
+                  "to stand next to each other")
+    decisions = []
+    for key, view in given:
+        if isinstance(view.value, dict):
+            decisions += [Decision(f"read:{construct}{part.byte_range()}", key, parse[key](value))
+                          for part, value in view.entries()]
+        else:
+            decisions.append(Decision(f"read:{construct}", key, parse[key](view)))
+    for writer, reason in slot.optional("writers"):
+        signature = writer.value if isinstance(writer.value, str) and SIGNATURE.fullmatch(writer.value) else None
+        selector = selector_of(signature) if signature else writer.writer_key()
+        decisions.append(Decision(f"writer:{construct}/{selector}", "accepted", reason.text(), signature))
+    return decisions
 
 
 def load_declaration(path: Path) -> Declaration:
     try:
-        root = View(path, "", yaml.safe_load(path.read_text()))
+        root = View(path, "", yaml.load(path.read_text(), UniqueKeyLoader))
     except OSError as e:
         raise InputError(f"{path}: {e.strerror}") from e
     except yaml.YAMLError as e:
@@ -262,22 +330,27 @@ def load_declaration(path: Path) -> Declaration:
 
     code = []
     for entry in root.at("code").each():
-        entry.only("name", "skeleton", "entrypoints", "decisions")
-        decisions = []
-        for decision in entry.at("decisions").each():
-            item = decision.at("item").text()
-            decisions.append(Decision(item, {str(k): v for k, v in decision.value.items() if k != "item"}))
-        code.append(CodeEntry(
-            name=entry.at("name").text(),
-            skeleton=entry.at("skeleton").hash(),
-            entrypoints=[key.entry_key() for key in entry.at("entrypoints").each()],
-            decisions=decisions,
-        ))
+        entry.only("name", "skeleton", "partial", "branches", "state", "transient", "calls", "env")
+        decisions = [Decision(f"partial:{key.text()}", "accepted", reason.text())
+                     for key, reason in entry.optional("partial")]
+        branches = entry.find("branches")
+        for group in branches.each() if branches else []:
+            group.only("accepted", "items")
+            reason = group.at("accepted").text()
+            decisions += [Decision(f"branch:{edge.branch_edge()}", "accepted", reason)
+                          for edge in group.at("items").each()]
+        for construct, slot in entry.optional("state"):
+            decisions += state_decisions(construct.text(), slot)
+        decisions += [Decision(f"transient:{key.text()}", "accepted", reason.text())
+                      for key, reason in entry.optional("transient")]
+        decisions += [Decision(f"call:{key.pc():#x}", "accepted", reason.text())
+                      for key, reason in entry.optional("calls")]
+        decisions += [Decision(f"env:{key.text()}", "accepted", reason.text())
+                      for key, reason in entry.optional("env")]
+        code.append(CodeEntry(entry.at("name").text(), entry.at("skeleton").hash(), decisions))
 
-    excluded = []
-    for entry in root.at("excluded").each():
-        entry.only("chain", "address", "reason")
-        excluded.append(Excluded(entry.at("chain").text(), entry.at("address").address(), entry.at("reason").text()))
+    excluded = {chain: {address.address(): reason.text() for address, reason in contracts.entries()}
+                for chain, contracts in root.at("excluded").pairs()}
     return Declaration(code, excluded)
 
 
@@ -302,6 +375,7 @@ class Branch:
 @dataclass
 class Site:
     pc: int
+    op: str
     entrypoints: list[str]
 
 
@@ -317,6 +391,14 @@ class Read:
     kind: str
     sites: list[Site]
     writers: list[Writer]
+
+    def transient(self) -> bool:
+        return all(site.op == "TLOAD" for site in self.sites)
+
+    def names(self) -> list[str]:
+        """Its construct as the declaration names it: with its byte range, and without."""
+        name = self.id.removeprefix("read:").removeprefix("transient.")
+        return list(dict.fromkeys([name, re.sub(BYTE_RANGE.pattern + "$", "", name)]))
 
 
 @dataclass
@@ -338,11 +420,10 @@ class Call:
         if constant := self.constant_targets():
             other = " or an unknown one" if UNKNOWN_TARGET in self.targets else ""
             parts.append(f"constant target {ticks(constant, ' or ')}{other}")
-        if self.signature:
-            parts.append(f"`{self.signature}`")
-        elif self.selector:
-            parts.append(f"selector `{self.selector}`")
-        return ", ".join(parts)
+        return ", ".join(filter(None, [*parts, self.function()]))
+
+    def function(self) -> str:
+        return f"`{self.signature}`" if self.signature else f"selector `{self.selector}`" if self.selector else ""
 
 
 @dataclass
@@ -363,7 +444,7 @@ class ListFile:
     partial: list[str]
     diagnostics: list[str]
     unreferenced_unreachable_blocks: list[int]
-    entrypoints: list[str]
+    entrypoints: dict[str, str | None]  # the signature by entry key
     branches: list[Branch]
     reads: list[Read]
     calls: list[Call]
@@ -382,7 +463,8 @@ def load_json(path: Path) -> View:
 def load_list(path: Path) -> ListFile:
     root = load_json(path)
     contract = root.at("contract")
-    entrypoints = [View(path, f"entrypoints.{key}", key).entry_key() for key, _ in root.at("entrypoints").pairs()]
+    entrypoints = {key.entry_key(): None if signature.value is None else signature.text()
+                   for key, signature in root.at("entrypoints").entries()}
 
     branches = []
     for b in root.at("branches").each():
@@ -411,7 +493,7 @@ def load_list(path: Path) -> ListFile:
         read_id = r.at("id").text()
         if not read_id.startswith("read:"):
             r.at("id").fail(f"expected an id starting with `read:`, found `{read_id}`")
-        sites = [Site(s.at("pc").pc(), [k.entry_key() for k in s.at("entrypoints").each()])
+        sites = [Site(s.at("pc").pc(), s.at("op").text(), [k.entry_key() for k in s.at("entrypoints").each()])
                  for s in r.at("sites").each()]
         writers = []
         for w in r.at("writers").each():
@@ -485,6 +567,7 @@ def merge_versions(versions: list[ListFile]) -> ListFile:
         partial=union(v.partial for v in versions),
         diagnostics=union(v.diagnostics for v in versions),
         unreferenced_unreachable_blocks=union(v.unreferenced_unreachable_blocks for v in versions),
+        entrypoints={key: signature for v in versions for key, signature in v.entrypoints.items()},
         branches=[merge_branch(same) for same in grouped((b for v in versions for b in v.branches), lambda b: b.pc)],
         reads=[merge_read(same) for same in grouped((r for v in versions for r in v.reads), lambda r: r.id)],
         calls=[merge_call(same) for same in grouped((c for v in versions for c in v.calls), lambda c: c.id)],
@@ -509,7 +592,7 @@ def merge_branch(same: list[Branch]) -> Branch:
 def merge_read(same: list[Read]) -> Read:
     return dataclasses.replace(
         same[0],
-        sites=[Site(sites[0].pc, union(s.entrypoints for s in sites))
+        sites=[Site(sites[0].pc, sites[0].op, union(s.entrypoints for s in sites))
                for sites in grouped((s for r in same for s in r.sites), lambda s: s.pc)],
         writers=union(r.writers for r in same),
     )
@@ -621,12 +704,6 @@ def match_lists(declaration: Declaration, lists_dir: Path, problems: list[str]) 
         for value, count in sorted(collections.Counter(values).items()):
             if count > 1:
                 problems.append(f"declaration: {count} code entries have the {what} `{value}`")
-    for entry in declaration.code:
-        if entry.name == EXCLUDED_TARGET:
-            problems.append(f"declaration: a code entry is named `{EXCLUDED_TARGET}`, which `target:` reserves "
-                            "for the excluded contracts")
-        for key in sorted({k for k in entry.entrypoints if entry.entrypoints.count(k) > 1}):
-            problems.append(f"declaration: `{entry.name}` lists the entrypoint `{key}` more than once")
 
     lists: Lists = collections.defaultdict(lambda: collections.defaultdict(list))
     by_skeleton = {entry.skeleton: entry for entry in declaration.code}
@@ -639,12 +716,6 @@ def match_lists(declaration: Declaration, lists_dir: Path, problems: list[str]) 
             problems.append(f"`{path.name}`: no code entry of the declaration has its skeleton `{found.skeleton}`")
             continue
         lists[found.chain][entry.name].append(found)
-        declared, listed = set(entry.entrypoints), set(found.entrypoints)
-        if declared != listed:
-            only_declared = ", ".join(f"`{k}`" for k in sorted(declared - listed)) or "none"
-            only_listed = ", ".join(f"`{k}`" for k in sorted(listed - declared)) or "none"
-            problems.append(f"`{entry.name}`: entry keys differ; only in the declaration: {only_declared}; "
-                            f"only in `{path.name}`: {only_listed}")
     return lists
 
 
@@ -713,7 +784,10 @@ def trace_alarms(declaration: Declaration, lists: dict[str, list[ListFile]],
     branch_at: dict[str, dict[int, Branch]] = {}
     site_keys: dict[str, dict[int, set[str]]] = {}
     call_keys: dict[str, dict[int, set[str]]] = {}
-    for found in itertools.chain.from_iterable(lists.values()):
+    entry_keys: dict[str, set[str]] = {}
+    for same in grouped(itertools.chain.from_iterable(lists.values()), lambda found: found.code_hash):
+        found = merge_versions(same)
+        entry_keys[found.code_hash] = set(found.entrypoints)
         branch_at[found.code_hash] = {b.pc: b for b in found.branches}
         site_keys[found.code_hash] = collections.defaultdict(set)
         for site in (site for read in found.reads for site in read.sites):
@@ -740,25 +814,25 @@ def trace_alarms(declaration: Declaration, lists: dict[str, list[ListFile]],
             alarms.append((0, address, "", 0, f"`{address}`: executed code with skeleton `{code_skeleton}` is neither "
                            f"a declared code entry nor excluded on {coverage.chain}{entered}"))
 
-    # Frames, edges, reads and calls under a key that is not an entrypoint, counted per address and key.
+    # Frames, edges, reads and calls under a key that is not listed, counted per address and key.
     foreign: dict[tuple[str, str], list[int]] = {}
 
-    def is_entrypoint(address: str, key: str, column: int, count: int) -> bool:
-        if key in entry_at[address].entrypoints:
+    def is_listed(address: str, key: str, column: int, count: int) -> bool:
+        if key in entry_keys[version_at[address]]:
             return True
         foreign.setdefault((address, key), [0, 0, 0, 0])[column] += count
         return False
 
     for address, key, count in coverage.frames:
         if address in entry_at:
-            is_entrypoint(address, key, 0, count)
+            is_listed(address, key, 0, count)
 
     for address, key, pc, edge in coverage.edges:
         if address not in entry_at:
             continue
         entry = entry_at[address]
         traced[entry.name].edges.add((pc, edge))
-        if not is_entrypoint(address, key, 1, 1):
+        if not is_listed(address, key, 1, 1):
             continue
         branch = branch_at[version_at[address]].get(pc)
         where = f"`{entry.name}` at `{address}`, key `{key}`, pc {pc:#x}"
@@ -773,7 +847,7 @@ def trace_alarms(declaration: Declaration, lists: dict[str, list[ListFile]],
         entry = entry_at[address]
         traced[entry.name].read_accounts.setdefault(pc, set()).add(storage)
         traced[entry.name].read_slots.setdefault(pc, set()).add(slot)
-        if not is_entrypoint(address, key, 2, 1):
+        if not is_listed(address, key, 2, 1):
             continue
         if key not in site_keys[version_at[address]].get(pc, ()):
             alarms.append((3, address, key, pc, f"`{entry.name}` at `{address}`, key `{key}`, pc {pc:#x}: "
@@ -784,7 +858,7 @@ def trace_alarms(declaration: Declaration, lists: dict[str, list[ListFile]],
             continue
         entry = entry_at[address]
         traced[entry.name].call_targets.setdefault(pc, set()).add(target)
-        if not is_entrypoint(address, key, 3, 1):
+        if not is_listed(address, key, 3, 1):
             continue
         if key not in call_keys[version_at[address]].get(pc, ()):
             alarms.append((4, address, key, pc, f"`{entry.name}` at `{address}`, key `{key}`, pc {pc:#x}: "
@@ -792,7 +866,7 @@ def trace_alarms(declaration: Declaration, lists: dict[str, list[ListFile]],
 
     for (address, key), (frames, edges, reads, calls) in foreign.items():
         alarms.append((1, address, key, 0, f"`{entry_at[address].name}` at `{address}`, key `{key}`: not among the "
-                       f"entry's entrypoints ({plural(frames, 'frame')}, {plural(edges, 'edge')}, "
+                       f"listed entry keys ({plural(frames, 'frame')}, {plural(edges, 'edge')}, "
                        f"{plural(reads, 'read')} and {plural(calls, 'call')} executed under it)"))
 
     return [text for *_, text in sorted(alarms)], traced
@@ -804,14 +878,16 @@ def trace_alarms(declaration: Declaration, lists: dict[str, list[ListFile]],
 @dataclass
 class Item:
     id: str
-    kind: str  # a key of DECISION_KEYS_OF
+    kind: str  # a key of REASON_AT
     about: str
     # The list record the item stands for: a Branch, Read, Call or Env, for a writer the Read it writes, and
     # for a reason the list is partial that reason.
     record: object
-    # One of executed, panic, accepted, decided, unmeasured; empty while the item is open.
+    # What a decision can name it by.
+    names: list[str]
+    # One of executed, panic, settled, accepted, decided, unmeasured; empty while the item is open.
     closed: str = ""
-    # The accepted reason, or why the item's decision fails.
+    # The accepted reason, the targets of a settled call, or why the item is open.
     note: str = ""
 
 
@@ -837,11 +913,45 @@ class EntryResult:
         return sum(1 for item in self.items if not item.closed)
 
 
-def entry_items(entry: CodeEntry, found: ListFile, traced: Traced | None) -> list[Item]:
-    items = [Item(f"partial:{reason}", "partial", "code may be missing from the list", reason)
+def known_contracts(declaration: Declaration, chain: str, lists: dict[str, list[ListFile]],
+                    coverage: Coverage | None) -> dict[str, str]:
+    """What every contract is that the check accounts for on a chain, by address."""
+    known = {found.address: f"`{name}`" for name, versions in lists.items() for found in versions}
+    if coverage:
+        names = {entry.skeleton: entry.name for entry in declaration.code}
+        known |= {address: f"`{names[s]}`" for address, s in coverage.skeletons.items() if s in names}
+        for address, role in coverage.harness_contracts.items():
+            known.setdefault(address, f"the harness's {role}")
+    return known | {address: f"excluded, {reason}" for address, reason in declaration.excluded_on(chain).items()}
+
+
+def call_item(call: Call, chain: str, known: dict[str, str], traced: Traced | None) -> Item:
+    reached = sorted(traced.call_targets.get(call.pc, ())) if traced else []
+    site = f"{call.op} at pc {call.pc:#x}"
+    about = ", ".join(filter(None, [site, call.describe()]))
+    if traced is not None:
+        about += f", traced to {ticks(reached)}" if reached else ", not traced"
+    item = Item(call.id, "call", about, call, [call.id])
+
+    targets = union([reached, call.constant_targets()])
+    strangers = [target for target in targets if target not in known]
+    if strangers:
+        verb = "is" if len(strangers) == 1 else "are"
+        item.note = f"{ticks(strangers)} {verb} neither declared nor excluded on {chain}"
+    elif not targets or UNKNOWN_TARGET in call.targets and not reached:
+        item.note = "the code does not fix the target, and no traced call shows one"
+    else:
+        item.closed = "settled"
+        item.about = ", ".join(filter(None, [site, call.function()]))
+        item.note = "; ".join(f"`{target}` {known[target]}" for target in targets)
+    return item
+
+
+def entry_items(found: ListFile, known: dict[str, str], traced: Traced | None) -> list[Item]:
+    items = [Item(f"partial:{reason}", "partial", "code may be missing from the list", reason, [f"partial:{reason}"])
              for reason in found.partial]
     for branch in sorted(found.branches, key=lambda b: b.pc):
-        feasible = {edge for key in entry.entrypoints for edge in branch.feasible.get(key, [])}
+        feasible = {edge for edges in branch.feasible.values() for edge in edges}
         about = "fork"
         if branch.kind == "guard":
             about = f"guard, reverts on {branch.reverts_on}"
@@ -851,7 +961,8 @@ def entry_items(entry: CodeEntry, found: ListFile, traced: Traced | None) -> lis
         for edge in EDGES:
             if edge not in feasible:
                 continue
-            item = Item(f"branch:{branch.pc:#x}/{edge}", "branch", about, branch)
+            item_id = f"branch:{branch.pc:#x}/{edge}"
+            item = Item(item_id, "branch", about, branch, [item_id])
             if traced is not None and (branch.pc, edge) in traced.edges:
                 item.closed = "executed"
             elif branch.exempt() and edge == branch.reverts_on:
@@ -862,55 +973,55 @@ def entry_items(entry: CodeEntry, found: ListFile, traced: Traced | None) -> lis
     for read in reads:
         pcs = ", ".join(hex(pc) for pc in sorted({s.pc for s in read.sites}))
         writers = ticks(sorted({w.selector for w in read.writers}))
-        items.append(Item(read.id, "read", f"{read.kind}, read at pc {pcs}, " +
-                          (f"written by {writers}" if read.writers else "no writers"), read))
+        kind = "transient" if read.transient() else "read"
+        names = [f"{kind}:{name}" for name in read.names()]
+        items.append(Item(names[0], kind, f"{read.kind}, read at pc {pcs}, " +
+                          (f"written by {writers}" if read.writers else "no writers"), read, names))
 
-    for call in sorted(found.calls, key=lambda c: (c.pc, c.id)):
-        about = ", ".join(filter(None, [f"{call.op} at pc {call.pc:#x}", call.describe()]))
-        if traced is not None:
-            reached = sorted(traced.call_targets.get(call.pc, ()))
-            about += f", traced to {ticks(reached)}" if reached else ", not traced"
-        items.append(Item(call.id, "call", about, call))
+    items += [call_item(call, found.chain, known, traced) for call in sorted(found.calls, key=lambda c: (c.pc, c.id))]
+    items += [Item(env.id, "env", f"{env.op} at pc {env.pc:#x}", env, [env.id])
+              for env in sorted(found.env, key=lambda e: (e.pc, e.id))]
 
-    for env in sorted(found.env, key=lambda e: (e.pc, e.id)):
-        items.append(Item(env.id, "env", f"{env.op} at pc {env.pc:#x}", env))
-
-    for read in reads:
+    for read in (read for read in reads if not read.transient()):
         for selector in sorted({w.selector for w in read.writers}):
             codes = {w.code for w in read.writers if w.selector == selector}
             about = "in " + " and ".join((["the contract's own code"] if None in codes else [])
                                          + [f"the code of `{code}`" for code in sorted(codes - {None})])
-            items.append(Item(f"writer:{read.id.removeprefix('read:')}/{selector}", "writer", about, read))
+            names = [f"writer:{name}/{selector}" for name in read.names()]
+            items.append(Item(names[0], "writer", about, read, names))
     return items
 
 
-def decide(entry: CodeEntry, found: ListFile, declaration: Declaration, coverage: Coverage | None,
+def decide(entry: CodeEntry, found: ListFile, known: dict[str, str], coverage: Coverage | None,
            traced: Traced | None) -> EntryResult:
     """Apply the entry's decisions to the items of its list."""
-    items = entry_items(entry, found, traced)
-    by_id = {item.id: item for item in items}
+    items = entry_items(found, known, traced)
+    by_name = collections.defaultdict(list)
+    for item in items:
+        for name in item.names:
+            by_name[name].append(item)
     problems = []
     decided = set()
+    not_needed = {"executed": "a traced call executed the edge",
+                  "panic": "the edge is the reverting edge of an exempt panic guard",
+                  "settled": "every target of the call is declared or excluded"}
 
     for decision in entry.decisions:
-        item = by_id.get(decision.item)
-        if item is None:
-            problems.append(DecisionProblem(decision.item, "the decision names an item that does not exist"))
-        elif decision.item in decided:
-            problems.append(DecisionProblem(decision.item, "a second decision for the same item", unused=False))
-        elif item.closed == "executed":
-            problems.append(DecisionProblem(decision.item, "the decision is not needed, a traced call executed the "
-                                                           "edge"))
-        elif item.closed == "panic":
-            problems.append(DecisionProblem(decision.item, "the decision is not needed, the edge is the reverting edge "
-                                                           "of an exempt panic guard"))
-        else:
-            apply_decision(item, decision, found, declaration, coverage, traced)
-        decided.add(decision.item)
+        shown = decision.item + (f" {decision.signature}" if decision.signature else "")
+        if decision.item not in by_name:
+            problems.append(DecisionProblem(shown, "the decision names an item that does not exist"))
+        for item in by_name.get(decision.item, []):
+            if item.id in decided:
+                problems.append(DecisionProblem(shown, "a second decision for the same item", unused=False))
+            elif item.closed:
+                problems.append(DecisionProblem(shown, f"the decision is not needed, {not_needed[item.closed]}"))
+            else:
+                apply_decision(item, decision, found, coverage, traced)
+            decided.add(item.id)
 
     if coverage is None:
         for item in items:
-            if item.kind == "branch" and not item.closed and not item.note:
+            if item.kind == "branch" and not item.closed:
                 item.closed = "unmeasured"
     return EntryResult(items, problems)
 
@@ -923,56 +1034,34 @@ def drop_used_elsewhere(results: list[EntryResult]):
         result.problems = [p for p in result.problems if not p.unused or p.item in unused_everywhere]
 
 
-def apply_decision(item: Item, decision: Decision, found: ListFile, declaration: Declaration,
-                   coverage: Coverage | None, traced: Traced | None):
+def apply_decision(item: Item, decision: Decision, found: ListFile, coverage: Coverage | None,
+                   traced: Traced | None):
     """Close `item` when the decision's condition holds, else leave it open with the reason in its note."""
-    takes = f"an item of kind `{item.kind}` takes {ticks(DECISION_KEYS_OF[item.kind], ' or ')}"
-    unknown = [key for key in decision.keys if key not in DECISION_KEYS]
-    given = [key for key in decision.keys if key in DECISION_KEYS]
-    if unknown:
-        item.note = f"the decision has the unknown key {ticks(unknown, ' and ')}"
-    elif not given:
-        item.note = f"the decision has no decision key; {takes}"
-    elif len(given) > 1:
-        item.note = f"the decision has several decision keys ({ticks(given)}); exactly one is needed"
-    elif given[0] not in DECISION_KEYS_OF[item.kind]:
-        item.note = f"`{given[0]}` does not apply; {takes}"
-    if item.note:
+    if decision.signature:
+        item.about = f"`{decision.signature}`, {item.about}"
+    if decision.key == "accepted":
+        item.closed, item.note = "accepted", decision.value.strip()
         return
 
-    key, value = given[0], decision.keys[given[0]]
-    text = str(value).lower() if isinstance(value, bool) else value
-    shown = f"`{key}: [{', '.join(map(str, value))}]`" if isinstance(value, list) else f"`{key}: {text}`"
     failure = None
-    if key == "accepted":
-        if isinstance(value, str) and value.strip():
-            item.closed, item.note = "accepted", value.strip()
-            return
-        failure = "`accepted` needs the reason as non-empty text"
-    elif key == "constant":
-        if value is not True:
-            failure = f"{shown} fails: the value must be `true`"
-        elif item.record.writers:
-            writers = ticks(sorted({w.selector for w in item.record.writers}))
-            failure = f"{shown} fails: the read is written by {writers}"
+    if decision.key == "constant":
+        if item.record.writers:
+            failure = "the read is written by " + ticks(sorted({w.selector for w in item.record.writers}))
         elif found.partial:
-            failure = f"{shown} fails: the list is partial, a writer may be missing from it"
+            failure = "the list is partial, a writer may be missing from it"
     elif coverage is None or traced is None:
-        failure = f"{shown} needs a run: it is checked against a coverage file, and none was given"
-    elif key == "tracked":
-        failure = tracked_failure(item.record, value, coverage, traced)
-        failure = failure and f"{shown} fails: {failure}"
-    elif key == "target":
-        failure = target_failure(item.record, value, declaration, coverage, traced)
-        failure = failure and f"{shown} fails: {failure}"
+        failure = "it is checked against a coverage file, and none was given"
+    else:
+        failure = tracked_failure(item.record, decision.value, coverage, traced)
 
     if failure:
-        item.note = failure
+        value = "true" if decision.value is True else decision.value
+        item.note = f"`{decision.key}: {value}` fails: {failure}"
     else:
         item.closed = "decided"
 
 
-def tracked_failure(read: Read, value, coverage: Coverage, traced: Traced) -> str | None:
+def tracked_failure(read: Read, value: str, coverage: Coverage, traced: Traced) -> str | None:
     if value == "storage":
         pcs = sorted({site.pc for site in read.sites})
         accounts = set().union(*(traced.read_accounts.get(pc, set()) for pc in pcs))
@@ -982,38 +1071,8 @@ def tracked_failure(read: Read, value, coverage: Coverage, traced: Traced) -> st
         if missing:
             return f"the read used the storage of {ticks(missing)}, which the run's `indexed_contracts` lacks"
         return None
-    if isinstance(value, str) and value.startswith("attribute:") and value != "attribute:":
-        name = value.removeprefix("attribute:")
-        return None if name in coverage.attributes else f"the run's `attributes` have no `{name}`"
-    return "the value must be `storage` or `attribute:<name>`"
-
-
-def target_failure(call: Call, value, declaration: Declaration, coverage: Coverage, traced: Traced) -> str | None:
-    reached = sorted(traced.call_targets.get(call.pc, ()))
-    targets = [(t, "traced") for t in reached] + [(t, "constant") for t in call.constant_targets() if t not in reached]
-    if not targets:
-        return "the site has neither a traced target nor a constant target"
-    if value == EXCLUDED_TARGET:
-        excluded = declaration.excluded_on(coverage.chain)
-        for target, origin in targets:
-            if target not in excluded:
-                return f"the {origin} target `{target}` is not an excluded contract on {coverage.chain}"
-        return None
-    names = {e.skeleton: e.name for e in declaration.code}
-    wanted = value if isinstance(value, list) else [value]
-    if not wanted:
-        return "the list names no code entry"
-    for name in wanted:
-        if name not in names.values():
-            return f"no code entry is named `{name}`"
-    for target, origin in targets:
-        code_skeleton = coverage.skeletons.get(target)
-        if code_skeleton is None:
-            return f"no code of the {origin} target `{target}` executed in the run"
-        if names.get(code_skeleton) not in wanted:
-            actual = f"the code entry `{names[code_skeleton]}`" if code_skeleton in names else "no code entry"
-            return f"the {origin} target `{target}` has the skeleton of {actual}"
-    return None
+    name = value.removeprefix("attribute:")
+    return None if name in coverage.attributes else f"the run's `attributes` have no `{name}`"
 
 
 def closing(item: Item, found: ListFile, traced: Traced | None) -> str:
@@ -1026,10 +1085,10 @@ def closing(item: Item, found: ListFile, traced: Traced | None) -> str:
         options = ["`tracked: attribute:<name>`", "`tracked: storage`"] if measured else []
         if not item.record.writers and not found.partial:
             options.append("`constant: true`")
-    elif item.kind == "call" and measured and (item.record.constant_targets() or traced.call_targets.get(item.record.pc)):
-        options = ["`target: <code entry>`", "`target: excluded`"]
-    accepted = "`accepted: <reason>`"
-    return "closes with " + (", ".join(options) + f" or {accepted}" if options else accepted)
+    elif item.kind == "call":
+        options = ["a declared or excluded target"]
+    options.append(REASON_AT[item.kind])
+    return "closes with " + ", ".join(options[:-1]) + (" or " if len(options) > 1 else "") + options[-1]
 
 
 # ---------------------------------------------------------------------------------- the summary
@@ -1088,11 +1147,13 @@ def render_entry(chain: str, entry: CodeEntry, found: ListFile, result: EntryRes
     """The section of one code entry on one chain; `analysed` are the addresses `found` is merged from."""
     measured = traced is not None
     lines = [f"## {entry.name} on {chain}", "",
-             f"- skeleton `{entry.skeleton}`, analysed at {ticks(analysed)}"]
+             f"- skeleton `{entry.skeleton}`, analysed at {ticks(analysed)}",
+             "- functions: " + ", ".join(f"`{key}`" + (f" `{signature}`" if signature else "")
+                                         for key, signature in found.entrypoints.items())]
     if measured:
         lines.append(f"- executed at {ticks(traced.addresses)}" if traced.addresses else "- not executed in the run")
 
-    branch = [f"{result.count('branch', '', *'executed panic accepted unmeasured'.split())} feasible"]
+    branch = [f"{result.count('branch', '', 'executed', 'panic', 'accepted', 'unmeasured')} feasible"]
     if measured:
         branch.append(f"{result.count('branch', 'executed')} executed")
     branch += [f"{result.count('branch', 'panic')} panic-exempt",
@@ -1102,8 +1163,9 @@ def render_entry(chain: str, entry: CodeEntry, found: ListFile, result: EntryRes
     ruled_out = sum(len(EDGES) - len(edges) for b in found.branches for edges in b.feasible.values())
     branch.append(f"{ruled_out} ruled out")
     lines.append("- branch edges: " + ", ".join(branch))
-    for label, kind in (("reads", "read"), ("calls", "call"), ("env", "env"), ("writers", "writer")):
-        lines.append(f"- {label}: {result.count(kind, 'decided', 'accepted')} decided, {result.count(kind, '')} open")
+    for label, kind in (("reads", "read"), ("transient reads", "transient"), ("calls", "call"), ("env", "env"),
+                        ("writers", "writer")):
+        lines.append(f"- {label}: {result.count(kind, 'settled', 'decided', 'accepted')} decided, {result.count(kind, '')} open")
     if found.partial:
         lines.append(f"- partial list: {result.count('partial', 'accepted')} reasons accepted, "
                      f"{result.count('partial', '')} open")
@@ -1119,23 +1181,30 @@ def render_entry(chain: str, entry: CodeEntry, found: ListFile, result: EntryRes
     def detail(item: Item) -> str:
         return traced_mapping_keys(item.record, coverage, traced) if item.kind == "read" and measured else ""
 
-    section("Open", [f"`{i.id}` ({i.about}): {i.note or closing(i, found, traced)}{detail(i)}"
+    def open_text(item: Item) -> str:
+        if item.note and item.kind != "call":
+            return item.note
+        return (f"{item.note}; " if item.note else "") + closing(item, found, traced)
+
+    section("Open", [f"`{i.id}` ({i.about}): {open_text(i)}{detail(i)}"
                      for i in result.items if not i.closed])
     section("Decision problems", [f"`{p.item}`: {p.text}" for p in result.problems])
     section("Accepted", [f"`{i.id}` ({i.about}): {i.note}{detail(i)}" for i in result.items if i.closed == "accepted"])
+    section("Settled calls, for information", [f"`{i.id}` ({i.about}): {i.note}" for i in result.items
+                                               if i.closed == "settled"])
     section("Exempt panics, for information", [f"`{i.id}` ({i.about})" for i in result.items if i.closed == "panic"])
     section("Not measured, for information", [f"`{i.id}` ({i.about})" for i in result.items if i.closed == "unmeasured"])
     return lines
 
 
-def render_excluded(excluded_contracts: list[Excluded], coverage: Coverage | None) -> list[str]:
+def render_excluded(excluded_contracts: dict[str, str], coverage: Coverage | None) -> list[str]:
     lines = []
-    for excluded in excluded_contracts:
-        line = f"- `{excluded.address}` ({excluded.reason}): "
+    for address, reason in excluded_contracts.items():
+        line = f"- `{address}` ({reason}): "
         if coverage is None:
             line += "not measured"
         else:
-            keys = sorted({key for code, key, _ in coverage.frames if code == excluded.address})
+            keys = sorted({key for code, key, _ in coverage.frames if code == address})
             line += f"entered with {ticks(keys)}" if keys else "not entered in the run"
             if keys and set(keys) <= ERC20_SELECTORS:
                 line += "; standard ERC-20 selectors only"
@@ -1190,8 +1259,9 @@ def check(declaration_path: Path, lists_dir: Path, coverage_paths: list[Path], r
     merged = {(chain, entry.name): merge_versions(lists[chain][entry.name])
               for chain in chains for entry in declaration.code if lists[chain][entry.name]}
     results = {
-        (chain, entry.name): decide(entry, merged[chain, entry.name], declaration, runs.get(chain),
-                                    traced[chain].get(entry.name))
+        (chain, entry.name): decide(entry, merged[chain, entry.name],
+                                    known_contracts(declaration, chain, lists[chain], runs.get(chain)),
+                                    runs.get(chain), traced[chain].get(entry.name))
         for chain in chains for entry in declaration.code if (chain, entry.name) in merged
     }
     for entry in declaration.code:
@@ -1217,9 +1287,8 @@ def check(declaration_path: Path, lists_dir: Path, coverage_paths: list[Path], r
                 lines += ["", *render_entry(chain, entry, merged[chain, entry.name], results[chain, entry.name],
                                             runs.get(chain), traced[chain].get(entry.name),
                                             [found.address for found in lists[chain][entry.name]])]
-    for chain in dict.fromkeys([*chains, *(e.chain for e in declaration.excluded)]):
-        excluded = [e for e in declaration.excluded if e.chain == chain]
-        if excluded:
+    for chain in dict.fromkeys([*chains, *declaration.excluded]):
+        if excluded := declaration.excluded_on(chain):
             lines += ["", f"## Excluded contracts on {chain}", "", *render_excluded(excluded, runs.get(chain))]
     constants = [line for entry in declaration.code for line in render_constants(entry, lists)]
     if constants:

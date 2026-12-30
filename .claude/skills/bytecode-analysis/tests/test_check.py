@@ -56,6 +56,8 @@ STOP_SKELETON = "0x6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa
 
 HARNESS_TEST = "protocols/substreams/base-example/integration_test.tycho.yaml"
 CLOSED = "- result: closed"
+UNDER_BRANCHES = "closes with a traced call that executes it or `accepted: <reason>` under `branches`"
+UNDER_CALLS = "closes with a declared or excluded target or a reason under `calls`"
 
 
 class CheckCase(unittest.TestCase):
@@ -187,13 +189,13 @@ class SummaryTest(CheckCase):
         self.edit_pools(lambda data: data["contract"].update(partial=list(reasons)))
 
     def test_every_reason_of_a_partial_list_is_open_until_accepted(self):
-        read = "      - item: read:slot(0x7)\n        accepted: set once in the constructor\n"
-        fallback = "      - item: partial:fallback mode\n        accepted: compared with the verified source\n"
+        fallback = "    partial:\n      fallback mode: compared with the verified source\n"
         self.make_partial("fallback mode", "lost edge at 0x4d")
-        self.declare("      - item: read:slot(0x7)\n        constant: true\n", read + fallback)
+        self.declare("        constant: true\n    env:\n",
+                     "        accepted: set once in the constructor\n" + fallback + "    env:\n")
         self.assert_open_item("- `partial:lost edge at 0x4d` (code may be missing from the list): "
-                              "closes with `accepted: <reason>`")
-        self.declare(fallback, fallback + "      - item: partial:lost edge at 0x4d\n        accepted: leads to view functions\n")
+                              "closes with a reason under `partial`")
+        self.declare(fallback, fallback + "      lost edge at 0x4d: leads to view functions\n")
         code, out, _ = self.check()
         self.assertEqual(code, 0)
         self.assertIn("- partial list: 2 reasons accepted, 0 open", out.splitlines())
@@ -202,8 +204,7 @@ class SummaryTest(CheckCase):
 
     def test_constant_is_refused_on_a_partial_list(self):
         self.make_partial("fallback mode")
-        constant = "      - item: read:slot(0x7)\n        constant: true\n"
-        self.declare(constant, constant + "      - item: partial:fallback mode\n        accepted: compared with the verified source\n")
+        self.declare("    env:\n", "    partial:\n      fallback mode: compared with the verified source\n    env:\n")
         self.assert_open_item("- `read:slot(0x7)` (slot, read at pc 0xaa, no writers): `constant: true` fails: "
                               "the list is partial, a writer may be missing from it")
 
@@ -281,7 +282,8 @@ class AlarmTest(CheckCase):
         )
 
     def test_exclusion_on_another_chain_does_not_cover_the_run(self):
-        self.declare(f'{{ chain: base, address: "{ORACLE}"', f'{{ chain: ethereum, address: "{ORACLE}"')
+        oracle = f'    "{ORACLE}": rate oracle with a fixed rate\n'
+        self.declare(oracle + "  ethereum:\n", "  ethereum:\n" + oracle)
         self.assert_alarms(
             ["`0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1`: executed code with skeleton "
              "`0xfb416d7a09b37fd4338f71a6947a30f4465cd25cb917fe74a58aa9240257d668` is neither a declared code entry "
@@ -294,7 +296,7 @@ class AlarmTest(CheckCase):
             data["code"][EXECUTOR] = "0x00"
 
         self.edit("coverage.json", change)
-        # The executor entry did not execute: its two branch edges and its `target` decision are open.
+        # The executor entry did not execute: its two branch edges and its call of the pool are open.
         self.assert_alarms(
             [f"`{EXECUTOR}`: the executor's code has skeleton `{STOP_SKELETON}`, which is not a declared code entry"],
             "- result: open (1 alarm, 3 open items, 0 decision problems)",
@@ -305,7 +307,7 @@ class AlarmTest(CheckCase):
             data["code"][EXECUTOR] = "0x00"
 
         self.edit("coverage.json", change)
-        self.declare("excluded:\n", f'excluded:\n  - {{ chain: base, address: "{EXECUTOR}", reason: harness }}\n')
+        self.declare("excluded:\n  base:\n", f'excluded:\n  base:\n    "{EXECUTOR}": harness\n')
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         self.assertIn(
@@ -324,7 +326,7 @@ class AlarmTest(CheckCase):
         self.assertEqual(code, 0)
         self.assertIn(CLOSED, out.splitlines())
 
-    def test_frame_with_a_key_that_is_not_an_entrypoint(self):
+    def test_frame_with_a_key_that_is_not_listed(self):
         def change(data):
             data["frames"].append({"code": POOL_A, "key": "0xdeadbeef", "count": 2})
             data["edges"].append({"code": POOL_A, "key": "0xdeadbeef", "pc": "0x64", "edge": "taken", "count": 2})
@@ -335,7 +337,7 @@ class AlarmTest(CheckCase):
 
         self.edit("coverage.json", change)
         self.assert_alarms(
-            [f"`pool` at `{POOL_A}`, key `0xdeadbeef`: not among the entry's entrypoints "
+            [f"`pool` at `{POOL_A}`, key `0xdeadbeef`: not among the listed entry keys "
              "(2 frames, 1 edge, 1 read and 1 call executed under it)"],
             "- result: open (1 alarm, 0 open items, 0 decision problems)",
         )
@@ -346,7 +348,7 @@ class AlarmTest(CheckCase):
 
         self.edit("coverage.json", change)
         self.assert_alarms(
-            [f"`pool` at `{POOL_B}`, key `0x12ab`: not among the entry's entrypoints "
+            [f"`pool` at `{POOL_B}`, key `0x12ab`: not among the listed entry keys "
              "(1 frame, 0 edges, 0 reads and 0 calls executed under it)"],
             "- result: open (1 alarm, 0 open items, 0 decision problems)",
         )
@@ -407,18 +409,15 @@ class BranchDecisionTest(CheckCase):
             data["edges"] = [e for e in data["edges"] if e["code"] != POOL_B]
 
         self.edit("coverage.json", change)
-        self.assert_open_item("- `branch:0x190/fallthrough` (fork): closes with a traced call that executes it or "
-                              "`accepted: <reason>`")
+        self.assert_open_item("- `branch:0x190/fallthrough` (fork): " + UNDER_BRANCHES)
 
     def test_accepted_without_text(self):
         self.declare("accepted: the simulation rejects a zero amount before a swap is encoded", 'accepted: " "')
-        self.assert_open_item("- `branch:0x64/fallthrough` (guard, reverts on fallthrough with `Pool/zero-amount`): "
-                              "`accepted` needs the reason as non-empty text")
+        self.assert_input_error(f"{self.dir}/example_system.yaml: code[1].branches[0].accepted: expected non-empty "
+                                "text, found the text ` `")
 
     def test_decision_on_the_reverting_edge_of_a_panic_guard(self):
-        self.declare("      - item: branch:0x12c/fallthrough\n",
-                     "      - item: branch:0xc8/taken\n        accepted: cannot overflow\n"
-                     "      - item: branch:0x12c/fallthrough\n")
+        self.declare("items: [0x12c/fallthrough]", "items: [0xc8/taken, 0x12c/fallthrough]")
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         lines = out.splitlines()
@@ -435,8 +434,7 @@ class BranchDecisionTest(CheckCase):
                            ("0x32", "array index")):
             with self.subTest(code):
                 self.panic_with(code)
-                self.assert_open_item(f"- `branch:0xc8/taken` (guard, reverts on taken with `Panic({code})` ({name})): "
-                                      "closes with a traced call that executes it or `accepted: <reason>`")
+                self.assert_open_item(f"- `branch:0xc8/taken` (guard, reverts on taken with `Panic({code})` ({name})): " + UNDER_BRANCHES)
 
     def test_other_panics_are_exempt(self):
         for code in ("0x0", "0x21", "0x22", "0x31", "0x41", "0x51"):
@@ -448,18 +446,14 @@ class BranchDecisionTest(CheckCase):
     def test_one_limit_among_several_panics_is_open(self):
         self.panic_with("0x41", "0x11")
         self.assert_open_item("- `branch:0xc8/taken` (guard, reverts on taken with `Panic(0x41)` (memory allocation) or "
-                              "`Panic(0x11)` (overflow)): closes with a traced call that executes it or "
-                              "`accepted: <reason>`")
+                              "`Panic(0x11)` (overflow)): " + UNDER_BRANCHES)
 
     def test_panic_the_analysis_could_not_read_is_open(self):
         self.panic_with("unknown")
-        self.assert_open_item("- `branch:0xc8/taken` (guard, reverts on taken with `Panic(unknown)` (not named)): "
-                              "closes with a traced call that executes it or `accepted: <reason>`")
+        self.assert_open_item("- `branch:0xc8/taken` (guard, reverts on taken with `Panic(unknown)` (not named)): " + UNDER_BRANCHES)
 
     def test_decision_on_an_executed_edge(self):
-        self.declare("      - item: branch:0x12c/fallthrough\n",
-                     "      - item: branch:0x12c/taken\n        accepted: never taken\n"
-                     "      - item: branch:0x12c/fallthrough\n")
+        self.declare("items: [0x12c/fallthrough]", "items: [0x12c/taken, 0x12c/fallthrough]")
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         self.assertIn("- `branch:0x12c/taken`: the decision is not needed, a traced call executed the edge",
@@ -467,17 +461,13 @@ class BranchDecisionTest(CheckCase):
 
     def test_decision_for_an_edge_that_is_not_feasible(self):
         # pc 0xa is a branch of the executor, not of the pool.
-        self.declare("      - item: branch:0x12c/fallthrough\n",
-                     "      - item: branch:0xa/taken\n        accepted: never taken\n"
-                     "      - item: branch:0x12c/fallthrough\n")
+        self.declare("items: [0x12c/fallthrough]", "items: [0xa/taken, 0x12c/fallthrough]")
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         self.assertIn("- `branch:0xa/taken`: the decision names an item that does not exist", out.splitlines())
 
     def test_second_decision_for_an_item(self):
-        self.declare("      - item: branch:0x12c/fallthrough\n        accepted: the executor passes a minimum of zero\n",
-                     "      - item: branch:0x12c/fallthrough\n        accepted: the executor passes a minimum of zero\n"
-                     "      - item: branch:0x12c/fallthrough\n        accepted: twice\n")
+        self.declare("items: [0x64/fallthrough]", "items: [0x64/fallthrough, 0x12c/fallthrough]")
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         lines = out.splitlines()
@@ -510,8 +500,8 @@ class ReadDecisionTest(CheckCase):
 
     def test_tracked_with_another_value(self):
         self.declare("tracked: storage", "tracked: balances")
-        self.assert_open_item("- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): "
-                              "`tracked: balances` fails: the value must be `storage` or `attribute:<name>`")
+        self.assert_input_error(f"{self.dir}/example_system.yaml: code[1].state.mapping(0x2).tracked: expected "
+                                "`storage` or `attribute:<name>`, found the text `balances`")
 
     def test_constant_on_a_read_with_a_writer(self):
         self.declare("tracked: attribute:pocket", "constant: true")
@@ -519,15 +509,68 @@ class ReadDecisionTest(CheckCase):
                               "`constant: true` fails: the read is written by `0x03fa0d0b`")
 
     def test_constant_false(self):
-        self.declare("        constant: true\n      - item: call:0x1f4", "        constant: false\n      - item: call:0x1f4")
-        self.assert_open_item("- `read:slot(0x7)` (slot, read at pc 0xaa, no writers): `constant: false` fails: "
-                              "the value must be `true`")
+        self.declare("constant: true", "constant: false")
+        self.assert_input_error(f"{self.dir}/example_system.yaml: code[1].state.slot(0x7).constant: expected true, "
+                                "found the boolean false")
+
+    def split_slot(self):
+        """Slot 1 holds two variables that one function writes."""
+        def change(data):
+            data["reads"].append({"id": "read:slot(0x1)[20:31]", "kind": "slot",
+                                  "sites": [{"pc": "0x96", "op": "SLOAD", "entrypoints": ["0x1a019e37"]}],
+                                  "writers": [{"selector": "0x03fa0d0b"}]})
+
+        self.edit_pools(change)
+
+    def test_one_decision_for_every_variable_of_a_slot(self):
+        self.split_slot()
+        code, out, _ = self.check()
+        self.assertEqual((code, out.splitlines()[2]), (0, CLOSED))
+        self.assertIn("- `writer:slot(0x1)[20:31]/0x03fa0d0b` (`setPocket(address)`, in the contract's own code): "
+                      "indexed from the event the setter emits", out.splitlines())
+
+    def test_decisions_by_byte_range(self):
+        self.split_slot()
+        self.declare("tracked: attribute:pocket",
+                     'tracked: { "[0:19]": attribute:pocket }\n        accepted: { "[20:31]": not used by a swap }')
+        code, out, _ = self.check()
+        self.assertEqual((code, out.splitlines()[2]), (0, CLOSED))
+        self.assertIn("- `read:slot(0x1)[20:31]` (slot, read at pc 0x96, written by `0x03fa0d0b`): not used by a swap",
+                      out.splitlines())
+
+    def test_byte_range_without_a_decision_is_open(self):
+        self.split_slot()
+        self.declare("tracked: attribute:pocket", 'tracked: { "[0:19]": attribute:pocket }')
+        self.assert_open_item("- `read:slot(0x1)[20:31]` (slot, read at pc 0x96, written by `0x03fa0d0b`): closes with "
+                              "`tracked: attribute:<name>`, `tracked: storage` or `accepted: <reason>`")
+
+    def test_two_decisions_for_a_whole_slot(self):
+        self.declare("tracked: attribute:pocket", "tracked: attribute:pocket\n        accepted: a reason")
+        self.assert_input_error(f"{self.dir}/example_system.yaml: code[1].state.slot(0x1): `tracked` and `accepted` need "
+                                'byte ranges, `"[0:19]": <value>`, to stand next to each other')
 
     def test_undecided_read(self):
-        self.declare("      - item: read:slot(0x7)\n        constant: true\n", "")
+        self.declare("      slot(0x7):\n        constant: true\n", "")
         self.assert_open_item("- `read:slot(0x7)` (slot, read at pc 0xaa, no writers): closes with "
                               "`tracked: attribute:<name>`, `tracked: storage`, `constant: true` or "
                               "`accepted: <reason>`")
+
+
+class TransientTest(CheckCase):
+    def test_undecided_transient_read(self):
+        self.declare("      array(0x5, 4): scratch values that the executor writes before it reads them\n", "")
+        self.assert_open_item("- `transient:array(0x5, 4)` (array, read at pc 0x1e, written by `0x01020304`): closes "
+                              "with a reason under `transient`")
+
+    def test_transient_read_cannot_be_declared_as_state(self):
+        # The executor's storage is indexed, which says nothing about its transient storage.
+        self.edit("coverage.json", lambda data: data["indexed_contracts"].append(EXECUTOR))
+        self.declare("    transient:\n      array(0x5, 4): scratch values that the executor writes before it reads them\n",
+                     "    state:\n      array(0x5, 4):\n        tracked: storage\n    transient:\n")
+        code, out, _ = self.check()
+        self.assertEqual(code, 1)
+        self.assertIn("- result: open (0 alarms, 1 open item, 1 decision problem)", out.splitlines())
+        self.assertIn("- `read:array(0x5, 4)`: the decision names an item that does not exist", out.splitlines())
 
 
 class MappingKeyTest(CheckCase):
@@ -607,77 +650,82 @@ class MappingKeyTest(CheckCase):
         self.assertNotIn("traced mapping keys", out)
 
 
-class CallDecisionTest(CheckCase):
-    def test_target_entry_with_another_skeleton(self):
-        self.declare("target: pool", "target: executor")
-        self.assert_open_item(f"- `call:0x32` (CALL at pc 0x32, `swap(uint256)`, traced to `{POOL_A}`, `{POOL_B}`): "
-                              f"`target: executor` fails: the traced target `{POOL_A}` has the skeleton of the code "
-                              "entry `pool`")
-
-    def test_target_entry_that_is_not_declared(self):
-        self.declare("target: pool", "target: vault")
-        self.assert_open_item(f"- `call:0x32` (CALL at pc 0x32, `swap(uint256)`, traced to `{POOL_A}`, `{POOL_B}`): "
-                              "`target: vault` fails: no code entry is named `vault`")
-
-    def test_target_excluded_reaching_a_contract_that_is_not_excluded(self):
-        self.declare("target: pool", "target: excluded")
-        self.assert_open_item(f"- `call:0x32` (CALL at pc 0x32, `swap(uint256)`, traced to `{POOL_A}`, `{POOL_B}`): "
-                              f"`target: excluded` fails: the traced target `{POOL_A}` is not an excluded contract "
-                              "on base")
-
-    def test_one_traced_target_outside_the_entry(self):
+class CallTest(CheckCase):
+    def test_target_that_is_neither_declared_nor_excluded(self):
         def change(data):
-            data["calls"].append({"code": EXECUTOR, "key": "0x01020304", "pc": "0x32", "op": "CALL", "target": TOKEN_X,
-                                  "selector": "0xa9059cbb", "count": 1})
+            data["calls"].append({"code": EXECUTOR, "key": "0x01020304", "pc": "0x32", "op": "CALL", "target": STRANGER,
+                                  "selector": "empty", "count": 1})
 
         self.edit("coverage.json", change)
-        self.assert_open_item(f"- `call:0x32` (CALL at pc 0x32, `swap(uint256)`, traced to `{POOL_A}`, `{POOL_B}`, "
-                              f"`{TOKEN_X}`): `target: pool` fails: the traced target `{TOKEN_X}` has the skeleton "
-                              "of no code entry")
+        self.assert_open_item(f"- `call:0x32` (CALL at pc 0x32, `swap(uint256)`, traced to `{STRANGER}`, `{POOL_A}`, "
+                              f"`{POOL_B}`): `{STRANGER}` is neither declared nor excluded on base; {UNDER_CALLS}")
 
-    def test_target_on_a_site_with_no_traced_and_no_constant_target(self):
-        self.declare("accepted: callback path that the encoder never selects", "target: pool")
-        self.assert_open_item("- `call:0x3c` (CALL at pc 0x3c, not traced): `target: pool` fails: the site has neither a "
-                              "traced target nor a constant target")
-
-    def test_constant_target_closes_a_site_that_was_not_traced(self):
+    def test_call_back_to_the_router(self):
         def change(data):
-            data["calls"] = [c for c in data["calls"] if c["pc"] != "0x1f4"]
+            data["calls"].append({"code": EXECUTOR, "key": "0x01020304", "pc": "0x3c", "op": "CALL", "target": ROUTER,
+                                  "selector": "empty", "count": 1})
 
         self.edit("coverage.json", change)
+        self.declare('    calls:\n      "0x3c": callback path that the encoder never selects\n', "")
         code, out, _ = self.check()
-        self.assertEqual(code, 0)
-        self.assertIn(CLOSED, out.splitlines())
+        self.assertEqual((code, out.splitlines()[2]), (0, CLOSED))
+        self.assertIn(f"- `call:0x3c` (CALL at pc 0x3c): `{ROUTER}` the harness's router", out.splitlines())
+
+    def test_call_without_a_known_target(self):
+        self.declare('    calls:\n      "0x3c": callback path that the encoder never selects\n', "")
+        self.assert_open_item("- `call:0x3c` (CALL at pc 0x3c, not traced): the code does not fix the target, and no "
+                              f"traced call shows one; {UNDER_CALLS}")
+
+    def test_reason_for_a_call_whose_targets_are_known(self):
+        self.declare("    calls:\n", '    calls:\n      "0x32": calls the pool\n')
+        code, out, _ = self.check()
+        self.assertEqual(code, 1)
+        self.assertIn("- `call:0x32`: the decision is not needed, every target of the call is declared or excluded",
+                      out.splitlines())
+
+    def without_calls_at(self, pc: str):
+        def change(data):
+            data["calls"] = [c for c in data["calls"] if c["pc"] != pc]
+
+        self.edit("coverage.json", change)
+
+    def test_constant_target_closes_a_call_that_was_not_traced(self):
+        self.without_calls_at("0x1f4")
+        code, out, _ = self.check()
+        self.assertEqual((code, out.splitlines()[2]), (0, CLOSED))
+
+    def test_constant_target_next_to_an_unknown_one_needs_a_traced_call(self):
+        self.without_calls_at("0x258")
+        self.assert_open_item(
+            f"- `call:0x258` (CALL at pc 0x258, constant target `{TOKEN_Y}` or an unknown one, "
+            "`transfer(address,uint256)`, not traced): the code does not fix the target, and no traced call shows one; "
+            + UNDER_CALLS)
 
     def test_constant_target_is_checked_next_to_the_traced_ones(self):
-        def change(data):
-            data["calls"][0]["targets"] = ["0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2"]
-
-        self.edit_pools(change)
+        self.edit_pools(lambda data: data["calls"][0].update(targets=[STRANGER]))
         self.assert_open_item(
-            "- `call:0x1f4` (STATICCALL at pc 0x1f4, constant target `0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2`, "
-            f"`getConversionRate()`, traced to `{ORACLE}`): `target: excluded` fails: the constant target "
-            "`0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2` is not an excluded contract on base")
+            f"- `call:0x1f4` (STATICCALL at pc 0x1f4, constant target `{STRANGER}`, `getConversionRate()`, traced to "
+            f"`{ORACLE}`): `{STRANGER}` is neither declared nor excluded on base; {UNDER_CALLS}")
 
     def test_one_constant_target_among_unknown_ones_is_checked(self):
-        def change(data):
-            data["calls"][1]["targets"] = ["0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "unknown"]
-
-        self.edit_pools(change)
+        self.edit_pools(lambda data: data["calls"][1].update(targets=[STRANGER, "unknown"]))
         self.assert_open_item(
-            f"- `call:0x258` (CALL at pc 0x258, constant target `0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2` or an "
-            f"unknown one, `transfer(address,uint256)`, traced to `{TOKEN_X}`, `{TOKEN_Y}`): "
-            "`target: excluded` fails: the constant target `0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2` is not an "
-            "excluded contract on base")
+            f"- `call:0x258` (CALL at pc 0x258, constant target `{STRANGER}` or an unknown one, "
+            f"`transfer(address,uint256)`, traced to `{TOKEN_X}`, `{TOKEN_Y}`): `{STRANGER}` is neither declared nor "
+            f"excluded on base; {UNDER_CALLS}")
 
-    def test_constant_target_closes_a_site_that_was_not_traced(self):
+    def test_listed_contract_that_did_not_execute_is_declared(self):
+        # The run swapped on 0xa2… only; 0xa1… has a list.
         def change(data):
-            data["calls"] = [c for c in data["calls"] if c["pc"] != "0x258"]
+            del data["code"][POOL_A]
+            for records in ("frames", "edges", "reads", "calls"):
+                data[records] = [r for r in data[records] if POOL_A not in (r["code"], r.get("target"), r.get("storage"))]
 
         self.edit("coverage.json", change)
-        code, out, _ = self.check()
-        self.assertEqual(code, 0)
-        self.assertIn(CLOSED, out.splitlines())
+        self.edit(EXECUTOR_LIST, lambda data: data["calls"][0].update(targets=[POOL_A, "unknown"]))
+        _, out, _ = self.check()
+        self.assertIn(f"- `call:0x32` (CALL at pc 0x32, `swap(uint256)`): `{POOL_B}` `pool`; `{POOL_A}` `pool`",
+                      out.splitlines())
 
     def test_selector_the_database_does_not_name(self):
         self.edit_pools(lambda data: data["calls"][1].update(signature=None))
@@ -686,56 +734,27 @@ class CallDecisionTest(CheckCase):
         self.assertIn(f"- `call:0x258` (CALL at pc 0x258, constant target `{TOKEN_Y}` or an unknown one, selector "
                       f"`0xa9059cbb`, traced to `{TOKEN_X}`, `{TOKEN_Y}`): ", out)
 
-    def test_constant_target_whose_code_did_not_execute(self):
-        def change(data):
-            data["calls"][0]["targets"] = ["0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"]
 
-        self.edit(EXECUTOR_LIST, change)
-        self.assert_open_item(
-            "- `call:0x32` (CALL at pc 0x32, constant target `0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3`, "
-            f"`swap(uint256)`, traced to `{POOL_A}`, `{POOL_B}`): `target: pool` fails: no code of the constant "
-            "target `0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3` executed in the run")
-
-
-class DecisionShapeTest(CheckCase):
-    ENV = "- `env:CALLER@0x8c` (CALLER at pc 0x8c): "
-    ACCEPTED = "        accepted: the caller is the router, which holds the input tokens\n"
-
-    def test_decision_without_a_decision_key(self):
-        self.declare(self.ACCEPTED, "")
-        self.assert_open_item(self.ENV + "the decision has no decision key; an item of kind `env` takes `accepted`")
-
-    def test_decision_with_several_decision_keys(self):
-        self.declare(self.ACCEPTED, self.ACCEPTED + "        constant: true\n")
-        self.assert_open_item(self.ENV + "the decision has several decision keys (`accepted`, `constant`); exactly "
-                              "one is needed")
-
-    def test_decision_with_an_unknown_key(self):
-        self.declare(self.ACCEPTED, "        acepted: the caller is the router\n")
-        self.assert_open_item(self.ENV + "the decision has the unknown key `acepted`")
-
-    def test_decision_key_of_another_kind_of_item(self):
-        self.declare(self.ACCEPTED, "        constant: true\n")
-        self.assert_open_item(self.ENV + "`constant` does not apply; an item of kind `env` takes `accepted`")
-
-    def test_target_on_a_read(self):
-        self.declare("tracked: storage", "target: excluded")
-        self.assert_open_item("- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): `target` "
-                              "does not apply; an item of kind `read` takes `tracked`, `constant` or `accepted`")
+class WriterTest(CheckCase):
+    def test_selector_of_a_signature(self):
+        # The output of `cast sig`.
+        self.assertEqual(check.selector_of("setPocket(address)"), "0x03fa0d0b")
+        self.assertEqual(check.selector_of("setSUSDSData((uint96,uint120,uint40))"), "0x044089a7")
 
     def test_undecided_writer(self):
-        self.declare("      - item: writer:slot(0x1)[0:19]/0x03fa0d0b\n        accepted: indexed from the event the "
-                     "setter emits\n", "")
+        self.declare("        writers:\n          setPocket(address): indexed from the event the setter emits\n", "")
         self.assert_open_item("- `writer:slot(0x1)[0:19]/0x03fa0d0b` (in the contract's own code): "
-                              "closes with `accepted: <reason>`")
+                              "closes with a reason under the slot's `writers`")
 
-    def test_decision_for_a_writer_the_list_does_not_have(self):
-        self.declare("writer:slot(0x1)[0:19]/0x03fa0d0b", "writer:slot(0x1)[0:19]/0x11111111")
+    def test_writer_the_list_does_not_have(self):
+        self.declare("setPocket(address)", "setPocket(uint256)")
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         lines = out.splitlines()
         self.assertIn("- result: open (0 alarms, 1 open item, 1 decision problem)", lines)
-        self.assertIn("- `writer:slot(0x1)[0:19]/0x11111111`: the decision names an item that does not exist", lines)
+        # 0xa1840621 is `cast sig "setPocket(uint256)"`.
+        self.assertIn("- `writer:slot(0x1)/0xa1840621 setPocket(uint256)`: the decision names an item that does not "
+                      "exist", lines)
 
 
 class CoverageRequirementTest(CheckCase):
@@ -757,17 +776,18 @@ class CoverageRequirementTest(CheckCase):
         code, out, _ = self.check(coverage=False, repo=self.make_repo("without-test", "other_system"))
         self.assertEqual(code, 1)
         lines = out.splitlines()
-        self.assertEqual(lines[2:4], ["- result: open (0 alarms, 5 open items, 0 decision problems)",
+        self.assertEqual(lines[2:4], ["- result: open (0 alarms, 4 open items, 0 decision problems)",
                                       "- coverage on base: not measured, no harness test file"])
-        needs_a_run = "needs a run: it is checked against a coverage file, and none was given"
+        no_run = "fails: it is checked against a coverage file, and none was given"
         for line in (
-            f"- `call:0x32` (CALL at pc 0x32, `swap(uint256)`): `target: pool` {needs_a_run}",
-            f"- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): `tracked: storage` {needs_a_run}",
+            f"- `read:mapping(0x2)` (mapping, read at pc 0xa0, written by `0x1a019e37`): `tracked: storage` {no_run}",
             "- `read:slot(0x1)[0:19]` (slot, read at pc 0x96, written by `0x03fa0d0b`): `tracked: attribute:pocket` "
-            + needs_a_run,
-            f"- `call:0x1f4` (STATICCALL at pc 0x1f4, constant target `{ORACLE}`, `getConversionRate()`): "
-            f"`target: excluded` {needs_a_run}",
-            f"- `call:0x258` (CALL at pc 0x258, constant target `{TOKEN_Y}` or an unknown one, `transfer(address,uint256)`): `target: excluded` {needs_a_run}",
+            + no_run,
+            "- `call:0x32` (CALL at pc 0x32, `swap(uint256)`): the code does not fix the target, and no traced call "
+            f"shows one; {UNDER_CALLS}",
+            f"- `call:0x258` (CALL at pc 0x258, constant target `{TOKEN_Y}` or an unknown one, "
+            "`transfer(address,uint256)`): the code does not fix the target, and no traced call shows one; "
+            + UNDER_CALLS,
         ):
             self.assertIn(line, lines)
         self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 2 accepted, 0 open, 5 not measured, 2 ruled out",
@@ -775,8 +795,8 @@ class CoverageRequirementTest(CheckCase):
 
     def test_undecided_items_other_than_branches_are_open_without_a_run(self):
         self.use_declaration("unmeasured")
-        self.declare("      - item: read:slot(0x7)\n        constant: true\n", "")
-        self.declare("      - item: branch:0x12c/fallthrough\n        accepted: the executor passes a minimum of zero\n", "")
+        self.declare("      slot(0x7):\n        constant: true\n", "")
+        self.declare("      - accepted: the executor passes a minimum of zero\n        items: [0x12c/fallthrough]\n", "")
         code, out, _ = self.check(coverage=False, repo=self.make_repo("without-test", "other_system"))
         self.assertEqual(code, 1)
         lines = out.splitlines()
@@ -785,14 +805,6 @@ class CoverageRequirementTest(CheckCase):
                       "`accepted: <reason>`", lines)
         self.assertIn("- branch edges: 8 feasible, 1 panic-exempt, 1 accepted, 0 open, 6 not measured, 2 ruled out",
                       lines)
-
-    def test_failing_branch_decision_is_open_without_a_run(self):
-        self.use_declaration("unmeasured")
-        self.declare("accepted: the executor passes a minimum of zero", "constant: true")
-        code, out, _ = self.check(coverage=False, repo=self.make_repo("without-test", "other_system"))
-        self.assertEqual(code, 1)
-        self.assertIn("- `branch:0x12c/fallthrough` (guard, reverts on fallthrough with `Pool/amount-too-low`): "
-                      "`constant` does not apply; an item of kind `branch` takes `accepted`", out.splitlines())
 
     def test_coverage_file_of_a_failed_run(self):
         def change(data):
@@ -831,9 +843,8 @@ class ChainsTest(CheckCase):
                 text.replace('"chain": "base"', '"chain": "arbitrum"'))
         shutil.copy(self.dir / "coverage.json", self.dir / "arbitrum.json")
         self.edit("arbitrum.json", lambda data: data.update(chain="arbitrum"))
-        excluded = "".join(f'  - {{ chain: arbitrum, address: "{a}", reason: outside }}\n'
-                           for a in (TOKEN_X, TOKEN_Y, ORACLE))
-        self.declare("excluded:\n", "excluded:\n" + excluded)
+        excluded = "".join(f'    "{a}": outside\n' for a in (TOKEN_X, TOKEN_Y, ORACLE))
+        self.declare("excluded:\n", "excluded:\n  arbitrum:\n" + excluded)
         self.both = ["coverage.json", "arbitrum.json"]
 
     def assert_open(self, result: str, *expected: str) -> list[str]:
@@ -866,24 +877,19 @@ class ChainsTest(CheckCase):
     def test_edge_executed_on_one_chain_is_open_on_the_other(self):
         self.without_edge("arbitrum.json", "0x190", "taken")
         lines = self.assert_open("- result: open (0 alarms, 1 open item, 0 decision problems)")
-        item = lines.index("- `branch:0x190/taken` (fork): closes with a traced call that executes it or "
-                           "`accepted: <reason>`")
+        item = lines.index("- `branch:0x190/taken` (fork): " + UNDER_BRANCHES)
         self.assertGreater(item, lines.index("## pool on arbitrum"))
         self.assertLess(item, lines.index("## executor on base"))
 
     def test_decision_that_only_one_chain_needs(self):
         self.without_edge("arbitrum.json", "0x190", "taken")
-        self.declare("      - item: branch:0x12c/fallthrough\n",
-                     "      - item: branch:0x190/taken\n        accepted: a reason\n"
-                     "      - item: branch:0x12c/fallthrough\n")
+        self.declare("items: [0x12c/fallthrough]", "items: [0x190/taken, 0x12c/fallthrough]")
         code, out, _ = self.check(self.both)
         self.assertEqual(code, 0)
-        self.assertEqual(out.count("- `branch:0x190/taken` (fork): a reason"), 1)
+        self.assertEqual(out.count("- `branch:0x190/taken` (fork): the executor passes a minimum of zero"), 1)
 
     def test_decision_that_no_chain_needs(self):
-        self.declare("      - item: branch:0x12c/fallthrough\n",
-                     "      - item: branch:0x190/taken\n        accepted: a reason\n"
-                     "      - item: branch:0x12c/fallthrough\n")
+        self.declare("items: [0x12c/fallthrough]", "items: [0x190/taken, 0x12c/fallthrough]")
         self.assert_open("- result: open (0 alarms, 0 open items, 2 decision problems)",
                          "- `branch:0x190/taken`: the decision is not needed, a traced call executed the edge")
 
@@ -895,9 +901,7 @@ class ChainsTest(CheckCase):
 
     def split_pool(self):
         """On arbitrum the pool is other code, 0x00, declared as an entry of its own that lists nothing."""
-        self.declare("excluded:\n", f'  - name: pool-arbitrum\n    skeleton: "{STOP_SKELETON}"\n'
-                     '    entrypoints: ["0x1a019e37", "0x2e1a7d4d"]\n'
-                     "    decisions: []\nexcluded:\n")
+        self.declare("excluded:\n", f'  - name: pool-arbitrum\n    skeleton: "{STOP_SKELETON}"\nexcluded:\n')
 
         def other_list(data):
             # Code without a PUSH32 is its own skeleton.
@@ -916,20 +920,11 @@ class ChainsTest(CheckCase):
 
     def test_target_that_differs_per_chain(self):
         self.split_pool()
-        self.assert_open("- result: open (0 alarms, 1 open item, 0 decision problems)",
-                         "- `call:0x32` (CALL at pc 0x32, `swap(uint256)`, "
-                         f"traced to `{POOL_A}`, `{POOL_B}`): `target: pool` fails: the traced target `{POOL_A}` has "
-                         "the skeleton of the code entry `pool-arbitrum`")
-        self.declare("target: pool", "target: [pool, pool-arbitrum]")
         code, out, _ = self.check(self.both)
         self.assertEqual((code, out.splitlines()[2]), (0, CLOSED))
-
-    def test_target_list_with_a_name_that_is_not_declared(self):
-        self.declare("target: pool", "target: [pool, vault]")
-        self.assert_open("- result: open (0 alarms, 2 open items, 0 decision problems)",
-                         "- `call:0x32` (CALL at pc 0x32, `swap(uint256)`, "
-                         f"traced to `{POOL_A}`, `{POOL_B}`): `target: [pool, vault]` fails: no code entry is named "
-                         "`vault`")
+        for name in ("pool", "pool-arbitrum"):
+            self.assertIn(f"- `call:0x32` (CALL at pc 0x32, `swap(uint256)`): `{POOL_A}` `{name}`; `{POOL_B}` `{name}`",
+                          out.splitlines())
 
     def test_code_listed_on_another_chain_only(self):
         (self.dir / f"lists/arbitrum-{EXECUTOR}.json").unlink()
@@ -964,8 +959,6 @@ class ChainsTest(CheckCase):
 class VersionsTest(CheckCase):
     """The pools 0xa1… and 0xa2… are two versions of one code: a change to one list is a change to one version."""
 
-    CLOSES = "closes with a traced call that executes it or `accepted: <reason>`"
-
     def test_edge_only_the_second_version_allows(self):
         def change(data):
             data["branches"][3]["feasible"]["0x1a019e37"] = ["taken", "fallthrough"]
@@ -974,7 +967,7 @@ class VersionsTest(CheckCase):
                                                                    if (e["code"], e["pc"]) != (POOL_B, "0x190")]))
         self.edit(POOL_LIST, lambda data: data["branches"][3]["feasible"].pop("0x2e1a7d4d"))
         self.edit(POOL_B_LIST, change)
-        self.assert_open_item(f"- `branch:0x190/fallthrough` (fork): {self.CLOSES}")
+        self.assert_open_item(f"- `branch:0x190/fallthrough` (fork): {UNDER_BRANCHES}")
 
     def test_edge_executed_on_a_version_that_does_not_allow_it(self):
         self.edit(POOL_LIST, lambda data: data["branches"][3]["feasible"].update({"0x1a019e37": ["fallthrough"]}))
@@ -987,7 +980,7 @@ class VersionsTest(CheckCase):
             data["branches"][1] = {"pc": "0xc8", "kind": "fork", "feasible": data["branches"][1]["feasible"]}
 
         self.edit(POOL_B_LIST, change)
-        self.assert_open_item(f"- `branch:0xc8/taken` (fork): {self.CLOSES}")
+        self.assert_open_item(f"- `branch:0xc8/taken` (fork): {UNDER_BRANCHES}")
 
     def test_constant_with_a_writer_in_one_version(self):
         def change(data):
@@ -1003,7 +996,7 @@ class VersionsTest(CheckCase):
         self.edit(POOL_B_LIST, lambda data: data["reads"][0]["writers"].append(
             {"selector": "0x03fa0d0b", "code": admin}))
         _, out, _ = self.check()
-        self.assertIn("- `writer:slot(0x1)[0:19]/0x03fa0d0b` (in the contract's own code and the code of "
+        self.assertIn("- `writer:slot(0x1)[0:19]/0x03fa0d0b` (`setPocket(address)`, in the contract's own code and the code of "
                       "`0xdddddddddddddddddddddddddddddddddddddddd`): ", out)
 
     def test_read_of_another_slot_in_one_version(self):
@@ -1019,8 +1012,8 @@ class VersionsTest(CheckCase):
         self.edit(POOL_B_LIST, lambda data: data["calls"][0].update(targets=[STRANGER]))
         self.assert_open_item(
             f"- `call:0x1f4` (STATICCALL at pc 0x1f4, constant target `{STRANGER}` or `{ORACLE}`, "
-            f"`getConversionRate()`, traced to `{ORACLE}`): `target: excluded` fails: the constant target "
-            f"`{STRANGER}` is not an excluded contract on base")
+            f"`getConversionRate()`, traced to `{ORACLE}`): `{STRANGER}` is neither declared nor excluded on base; "
+            + UNDER_CALLS)
 
     def test_executed_version_without_a_list(self):
         (self.dir / POOL_B_LIST).unlink()
@@ -1037,6 +1030,21 @@ class VersionsTest(CheckCase):
         code, out, _ = self.check()
         self.assertEqual(code, 0)
         self.assertNotIn("## Constants that differ", out)
+
+    def test_lists_of_one_version_with_other_entry_keys(self):
+        # The two pools have the same code, and the list of 0xa1… lacks the withdrawal the run made there.
+        self.edit("coverage.json", lambda data: data["code"].update({POOL_B: data["code"][POOL_A]}))
+        self.edit(POOL_B_LIST, lambda data: data["contract"].update(
+            code_hash=json.loads((self.dir / POOL_LIST).read_text())["contract"]["code_hash"]))
+
+        def only_swap(data):
+            del data["entrypoints"]["0x2e1a7d4d"]
+            for branch in data["branches"]:
+                branch["feasible"].pop("0x2e1a7d4d", None)
+
+        self.edit(POOL_LIST, only_swap)
+        code, out, _ = self.check()
+        self.assertEqual((code, out.splitlines()[2]), (0, CLOSED))
 
     def test_constants_that_differ_in_the_same_way_share_a_line(self):
         self.edit(POOL_LIST, lambda data: data["contract"].update(
@@ -1062,8 +1070,7 @@ class InputsAgreeTest(CheckCase):
         ])
 
     def test_code_entry_without_a_list_file(self):
-        self.declare("excluded:\n", f'  - name: vault\n    skeleton: "{STRANGER_SKELETON}"\n'
-                     '    entrypoints: ["0x1a019e37"]\n    decisions: []\nexcluded:\n')
+        self.declare("excluded:\n", f'  - name: vault\n    skeleton: "{STRANGER_SKELETON}"\nexcluded:\n')
         self.assert_input_problems([f"`vault`: no list file has its skeleton `{STRANGER_SKELETON}`"])
 
     def test_list_file_of_no_code_entry(self):
@@ -1072,11 +1079,6 @@ class InputsAgreeTest(CheckCase):
                   lambda data: data["contract"].update(address=STRANGER, skeleton=STRANGER_SKELETON))
         self.assert_input_problems([f"`base-{STRANGER}.json`: no code entry of the declaration has its skeleton "
                                     f"`{STRANGER_SKELETON}`"])
-
-    def test_list_file_with_other_entry_keys(self):
-        self.declare('entrypoints: ["0x1a019e37", "0x2e1a7d4d"]', 'entrypoints: ["0x1a019e37", "empty"]')
-        self.assert_input_problems([f"`pool`: entry keys differ; only in the declaration: `empty`; only in "
-                                    f"`base-{pool}.json`: `0x2e1a7d4d`" for pool in (POOL_A, POOL_B)])
 
     def test_list_file_that_describes_another_contract(self):
         def change(data):
@@ -1090,44 +1092,41 @@ class InputsAgreeTest(CheckCase):
         self.assert_input_problems(["declaration: 2 code entries have the name `executor`"])
 
     def test_two_code_entries_with_one_skeleton(self):
-        self.declare("excluded:\n", f'  - name: pool-again\n    skeleton: "{POOL_SKELETON}"\n'
-                     '    entrypoints: ["0x1a019e37", "0x2e1a7d4d"]\n    decisions: []\nexcluded:\n')
+        self.declare("excluded:\n", f'  - name: pool-again\n    skeleton: "{POOL_SKELETON}"\nexcluded:\n')
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         self.assertIn(f"- declaration: 2 code entries have the skeleton `{POOL_SKELETON}`", out.splitlines())
 
-    def test_code_entry_named_like_the_excluded_target(self):
-        self.declare("  - name: pool", "  - name: excluded")
-        self.assert_input_problems(["declaration: a code entry is named `excluded`, which `target:` reserves for the "
-                                    "excluded contracts"])
 
 
 class InputFormatTest(CheckCase):
     def test_unquoted_selector_in_the_declaration(self):
-        # YAML reads an unquoted 0x01020304 as the integer 16909060.
-        self.declare('entrypoints: ["0x01020304"]', "entrypoints: [0x01020304]")
+        # YAML reads an unquoted 0x1a019e37 as the integer 436313655.
+        self.declare('"0x1a019e37"', "0x1a019e37")
         self.assert_input_error(
-            f"{self.dir}/example_system.yaml: code[0].entrypoints[0]: expected an entry key (`empty` or a 4-byte "
-            "selector) as a quoted lowercase hex string with 0x, found the integer 16909060")
+            f"{self.dir}/example_system.yaml: code[1].state.mapping(0x2).writers.436313655: expected a writer key "
+            "(`empty`, `other` or a 4-byte selector) as a quoted lowercase hex string with 0x, found the integer "
+            "436313655")
 
     def test_uppercase_address_in_the_declaration(self):
-        self.declare(f'{{ chain: base, address: "{TOKEN_X}"',
-                     '{ chain: base, address: "0xC1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1"')
+        self.declare(TOKEN_X, "0xC1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1")
         self.assert_input_error(
-            f"{self.dir}/example_system.yaml: excluded[0].address: expected a 20-byte address as a quoted "
-            "lowercase hex string with 0x, found the text `0xC1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1`")
+            f"{self.dir}/example_system.yaml: excluded.base.0xC1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1: expected a "
+            "20-byte address as a quoted lowercase hex string with 0x, found the text "
+            "`0xC1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1`")
 
     def test_unknown_field_in_the_declaration(self):
-        # A comma inside an unquoted value of a flow mapping starts another key.
-        self.declare(f'{{ chain: base, address: "{TOKEN_X}", reason: traded token }}',
-                     f'{{ chain: base, address: "{TOKEN_X}", reason: traded token, standard selectors only }}')
+        self.declare("    env:\n", "    environment:\n")
         self.assert_input_error(
-            f"{self.dir}/example_system.yaml: excluded[0].standard selectors only: unknown field; the fields are "
-            "chain, address, reason")
+            f"{self.dir}/example_system.yaml: code[1].environment: unknown field; the fields are name, skeleton, partial, "
+            "branches, state, transient, calls, env")
 
-    def test_decision_without_an_item(self):
-        self.declare("      - item: call:0x32\n        target: pool\n", "      - target: pool\n")
-        self.assert_input_error(f"{self.dir}/example_system.yaml: code[0].decisions[1].item: missing")
+    def test_repeated_key_in_the_declaration(self):
+        # YAML would keep the second reason only.
+        self.declare("    env:\n", "    env:\n      CALLER@0x8c: the caller is trusted\n")
+        code, _, err = self.check()
+        self.assertEqual(code, 2)
+        self.assertIn("example_system.yaml: not valid YAML: the key `CALLER@0x8c` occurs more than once", err)
 
     def test_missing_field_in_a_list(self):
         def change(data):
