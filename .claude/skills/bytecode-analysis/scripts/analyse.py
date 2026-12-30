@@ -532,7 +532,7 @@ def overlap(one: str, other: str, keys: frozenset[int]) -> bool:
 
 
 def unknown_slots(read: list[str], written: list[str], keys: frozenset[int]) -> set[str]:
-    """A diagnostic for each hash that is a slot in one of the lists of constructs, when it can be a value of a
+    """A partial reason for each hash that is a slot in one of the lists of constructs, when it can be a value of a
     mapping or an element of an array in the other list and nothing shows which. Transient storage has no mappings
     or arrays that solc lays out."""
     places = [[slots(slot_bytes(name)[0]) for name in names if not name.startswith((UNMODELLED, TRANSIENT))]
@@ -980,8 +980,7 @@ class CallTree:
                 for read in result["reads"]:
                     read["writers"] += [writer | {"code": guest} for writer in writers(read, entered, tried)]
         read_constructs = [read["id"].removeprefix("read:") for read in result["reads"]]
-        result["contract"]["diagnostics"] = sorted(
-            {*result["contract"]["diagnostics"], *unknown_slots(read_constructs, written, tried)})
+        result["contract"]["partial"] += sorted(unknown_slots(read_constructs, written, tried))
         return result
 
     def text(self) -> str:

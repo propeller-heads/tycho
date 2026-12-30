@@ -86,20 +86,20 @@ what the given entry keys can reach in one contract.
     contract that runs on the same storage: the call runs code that can write what this contract
     reads, and not all of that code was analysed: the target is not a constant or a storage slot, or
     is excluded, or has no code;
-  - `writers in <address> not listed`: the analysis failed for such code.
+  - `writers in <address> not listed`: the analysis failed for such code;
+  - `slot of unknown origin <slot>`: a hash that is a slot of a read or a write. It can be a value
+    of a mapping under a constant key, or an element of an array, that other code accesses under a
+    variable one. The analysis tried numbers below 256 and the constants of the code as keys. Look
+    the slot up in the source: if it is such a value, `writers` can lack the functions that write
+    it, or that write the mapping. It is harmless when it is a slot the source gives a name of its
+    own, as proxies and namespaced storage do.
 - `contract.code_hash` is the SHA-256 of the runtime bytecode. Contracts with one hash are the same
   version and need one list between them. `contract.constants` holds the operand of every PUSH32 by
   its `pc`, and the hash and the compiler version in the metadata by the position before each:
   versions with one skeleton differ in these values and in nothing else.
 - `contract.unreferenced_unreachable_blocks` lists the pcs of the other blocks the decompiler
   found no path to. It is information, the list is complete without them.
-- `contract.diagnostics` lists the places where the list is complete but wider than the code, and
-  slots to look up:
-  - `slot of unknown origin <slot>`: a hash that is a slot of a read or a write. It can be a value
-    of a mapping under a constant key, or an element of an array, that other code accesses under a
-    variable one. The analysis tried numbers below 256 and the constants of the code as keys. Look
-    the slot up in the source: if it is such a value, `writers` can lack the functions that write
-    it, or that write the mapping. Slots for proxies and for namespaced storage are not;
+- `contract.diagnostics` lists the places where the list is complete but wider than the code:
   - `dynamic internal call <pc>`: a jump through a function pointer, taken to reach every private
     function;
   - `value lost by the decompiler <pc>`, `selector comparison unresolved <pc>`: the value is

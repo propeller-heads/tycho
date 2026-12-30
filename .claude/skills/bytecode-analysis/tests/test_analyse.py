@@ -974,6 +974,13 @@ class FollowedCalls(unittest.TestCase):
         self.assertEqual(tree.list_of(self.POOL)["contract"]["partial"],
                          ["lost edge at 8", f"lost edge at 9 in {self.ADMIN}"])
 
+    def test_hashed_slot_of_unknown_origin_makes_the_list_partial(self):
+        # The implementation reads the hash, and the code behind it writes a mapping.
+        self.reads = {self.IMPLEMENTATION: [f"read:slot(0x{'ab' * 32})[0:31]"]}
+        self.writes = {self.ADMIN: [analyse.Write("mapping(0x3)[0:31]", self.SET_FEE)]}
+        self.assertEqual(self.tree(self.pool()).list_of(self.IMPLEMENTATION)["contract"]["partial"],
+                         [f"slot of unknown origin 0x{'ab' * 32}"])
+
     def test_excluded_delegate_makes_the_lists_partial(self):
         self.excluded = {self.ADMIN}
         tree = self.tree(self.pool())
