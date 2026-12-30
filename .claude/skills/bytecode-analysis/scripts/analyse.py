@@ -14,10 +14,10 @@ usage:
 
 An entry key is a 4-byte selector (`0x1a019e37`) or `empty`. A selector the dispatcher does not
 compare against is listed with what a call with an unknown selector reaches. `--all-public` lists
-every selector the dispatcher compares the call data against, and `empty`. The code is read with `eth_getCode`
-from the RPC in the environment variable `RPC_URL` for ethereum and `<CHAIN>_RPC_URL` for any
-other chain, at `--block` or at the latest block; the URL is never printed. `--code` reads the code
-from a file and needs no RPC.
+every selector the dispatcher compares the call data against, and `empty`. The code is read with
+`eth_getCode` from the RPC in the environment variable `RPC_URL` for ethereum and `<CHAIN>_RPC_URL`
+for any other chain, at `--block` or at the latest block. `--code` reads the code from a file and
+needs no RPC.
 
 `--follow` also analyses the contracts the code calls, and the ones those call, and writes a list
 file for each and the calls to `<out>/<chain>-call-tree.txt`. All code and storage is read at one
