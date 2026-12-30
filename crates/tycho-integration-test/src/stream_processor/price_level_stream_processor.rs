@@ -159,9 +159,14 @@ impl SampledEmitter {
     /// Folds one stream message into the caches and returns the update to emit, if the message
     /// moved the stream past the chosen block.
     fn handle(&mut self, mut update: Update) -> Option<miette::Result<StreamUpdate>> {
-        // Receipt is the liveness signal: flip the served venues (back) to Ready.
-        for protocol in &self.gauged_protocols {
-            metrics::mark_protocol_ready(protocol);
+        // A stateless update only expires pairs: no liveness signal, no snapshot to sample.
+        let carries_states = !update.states.is_empty();
+
+        // An expired pair's held state is no longer a valid quote, even if re-added later.
+        if let Some(snapshot) = &mut self.chosen {
+            for id in update.removed_pairs.keys() {
+                snapshot.states.remove(id);
+            }
         }
 
         // Emit before folding the current message into the caches, so the emitted update is a
@@ -170,6 +175,8 @@ impl SampledEmitter {
         let emitted = self
             .chosen
             .take_if(|snapshot| block > snapshot.block_number)
+            // Skip an emptied snapshot; the removals that emptied it wait in `self.removed`.
+            .filter(|snapshot| !snapshot.states.is_empty())
             .map(|snapshot| self.emit(snapshot));
 
         // Keep the caches in sync with every message, including skipped ones, so later samples
@@ -188,6 +195,13 @@ impl SampledEmitter {
             self.update_pair_count_gauges();
         }
 
+        if !carries_states {
+            return emitted;
+        }
+        // After the caches, so a re-announced venue is marked too.
+        for protocol in &self.gauged_protocols {
+            metrics::mark_protocol_ready(protocol);
+        }
         if let Some(snapshot) = &mut self.chosen {
             // A fresher snapshot of the chosen block supersedes the held one.
             if snapshot.block_number == block {
@@ -437,6 +451,122 @@ mod tests {
             .expect("emission expected")
             .unwrap();
         assert!(inner(&emitted).removed_pairs.is_empty());
+    }
+
+    #[test]
+    fn a_removal_only_update_keeps_the_held_snapshot_and_marks_no_venue_ready() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let exporter = recorder.handle();
+        let venue_state = |state: u8| {
+            format!(
+                r#"tycho_integration_protocol_sync_state{{protocol="pricelevelstream:fermiswap"}} {state}"#
+            )
+        };
+        let mut emitter = SampledEmitter::new(10, 1);
+
+        ::metrics::with_local_recorder(&recorder, || {
+            emitter.handle(update(100, &[("a", 1), ("b", 1)], &["a", "b"], &[]));
+            emitter.mark_stale();
+            // Pair b expires, stamped with the held block.
+            assert!(emitter
+                .handle(update(100, &[], &[], &["b"]))
+                .is_none());
+        });
+        let rendered = exporter.render();
+        assert!(rendered.contains(&venue_state(4)), "the venue must stay stale:\n{rendered}");
+
+        let emitted = ::metrics::with_local_recorder(&recorder, || {
+            emitter.handle(update(101, &[("a", 2)], &[], &[]))
+        })
+        .expect("emission expected")
+        .unwrap();
+        let rendered = exporter.render();
+        assert!(rendered.contains(&venue_state(2)), "states mark the venue ready:\n{rendered}");
+        assert_eq!(inner(&emitted).block_number, 100);
+        assert_eq!(marker(&emitted, "a"), 1);
+        assert!(!inner(&emitted).states.contains_key("b"));
+        assert!(inner(&emitted)
+            .removed_pairs
+            .contains_key("b"));
+    }
+
+    #[test]
+    fn a_held_block_emptied_by_expiry_is_sampled_from_a_later_message_for_it() {
+        let mut emitter = SampledEmitter::new(10, 1);
+        emitter.handle(update(100, &[("a", 1), ("b", 1)], &["a", "b"], &[]));
+        // Every pair expires, then block 100 re-adds only pair a.
+        emitter.handle(update(100, &[], &[], &["a", "b"]));
+        emitter.handle(update(100, &[("a", 2)], &["a"], &[]));
+
+        let emitted = emitter
+            .handle(update(101, &[("a", 3)], &[], &[]))
+            .expect("emission expected")
+            .unwrap();
+        assert_eq!(inner(&emitted).block_number, 100);
+        assert_eq!(marker(&emitted, "a"), 2);
+        assert!(inner(&emitted)
+            .removed_pairs
+            .contains_key("b"));
+        assert!(!inner(&emitted)
+            .removed_pairs
+            .contains_key("a"));
+    }
+
+    #[test]
+    fn a_venue_returning_after_expiry_is_ready_on_its_first_update() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let exporter = recorder.handle();
+        let mut emitter = SampledEmitter::new(10, 1);
+
+        ::metrics::with_local_recorder(&recorder, || {
+            emitter.handle(update(100, &[("a", 1)], &["a"], &[]));
+            emitter.mark_stale();
+            // The venue's last pair expires, then a new message re-adds it.
+            emitter.handle(update(100, &[], &[], &["a"]));
+            emitter.handle(update(101, &[("a", 2)], &["a"], &[]));
+        });
+        let rendered = exporter.render();
+        assert!(
+            rendered.contains(
+                r#"tycho_integration_protocol_sync_state{protocol="pricelevelstream:fermiswap"} 2"#
+            ),
+            "the returning venue must be ready:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_pair_readded_after_expiring_is_not_sampled_from_the_held_snapshot() {
+        let mut emitter = SampledEmitter::new(10, 1);
+        emitter.handle(update(100, &[("a", 1)], &["a"], &[]));
+        // Every pair expires, so the stream forgets its frontier and re-adds the pair at block 99.
+        emitter.handle(update(100, &[], &[], &["a"]));
+        emitter.handle(update(99, &[("a", 2)], &["a"], &[]));
+
+        // Block 100 has nothing left to validate, so it is not emitted.
+        assert!(emitter
+            .handle(update(101, &[("a", 3)], &[], &[]))
+            .is_none());
+        let emitted = emitter
+            .handle(update(102, &[("a", 4)], &[], &[]))
+            .expect("emission expected")
+            .unwrap();
+        assert_eq!(inner(&emitted).block_number, 101);
+        assert_eq!(marker(&emitted, "a"), 3);
+    }
+
+    #[test]
+    fn a_removal_stamped_with_a_later_block_is_not_sampled_from_the_held_snapshot() {
+        let mut emitter = SampledEmitter::new(10, 1);
+        emitter.handle(update(100, &[("a", 1), ("b", 1)], &["a", "b"], &[]));
+
+        // The removal carries block 101, so it releases block 100's snapshot.
+        let emitted = emitter
+            .handle(update(101, &[], &[], &["a"]))
+            .expect("emission expected")
+            .unwrap();
+        assert_eq!(inner(&emitted).block_number, 100);
+        assert!(!inner(&emitted).states.contains_key("a"));
+        assert_eq!(marker(&emitted, "b"), 1);
     }
 
     #[test]
