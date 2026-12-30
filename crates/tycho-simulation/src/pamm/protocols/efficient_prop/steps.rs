@@ -645,9 +645,13 @@ impl StepGasClass {
         }
     }
 
-    /// The lender of each step in the class, in the order they are made.
-    pub(super) fn lenders(self) -> [Option<(VenueKind, u8)>; 2] {
-        let lender = |step: StepDesc| Some((step.kind, step.venue_id));
+    /// The lender of each step in the class, in the order they are made, and at Lista the step
+    /// itself: a payback there leaves room for a loan under its least one, or none.
+    pub(super) fn lenders(self) -> [Option<(VenueKind, u8, Option<StepOp>)>; 2] {
+        let lender = |step: StepDesc| {
+            let op = (step.kind == VenueKind::ListaMoolah).then_some(step.op);
+            Some((step.kind, step.venue_id, op))
+        };
         match self {
             Self::OwnCoinsCheapFill |
             Self::OwnCoinsNoLenderRead |

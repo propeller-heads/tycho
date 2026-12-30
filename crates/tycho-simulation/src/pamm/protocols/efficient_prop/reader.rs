@@ -384,6 +384,8 @@ pub(super) struct KeptSide {
     /// Until when the sizes that decide stand for the others ([`SideAsk`]); `None` where every
     /// size is to be asked.
     pub(super) until: Option<Instant>,
+    /// Whether two lenders of its pair lent at the last read.
+    two_lend: bool,
 }
 
 /// One side's sizes and which calls ask them.
@@ -396,8 +398,10 @@ pub(super) struct KeptSide {
 /// is asked at those alone, at every moment: a size between takes the steps of both its
 /// neighbours. So is a credit listing's `quote`: the front's plan, asked at every size at the
 /// read's first moment, walks the same price, and the pool pays all of that or refuses the size.
-/// Between two sizes that fill the plan's price stands. Where an answer differs from what that
-/// rests on ([`SideAsk::settled`], [`SideAsk::planned`]), every size is asked everything in one
+/// Between two sizes that fill the plan's price stands. Where two lenders of a pair lend, the pool
+/// can refuse a size between two that it fills: there plan and `swapSteps`, which says so, are
+/// asked at every size and moment. Where an answer differs from what that rests on
+/// ([`SideAsk::settled`], [`SideAsk::planned`]), every size is asked everything in one
 /// more request, and so is every size of a side read for the first time, or not for
 /// [`EVERY_SIZE`], or that this doesn't hold for ([`PoolQuotePlan::settles`]).
 #[derive(Debug, Clone)]
@@ -405,9 +409,10 @@ struct SideAsk {
     /// In increasing size. Each is asked at the read's first moment: a credit listing's of the
     /// front's plan, any other's of the door's `quote`.
     sizes: Vec<U256>,
-    /// The places of those asked at the later moments too, and at the first of a credit listing's
-    /// `quote`.
+    /// The places of those that a credit listing's `quote` is asked at.
     ends: Vec<usize>,
+    /// The places of those asked at the later moments too.
+    later: Vec<usize>,
     /// The places among them of those asked for their lender steps.
     stepped: Vec<usize>,
     /// Whether every size is asked everything.
@@ -421,11 +426,11 @@ impl SideAsk {
     /// Every one of `sizes` asked everything.
     fn whole(sizes: Vec<U256>) -> Self {
         let all: Vec<_> = (0..sizes.len()).collect();
-        Self { sizes, ends: all.clone(), stepped: all, whole: true }
+        Self { sizes, ends: all.clone(), later: all.clone(), stepped: all, whole: true }
     }
 
-    /// `sizes` asked as the last read's `runs` let them.
-    fn by_runs(sizes: Vec<U256>, runs: &[(U256, U256, bool)]) -> Self {
+    /// `sizes` asked as the last read's `runs` let them. Where `two_lend`, plan and steps at each.
+    fn by_runs(sizes: Vec<U256>, runs: &[(U256, U256, bool)], two_lend: bool) -> Self {
         let within: Vec<_> = sizes
             .iter()
             .map(|size| {
@@ -441,12 +446,15 @@ impl SideAsk {
                     within.get(k + 1) != Some(&within[k])
             })
             .collect();
+        if two_lend {
+            return Self { ends, whole: false, ..Self::whole(sizes) };
+        }
         let stepped = ends
             .iter()
             .copied()
             .filter(|&k| within[k].is_none_or(|run| runs[run].2))
             .collect();
-        Self { sizes, ends, stepped, whole: false }
+        Self { sizes, later: ends.clone(), ends, stepped, whole: false }
     }
 
     /// The calls of the first moment and of a later one, for side `bid` of `door`: the door's
@@ -459,7 +467,7 @@ impl SideAsk {
                 .map(|&k| self.sizes[k])
                 .collect()
         };
-        let (ends, stepped) = (at(&self.ends), at(&self.stepped));
+        let (ends, later, stepped) = (at(&self.ends), at(&self.later), at(&self.stepped));
         let asked = |sizes: &[U256]| {
             let mut calls = quote_calls(door, bid, if door.credit { &ends } else { sizes });
             if door.credit {
@@ -470,11 +478,11 @@ impl SideAsk {
             }
             calls
         };
-        [asked(&self.sizes), asked(&ends)]
+        [asked(&self.sizes), asked(&later)]
     }
 
     /// The `answers` to the calls of the first moment, one sample a size, or where `later` to a
-    /// later one's, one an end.
+    /// later one's, one a place asked then.
     fn classified(
         &self,
         answers: &[Call3Result],
@@ -484,7 +492,7 @@ impl SideAsk {
         bid: bool,
     ) -> ClassifiedSamples {
         let places: Vec<_> =
-            if later { self.ends.clone() } else { (0..self.sizes.len()).collect() };
+            if later { self.later.clone() } else { (0..self.sizes.len()).collect() };
         let sizes: Vec<_> = places
             .iter()
             .map(|&k| self.sizes[k])
@@ -528,9 +536,9 @@ impl SideAsk {
                 })
     }
 
-    /// Whether the samples of the `first` moment, with those of each `later` one at the ends, say
-    /// of every size what asking it everything would. Gives each size not asked for its steps
-    /// those of the sizes around it.
+    /// Whether the samples of the `first` moment, with those of each `later` one, say of every size
+    /// what asking it everything would. Gives each size not asked for its steps those of the sizes
+    /// around it.
     fn settled<'a>(
         &self,
         first: &mut [(U256, Option<ClassifiedSample>)],
@@ -576,8 +584,8 @@ impl SideAsk {
         });
         ends_asked &&
             later.all(|later| {
-                later.len() == self.ends.len() &&
-                    self.ends
+                later.len() == self.later.len() &&
+                    self.later
                         .iter()
                         .zip(later)
                         .all(|(&k, (_, there))| match (first[k].1, there) {
@@ -607,6 +615,8 @@ struct SampledDoor {
     read: DoorRead,
     /// Whether each side's answers bear out what a [`SideAsk`] rests on ([`SideAsk::settled`]).
     settled: [bool; 2],
+    /// Whether two lenders of its pair lend.
+    two_lend: bool,
 }
 
 /// What the door's `quote` or the pool's `swapSteps` said of a size, `None` where it was asked and
@@ -4065,7 +4075,7 @@ impl DoorsReader {
                     .map(|answers| classified(answers, true))
                     .collect();
                 let settled = known &&
-                    pool_plan.settles(door) &&
+                    pool_plan.settles(door, ask) &&
                     ask.planned(first_answers, door) &&
                     ask.settled(&mut first, later.iter(), door.step_mode.uses_step_plans());
                 if !ask.whole {
@@ -4173,6 +4183,7 @@ impl DoorsReader {
                 asks: [to_ask[2 * d].clone(), to_ask[2 * d + 1].clone()],
                 read,
                 settled: [bid_settled, ask_settled],
+                two_lend: pool_plan.lenders.two_lend,
             });
         }
         Ok(reads)
@@ -4224,7 +4235,7 @@ impl DoorsReader {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut reads = Vec::with_capacity(sampled.len());
-        for SampledDoor { asks, read, settled, .. } in sampled {
+        for SampledDoor { asks, read, settled, two_lend, .. } in sampled {
             let credit = read.credit.as_ref();
             for (bid, samples, from, rungs) in [
                 (
@@ -4255,6 +4266,7 @@ impl DoorsReader {
                 if asks[side].ask.whole && !asks[side].reach.kept {
                     kept.until = settled[side].then_some(now + EVERY_SIZE);
                 }
+                kept.two_lend = two_lend;
                 kept.runs.clear();
                 let mut last = None;
                 for (size, output) in samples {
@@ -4492,13 +4504,13 @@ impl DoorsReader {
                     .iter()
                     .any(|(_, here)| here.is_some()) &&
                     after.iter().all(|after| {
-                        ask.ends
+                        ask.later
                             .iter()
                             .zip(after)
                             .all(|(&k, (_, there))| samples[k].1.is_none() || there.is_some())
                     })
             });
-            let settled = plan.is_some_and(|plan| plan.settles(door)) &&
+            let settled = plan.is_some_and(|plan| plan.settles(door, ask)) &&
                 ask.planned(first_answers, door) &&
                 ask.settled(
                     &mut samples,
@@ -4615,6 +4627,7 @@ impl DoorsReader {
                 asks: [asks[0].clone(), asks[1].clone()],
                 read,
                 settled: [bid_settled, ask_settled],
+                two_lend: pool_plan.lenders.two_lend,
             });
         }
         Ok((reads, answered))
@@ -4679,8 +4692,11 @@ impl DoorsReader {
                 let whole = due(kept) || !found.size.is_zero() || door.prints || door.stock;
                 #[cfg(test)]
                 let whole = whole || self.every_size;
-                let ask =
-                    if whole { SideAsk::whole(sizes) } else { SideAsk::by_runs(sizes, &kept.runs) };
+                let ask = if whole {
+                    SideAsk::whole(sizes)
+                } else {
+                    SideAsk::by_runs(sizes, &kept.runs, kept.two_lend)
+                };
                 asks.push(AskedSide { ask, reach });
             }
         }
@@ -6034,19 +6050,15 @@ struct PoolQuotePlan {
 }
 
 impl PoolQuotePlan {
-    /// Whether the sizes that decide may stand for the others at `door` ([`SideAsk`]). Not where
-    /// a print, a stock's checks or a safety hook can refuse any size at any time, where the pool
-    /// may refuse one between two that it fills ([`StepsLenderScan::holes`]), nor where it names
-    /// no steps, or a lender is of a kind not known or didn't answer.
-    fn settles(&self, door: &OpenDoor) -> bool {
+    /// Whether the sizes that `ask` decides by may stand for the others at `door`. Not where a
+    /// print, a stock's checks or a safety hook can refuse any size at any time, where a lender
+    /// gives no loan under a least one, nor where the pool names no steps. Where two lenders of a
+    /// pair lend, only while each size is asked for its steps at every moment.
+    fn settles(&self, door: &OpenDoor, ask: &SideAsk) -> bool {
         let lends = !door.credit ||
             (door.step_mode.uses_step_plans() &&
-                !self.lenders.holes() &&
-                !self
-                    .lenders
-                    .reachable_kinds
-                    .iter()
-                    .any(|kind| matches!(kind, VenueKind::Unknown(_))));
+                !self.lenders.least_loan() &&
+                (!self.lenders.two_lend || ask.later.len() == ask.sizes.len()));
         lends && !door.prints && !door.stock && self.hooks == Some(0)
     }
 
@@ -6118,13 +6130,18 @@ impl StepsLenderScan {
             Some(&Some(step.kind))
     }
 
-    /// Whether the pool may refuse a size between two that it fills: where a lender gives no loan
-    /// under a least size (Lista's Moolah), or where two of one pair lend, as the first can hold
-    /// less room than its cash and caps say.
+    /// Whether a lender may give no loan under a least size: Lista's Moolah, and one of a kind not
+    /// known or that didn't answer.
+    fn least_loan(&self) -> bool {
+        self.reachable_kinds
+            .iter()
+            .any(|kind| matches!(kind, VenueKind::ListaMoolah | VenueKind::Unknown(_)))
+    }
+
+    /// Whether the pool may refuse a size between two that it fills: for a lender's least loan, or
+    /// where two of one pair lend, as the first can hold less room than its cash and caps say.
     fn holes(&self) -> bool {
-        self.two_lend ||
-            self.reachable_kinds
-                .contains(&VenueKind::ListaMoolah)
+        self.two_lend || self.least_loan()
     }
 
     /// What one swap adds to a transaction's gas limit on a pool that takes at most `steps` lender
@@ -7624,6 +7641,34 @@ mod tests {
         assert_eq!(over_both(after, after, Chain::Bsc, true), after);
     }
 
+    /// Beside a dearer lender's step Lista's payback in part and in full share one charge. A size
+    /// paid back in full at one moment and in part at the other isn't quoted, as Lista refuses the
+    /// sizes just under a whole payback. At a lender without a least loan it is.
+    #[rstest]
+    #[case::at_lista(VenueKind::ListaMoolah, false)]
+    #[case::at_morpho_blue(VenueKind::MorphoBlue, true)]
+    fn a_payback_in_full_at_one_moment_and_in_part_at_the_other(
+        #[case] kind: VenueKind,
+        #[case] quoted: bool,
+    ) {
+        let step = |op, kind, venue_id| StepDesc { op, kind, venue_id };
+        let sample = |op| {
+            let venus = step(StepOp::RepayPartial, VenueKind::VenusCore, 1);
+            ClassifiedSample {
+                output: U256::from(5u8),
+                path: FillPath::StepGas(1_365_000),
+                step_class: Some(StepGasClass::TwoStep(step(op, kind, 0), venus)),
+                unstable_step: false,
+            }
+        };
+        let (whole, part) = (sample(StepOp::RepayFullAndFree), sample(StepOp::RepayPartial));
+        for (here, there) in [(whole, part), (part, whole)] {
+            let both = over_both(here, there, Chain::Bsc, true);
+            assert_eq!(!both.unstable_step, quoted, "{both:?}");
+        }
+        assert!(!over_both(whole, whole, Chain::Bsc, true).unstable_step);
+    }
+
     /// A narrow gap is asked about its middle alone, a wide one at its ends and its thirds, and a
     /// poll takes whole gaps up to its most, a side's end before the others.
     #[test]
@@ -8072,6 +8117,13 @@ mod tests {
             assert!(!scan.incomplete);
             assert_eq!(scan.reachable_kinds, vec![VenueKind::from_u8(kind_code).unwrap()]);
         }
+        // One that may give no loan under a least size: Lista's Moolah and any kind not known.
+        for (kind, least_loan) in
+            [(1, false), (2, false), (4, false), (16, false), (3, true), (40, true)]
+        {
+            let alone = FakeLender { kind, ..lenders[0] };
+            assert_eq!(scan_of(&views_of_lenders(&[alone])).holes(), least_loan, "{kind}");
+        }
 
         for excluded in [LENDER_LIVE | LENDER_FENCED, LENDER_LIVE | LENDER_IN_BAD_DEBT, 0] {
             for kind in [0, 2, 3] {
@@ -8252,7 +8304,8 @@ mod tests {
         let stepped = (0..3)
             .filter(|&k| steps[k].is_some())
             .collect();
-        let ask = SideAsk { sizes, ends: vec![0, 1, 2], stepped, whole: false };
+        let all = vec![0, 1, 2];
+        let ask = SideAsk { sizes, ends: all.clone(), later: all, stepped, whole: false };
         let sample = |k: usize, path, step_class| {
             let output = U256::from(1u8);
             (
@@ -8272,6 +8325,31 @@ mod tests {
         if settles {
             assert_eq!(first, later);
         }
+    }
+
+    /// Where two lenders lend, the pool may refuse a size between two that it fills at a later
+    /// moment alone. Every size is asked then, and one refused is not settled.
+    #[test]
+    fn a_size_between_refused_later() {
+        let sizes: Vec<_> = (1u8..4).map(U256::from).collect();
+        let runs = [(sizes[0], sizes[2], true)];
+        let ask = SideAsk::by_runs(sizes, &runs, true);
+        assert_eq!((ask.ends.as_slice(), ask.later.as_slice()), (&[0, 2][..], &[0, 1, 2][..]));
+        let sample = ClassifiedSample {
+            output: U256::from(1u8),
+            path: Route,
+            step_class: READ,
+            unstable_step: false,
+        };
+        let mut first: Vec<_> = ask
+            .sizes
+            .iter()
+            .map(|&size| (size, Some(sample)))
+            .collect();
+        let mut later = first.clone();
+        assert!(ask.settled(&mut first, std::iter::once(&later), true));
+        later[1].1 = None;
+        assert!(!ask.settled(&mut first, std::iter::once(&later), true));
     }
 
     const READ: Option<StepGasClass> = Some(StepGasClass::OwnCoinsAfterLenderRead);

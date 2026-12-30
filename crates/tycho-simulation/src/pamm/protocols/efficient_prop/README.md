@@ -111,6 +111,10 @@ lenders' figures is charged, and Venus's where one of them is of a kind not know
 That can be up to 187,000 too little at a pool with Morpho Blue and Aave V3, and up to 540,000 with
 Venus beside Morpho Blue.
 
+A size within 1/128 under a loan can also be charged too much, where the pool read another lender of
+the pair that still holds collateral and is owed nothing: up to about 100,000 at a pool with Morpho
+Blue and Aave V3, and 510,000 with Venus beside Morpho Blue. No answer of the pool shows that.
+
 Where a pair has two markets of one lender the pool can read both, which may cost more than one such
 charge: no such pair was measured. Where the pool can use no lender on that side (`maxPoolSteps` 0)
 it reads none, and is charged as if by its own swap alone. After a loan was paid back and new loans
@@ -196,16 +200,18 @@ limit: with less gas the swap can fail.
   between them and charged the lower of their two figures.
 - Nothing is quoted where the number of steps changes, or where a size between them was left out as
   its number of steps or its charge changed within the book's life, or, on a pair with a Lista
-  lender or with two that lend, the lender of a step.
+  lender, one of an unknown kind or two that lend, the lender of a step, and at Lista the step
+  itself.
 - Lista's market leaves no loan under about 15 dollars. A pool can refuse a payback that would leave
   less: of a small loan, where the collateral left over doesn't cover the 15 dollars, or of any loan
   while the pool is stopped.
 - With two lenders that lend on one pair a pool can split a loan, refuse a larger one, and give one
   larger still from the second alone. Those last sizes can stay unquoted, where no size the feed
   asks falls among them.
-- On a pair with a Lista lender or two such lenders the sizes past a refused one are quoted where
-  they take another step, and nothing between two sizes with a refused one between them or of which
-  one takes another step. On any other pair a refused size ends the side.
+- On a pair with a Lista lender, one of an unknown kind or two lenders that lend, the sizes past a
+  refused one are quoted where they take another step, and nothing between two sizes with a refused
+  one between them or of which one takes another step. On any other pair a refused size ends the
+  side.
 - Nor is anything quoted between the end of the pool's own part and the first size past it.
 - Each poll that asks the doors asks up to 16 sizes in such gaps: of a wide gap its two ends and two
   sizes between them, of a narrow one two about its middle. The end of a side that borrows is one,
@@ -223,18 +229,21 @@ limit: with less gas the swap can fail.
   neighbouring sizes share it asks at a few of them: whether the pool pays all of that (the door's
   `quote`), a size's lender steps, and its quote at the later moments of the book's life.
   Those few are the ends of each run of sizes that the last poll saw paid in the same steps, and
-  every size it saw in no run. Where one of them answers otherwise than that rests on, or the door
-  another amount than the plan, the poll asks every size everything after them. Such a poll costs
-  both, about 145M gas at one moment and 250M at two by the reckoning below, as it doesn't search.
+  every size it saw in no run. Where two lenders of one pair lend, only the door's `quote` is asked
+  at the few: the pool can refuse a size between two that it fills, so the plan and the lender steps
+  are asked at every size and moment. Where an answer differs from what that rests on, or the door
+  names another amount than the plan, the poll asks every size everything after them. Such a poll
+  costs both, about 145M gas at one moment and 250M at two by the reckoning below, as it doesn't
+  search.
 - Every size is asked everything on a listing's first poll, on the one after a poll that had to ask
   every size after all without a search, and at the latest 10 s after the last poll that did. Such a
   poll first searches how far each side reaches. On the others the last poll's end stands for the
   search, and the sizes around it are asked. A side with no route is searched on every poll, unless
   its door reports the maker's whole depth.
 - On every poll every size is asked everything for a listing that reads a price print or trades a
-  tokenized stock, for a pool with a safety hook, a Lista lender, two lenders of one pair that lend,
-  a lender of an unknown kind or one that didn't answer, or no `swapSteps`, and where a side's route
-  ends more than a quarter under the next size refused.
+  tokenized stock, for a pool with a safety hook, a Lista lender, a lender of an unknown kind or one
+  that didn't answer, or no `swapSteps`, and where a side's route ends more than a quarter under the
+  next size refused.
 - A listing that doesn't borrow is asked the door's `quote` at each size at the poll's block, and at
   the later moments at the ends alone.
 - What a poll that asks every size everything makes, by how many moments it asks each size at:
@@ -259,9 +268,10 @@ limit: with less gas the swap can fail.
   goes past about 950,000 whole tokens is asked up to ten sizes more. The requests were counted on
   this module's test node.
 - The polls between ask less. On the test node a listing with one lender each way made 140 calls in
-  4 requests in place of 577 in 9 with two moments (Base, Arbitrum One and Robinhood Chain), and on
-  BNB Chain about half the requests, or fewer where its quotes carry to the block after. By the same
-  reckoning that is about 50M gas at one moment and 60M at two.
+  4 requests in place of 577 in 9 with two moments (Base, Arbitrum One and Robinhood Chain). On BNB
+  Chain it made about half the requests, or fewer where its quotes carry to the block after. By the
+  same reckoning that is about 50M gas at one moment and 60M at two. With two lenders each way it
+  made 324 calls in 6 requests, with two moments.
 - Each further listing of a pool takes the same gas again. A poll that takes longer than
   `poll_interval` is followed by the next one at once.
 - Beside others a listing is given half of `request_timeout`, a second by default, and all are asked

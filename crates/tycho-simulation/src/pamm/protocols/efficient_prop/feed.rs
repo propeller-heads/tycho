@@ -10384,26 +10384,33 @@ mod tests {
                         })
                 }
 
-                /// Whether a few sizes can stand for the others in state `k`: no pair has two
-                /// lenders that lend, or Lista's.
-                fn settles(&self, k: usize) -> bool {
-                    let flags = self.flags(k);
-                    let lending: Vec<_> = self
-                        .lenders
+                /// The lenders that lend in state `k`.
+                fn lending(&self, k: usize) -> Vec<&Lender> {
+                    self.lenders
                         .iter()
-                        .zip(flags)
+                        .zip(self.flags(k))
                         .filter(|(_, flags)| flags & 67 == 1)
                         .map(|(lender, _)| lender)
-                        .collect();
+                        .collect()
+                }
+
+                /// Whether a few sizes can stand for the others in state `k`: Lista's lends in
+                /// none.
+                fn settles(&self, k: usize) -> bool {
+                    self.lending(k)
+                        .iter()
+                        .all(|lender| lender.kind != 3)
+                }
+
+                /// Whether each pair has one lender at most that lends in state `k`.
+                fn lends_alone(&self, k: usize) -> bool {
                     (0..2).all(|pair| {
-                        lending
+                        self.lending(k)
                             .iter()
                             .filter(|lender| lender.pair == pair)
                             .count() <
                             2
-                    }) && lending
-                        .iter()
-                        .all(|lender| lender.kind != 3)
+                    })
                 }
 
                 /// `runs` as the pool answers them, each two steps with where the first ends.
@@ -10706,8 +10713,9 @@ mod tests {
             /// each change of the pool from the first poll on, the door read is the same whether
             /// every size is asked everything or not, and what it quotes past the pool's own
             /// tokens the case pays. Where one lender of each pair lends and nothing changes, the
-            /// first way asks fewer than half the sized plans, and fewer quotes. Two lenders of a
-            /// pair that lend, and Lista's, are always asked every size.
+            /// first way asks fewer than half the sized plans, and fewer quotes. Where two of a
+            /// pair lend it asks fewer quotes alone, and with Lista's every size of everything. The
+            /// cases go in four parts, side by side.
             #[rstest]
             #[case::a_word_stands(Chain::Base, false)]
             #[case::ethereum(Chain::Ethereum, true)]
@@ -10716,10 +10724,11 @@ mod tests {
             async fn the_sizes_that_decide_give_what_every_size_gives(
                 #[case] chain: Chain,
                 #[case] carry: bool,
+                #[values(0, 1, 2, 3)] part: usize,
             ) {
                 let Cases { mut cases } =
                     serde_json::from_str(include_str!("testdata/deciding.json")).unwrap();
-                assert_eq!(cases.len(), 28);
+                assert_eq!(cases.len(), 30);
                 // Where the loan grows as time passes, a size that pays it back whole at the read
                 // pays back a part of it later: each state's later moments are the next's.
                 let mut grows = cases
@@ -10737,7 +10746,7 @@ mod tests {
                     .name
                     .push_str(", within a read's life");
                 cases.push(grows);
-                for case in &cases {
+                for case in cases.iter().skip(part).step_by(4) {
                     let (few, base, later_from_ms) = polled(chain, carry).await;
                     // On Ethereum the next block has one time, and only a side that carries lives
                     // past it.
@@ -10765,10 +10774,12 @@ mod tests {
                                     });
                                 let quoted = !got.bid.is_empty() && !got.ask.is_empty();
                                 assert!(
-                                    if case.settles(k) {
+                                    if !case.settles(k) {
+                                        few == all
+                                    } else if case.lends_alone(k) {
                                         !quoted || (few[0] <= all[0] && 2 * few[1] < all[1])
                                     } else {
-                                        few == all
+                                        !quoted || (few[0] < all[0] && few[1] == all[1])
                                     },
                                     "{what}: {few:?} of {all:?}"
                                 );
@@ -12334,13 +12345,13 @@ mod tests {
 
         /// Whatever leaves two neighbouring sizes of a side without a price between them, the polls
         /// narrow it to about 1/128 of the size, or to three times what the door itself refuses
-        /// there, and hold it: at every kind of lender, whatever the pool owes, and again once its
-        /// own tokens and its debt have changed. The sizes above are quoted to the side's end, and
-        /// those past the debt never go once a poll found them.
+        /// there, and hold it: at every kind of lender, one not known among them, whatever the pool
+        /// owes, and again once its own tokens and its debt have changed. The sizes above are
+        /// quoted to the side's end, and those past the debt never go once a poll found them.
         #[rstest]
         #[tokio::test]
         async fn no_gap_stays_wide(
-            #[values(0, 1, 2, 3, 16)] kind: u8,
+            #[values(0, 1, 2, 3, 16, 40)] kind: u8,
             #[values(Owes::Nothing, Owes::ALoan, Owes::ALoanAndIsStopped)] pool: Owes,
             #[values(1, 2)] max_pool_steps: u8,
         ) {
@@ -12352,7 +12363,7 @@ mod tests {
         #[rstest]
         #[tokio::test]
         async fn no_gap_stays_wide_beside_a_venus_lender(
-            #[values(0, 1, 3, 16)] kind: u8,
+            #[values(0, 1, 3, 16, 40)] kind: u8,
             #[values(Owes::ALoanBehindVenus, Owes::ALoanBeforeVenus)] pool: Owes,
         ) {
             gaps_narrow(kind, pool, 2).await;
@@ -12368,8 +12379,8 @@ mod tests {
             // A stopped pool fills what pays its loan back, and nothing from its own tokens.
             let stopped = pool == Owes::ALoanAndIsStopped;
             let two_steps = max_pool_steps > 1 && !stopped;
-            let lender = VenueKind::from_u8(kind).unwrap();
-            let lista = lender == VenueKind::ListaMoolah;
+            let lender = VenueKind::from_u8(kind).unwrap_or(VenueKind::Unknown(kind));
+            let least_loan = matches!(lender, VenueKind::ListaMoolah | VenueKind::Unknown(_));
             let step = |op| StepDesc { op, kind: lender, venue_id: 0 };
             let venus = |op| StepDesc { op, kind: VenueKind::VenusCore, venue_id: 1 };
             let capability = StepCapability {
@@ -12434,7 +12445,8 @@ mod tests {
                 let lane = U256::from(lane);
                 listing.bid.custody_most = Some(lane);
                 listing.bid.credit_route = Some((lane, U256::from(2_980_000_000u64)));
-                listing.bid.refused = lista.then(|| (U256::from(refused.0), U256::from(refused.1)));
+                listing.bid.refused =
+                    least_loan.then(|| (U256::from(refused.0), U256::from(refused.1)));
                 listing
             };
             let milli = 1_000_000_000_000_000u128;
@@ -12473,7 +12485,7 @@ mod tests {
                     }
                     let gaps = side.gaps();
                     let mut ends = if stopped { vec![] } else { vec![lane, own] };
-                    if owes && (lista || (two_steps && !behind)) {
+                    if owes && (least_loan || (two_steps && !behind)) {
                         ends.push(debt);
                     }
                     if behind {
@@ -12488,7 +12500,7 @@ mod tests {
                         );
                     }
                     for (low, high) in gaps {
-                        let refuses = lista && {
+                        let refuses = least_loan && {
                             let from = if owes { debt - strip } else { own };
                             low <= U256::from(from) && U256::from(from + strip) <= high
                         };
@@ -13271,29 +13283,36 @@ mod tests {
             check_two_sides(listing, false, Some(charge), Some(charge), limit).await;
         }
 
-        /// What a poll asks of a pool whose listings borrow, each at two lenders of its own pair
+        /// What a poll asks of a pool whose listings borrow, each at one lender or two each way
         /// among all the pool's, once the gaps between its sizes are narrowed: `aggregate3`'s
         /// calls, the `eth_call`s that hold them, storage words and requests. Each listing is asked
         /// in requests of its own. A poll that asks every size everything makes 577 calls in 9
         /// requests for the first.
         #[rstest]
-        #[case::one(1, false, [140, 5, 8, 4])]
-        #[case::ten(10, false, [1_488, 51, 71, 31])]
-        #[case::ten_of_one_pool(10, true, [1_488, 51, 71, 31])]
+        #[case::one(1, 1, false, [140, 5, 8, 4])]
+        #[case::one_with_two_lenders_each_way(1, 2, false, [324, 10, 8, 6])]
+        #[case::ten(10, 1, false, [1_488, 51, 71, 31])]
+        #[case::ten_of_one_pool(10, 1, true, [1_488, 51, 71, 31])]
         #[tokio::test]
         async fn what_a_poll_costs_by_the_listings_that_borrow(
             #[case] listings: u8,
+            #[case] each_way: u8,
             #[case] one_pool: bool,
             #[case] asks: [usize; 4],
         ) {
             let lenders: Vec<_> = (1..=listings)
                 .flat_map(|quote| {
-                    [(0, quote), (quote, 0)].map(|tokens| FakeLender {
-                        tokens,
-                        pair: 2 * (quote - 1) + u8::from(tokens.0 != 0),
-                        ..FakeLender::of(quote % 2)
+                    [(0, quote), (quote, 0)].map(|tokens| {
+                        (0..each_way).map(move |next| FakeLender {
+                            tokens,
+                            pair: 2 * (quote - 1) + u8::from(tokens.0 != 0),
+                            // Live, and it lends.
+                            flags: 5,
+                            ..FakeLender::of((quote + next) % 2)
+                        })
                     })
                 })
+                .flatten()
                 .collect();
             let node = FakeNode::new(
                 (1..=listings)
@@ -13309,13 +13328,13 @@ mod tests {
                         for ask in [false, true] {
                             let side = steps_on(&mut listing, ask);
                             side.capability = StepCapability {
-                                multi_lender_pair: false,
+                                multi_lender_pair: each_way > 1,
                                 two_way_cross: true,
                                 max_pool_steps: 2,
                             };
                             let step = side.step1.as_mut().unwrap();
                             step.kind = VenueKind::from_u8(quote % 2).unwrap();
-                            step.venue_id = 2 * (quote - 1) + u8::from(ask);
+                            step.venue_id = each_way * (2 * (quote - 1) + u8::from(ask));
                         }
                         listing
                     })
