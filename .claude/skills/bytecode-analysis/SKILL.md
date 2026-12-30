@@ -122,7 +122,7 @@ Both are written also for code that has no list because only its writers matter.
    cargo run --release --bin protocol-testing -- range --package <package> --chain <chain> --coverage <run>/<chain>.coverage.json
    ```
 
-2. Write the lists again into an empty directory, with the coverage file of the chain:
+2. Empty the directory of the lists, then write them again, once per chain with its coverage file:
 
    ```bash
    uv run --script .claude/skills/bytecode-analysis/scripts/analyse.py \

@@ -99,7 +99,8 @@ Spawn a subagent (fresh context) with everything the scope research got, `RUN/SP
 executor with its fork tests, and `.claude/skills/bytecode-analysis/SKILL.md`. It answers the
 questions of the full pass in `RUN/SPEC.md`, corrects what the executor showed to be wrong, and
 writes the static lists under `RUN/bytecode/` (questionnaire § 7a). It may write fork setup scripts
-under `RUN/fork/`; it edits no repository code.
+under `RUN/fork/`. The only file it writes in TREE is the declaration file of the lists,
+`protocols/testing/bytecode/<protocol_system>.yaml`, with `examples` and `excluded`. Commit it.
 
 Then spawn a second fresh subagent to break the spec: give it `SPEC.md`, the same knowledge
 sections and the executor's fork tests, and ask it to rerun the evidence of every critical claim and
@@ -171,16 +172,23 @@ previous one is done:
      when the protocol is new and has its own executor. A fork follows the protocol it forks: strict
      if that protocol's test yamls are strict, legacy (no `harness` key) if they are not. For
      example, a Uniswap V3 fork stays legacy as long as `ethereum-uniswap-v3`'s test is. Record the
-     mode and the reason in NOTES.md.
+     mode and the reason in NOTES.md. The layer also completes the declaration file of § 5, under
+     the name DESIGN.md gives the `protocol_system`, and closes the bytecode check (step 2).
 
    When the executor has to change, repeat its fork tests, regenerate its fixture and write the
    static lists again (§ 5).
 2. Run the layer's checks until they pass: the format, lint, build and test commands of the CI
    workflows (`.github/workflows/`), narrowed to the touched crates, contracts and Substreams
    packages (their wasm build included), and at the indexing layer the protocol-testing range run on
-   the spec's test range, with execution on (`protocols/testing/README.md`). That run is the first
-   check of all layers together: fix a failure in the layer that causes it, and rerun that layer's
-   checks too. Commit.
+   the spec's test range, with execution on (`protocols/testing/README.md`) and with `--coverage`.
+   That run is the first check of all layers together: fix a failure in the layer that causes it,
+   and rerun that layer's checks too. Then write the static lists again from its coverage file and
+   run `check.py` (`.claude/skills/bytecode-analysis/SKILL.md` § Coverage and the check). Close what
+   it leaves open in this order: a test case that executes the edge (for a guard's reverting edge
+   that is only the swap past a `hard` limit in strict mode), a `tracked` or `constant` decision
+   where its mechanical check holds, and `accepted` with a reason only for what is left. An
+   integration without a range run gets the lists and the declaration file, and the check reports
+   its coverage as not measured. Commit.
 3. Run `/tycho-review <layer base>..integrate/<slug> --spec RUN/DESIGN.md`, where `<layer base>` is
    the commit the layer started from (record it in NOTES.md). Tell the review which layer the range
    holds, so that it does not report later layers as missing, and to run the contract checks of
@@ -224,20 +232,14 @@ Show the person each hit, with its reason. A hit that only carries out what they
 1. `git fetch origin main`, rebase TREE on `origin/main` if it moved, and rerun the checks of every
    layer except the range run, which is the next step.
 2. The full protocol-testing range run passes on the spec's test range, with execution on (no
-   `skip_execution`: the executor is in `EXECUTOR_MAPPING` with its runtime-bytecode fixture).
+   `skip_execution`: the executor is in `EXECUTOR_MAPPING` with its runtime-bytecode fixture) and
+   with `--coverage`.
 3. Every proxy in SPEC.md still points at the implementation the spec recorded.
-4. Branch coverage, when the integration has a range run
-   (`.claude/skills/bytecode-analysis/SKILL.md` § Coverage and the check): repeat the range run with
-   `--coverage`, write the static lists again from its coverage file, and write
-   `protocols/testing/bytecode/<protocol_system>.yaml`. Close what `check.py` leaves open in this
-   order: a test case that executes the edge (for a guard's reverting edge that is only the swap
-   past a `hard` limit in strict mode), a `tracked` or `constant` decision where its
-   mechanical check holds, and `accepted` with a reason only for what is left. Then spawn a fresh
-   subagent with the check's summary, the lists, `.claude/skills/bytecode-analysis/formats.md` and
-   SPEC.md, and ask it to refute each `accepted` reason and each exclusion with evidence; a refuted
-   one goes back to a test case or to the person.
-   An integration without a range run gets the lists and the declaration file, and the check reports
-   its coverage as not measured.
+4. The bytecode check is closed: write the static lists again, from the coverage file of that run
+   when there is one, and run `check.py`. Then spawn a fresh subagent with the check's summary, the
+   lists, `.claude/skills/bytecode-analysis/formats.md` and SPEC.md, and ask it to refute each
+   `accepted` reason and each exclusion with evidence; a refuted one goes back to a test case or to
+   the person.
 5. A fresh `/tycho-review integrate/<slug> --spec RUN/DESIGN.md` of the whole branch, from a context
    that has not seen the build. A blocking finding sends its layer back to § 8.
 
