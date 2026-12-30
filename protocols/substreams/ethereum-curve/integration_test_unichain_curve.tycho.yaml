@@ -3,7 +3,8 @@
 # debug_storageRangeAt with null. The indexer needs that method to initialize the factory below, and
 # DCI needs it for the wstETH oracle of the tested pool. To run it again, set dci_enabled=false in
 # unichain-curve.yaml, list the factory's storage slots as integration_test_base_curve.tycho.yaml
-# does, and test a pool that needs no DCI.
+# does, test a pool that needs no DCI, and put ("unichain-curve", "ethereum-curve") back in
+# CLONE_TO_BASE_PROTOCOL: the runner, CI and local runs alike, finds this file through that entry.
 substreams_yaml_path: ./unichain-curve.yaml
 protocol_system: "vm:curve"
 module_name: "map_protocol_changes"

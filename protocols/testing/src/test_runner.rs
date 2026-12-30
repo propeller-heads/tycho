@@ -432,7 +432,7 @@ impl TestRunner {
             AdapterContractBuilder::new(evm_path.to_string_lossy().to_string());
 
         // Calculate config file path based on protocol. Clone protocols use their full name
-        // in the integration test filename (e.g. integration_test_unichain_curve.tycho.yaml).
+        // in the integration test filename (e.g. integration_test_base_curve.tycho.yaml).
         let config_file_name = if protocol != base_protocol {
             format!("integration_test_{}.tycho.yaml", protocol.replace('-', "_"))
         } else {
