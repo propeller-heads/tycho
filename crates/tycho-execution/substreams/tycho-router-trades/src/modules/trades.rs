@@ -2,7 +2,7 @@
 use anyhow::Result;
 use substreams::{prelude::*, scalar::BigInt, store::StoreGetString};
 use substreams_ethereum::{
-    pb::eth::v2::{Block, Call, TransactionTrace},
+    pb::eth::v2::{Block, Call, CallType, TransactionTrace},
     Event,
 };
 
@@ -43,7 +43,12 @@ pub fn map_trades(params: String, block: Block, fee_store: StoreGetString) -> Re
                 continue;
             };
             let swap = match decoded {
-                Ok(swap) => swap,
+                Ok(mut swap) => {
+                    if swap.watermark.is_empty() {
+                        swap.watermark = wrapper_watermark(&params, router.version, tx, call);
+                    }
+                    swap
+                }
                 Err(err) => {
                     errors.push(call_error(
                         &params.chain,
@@ -75,6 +80,50 @@ pub fn map_trades(params: String, block: Block, fee_store: StoreGetString) -> Re
         }
     }
     Ok(Trades { trades, errors })
+}
+
+/// The watermark on the swap call into the contract that made router call `call`, or empty.
+///
+/// A wrapper (InBlock) takes the router's swap ABI and calls the router with calldata it
+/// rebuilds, so the bytes its caller appended never reach the router. They are on the enclosing
+/// call into the wrapper: the nearest ancestor frame that targets the router's caller, reached
+/// only through the delegatecalls that caller runs its implementation in. That call counts only if
+/// it decodes as a swap of the router's own ABI, which is what makes its caller a wrapper; no list
+/// of wrappers is needed. Any other frame on the way up ends the search, so a sibling swap, an
+/// unrelated branch or a transaction-wide guess never lends a watermark.
+fn wrapper_watermark(
+    params: &Params,
+    version: RouterVersion,
+    tx: &TransactionTrace,
+    call: &Call,
+) -> Vec<u8> {
+    let wrapper = &call.caller;
+    // A router's own swap call is a trade in its own right, with its own watermark.
+    if params.router(wrapper).is_some() {
+        return Vec::new();
+    }
+    let mut parent = call.parent_index;
+    // Each step goes one frame up, so the depth bounds the walk.
+    for _ in 0..call.depth {
+        let Some(frame) = tx
+            .calls
+            .iter()
+            .find(|c| c.index == parent)
+        else {
+            break;
+        };
+        if frame.call_type == CallType::Delegate as i32 && &frame.caller == wrapper {
+            parent = frame.parent_index;
+            continue;
+        }
+        if frame.call_type == CallType::Call as i32 && &frame.address == wrapper {
+            if let Some(Ok(swap)) = decode::decode_swap_call(version, frame) {
+                return swap.watermark;
+            }
+        }
+        break;
+    }
+    Vec::new()
 }
 
 struct TradeDecodeError {
@@ -381,6 +430,194 @@ fn resolve_fee_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ROUTER: [u8; 20] = [0x22; 20];
+    const WRAPPER: [u8; 20] = [0x55; 20];
+    const WRAPPER_IMPL: [u8; 20] = [0x66; 20];
+    const ACCOUNT: [u8; 20] = [0x77; 20];
+
+    /// Calldata the encoder tests wrote with the V3.1 router ABI.
+    fn fixture(name: &str) -> Vec<u8> {
+        let path =
+            format!("{}/../../contracts/test/assets/calldata/{name}", env!("CARGO_MANIFEST_DIR"));
+        hex::decode(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .trim(),
+        )
+        .unwrap()
+    }
+
+    /// A `splitSwapPermit2` into the wrapper, with `mark` appended.
+    fn wrapper_input(mark: &[u8]) -> Vec<u8> {
+        let mut input = fixture("test_split_swap_strategy_encoder");
+        input.extend_from_slice(mark);
+        input
+    }
+
+    /// The `splitSwap` the wrapper makes, rebuilt without any trailing bytes.
+    fn router_input() -> Vec<u8> {
+        fixture("test_split_swap_strategy_with_fees")
+    }
+
+    fn frame(
+        index: u32,
+        parent_index: u32,
+        depth: u32,
+        call_type: CallType,
+        caller: [u8; 20],
+        address: [u8; 20],
+        input: Vec<u8>,
+    ) -> Call {
+        Call {
+            index,
+            parent_index,
+            depth,
+            call_type: call_type as i32,
+            caller: caller.to_vec(),
+            address: address.to_vec(),
+            input,
+            ..Default::default()
+        }
+    }
+
+    fn params() -> Params {
+        Params::parse(&format!("chain=ethereum&routers=0x{}:v3_1", hex::encode(ROUTER))).unwrap()
+    }
+
+    /// The shape InBlock has on chain: account -> wrapper (proxy) -> delegatecall into its
+    /// implementation -> router, with the router call made in the proxy's context.
+    fn wrapped(mark: &[u8]) -> TransactionTrace {
+        TransactionTrace {
+            calls: vec![
+                frame(1, 0, 0, CallType::Call, ACCOUNT, ACCOUNT, Vec::new()),
+                frame(2, 1, 1, CallType::Call, ACCOUNT, WRAPPER, wrapper_input(mark)),
+                frame(3, 2, 2, CallType::Delegate, WRAPPER, WRAPPER_IMPL, wrapper_input(mark)),
+                frame(4, 3, 3, CallType::Call, WRAPPER, ROUTER, router_input()),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn router_call(tx: &TransactionTrace, index: u32) -> &Call {
+        tx.calls
+            .iter()
+            .find(|c| c.index == index)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_wrapped_router_call_takes_the_watermark_of_the_call_into_the_wrapper() {
+        let tx = wrapped(b"propeller/example");
+        let watermark = wrapper_watermark(&params(), RouterVersion::V3_1, &tx, router_call(&tx, 4));
+        assert_eq!(watermark, b"propeller/example".to_vec());
+    }
+
+    #[test]
+    fn the_wrapper_call_must_carry_one() {
+        let tx = wrapped(b"");
+        assert!(
+            wrapper_watermark(&params(), RouterVersion::V3_1, &tx, router_call(&tx, 4)).is_empty()
+        );
+    }
+
+    #[test]
+    fn a_wrapper_call_that_does_not_decode_lends_nothing() {
+        let mut tx = wrapped(b"propeller/example");
+        tx.calls[1].input.truncate(100);
+        assert!(
+            wrapper_watermark(&params(), RouterVersion::V3_1, &tx, router_call(&tx, 4)).is_empty()
+        );
+    }
+
+    /// A contract called with its own ABI (a settlement, an aggregator, a smart account) is not
+    /// a wrapper, whatever bytes trail its calldata.
+    #[test]
+    fn a_caller_not_called_with_the_router_abi_lends_nothing() {
+        let mut tx = wrapped(b"");
+        let mut own_abi = hex::decode("a9059cbb").unwrap();
+        own_abi.extend_from_slice(&[0u8; 64]);
+        own_abi.extend_from_slice(b"propeller/example");
+        tx.calls[1].input = own_abi.clone();
+        tx.calls[2].input = own_abi;
+        assert!(
+            wrapper_watermark(&params(), RouterVersion::V3_1, &tx, router_call(&tx, 4)).is_empty()
+        );
+    }
+
+    /// A router calling a router: the outer call is a trade of its own and keeps its watermark.
+    #[test]
+    fn a_router_as_caller_lends_nothing() {
+        let tx = wrapped(b"propeller/example");
+        let both = Params::parse(&format!(
+            "chain=ethereum&routers=0x{}:v3_1,0x{}:v3_1",
+            hex::encode(ROUTER),
+            hex::encode(WRAPPER)
+        ))
+        .unwrap();
+        assert!(wrapper_watermark(&both, RouterVersion::V3_1, &tx, router_call(&tx, 4)).is_empty());
+    }
+
+    /// Two wrapped swaps in one batch, each under its own call into the wrapper: each router call
+    /// takes the watermark of its own ancestor, never its sibling's.
+    #[test]
+    fn sibling_swaps_keep_their_own_watermarks() {
+        let tx = TransactionTrace {
+            calls: vec![
+                frame(1, 0, 0, CallType::Call, ACCOUNT, ACCOUNT, Vec::new()),
+                frame(2, 1, 1, CallType::Call, ACCOUNT, WRAPPER, wrapper_input(b"propeller/first")),
+                frame(3, 2, 2, CallType::Call, WRAPPER, ROUTER, router_input()),
+                frame(
+                    4,
+                    1,
+                    1,
+                    CallType::Call,
+                    ACCOUNT,
+                    WRAPPER,
+                    wrapper_input(b"propeller/second"),
+                ),
+                frame(5, 4, 2, CallType::Call, WRAPPER, ROUTER, router_input()),
+            ],
+            ..Default::default()
+        };
+        let p = params();
+        assert_eq!(
+            wrapper_watermark(&p, RouterVersion::V3_1, &tx, router_call(&tx, 3)),
+            b"propeller/first".to_vec()
+        );
+        assert_eq!(
+            wrapper_watermark(&p, RouterVersion::V3_1, &tx, router_call(&tx, 5)),
+            b"propeller/second".to_vec()
+        );
+    }
+
+    /// A frame between the wrapper call and the router call that is not the wrapper's own
+    /// delegatecall ends the search: the router call is then not the wrapper call's swap.
+    #[test]
+    fn an_unrelated_frame_in_between_ends_the_search() {
+        const OTHER: [u8; 20] = [0x88; 20];
+        let tx = TransactionTrace {
+            calls: vec![
+                frame(1, 0, 0, CallType::Call, ACCOUNT, ACCOUNT, Vec::new()),
+                frame(
+                    2,
+                    1,
+                    1,
+                    CallType::Call,
+                    ACCOUNT,
+                    WRAPPER,
+                    wrapper_input(b"propeller/example"),
+                ),
+                frame(3, 2, 2, CallType::Call, WRAPPER, OTHER, Vec::new()),
+                frame(4, 3, 3, CallType::Delegate, OTHER, WRAPPER_IMPL, Vec::new()),
+                frame(5, 4, 4, CallType::Call, WRAPPER, ROUTER, router_input()),
+            ],
+            ..Default::default()
+        };
+        assert!(
+            wrapper_watermark(&params(), RouterVersion::V3_1, &tx, router_call(&tx, 5)).is_empty()
+        );
+    }
 
     #[test]
     fn without_a_pair_fee_the_fee_on_output_stands() {
