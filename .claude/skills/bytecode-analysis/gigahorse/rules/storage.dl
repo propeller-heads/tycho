@@ -13,7 +13,8 @@
 // More ways to compute a slot than Gigahorse's model has, as facts of its own relation.
 
 // An element of a fixed array of 256 elements or more: a constant slot plus an index that the code compares with the
-// array's size and reverts on. The model has the same rule for smaller sizes. A constant index is left out: the
+// array's size and reverts on. For smaller sizes Gigahorse has this rule in clientlib/storage_modeling/data_structures.dl,
+// with the limit in `VarLessThanSmallNumber` of clientlib/casts_shifts.dl. A constant index is left out: the
 // decompiler shares one variable per constant, so the bound would reach every other use of it.
 Variable_StorageIndex(slot, $StaticArrayAccessIndex($ConstantIndex(base), @hex_to_number(size), index)) :-
   Variable_StorageIndex(baseVar, $ConstantIndex(base)),
