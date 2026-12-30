@@ -41,4 +41,7 @@ excluded:
     "0xc4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4": traded token
 examples:
   base:
-    - { code: "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", call: 0x4d2, target: none }
+    calls:
+      - code: "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
+        call: 0x4d2
+        target: none

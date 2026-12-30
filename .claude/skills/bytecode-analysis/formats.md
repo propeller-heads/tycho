@@ -262,8 +262,11 @@ can be accepted when at none of its sites the value goes anywhere but into that 
 
 ```yaml
 slot(0x6):
-  tracked: { "[0:19]": attribute:sqrt_price_x96, "[20:22]": attribute:tick }
-  accepted: { "[0:31]": only written back around the changed bytes }
+  tracked:
+    "[0:19]": attribute:sqrt_price_x96
+    "[20:22]": attribute:tick
+  accepted:
+    "[0:31]": only written back around the changed bytes
 ```
 
 A key of `writers` is the function's signature, or its selector when the signature is not known, or
@@ -275,16 +278,25 @@ excluded or a contract of the harness, such as the router. The summary lists tho
 Quote addresses, selectors and the pcs of `calls`: YAML reads them as numbers otherwise.
 
 `examples` and `excluded` are the parts that `analyse.py --declaration` reads, so a file with these
-two is enough for an analysis without a protocol system. In an example, `code` and `call` are the
-contract and the pc of the call, as the command prints them. `key` is the entry key of the call's
-input, needed when the list's `selector` is null. `target: none` says that the call is not made in
-what is analysed. An example is one address the call can have, not all of them:
+two is enough for an analysis without a protocol system. An example is one address a call can have,
+not all of them. Under `transactions` are hashes, and every call these made is an example. Under
+`calls` are single ones, for what no transaction shows: `code` and `call` are the contract and the pc
+of the call, as the command prints them. `key` is the entry key of the call's input, needed when the
+list's `selector` is null. `target: none` says that the call is not made in what is analysed.
 
 ```yaml
 examples:
   base:
-    - { code: "0x…", call: 0x4d2, target: "0x…", key: "0x022c0d9f" }
-    - { code: "0x…", call: 0x162e, target: none }
+    transactions:
+      - "0x…"
+    calls:
+      - code: "0x…"
+        call: 0x4d2
+        target: "0x…"
+        key: "0x022c0d9f"
+      - code: "0x…"
+        call: 0x162e
+        target: none
 ```
 
 A panic is exempt when it says nothing about the swap: memory allocation (0x41), enum conversion

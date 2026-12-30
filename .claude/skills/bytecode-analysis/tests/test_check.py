@@ -721,7 +721,7 @@ class CallTest(CheckCase):
                               f"traced call shows one; {UNDER_CALLS}")
 
     def test_reason_for_a_call_whose_targets_are_known(self):
-        self.declare("    calls:\n", '    calls:\n      "0x32": calls the pool\n')
+        self.declare('      "0x3c":', '      "0x32": calls the pool\n      "0x3c":')
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         self.assertIn("- `call:0x32`: the decision is not needed, every target of the call is declared or excluded",

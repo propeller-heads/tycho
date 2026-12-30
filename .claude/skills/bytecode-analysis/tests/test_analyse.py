@@ -1017,21 +1017,34 @@ class Examples(unittest.TestCase):
             return analyse.read_declaration(path, "base")
 
     def test_only_the_chain_is_read(self):
-        examples, excluded = self.load(
-            f'examples:\n  base:\n'
-            f'    - {{ code: "{self.A}", call: 0x211, target: "{self.B}", key: "0x022c0d9f" }}\n'
-            f'    - {{ code: "{self.A}", call: 0x212, target: none }}\n'
-            f'  ethereum:\n    - {{ code: "{self.A}", call: 14, target: "{self.B}" }}\n'
+        swap, other_swap = "0x" + "1" * 64, "0x" + "2" * 64
+        examples, transactions, excluded = self.load(
+            f'examples:\n  base:\n    transactions: ["{swap}"]\n    calls:\n'
+            f'      - {{ code: "{self.A}", call: 0x211, target: "{self.B}", key: "0x022c0d9f" }}\n'
+            f'      - {{ code: "{self.A}", call: 0x212, target: none }}\n'
+            f'  ethereum:\n    transactions: ["{other_swap}"]\n    calls:\n'
+            f'      - {{ code: "{self.A}", call: 14, target: "{self.B}" }}\n'
             f'excluded:\n  base:\n    "{self.B}": token\n  ethereum:\n    "{self.A}": token\n')
         self.assertEqual(examples, {(self.A, "0x211"): {analyse.Example(self.B, "0x022c0d9f", "example")},
                                     (self.A, "0x212"): {analyse.Example("none", None, "example")}})
+        self.assertEqual(transactions, [swap])
         self.assertEqual(excluded, {self.B})
 
     def test_malformed_example_is_an_error(self):
         for entry in ('{ code: "0x12", call: 1, target: none }', '{ call: 1, target: none }',
                       f'{{ code: "{self.A}", call: 1, target: none, selector: "0x022c0d9f" }}'):
             with self.subTest(entry), self.assertRaises(SystemExit):
-                self.load(f"examples:\n  base:\n    - {entry}\n")
+                self.load(f"examples:\n  base:\n    calls:\n      - {entry}\n")
+
+    def test_malformed_transaction_is_an_error(self):
+        # Without quotes, YAML reads the hash as a number.
+        for transaction in ('"0x12"', "0x" + "1" * 64):
+            with self.subTest(transaction), self.assertRaisesRegex(SystemExit, "hash of a transaction in quotes"):
+                self.load(f"examples:\n  base:\n    transactions: [{transaction}]\n")
+
+    def test_unknown_kind_of_example_is_an_error(self):
+        with self.assertRaisesRegex(SystemExit, "unknown field call in the examples of base"):
+            self.load("examples:\n  base:\n    call: []\n")
 
     def coverage(self, chain: str):
         with tempfile.TemporaryDirectory() as directory:

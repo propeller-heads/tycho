@@ -48,23 +48,25 @@ uv run --script .claude/skills/bytecode-analysis/scripts/analyse.py \
 This writes one list per contract a call can reach, and `<chain>-call-tree.txt`. When the
 command cannot find the target of a call, it does not analyse the called contract or anything that
 contract calls. It then exits with 1 and prints the call. The first run normally ends this way,
-because the executor takes the venue's address from the swap data. Add what is missing and repeat
-the command until it exits with 0:
+because the executor takes the venue's address from the swap data. Add examples of the calls to the
+declaration file (`formats.md` § Declaration file), pass it with `--declaration`, and repeat the
+command until it exits with 0. Real swaps show the calls inside the venue. The call of our executor,
+and any other that no past transaction makes, needs an entry of its own, with the code address and
+pc the command printed:
 
-- For a call of our executor, and any other that no past transaction makes, write an entry with a
-  real pool under `examples` in the declaration file, with the code address and pc the command
-  printed, and pass the file with `--declaration`:
-
-  ```yaml
-  examples:
-    base:
-      - { code: "<EXECUTOR_ADDRESS>", call: 0x1d9, target: "0x<pool>" }
-  excluded:
-    base:
-      "0x<token>": traded token, the swap only needs its transfers
-  ```
-
-- For the calls inside the venue, pass real swaps with `--transaction <hash>`.
+```yaml
+examples:
+  base:
+    transactions:
+      - "0x<a swap of the venue, through any router>"
+    calls:
+      - code: "<EXECUTOR_ADDRESS>"
+        call: 0x1d9
+        target: "0x<pool>"
+excluded:
+  base:
+    "0x<token>": traded token, the swap only needs its transfers
+```
 
 The examples decide what is analysed, and nothing reports a contract that none of them reaches.
 Make sure that together they cover every contract the integration can swap through: each factory,

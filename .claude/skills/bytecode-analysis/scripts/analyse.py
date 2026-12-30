@@ -14,7 +14,7 @@ has the calls.
 
 usage:
   analyse.py --chain <chain> --address <0x…> [--block <n>] --out <dir> [--code <file with hex runtime bytecode>]
-             [--declaration <file>] [--transaction <hash>]... [--coverage <file>]
+             [--declaration <file>] [--coverage <file>]
 
 `--address` is the executor. It is entered as the router does: `swap` and `handleCallback` run on
 the router's storage, `handleCallback` whenever a contract calls the router back. The router's own
@@ -28,9 +28,9 @@ same state. `--code` gives the executor's code. Code that the coverage file hold
 A call's target that is a constant of the code is followed, and so is one read from a storage slot,
 with the value the slot holds. A call to the caller goes to the contracts found to call the function.
 Any other target needs an example, which can come from
-  - `--transaction`: the calls a transaction made (the RPC has to support `debug_traceTransaction`);
   - `--coverage`: the calls a range run made, from the coverage file of the chain;
-  - `--declaration`: the entries of `examples` in the declaration file.
+  - `--declaration`: `examples` in the declaration file, single calls and transactions, whose calls are
+    traced (the RPC has to support `debug_traceTransaction`).
 An example adds to what is found without it. `excluded` in the declaration file names the contracts
 that are not entered. `formats.md` defines both files. The calls that lack an example are printed at
 the end, and the exit code is 1.
@@ -120,6 +120,7 @@ CONTAINER_TIMEOUT = 2 * ANALYSIS_TIMEOUT + 60
 COMPILE_TIMEOUT = 1800
 
 KEY = re.compile(r"0x[0-9a-f]{8}|empty")
+TRANSACTION = re.compile(r"0x[0-9a-f]{64}")
 ADDRESS = re.compile(r"0x[0-9a-f]{40}")
 ROUTERS = Path(__file__).resolve().parents[4] / "crates" / "tycho-execution" / "config" / "router_addresses.json"
 # The functions of an executor by how the router (`Dispatcher.sol`) uses them. With DELEGATECALL:
@@ -614,12 +615,19 @@ class Contract:
         return set(self.entered)
 
 
-def read_declaration(path: Path, chain: str) -> tuple[dict[tuple[str, str], set[Example]], set[str]]:
-    """The examples of the chain by code address and pc, and the excluded addresses."""
+def read_declaration(path: Path, chain: str) -> tuple[dict[tuple[str, str], set[Example]], list[str], set[str]]:
+    """The example calls of the chain by code address and pc, its example transactions and the excluded addresses."""
     try:
         root = yaml.safe_load(path.read_text()) or {}
         examples = collections.defaultdict(set)
-        for entry in (root.get("examples") or {}).get(chain) or []:
+        given = (root.get("examples") or {}).get(chain) or {}
+        if unknown := given.keys() - {"transactions", "calls"}:
+            raise ValueError(f"unknown field {', '.join(sorted(unknown))} in the examples of {chain}")
+        transactions = given.get("transactions") or []
+        for transaction in transactions:
+            if not isinstance(transaction, str) or not TRANSACTION.fullmatch(transaction.lower()):
+                raise ValueError(f"expected the hash of a transaction in quotes, found {transaction!r}")
+        for entry in given.get("calls") or []:
             if unknown := entry.keys() - {"code", "call", "target", "key"}:
                 raise ValueError(f"unknown field {', '.join(sorted(unknown))} in an example")
             key = entry.get("key")
@@ -632,7 +640,7 @@ def read_declaration(path: Path, chain: str) -> tuple[dict[tuple[str, str], set[
         excluded = {address.lower() for address in (root.get("excluded") or {}).get(chain) or {}}
     except (OSError, yaml.YAMLError, KeyError, ValueError, AttributeError, TypeError) as e:
         fail(f"{path}: {type(e).__name__}: {e}")
-    return examples, excluded
+    return examples, transactions, excluded
 
 
 def traced_calls(chain: str, transaction: str) -> dict[tuple[str, str], set[Example]]:
@@ -912,7 +920,6 @@ def main() -> None:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--code", type=Path)
     parser.add_argument("--declaration", type=Path)
-    parser.add_argument("--transaction", action="append", default=[])
     parser.add_argument("--coverage", type=Path)
     args = parser.parse_args()
 
@@ -925,9 +932,10 @@ def main() -> None:
     if not router:
         fail(f"{ROUTERS} has no router on {args.chain}")
 
-    examples, excluded = read_declaration(args.declaration, args.chain) if args.declaration else ({}, set())
+    examples, transactions, excluded = \
+        read_declaration(args.declaration, args.chain) if args.declaration else ({}, [], set())
     executed, codes = read_coverage(args.coverage, args.chain) if args.coverage else ({}, {})
-    for found in (executed, *(traced_calls(args.chain, transaction) for transaction in args.transaction)):
+    for found in (executed, *(traced_calls(args.chain, transaction) for transaction in transactions)):
         for place, calls_made in found.items():
             examples[place] = examples.get(place, set()) | calls_made
     if args.code:
@@ -953,10 +961,10 @@ def main() -> None:
     print(path)
     problems = [f"{contract}: {why}" for contract, why in sorted(tree.failed.items())]
     if tree.missing:
-        problems.append("the targets of the calls below are not known. Find real swaps of the venue, through any "
-                        "router, and pass each with --transaction <hash>. For a call that no such swap makes, "
-                        "such as the executor's call to the pool, add an entry to `examples` in the "
-                        "declaration file (formats.md) and pass it with --declaration.\n  "
+        problems.append("the targets of the calls below are not known. Add examples to the declaration file "
+                        "(formats.md) and pass it with --declaration: under `transactions` real swaps of the venue, "
+                        "through any router, and under `calls` each call that no such swap makes, such as the "
+                        "executor's call to the pool.\n  "
                         + "\n  ".join(sorted(tree.missing)))
     if problems:
         fail("\n".join(problems))
