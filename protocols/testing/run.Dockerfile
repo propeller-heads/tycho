@@ -31,6 +31,7 @@ RUN resolve_base() { \
             base-alienbase-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             robinhood-sushiswap-v3|robinhood-robinswap-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             robinhood-ramses-v3|arbitrum-ramses-v3) echo "polygon-ramses-v3" ;; \
+            arbitrum-fluid) echo "ethereum-fluid" ;; \
             robinhood-gigadex-v3|robinhood-swaphood-v3) echo "ethereum-pancakeswap-v3" ;; \
             elysium-kleos-v3|elysium-elyspump-v3|elysium-stockiumswap-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             bsc-lista-v3|ethereum-lista-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
@@ -88,6 +89,7 @@ RUN resolve_base() { \
             base-alienbase-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             robinhood-sushiswap-v3|robinhood-robinswap-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             robinhood-ramses-v3|arbitrum-ramses-v3) echo "polygon-ramses-v3" ;; \
+            arbitrum-fluid) echo "ethereum-fluid" ;; \
             robinhood-gigadex-v3|robinhood-swaphood-v3) echo "ethereum-pancakeswap-v3" ;; \
             elysium-kleos-v3|elysium-elyspump-v3|elysium-stockiumswap-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             bsc-lista-v3|ethereum-lista-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
