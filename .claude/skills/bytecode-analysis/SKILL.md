@@ -125,11 +125,11 @@ Both are written also for code that has no list because only its writers matter.
    - A **writer** names a function that can change what a swap reads. Look up in the source who may
      call it and which event it emits, before deciding how the integration follows the change.
      Without verified source, take both from the `.tac` file and past transactions.
-   - An **open item** closes, in this order of preference: by a test case that executes it (the
-     reverting edge of a guard is executed by a case the harness expects to fail); by a decision
-     the check verifies (`tracked`, `constant`, `target`); by `accepted` with a
-     reason. An `accepted` decision and an `excluded` entry are shown to the person like a
-     relaxed test.
+   - An **open item** closes, in this order of preference: by a test case that executes it; by a
+     decision the check verifies (`tracked`, `constant`, `target`); by `accepted` with a reason. The
+     only swap the harness expects to fail is the one past a `hard` limit in strict mode, so the
+     reverting edge of any other guard usually needs an `accepted` reason. An `accepted` decision
+     and an `excluded` entry are shown to the person like a relaxed test.
 
 A run on one chain closes nothing on another, also where the skeleton is the same. On one chain,
 contracts with one skeleton are checked together: what any of them can do has to be executed on one

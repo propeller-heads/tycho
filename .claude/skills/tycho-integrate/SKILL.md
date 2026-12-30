@@ -229,13 +229,13 @@ Show the person each hit, with its reason. A hit that only carries out what they
    (`.claude/skills/bytecode-analysis/SKILL.md` § Coverage and the check): repeat the range run with
    `--coverage`, write the static lists again from its coverage file, and write
    `protocols/testing/bytecode/<protocol_system>.yaml`. Close what `check.py` leaves open in this
-   order: a test case that executes the edge (a guard's reverting edge is executed by a case the
-   harness expects to fail), a `tracked`, `constant` or `target` decision where its mechanical check
-   holds, and `accepted` with a reason only for what is left. Then spawn a fresh subagent with the
-   check's summary, the lists and SPEC.md, and ask it to refute each `accepted` reason and each
-   exclusion with evidence; a refuted one goes back to a test case or to the person. An integration
-   without a range run gets the lists and the declaration file, and the check reports its coverage
-   as not measured.
+   order: a test case that executes the edge (for a guard's reverting edge that is only the swap
+   past a `hard` limit in strict mode), a `tracked`, `constant` or `target` decision where its
+   mechanical check holds, and `accepted` with a reason only for what is left. Then spawn a fresh
+   subagent with the check's summary, the lists and SPEC.md, and ask it to refute each `accepted`
+   reason and each exclusion with evidence; a refuted one goes back to a test case or to the person.
+   An integration without a range run gets the lists and the declaration file, and the check reports
+   its coverage as not measured.
 5. A fresh `/tycho-review integrate/<slug> --spec RUN/DESIGN.md` of the whole branch, from a context
    that has not seen the build. A blocking finding sends its layer back to § 8.
 
