@@ -32,6 +32,10 @@ use crate::{
     book::BookFeedConfig,
     pamm::protocols::efficient_prop::{
         ladder::Ladder,
+        look::{
+            globalPausedCall, isRiskPausedCall, pausedCall, routerCall, venueSnapshotCall,
+            LENDABLE_WORD, RELEASABLE_WORD, SETTINGS_INDEX, SNAPSHOT_WORDS,
+        },
         overrides::{BEACON_GENESIS, SLOT_SECS, STATE_METHOD},
         reader::{
             clockCall, complianceConfigCall, deskCellOfCall, doorOfCall, doorViewCall,
@@ -56,6 +60,8 @@ use crate::{
 pub(super) const FRONT: Address = Address::repeat_byte(0xf0);
 pub(super) const FACTORY: Address = Address::repeat_byte(0xfa);
 pub(super) const IMPLEMENTATION: Address = Address::repeat_byte(0x1a);
+/// The router that every fake pool's lenders sit at.
+pub(super) const ROUTER: Address = Address::repeat_byte(0x70);
 /// The creation code hash of the fake factory's doors.
 pub(super) const DOOR_CODEHASH: B256 = B256::repeat_byte(0xdc);
 /// The creation code hash of the fake front's desk contracts, a made-up one.
@@ -626,6 +632,11 @@ pub(super) enum PoolView {
     LaneState(U256),
     /// What it holds of its token of this index.
     Custody(u8),
+    /// Whether everything, or what takes a risk, is stopped.
+    Paused,
+    RiskPaused,
+    /// The router its lenders sit at.
+    Router,
 }
 
 impl PoolView {
@@ -646,6 +657,9 @@ impl PoolView {
             custodyOfCall::SELECTOR => custodyOfCall::abi_decode(data)
                 .ok()
                 .map(|call| Self::Custody(call.token)),
+            pausedCall::SELECTOR => Some(Self::Paused),
+            isRiskPausedCall::SELECTOR => Some(Self::RiskPaused),
+            routerCall::SELECTOR => Some(Self::Router),
             _ => None,
         }
     }
@@ -839,12 +853,16 @@ pub(super) struct FakeLender {
     pub kind: u8,
     /// Its flags: bit 0 live, bit 1 fenced off, bit 2 lending, bit 6 in bad debt.
     pub flags: u8,
+    /// What it can lend, and what it can give back of a pledge.
+    pub cash: [U256; 2],
+    /// What the read of that costs the node, gas.
+    pub read_gas: u64,
 }
 
 impl FakeLender {
     /// A live lender of `kind` to the pool's hook pair, its token 1 lent on its token 0.
     pub(super) fn of(kind: u8) -> Self {
-        Self { tokens: (0, 1), pair: 0, kind, flags: 1 }
+        Self { tokens: (0, 1), pair: 0, kind, flags: 1, cash: [U256::MAX; 2], read_gas: 0 }
     }
 
     /// What the pool answers to `venueInfo(uint8)` of it: its account, its pair's id, its
@@ -903,6 +921,8 @@ pub(super) struct FakeListing {
     pub tokens: u64,
     /// How many hooks the pool answers to `safetyHooks()`.
     pub safety_hooks: usize,
+    /// What the pool answers to `paused()` and to `isRiskPaused()`.
+    pub stops: [bool; 2],
     /// The pool's lenders by their ids, which `venueCount()` counts and `venueInfo(uint8)`
     /// answers, reverting for an id past them: one of kind 0 to its hook pair by default.
     pub lenders: Vec<FakeLender>,
@@ -1080,6 +1100,7 @@ impl FakeListing {
             compliance: (Address::ZERO, 0, 0),
             tokens: 2,
             safety_hooks: 0,
+            stops: [false; 2],
             lenders: vec![FakeLender::of(0)],
             pool_answers: Vec::new(),
             base_index: 0,
@@ -1374,7 +1395,7 @@ impl FakeListing {
     /// What its pool holds at `now_ms` of the pool's token `token`, as much as it pays of its own
     /// tokens on the side that pays it ([`Self::lane_state`]), and no floor under it; `None` for a
     /// token that is neither of the listing's.
-    fn custody(&self, token: u8, now_ms: u64) -> Option<(U256, U256)> {
+    pub(super) fn custody(&self, token: u8, now_ms: u64) -> Option<(U256, U256)> {
         let view = self.door_view();
         let bid = token == view.quoteIndex;
         if !bid && token != view.baseIndex {
@@ -1549,6 +1570,12 @@ pub(super) struct FakeNode {
     pub refused_slots: Vec<u32>,
     /// Every desk whose words of the slot map the front was asked, in order.
     pub slots_asked: Arc<Mutex<Vec<u32>>>,
+    /// The most gas an `eth_call` may name: the node refuses one that names more.
+    pub gas_cap: u64,
+    /// The front's settings word, whose bit 160 stops every fill.
+    pub front_settings: U256,
+    /// Whether the pools' router is stopped, which moves no quote.
+    pub router_stopped: bool,
     /// Every listing id whose `doorView` the front was asked, in order.
     pub views_asked: Arc<Mutex<Vec<u32>>>,
     /// The listings whose doors the node hangs on: it answers a request that asks one of them
@@ -1882,6 +1909,9 @@ impl FakeNode {
             left_slots: Vec::new(),
             refused_slots: Vec::new(),
             slots_asked: Arc::default(),
+            gas_cap: u64::MAX,
+            front_settings: U256::ZERO,
+            router_stopped: false,
             views_asked: Arc::default(),
             hung_doors: Vec::new(),
             refused_doors: Vec::new(),
@@ -2483,11 +2513,23 @@ impl FakeNode {
             .iter()
             .map(|call| self.call_gas(call))
             .sum();
-        if spent > NODE_CALL_GAS {
+        let named = request["params"][0]
+            .get("gas")
+            .map(|gas| {
+                let gas = gas.as_str().unwrap();
+                u64::from_str_radix(gas.trim_start_matches("0x"), 16).unwrap()
+            });
+        let refusal = if named.is_some_and(|gas| gas > self.gas_cap) {
+            Some("gas limit is too high")
+        } else {
+            let given = named.map_or(NODE_CALL_GAS, |gas| gas.min(NODE_CALL_GAS));
+            (spent > given).then_some("out of gas")
+        };
+        if let Some(message) = refusal {
             return serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": request["id"],
-                "error": { "code": -32000, "message": "out of gas" },
+                "error": { "code": -32000, "message": message },
             });
         }
         let mut answers: Vec<_> = calls
@@ -2502,9 +2544,14 @@ impl FakeNode {
                             self.front,
                             self.factory,
                             BASE_TIME,
-                            MS_PRECOMPILE
+                            MS_PRECOMPILE,
+                            ROUTER
                         ]
-                        .contains(&call.target),
+                        .contains(&call.target) ||
+                        matches!(
+                            PoolView::of(&call.callData),
+                            Some(PoolView::Paused | PoolView::RiskPaused)
+                        ),
                     "{} read at the latest block",
                     call.target
                 );
@@ -2547,9 +2594,15 @@ impl FakeNode {
             .create2(B256::from(U256::from(id)), self.factory_door_codehash)
     }
 
-    /// What `call` costs the node where it asks a door a quote or the front its view of a listing:
-    /// the listing's [`FakeListing::quote_gas`] or [`FakeListing::view_gas`].
+    /// What `call` costs the node where it asks a door a quote, the front its view of a listing or
+    /// the router a lender's snapshot: the listing's [`FakeListing::quote_gas`] or
+    /// [`FakeListing::view_gas`], or the lender's [`FakeLender::read_gas`].
     fn call_gas(&self, call: &Call3) -> u64 {
+        if let Ok(asked) = venueSnapshotCall::abi_decode(&call.callData) {
+            return self
+                .lender(&asked)
+                .map_or(0, |lender| lender.read_gas);
+        }
         if let Ok(view) = doorViewCall::abi_decode(&call.callData) {
             return self
                 .listing(view.listing)
@@ -2689,6 +2742,10 @@ impl FakeNode {
     /// word, whose bits 56-87 are the last desk id it has given, or words of its slot map, each the
     /// listing last bound there.
     fn store_words(&self, slots: &[B256]) -> Option<Vec<B256>> {
+        if slots == [B256::from(store_slot(SETTINGS_INDEX)), IMPLEMENTATION_SLOT] {
+            let settings = B256::from(self.front_settings);
+            return Some(vec![settings, self.implementation.into_word()]);
+        }
         if slots == [B256::from(store_slot(11))] {
             // The word's other fields, all ones: a reader takes the desk id alone.
             let others = (U256::MAX << 88usize) | U256::from((1u64 << 56) - 1);
@@ -2726,6 +2783,20 @@ impl FakeNode {
                 })
                 .collect(),
         )
+    }
+
+    /// Whether a stop of the front or of its pool refuses `listing`'s every fill.
+    fn stopped(&self, listing: &FakeListing) -> bool {
+        self.front_settings.bit(160) || listing.stops.contains(&true)
+    }
+
+    /// The lender whose snapshot is `asked`.
+    fn lender(&self, asked: &venueSnapshotCall) -> Option<&FakeLender> {
+        self.listings
+            .iter()
+            .find(|listing| listing.pool == asked.pool)?
+            .lenders
+            .get(usize::from(asked.id))
     }
 
     fn listing(&self, id: U24) -> Option<&FakeListing> {
@@ -2878,6 +2949,17 @@ impl FakeNode {
                 .map_or_else(DoorView::default, FakeListing::door_view);
             return Some(doorViewCall::abi_encode_returns(&view));
         }
+        if target == ROUTER {
+            if selector == globalPausedCall::SELECTOR {
+                return Some(self.router_stopped.abi_encode());
+            }
+            let asked = venueSnapshotCall::abi_decode(data).unwrap();
+            assert_eq!(asked.flags, 8, "a lender is asked its caps alone");
+            let lender = self.lender(&asked)?;
+            let mut words = [U256::ZERO; SNAPSHOT_WORDS];
+            [words[LENDABLE_WORD], words[RELEASABLE_WORD]] = lender.cash;
+            return Some(words.abi_encode());
+        }
         if selector == swapStepsCall::SELECTOR {
             self.swap_steps_calls
                 .fetch_add(1, Ordering::SeqCst);
@@ -2949,6 +3031,9 @@ impl FakeNode {
                     .filter(|listing| listing.pool == target)
                     .find_map(|listing| listing.custody(token, self.front_ms(at)))
                     .map(|custody| custody.abi_encode()),
+                PoolView::Paused => Some(listing.stops[0].abi_encode()),
+                PoolView::RiskPaused => Some(listing.stops[1].abi_encode()),
+                PoolView::Router => Some(ROUTER.abi_encode()),
                 PoolView::TokenCount => Some(U256::from(listing.tokens).abi_encode()),
                 PoolView::LenderCount => Some(U256::from(listing.lenders.len()).abi_encode()),
                 PoolView::Lender(id) => listing
@@ -2978,7 +3063,9 @@ impl FakeNode {
                 self.door_quotes
                     .fetch_add(1, Ordering::SeqCst);
                 let call = quoteCall::abi_decode(data).unwrap();
-                if self.lands_in_block && !self.word_fresh(listing, at, landings) {
+                if self.stopped(listing) ||
+                    (self.lands_in_block && !self.word_fresh(listing, at, landings))
+                {
                     return None;
                 }
                 listing

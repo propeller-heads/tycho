@@ -13,8 +13,8 @@
 //! on](#what-this-integration-depends-on)).
 //!
 //! The front prices every listing on chain from what its operator last posted, so the feed does not
-//! model the front: it reads each door's own `quote` over JSON-RPC every poll, at a ladder of input
-//! sizes, and publishes one book per door priced from those samples. Each component carries the
+//! model the front: it reads each door's own `quote` over JSON-RPC, at a ladder of input sizes,
+//! and publishes one book per door priced from those samples. Each component carries the
 //! door in its `pamm_address` static attribute, which tycho-execution's generic
 //! `PropAMMSwapEncoder` packs for `PropAMMExecutor`: the router sends the input to the door, then
 //! calls `swap(tokenIn, tokenOut, amountIn, 0, receiver, block.timestamp)`. The door takes push
@@ -270,13 +270,24 @@
 //!
 //! A fill walks the listing's depth, so after another taker's fill the door quotes a larger input
 //! further down its ladder, at up to the next rung's offset less, until the next poll reads it: a
-//! poll interval (250 ms by default, 100 ms on Ethereum and BNB Chain), or up to the snapshot's age
-//! limit while polls fail. The feed watches no fill or post logs, so a book may quote that much
-//! over the door in that time: a route priced from it is paid that much less, within the caller's
-//! slippage, or reverts at the router's minimum output. A route sized near the side's limit can
-//! find less left than its input. The door fills an input whole or refuses it, so no slippage saves
-//! that route: sent direct it reverts, and through the fallback router it trades on the pool the
-//! solver named.
+//! poll interval (50 ms by default, 100 ms on Ethereum and BNB Chain) and the time the node takes
+//! over that poll, or up to the snapshot's age limit while polls fail. The feed watches no fill or
+//! post logs, so a book may quote that much over the door in that time: a route priced from it is
+//! paid that much less, within the caller's slippage, or reverts at the router's minimum output. A
+//! route sized near the side's limit can find less left than its input. The door fills an input
+//! whole or refuses it, so no slippage saves that route: sent direct it reverts, and through the
+//! fallback router it trades on the pool the solver named.
+//!
+//! On Base, Arbitrum and Robinhood a poll's first request looks at what the doors' quotes are made
+//! from: each listing's whole `doorView`, the front's implementation, the stops of the front, of
+//! each pool and of the router its lenders sit at, and every 250 ms what those lenders can lend and
+//! give back of a pledge (`look.rs`). Where none of it moved the poll asks no door and publishes
+//! the last read again, for 500 ms at the most, or half the request timeout where that is less, and
+//! for 250 ms where a listing served reads a price print or the node left out an answer of the
+//! read. What no look sees waits that long: a new listing, a limit or the price source of a
+//! listing, any other change to a pool's tokens, settings or lenders, a price or rate that the pool
+//! or a lender reads, a stock's halt, a print. Until then the book can show a size that the door
+//! refuses or the pool can't pay, and a swap of it reverts.
 //!
 //! Listings of one pool share what it holds and what it can borrow. Each has a book of its own
 //! whose samples reach what the pool can pay, and no book shows another's claim on it. Each
@@ -627,15 +638,18 @@
 //! found from the front's slot map, whatever ids others reserve: a feed serves from its third poll
 //! after a start, and from the second poll after a listing is bound or a desk approved later. A
 //! poll reads the words of eight desks at most, in turn, so with more approved a new listing waits
-//! for its desk's turn first: three hundred desks take 38 polls to go round. Every listing known
-//! has its `doorView` read on every poll all the same. The approved desks' ids are searched for
-//! between polls, 16,384 of the front's desk ids at a time, while the desks found are served. An
-//! approved address of no desk is logged once. A listing's door is the factory's CREATE2
-//! child at the listing's id under the code hash the factory answers, and must name this front and
-//! that listing; its desk contract is the front's CREATE2 child at its desk id, which the front's
-//! `deskCellOf` must confirm. Anyone may open a listing's door (`open`), and the door is the same
-//! code for every listing, so a door cannot be a hostile one. A second maker's listing is served
-//! once its desk contract is approved.
+//! for its desk's turn first: three hundred desks take 38 polls to go round. On Base, Arbitrum and
+//! Robinhood a poll that hands out the last read again reads no desk's words, so there one poll
+//! every 500 ms does, and the next poll serves what it found, the first time some 550 ms after a
+//! start. Every listing known has its
+//! `doorView` read on every poll all the same. The approved desks' ids are searched for between
+//! polls, 16,384 of the front's desk ids at a time, while the desks found are served. An approved
+//! address of no desk is logged once. A listing's door is the factory's CREATE2 child at the
+//! listing's id under the code hash the factory answers, and must name this front and that listing;
+//! its desk contract is the front's CREATE2 child at its desk id, which the front's `deskCellOf`
+//! must confirm. Anyone may open a listing's door (`open`), and the door is the same code for every
+//! listing, so a door cannot be a hostile one. A second maker's listing is served once its desk
+//! contract is approved.
 //!
 //! Approving a desk means trusting the pools it binds to. A pool's operator can change its hook or
 //! price source after a delay. A fill may then revert, at the cost of its gas, or pay less than
@@ -759,9 +773,10 @@
 //! none is configured.
 //!
 //! Each poll also reads the front proxy's EIP-1967 implementation slot, at the latest block and
-//! again at the block every door is read at. An upgrade of the front, which waits its timelock,
-//! changes nothing here; a deployment that names implementations ends the feed on any other
-//! ([`EfficientPropDeployment::implementations`]).
+//! again at the block every door is read at. One that hands out the last read again, on Base,
+//! Arbitrum or Robinhood, asks the front itself for it (`extSloads`). An upgrade of the front,
+//! which waits its timelock, changes nothing here; a deployment that names implementations ends the
+//! feed on any other ([`EfficientPropDeployment::implementations`]).
 //!
 //! The listing records' settings, session, source and board words, and the slot map the listings
 //! are found from, are read from the front's storage at their layout in the deployed
@@ -786,6 +801,7 @@ mod desks;
 mod feed;
 mod finder;
 mod ladder;
+mod look;
 mod overrides;
 mod reader;
 mod slots;

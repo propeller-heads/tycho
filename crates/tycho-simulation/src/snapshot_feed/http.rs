@@ -31,6 +31,9 @@ pub struct HttpFeedConfig {
     /// on up to `poll_interval * 2^max_backoff_exp`; `0` polls a failing provider at the healthy
     /// cadence.
     pub max_backoff_exp: u32,
+    /// The wait after the first failure where that is longer than one `poll_interval`; the later
+    /// ones double from it. For a feed that polls faster than a failing provider should be asked.
+    pub min_backoff: Duration,
     /// Consecutive failed polls before the feed gives up and resolves with an error.
     /// `None` retries forever.
     pub max_consecutive_failures: Option<u32>,
@@ -52,6 +55,7 @@ pub fn default_http_feed_config() -> HttpFeedConfig {
         poll_interval: Duration::from_secs(5),
         request_timeout: Duration::from_secs(10),
         max_backoff_exp: 3,
+        min_backoff: Duration::ZERO,
         max_consecutive_failures: None,
         max_snapshot_age: Some(Duration::from_secs(30)),
     }
@@ -81,6 +85,7 @@ pub async fn run_http_poll_feed<S: HttpSource>(
         poll_interval,
         request_timeout,
         max_backoff_exp,
+        min_backoff,
         max_consecutive_failures,
         max_snapshot_age,
     } = config;
@@ -109,6 +114,7 @@ pub async fn run_http_poll_feed<S: HttpSource>(
         request_timeout,
         max_consecutive_failures,
         max_backoff_exp,
+        min_backoff,
         source,
     );
     publisher
@@ -148,12 +154,16 @@ fn polled_snapshots<S: HttpSource>(
     request_timeout: Duration,
     max_consecutive_failures: Option<u32>,
     max_backoff_exp: u32,
+    min_backoff: Duration,
     source: S,
 ) -> impl Stream<Item = Result<S::Snapshot, FeedError>> {
-    // A poller backs off by stretching the cadence it already has, so one poll interval is the
-    // unit its failures double — which is what lets a backoff stand in for a tick below.
-    let mut failures =
-        FailureTracker::new(max_consecutive_failures, poll_interval, max_backoff_exp);
+    // A poller backs off by stretching the cadence it already has, so what its failures double is
+    // one poll interval at the least — which is what lets a backoff stand in for a tick below.
+    let mut failures = FailureTracker::new(
+        max_consecutive_failures,
+        poll_interval.max(min_backoff),
+        max_backoff_exp,
+    );
 
     let mut ticker = interval(poll_interval);
     // A poll slower than the interval runs through ticks. `Delay` drops them and re-anchors the
@@ -171,7 +181,7 @@ fn polled_snapshots<S: HttpSource>(
 
     try_stream! {
         loop {
-            // The backoff stands in for the tick: it is already a multiple of the interval, and
+            // The backoff stands in for the tick: it is at least one interval long, and
             // the ticker's own deadline expires while it waits.
             match backoff.take() {
                 Some(backoff) => {
@@ -483,6 +493,7 @@ mod tests {
     };
 
     use futures::StreamExt as _;
+    use rstest::rstest;
     use tokio::sync::watch;
     use tokio_stream::wrappers::WatchStream;
 
@@ -514,6 +525,7 @@ mod tests {
             // A failed poll retries at the polling cadence: the tests that fail on purpose are
             // timing the loop, not the backoff curve.
             max_backoff_exp: 0,
+            min_backoff: Duration::ZERO,
             max_consecutive_failures,
             max_snapshot_age: None,
         }
@@ -788,6 +800,40 @@ mod tests {
         feed.abort();
 
         assert_eq!(*attempts.lock().unwrap(), vec![0, 50, 150, 350, 750]);
+    }
+
+    /// The first failure waits `min_backoff` where the cadence is quicker, and one interval where
+    /// it isn't; each later one waits twice as long.
+    #[rstest]
+    #[case::a_quicker_cadence(50, vec![0, 250, 750, 1_750])]
+    #[case::a_slower_one(400, vec![0, 400, 1_200, 2_800])]
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_provider_waits_the_least_backoff(
+        #[case] interval_ms: u64,
+        #[case] expected: Vec<u128>,
+    ) {
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let attempts_clone = Arc::clone(&attempts);
+        let start = tokio::time::Instant::now();
+        let (publisher, _rx) = Publisher::<u32>::channel();
+        let config = HttpFeedConfig {
+            poll_interval: Duration::from_millis(interval_ms),
+            max_backoff_exp: 3,
+            min_backoff: Duration::from_millis(250),
+            ..config(Some(4))
+        };
+
+        let result = run_http_poll_feed(config, publisher, move || {
+            attempts_clone
+                .lock()
+                .unwrap()
+                .push(start.elapsed().as_millis());
+            async { Err(FeedError::Connection("boom".to_string())) }
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(*attempts.lock().unwrap(), expected);
     }
 
     #[tokio::test(start_paused = true)]

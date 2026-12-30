@@ -8,7 +8,7 @@
 //! at once (see [`Cadence::lender_parts`]). Where the listings are of several pools, each
 //! pool's doors are read in batches of their own after the first, and so is the door of each
 //! listing that borrows (see [`DoorsReader::by_pool`]). The first, at the latest block, reads the
-//! front proxy's EIP-1967 implementation slot (no contract can read it for Multicall3) and runs
+//! front proxy's EIP-1967 implementation slot (from the node itself, but for a look) and runs
 //! `Multicall3.aggregate3` over the block's number, timestamp and chain id, the factory's `FRONT`
 //! and `DOOR_CODEHASH`, the front's `clock`, `CELL_CODEHASH` and `LANE_KIND`, on Base the
 //! milliseconds BaseTime answers, which that clock may read, the front's `doorView` for each
@@ -32,7 +32,9 @@
 //!
 //! On a chain whose builders land makers' updates ([`DoorsReader::read_next_block`]), a read that
 //! finds everything its doors' answers are read from as the last sampled read found it asks no
-//! door and is answered that read's samples ([`SampledOn`]).
+//! door and is answered that read's samples ([`SampledOn`]). On any other, the first batch also
+//! reads what the last read's doors quote from past their listings' views, and a read that finds
+//! none of it moved ends there and is answered the last one (`look.rs`).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -85,8 +87,12 @@ use crate::{
         node::node_provider,
         protocols::efficient_prop::{
             desks::ApprovedDesks,
-            finder::ListingFinder,
+            finder::{Asks, ListingFinder},
             ladder::{FillPath, Ladder, LIMIT_MARGIN},
+            look::{
+                globalPausedCall, routerCall, DoorWatch, LastWhole, Lenders, Look, Whole,
+                LENDERS_EVERY, WHOLE_EVERY,
+            },
             overrides::{
                 endpoint_text, Cadence, NextBlock, NextBlockReader, Parts, TakenFrom, Wanted,
                 SLOT_SECS,
@@ -707,6 +713,8 @@ pub(super) struct DoorRead {
     pub priced: Option<Arc<PricedBlock>>,
     /// On such a chain, what the door's book stands by once that block is made.
     pub stands_by: Option<StandsBy>,
+    /// On any other chain, what a poll looks at before it asks the door anew.
+    pub watch: DoorWatch,
 }
 
 /// Everything one read returned, at one block.
@@ -749,7 +757,7 @@ pub(super) struct Hold {
 
 /// A listing the front has reserved, and where its door would be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Listing {
+pub(super) struct Listing {
     id: u32,
     /// The hash of the front's whole `doorView` answer for it, every word of it: the listing's
     /// pool, flags, word, depths and ticket among them, read or not (see [`SampledOn`]).
@@ -867,6 +875,8 @@ struct OpenDoor {
     /// How many lenders this credit listing's pool has, `None` where its count did not answer
     /// whole.
     lenders: Option<u8>,
+    /// The router this credit listing's lenders sit at, `None` where the pool named none.
+    router: Option<Address>,
     /// The pool whose custody pays its fills: its views are asked beside the door's samples
     /// ([`pool_views`]), and the book names it in `pool_address`.
     pool: Address,
@@ -879,6 +889,38 @@ impl OpenDoor {
         let side = if bid { &self.bid } else { &self.ask };
         side.walk
             .filter(|_| !self.prints && !self.credit)
+    }
+
+    /// What a look asks for this door once it is read, from its pool's answers to its `views`
+    /// ([`pool_views`]) and the samples of its two sides: of each lender, what the largest of them
+    /// pays past the pool's own tokens. A loan or a pledge freed pays it, as the lender's loan is
+    /// of the token paid or its pledge is.
+    fn watch(&self, views: &[Call3Result], [bid, ask]: [&Samples; 2]) -> DoorWatch {
+        let [bid_held, ask_held] = held(views);
+        let past = |samples: &Samples, held: U256| {
+            let most = samples
+                .iter()
+                .filter_map(|&(_, output)| output)
+                .max();
+            most.unwrap_or_default()
+                .saturating_sub(held)
+        };
+        let (base, quote) = self.indices;
+        let needs = [(quote, past(bid, bid_held)), (base, past(ask, ask_held))];
+        let need = |token: u8| {
+            needs
+                .iter()
+                .find(|(paid, _)| *paid == token)
+                .map(|&(_, need)| need)
+        };
+        let lenders = (0..)
+            .zip(lenders_of(views, self.lenders.unwrap_or_default()))
+            .filter_map(|(id, lender)| {
+                let lender = lender.filter(open)?;
+                Some((id, [need(lender.debtIdx)?, need(lender.collIdx)?]))
+            })
+            .collect();
+        DoorWatch { prints: self.prints, router: self.router, lenders }
     }
 
     /// The capability header of side `bid` when `swapSteps` is active on this pool.
@@ -972,8 +1014,8 @@ pub(super) struct FrontClock {
     mode: u64,
     block0: u64,
     ms0: u64,
-    number: u64,
-    timestamp: u64,
+    pub(super) number: u64,
+    pub(super) timestamp: u64,
     ms: u64,
     exact: bool,
     /// Whether the read's milliseconds are counted from its block number.
@@ -1294,7 +1336,7 @@ enum RawAnswer {
         raw: Result<AlloyBytes, TransportError>,
     },
     /// Calls to one contract, of a group asked [`Group::apart`], that ran out of the node's gas on
-    /// their own.
+    /// their own, or of one asked alone ([`Apart::Alone`]) that the node did not answer.
     OutOfGas {
         count: usize,
         error: FeedError,
@@ -1340,6 +1382,9 @@ enum Apart {
     /// It does, in a batch that asks some of the listings served. All of its calls may be read as
     /// failed, which says nothing of the listings it does not ask.
     OfSome,
+    /// Its calls are given `gas` in an `eth_call`, and read as failed whatever error the node
+    /// answers, none asked again: the batch goes on without them.
+    Alone { gas: u64 },
 }
 
 /// What a batch reads of its block beside its calls and storage words.
@@ -1826,6 +1871,14 @@ pub(super) struct DoorsReader {
     sampled: Arc<Mutex<Option<Sampled>>>,
     /// The doors the last poll published ([`Self::publishes`]).
     last_doors: Arc<Mutex<Vec<DoorRead>>>,
+    /// On any other chain, the last whole read, which a poll that finds nothing moved hands out
+    /// again (see [`Look`]).
+    pub(super) last_whole: LastWhole,
+    /// How long it's handed out so at the most: [`WHOLE_EVERY`], or half the poll's own timeout
+    /// where that is less, so that a read as old still goes out in time.
+    pub(super) whole_every: Duration,
+    /// How often a look asks what the lenders have left: [`LENDERS_EVERY`].
+    pub(super) lenders_every: Duration,
     /// Whether the doors' block is named by the head's hash, or that form is set aside.
     hash_form: Arc<HashForm>,
     /// Whether every size of a side is asked everything on each read ([`SideAsk`]).
@@ -1896,6 +1949,9 @@ impl DoorsReader {
             warned: Arc::default(),
             sampled: Arc::default(),
             last_doors: Arc::default(),
+            last_whole: LastWhole::default(),
+            whole_every: WHOLE_EVERY,
+            lenders_every: LENDERS_EVERY,
             hash_form: Arc::default(),
             #[cfg(test)]
             every_size: false,
@@ -1959,7 +2015,33 @@ impl DoorsReader {
                 .read_next_block(next_block, decimals, hold, pools_until)
                 .await;
         }
-        let (clock, listings) = self.read_listings(None, None).await?;
+        let (watch, last) = self.last_whole.take(self.whole_every);
+        let since = last
+            .as_ref()
+            .map_or_else(Instant::now, |whole| whole.since);
+        // Until they are due again the lenders' last answers stand, also beside a whole read that
+        // this look sets off.
+        let lent = last
+            .as_ref()
+            .map(|whole| &whole.look.lenders)
+            .filter(|lenders| lenders.asked.elapsed() < self.lenders_every)
+            .cloned();
+        let mut asks = self.finder.asks();
+        let also = if last.is_some() {
+            asks.leave_out_desks();
+            Also::Nothing
+        } else {
+            Also::Implementation
+        };
+        let (calls, gas) = if lent.is_some() { Default::default() } else { watch.lenders() };
+        let lenders = Group { calls, at: None, apart: Apart::Alone { gas }, parts: None };
+        let stops = watch.stops(self.front);
+        let (clock, mut look) = self
+            .first_request(BlockId::latest(), asks, stops, lenders, &[], also)
+            .await?;
+        if let Some(lent) = lent {
+            look.lenders = lent;
+        }
         telemetry::record_answer_age(answer_age(hold.from_ms, clock.timestamp));
         let started = hold.from_ms / 1000;
         if started >
@@ -1999,28 +2081,38 @@ impl DoorsReader {
                 head_ms: None,
             });
         }
-        let block = BlockId::number(clock.number);
-        let mut served: Vec<_> = listings
-            .into_iter()
-            .filter_map(|listing| {
-                let probes = probes_of(&listing, &decimals)?;
-                Some((listing, probes))
-            })
+        // A listing of a token the feed was not given is no part of the read, so its maker's posts
+        // set off none.
+        let mut served: Vec<_> = look
+            .listings
+            .iter()
+            .filter_map(|listing| Some((*listing, probes_of(listing, &decimals)?)))
             .collect();
+        look.listings = served
+            .iter()
+            .map(|(listing, _)| *listing)
+            .collect();
+        if let Some(mut last) = last {
+            if let Some(read) = last.again(&look, &watch, &clock, lead_ms) {
+                self.last_whole.put_back(last);
+                return Ok(read);
+            }
+        }
+        let block = BlockId::number(clock.number);
         let pools = self.leave_out_paused(&mut served);
         let sampled = &clock;
-        let (doors, _) = self
+        let (doors, not_kept) = self
             .by_pool(&served, pools, pools_until, |served| async move {
-                let (open, _) = self
+                let (open, opened) = self
                     .open_doors(&served, block, None)
                     .await?;
                 let doors = self
                     .sample(&open, sampled, start_ms, until_ms, hold.min_side_ms)
                     .await?;
-                Ok((doors, None))
+                Ok((doors, (opened == Answered::InPart).then_some(NotKept::AnsweredInPart)))
             })
             .await?;
-        Ok(DoorsRead {
+        let read = DoorsRead {
             block_number: clock.number,
             timestamp: clock.timestamp,
             until_ms,
@@ -2029,7 +2121,10 @@ impl DoorsReader {
             block_lives: false,
             outcome: PollOutcome::Sampled,
             head_ms: None,
-        })
+        };
+        let whole = Whole { since, sooner: not_kept.is_some(), look, read: read.clone() };
+        self.last_whole.keep(&watch, whole);
+        Ok(read)
     }
 
     /// A read on a chain whose builders land makers' updates in the block that fills them: there a
@@ -3134,8 +3229,37 @@ impl DoorsReader {
         latest: Option<LatestHead>,
         prefetch: Option<NextRequest>,
     ) -> Result<(FrontClock, Vec<Listing>), FeedError> {
+        let NextRequest { calls, slots } = prefetch.unwrap_or_default();
+        let next = Group { calls, at: None, apart: Apart::No, parts: None };
+        // One JSON-RPC batch with a read of the front's implementation slot, checked before any
+        // answer is looked at: after an upgrade those answers may well fail in a way that hides
+        // the cause. On BNB Chain also the parent's header, which the second request then finds
+        // answered.
+        let also = latest
+            .filter(|_| self.chain == Chain::Bsc)
+            .map_or(Also::Implementation, Also::ImplementationAndParentOf);
         let block =
             latest.map_or_else(BlockId::latest, |latest| BlockId::hash_canonical(latest.hash));
+        let (clock, look) = self
+            .first_request(block, self.finder.asks(), Vec::new(), next, &slots, also)
+            .await?;
+        Ok((clock, look.listings))
+    }
+
+    /// The first request at `block`, with `asks` of the listings, the reads of the `stops` beside
+    /// them, and the calls of `beside`, the words at `slots` and what `also` names with them: the
+    /// front's clock at the block, and all it answered of what the doors are read from, the calls
+    /// of `beside` as its lenders'.
+    async fn first_request(
+        &self,
+        block: BlockId,
+        asks: Asks,
+        stops: Vec<Call3>,
+        beside: Group,
+        slots: &[(Address, U256)],
+        also: Also,
+    ) -> Result<(FrontClock, Look), FeedError> {
+        let asked = Instant::now();
         let mut calls = vec![
             self.block_number_call(),
             call(MULTICALL3_ADDRESS, getCurrentBlockTimestampCall {}.abi_encode()),
@@ -3157,7 +3281,6 @@ impl DoorsReader {
             calls.push(call(MS_PRECOMPILE, timestampMsCall {}.abi_encode()));
         }
         let head_calls = calls.len();
-        let asks = self.finder.asks();
         for &id in &asks.listings {
             let listing = U24::from(id);
             calls.push(call(self.front, doorViewCall { listing }.abi_encode()));
@@ -3165,28 +3288,20 @@ impl DoorsReader {
         for slots in asks.slots() {
             calls.push(call(self.front, extSloadsCall { slots }.abi_encode()));
         }
-        // One JSON-RPC batch with a read of the front's implementation slot, checked before any
-        // answer is looked at: after an upgrade those answers may well fail in a way that hides
-        // the cause. On BNB Chain also the parent's header, which the second request then finds
-        // answered.
-        let also = latest
-            .filter(|_| self.chain == Chain::Bsc)
-            .map_or(Also::Implementation, Also::ImplementationAndParentOf);
-        let mut groups = vec![Group { calls, at: None, apart: Apart::No, parts: None }];
-        let prefetch = prefetch.unwrap_or_default();
-        if !prefetch.calls.is_empty() {
-            groups.push(Group { calls: prefetch.calls, at: None, apart: Apart::No, parts: None });
-        }
+        let stops_from = calls.len();
+        calls.extend(stops);
+        let first = Group { calls, at: None, apart: Apart::No, parts: None };
         let (answers, approved_desks) = tokio::join!(
-            self.batch(block, groups, &prefetch.slots, also, None, None),
+            self.batch(block, vec![first, beside], slots, also, None, None),
             self.desks.current()
         );
-        let BatchAnswers { groups, .. } = answers?;
-        let answers = groups
+        let mut groups = answers?
+            .groups
             .into_iter()
-            .next()
-            .flatten()
-            .unwrap_or_default();
+            .map(Option::unwrap_or_default);
+        let mut answers = groups.next().unwrap_or_default();
+        let lenders = Lenders { asked, answers: groups.next().unwrap_or_default() };
+        let stops = answers.split_off(stops_from.min(answers.len()));
         let (head, asked) = answers.split_at(head_calls.min(answers.len()));
         let (views, words) = asked.split_at(asks.listings.len().min(asked.len()));
         let [block_number, timestamp, chain_id, factory_front, door_codehash, clock, rest @ ..] =
@@ -3408,7 +3523,8 @@ impl DoorsReader {
             Some(source) if source == MS_PRECOMPILE => precompile.and_then(ms_reading),
             Some(_) => base_time.first().and_then(ms_reading),
         };
-        Ok((FrontClock::new(&timing, block_number, timestamp, source_ms), found))
+        let clock = FrontClock::new(&timing, block_number, timestamp, source_ms);
+        Ok((clock, Look { listings: found, stops, lenders }))
     }
 
     /// The second request: the front's implementation and each listing's settings, session, source
@@ -3503,6 +3619,12 @@ impl DoorsReader {
                 .iter()
                 .map(|(listing, _)| call(listing.pool, venueCountCall {}.abi_encode())),
         );
+        calls.extend(
+            listings
+                .iter()
+                .filter(|(listing, _)| listing.credit)
+                .map(|(listing, _)| call(listing.pool, routerCall {}.abi_encode())),
+        );
         // The implementation again, at the block every door is read at: the first request's read
         // at the latest block may have come from another backend than its listings.
         let at = next.map(|(clock, _)| clock.read_at());
@@ -3543,7 +3665,11 @@ impl DoorsReader {
             decode::<laneStateOfCall>(answer, "pool's laneStateOf")
                 .map_or(U256::ZERO, |state| state.room)
         });
+        let (counts, routers) = counts.split_at(counts.len().min(listings.len()));
         let mut caps = cap_views.iter();
+        let mut routers = routers
+            .iter()
+            .map(|answer| whole::<routerCall>(answer).filter(|router| !router.is_zero()));
         let mut counts = counts.iter().map(|answer| {
             whole::<venueCountCall>(answer)
                 .and_then(|count| u8::try_from(count).ok())
@@ -3587,6 +3713,11 @@ impl DoorsReader {
             let (cap0, cap1) =
                 if listing.credit { (caps.next(), caps.next()) } else { (None, None) };
             let lenders = counts.next().flatten();
+            let router = listing
+                .credit
+                .then(|| routers.next())
+                .flatten()
+                .flatten();
             // An unread board word leaves its side sampled as it would be with no post: its
             // boundaries move sizes only, so the read is whole without them.
             let (bid_board, ask_board) = (bid_board.ok(), ask_board.ok());
@@ -3762,6 +3893,7 @@ impl DoorsReader {
                 stock: listing.pair_word.bit(PAIR_ASSET_BIT),
                 step_mode,
                 lenders,
+                router,
                 pool: listing.pool,
             });
         }
@@ -4318,6 +4450,7 @@ impl DoorsReader {
             let (ask, ask_route_from, ask_rung_gas) =
                 finalize_side_samples(ask_raw, &pool_plan, door.step_mode, self.chain);
             let read = DoorRead {
+                watch: door.watch(views, [&bid, &ask]),
                 listing: door.listing,
                 door: door.door,
                 pool: door.pool,
@@ -4764,6 +4897,7 @@ impl DoorsReader {
             let (ask, ask_route_from, ask_rung_gas) =
                 finalize_side_samples(ask_raw, &pool_plan, door.step_mode, self.chain);
             let read = DoorRead {
+                watch: DoorWatch::default(),
                 listing: door.listing,
                 door: door.door,
                 pool: door.pool,
@@ -4897,7 +5031,11 @@ impl DoorsReader {
             .and_then(whole::<tokenCountCall>)
             .and_then(|count| u64::try_from(count).ok())
             .map_or(MAX_TOKENS, |count| count.min(MAX_TOKENS));
-        let scan = routable_with_steps(views, door.lenders, door.indices, self.chain);
+        let no_loans = no_loans(door, views);
+        let scan = StepsLenderScan {
+            no_loans,
+            ..routable_with_steps(views, door.lenders, door.indices, self.chain)
+        };
         // Hooks the pool didn't show are charged nothing, and the limit counts the most, as it does
         // of tokens.
         let hooks_shown = hooks.unwrap_or(MAX_HOOKS as u64);
@@ -4915,8 +5053,9 @@ impl DoorsReader {
         let limit = scan.limit(door.credit, steps);
         let lenders = match door.step_mode {
             SwapStepsMode::Legacy => {
-                let route_gas = door
-                    .credit
+                // Such a pool names no step, so a size that borrows can't be told from one that
+                // pays a loan back.
+                let route_gas = (door.credit && !no_loans)
                     .then(|| routable(views, door.lenders, door.indices, self.chain))
                     .flatten();
                 StepsLenderScan { route_gas, ..Default::default() }
@@ -5676,9 +5815,12 @@ impl DoorsReader {
         group: &Group,
         state: Option<&serde_json::Value>,
     ) -> Result<Waiter<AlloyBytes>, FeedError> {
-        let request = TransactionRequest::default()
+        let mut request = TransactionRequest::default()
             .to(MULTICALL3_ADDRESS)
             .input(TransactionInput::new(input));
+        if let Apart::Alone { gas } = group.apart {
+            request = request.gas_limit(gas);
+        }
         let batch = match group.parts {
             Some(parts) => batch.for_one_more_of(parts),
             None => batch.for_one_more(),
@@ -5723,6 +5865,13 @@ impl DoorsReader {
     ) -> Result<Vec<RawAnswer>, FeedError> {
         let raw = waiter.await;
         let (checks, calls) = calls.split_at(checks);
+        let raw = match (raw, group.apart) {
+            (Err(e), Apart::Alone { .. }) => {
+                let error = self.connection_error("multicall", e);
+                return Ok(vec![RawAnswer::OutOfGas { count: calls.len(), error }]);
+            }
+            (raw, _) => raw,
+        };
         if group.apart == Apart::No || !raw.as_ref().is_err_and(out_of_gas) {
             return Ok(vec![RawAnswer::Answered { count: calls.len(), raw }]);
         }
@@ -6032,27 +6181,29 @@ const COMPLIANCE_HOOK_FULL: u8 = 1;
 /// The views `door`'s pool is asked beside its samples: the [`POOL_VIEWS`] of every pool, its code
 /// version and its compliance hook, which [`quotable_pool`] reads, and how many tokens it has and
 /// its safety hooks, which its fills' gas counts, then on a credit listing the two [`held`] reads,
-/// what it holds of the quote and of the base, and last, on every listing, each of the pool's
-/// lenders by its id, as many as the opening request counted. One contract's calls, side by side: a
-/// read that splits its calls by contract (see [`DoorsReader::chunk_answers`]) asks a pool's
-/// together.
+/// what it holds of the quote and of the base, and, where it named its router, whether that is
+/// stopped, and last, on every listing, each of the pool's lenders by its id, as many as the
+/// opening request counted. Its calls are side by side, but for the router's: a read that splits
+/// its calls by contract (see [`DoorsReader::chunk_answers`]) asks a pool's together.
 fn pool_views(door: &OpenDoor) -> Vec<Call3> {
+    let ask = |view| call(door.pool, view);
     let mut views = vec![
-        poolCodeVersionCall {}.abi_encode(),
-        complianceConfigCall {}.abi_encode(),
-        tokenCountCall {}.abi_encode(),
-        safetyHooksCall {}.abi_encode(),
+        ask(poolCodeVersionCall {}.abi_encode()),
+        ask(complianceConfigCall {}.abi_encode()),
+        ask(tokenCountCall {}.abi_encode()),
+        ask(safetyHooksCall {}.abi_encode()),
     ];
     if door.credit {
         let (base, quote) = door.indices;
-        views.extend([quote, base].map(|token| custodyOfCall { token }.abi_encode()));
+        views.extend([quote, base].map(|token| ask(custodyOfCall { token }.abi_encode())));
+        views.extend(
+            door.router
+                .map(|router| call(router, globalPausedCall {}.abi_encode())),
+        );
     }
     let lenders = door.lenders.unwrap_or_default();
-    views.extend((0..lenders).map(|id| venueInfoCall { id }.abi_encode()));
+    views.extend((0..lenders).map(|id| ask(venueInfoCall { id }.abi_encode())));
     views
-        .into_iter()
-        .map(|view| call(door.pool, view))
-        .collect()
 }
 
 /// Each of `doors`' pools' `answers` to its [`pool_views`], asked for the doors in their order.
@@ -6072,7 +6223,7 @@ fn views_of<'a>(
 
 /// A call's answer as exactly `N` words: `None` where the call failed or answered any other
 /// length, a shorter answer and a longer one alike.
-fn exact_words<const N: usize>(answer: &Call3Result) -> Option<[U256; N]> {
+pub(super) fn exact_words<const N: usize>(answer: &Call3Result) -> Option<[U256; N]> {
     let data = &answer.returnData;
     if !answer.success || data.len() != N * 32 {
         return None;
@@ -6119,6 +6270,27 @@ fn held(views: &[Call3Result]) -> [U256; 2] {
     })
 }
 
+/// Whether the router that `door`'s lenders sit at is stopped, from its pool's answers to its views
+/// ([`pool_views`]): the pool then takes no new loan, which no quote shows. Not where the pool
+/// named none, or the router did not answer.
+fn no_loans(door: &OpenDoor, views: &[Call3Result]) -> bool {
+    door.router.is_some() &&
+        views
+            .get(POOL_VIEWS + 2)
+            .and_then(whole::<globalPausedCall>) ==
+            Some(true)
+}
+
+/// Whether `step` takes a new loan, a first or a further one.
+fn is_loan(step: StepDesc) -> bool {
+    matches!(step.op, StepOp::BorrowFirst | StepOp::BorrowOwing)
+}
+
+/// Whether a swap may draw on `lender`.
+fn open(lender: &venueInfoReturn) -> bool {
+    lender.flags & (LENDER_LIVE | LENDER_FENCED | LENDER_IN_BAD_DEBT) == LENDER_LIVE
+}
+
 /// Each of the `count` lenders of a listing's pool, by its id, from the pool's answers to its views
 /// ([`pool_views`]), whose last they are: `None` for one that did not answer whole.
 fn lenders_of(
@@ -6155,8 +6327,7 @@ fn routable(
         .into_iter()
         .filter(|lender| {
             let pair = (lender.collIdx, lender.debtIdx);
-            (pair == (base, quote) || pair == (quote, base)) &&
-                lender.flags & (LENDER_LIVE | LENDER_FENCED | LENDER_IN_BAD_DEBT) == LENDER_LIVE
+            (pair == (base, quote) || pair == (quote, base)) && open(lender)
         })
         .collect();
     let mut pairs = BTreeSet::new();
@@ -6257,7 +6428,7 @@ impl PoolQuotePlan {
             .map(|&(size, sample)| {
                 match sample.and_then(|sample| sample.step_class) {
                     Some(StepGasClass::OneStep(step) | StepGasClass::TwoStep(step, _)) => {
-                        let lends = matches!(step.op, StepOp::BorrowFirst | StepOp::BorrowOwing);
+                        let lends = is_loan(step);
                         read = (!lends).then_some(step.kind);
                         loan = (lends && alone).then_some((size, step.kind));
                     }
@@ -6296,13 +6467,16 @@ struct StepsLenderScan {
     // in bad debt among them.
     beside: u64,
     incomplete: bool,
+    // Whether no lender gives a new loan, the router they sit at being stopped ([`no_loans`]).
+    no_loans: bool,
 }
 
 impl StepsLenderScan {
     fn accepts(&self, step: StepDesc) -> bool {
         self.venues
             .get(usize::from(step.venue_id)) ==
-            Some(&Some(step.kind))
+            Some(&Some(step.kind)) &&
+            !(self.no_loans && is_loan(step))
     }
 
     /// Whether a lender may give no loan under a least size: Lista's Moolah, and one of a kind not
@@ -7684,6 +7858,7 @@ mod tests {
             stock: false,
             step_mode: SwapStepsMode::Legacy,
             lenders: None,
+            router: None,
             pool: Address::ZERO,
         };
 
@@ -8257,8 +8432,8 @@ mod tests {
             views
         };
         let lenders = [
-            FakeLender { flags: LENDER_LIVE | LENDER_LENDS, pair: 0, tokens: (0, 1), kind: 0 },
-            FakeLender { flags: LENDER_LIVE | LENDER_LENDS, pair: 0, tokens: (0, 1), kind: 1 },
+            FakeLender { flags: LENDER_LIVE | LENDER_LENDS, ..FakeLender::of(0) },
+            FakeLender { flags: LENDER_LIVE | LENDER_LENDS, ..FakeLender::of(1) },
         ];
         let views = views_of_lenders(&lenders);
         let scan_of = |views: &[Call3Result]| {
@@ -8282,12 +8457,8 @@ mod tests {
         assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue, VenueKind::AaveV3]);
 
         for (kind_code, least) in [(1u8, 675_000), (4, 420_000), (5, 1_250_000), (16, 735_000)] {
-            let unmeasured = [FakeLender {
-                flags: LENDER_LIVE | LENDER_LENDS,
-                pair: 0,
-                tokens: (0, 1),
-                kind: kind_code,
-            }];
+            let unmeasured =
+                [FakeLender { flags: LENDER_LIVE | LENDER_LENDS, ..FakeLender::of(kind_code) }];
             let scan = scan_of(&views_of_lenders(&unmeasured));
             assert_eq!(scan.route_gas, Some(least));
             assert!(!scan.incomplete);
@@ -8303,8 +8474,7 @@ mod tests {
 
         for excluded in [LENDER_LIVE | LENDER_FENCED, LENDER_LIVE | LENDER_IN_BAD_DEBT, 0] {
             for kind in [0, 2, 3] {
-                let shut =
-                    FakeLender { flags: excluded | LENDER_LENDS, pair: 0, tokens: (0, 1), kind };
+                let shut = FakeLender { flags: excluded | LENDER_LENDS, ..FakeLender::of(kind) };
                 let sole = scan_of(&views_of_lenders(std::slice::from_ref(&shut)));
                 assert_eq!(sole.route_gas, None);
                 assert!(!sole.incomplete);
@@ -8318,15 +8488,8 @@ mod tests {
                 };
                 assert_eq!(sole.limit(true, 2), 550_000 + read);
 
-                let mixed = [
-                    shut,
-                    FakeLender {
-                        flags: LENDER_LIVE | LENDER_LENDS,
-                        pair: 0,
-                        tokens: (0, 1),
-                        kind: 0,
-                    },
-                ];
+                let mixed =
+                    [shut, FakeLender { flags: LENDER_LIVE | LENDER_LENDS, ..FakeLender::of(0) }];
                 let scan = scan_of(&views_of_lenders(&mixed));
                 assert_eq!(scan.route_gas, Some(420_000));
                 assert!(!scan.incomplete);
@@ -8343,9 +8506,7 @@ mod tests {
             let lenders = [(open, 0), (shut, LENDER_FENCED), (shut, LENDER_IN_BAD_DEBT)].map(
                 |(kind, more)| FakeLender {
                     flags: LENDER_LIVE | LENDER_LENDS | more,
-                    pair: 0,
-                    tokens: (0, 1),
-                    kind,
+                    ..FakeLender::of(kind)
                 },
             );
             for shut in &lenders[1..] {
@@ -8354,8 +8515,13 @@ mod tests {
             }
         }
         let mixed = [
-            FakeLender { flags: LENDER_LIVE | LENDER_LENDS, pair: 0, tokens: (0, 1), kind: 3 },
-            FakeLender { flags: LENDER_LIVE | LENDER_LENDS, pair: 1, tokens: (1, 0), kind: 0 },
+            FakeLender { flags: LENDER_LIVE | LENDER_LENDS, ..FakeLender::of(3) },
+            FakeLender {
+                flags: LENDER_LIVE | LENDER_LENDS,
+                pair: 1,
+                tokens: (1, 0),
+                ..FakeLender::of(0)
+            },
         ];
         let mut views = views_of_lenders(&mixed);
         for success in [true, false] {
@@ -8426,7 +8592,7 @@ mod tests {
                         flags: LENDER_LIVE | LENDER_LENDS | if open { 0 } else { LENDER_FENCED },
                         pair,
                         tokens,
-                        kind,
+                        ..FakeLender::of(kind)
                     })
             });
         let mut views =

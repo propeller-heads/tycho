@@ -84,14 +84,19 @@ const MAX_RUNGS: u32 = 64;
 /// The longest a maker's word stands where it is written in the front's storage.
 const MAX_WORD_LIFE: Duration = Duration::from_secs(30);
 
-/// How often a new feed polls. An operator posts a listing's price every few seconds, and its
-/// quotes move with each post.
-const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// How often a new feed polls on Base, Arbitrum and Robinhood, whose blocks come every 100 to 250
+/// ms and hold a maker's post as it's sent. A poll that finds nothing moved is one HTTP request.
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// The same on Ethereum and BNB Chain, where a poll that finds nothing new asks the node its latest
 /// header alone. On BNB Chain a route reaches the next block only within about 350 ms of the head,
 /// and a head is seen at the first poll after it.
 const BUILDER_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long a new feed waits after a failed poll, twice as long after each one more: a node that
+/// fails is asked no more often, and a limit of failed polls lasts as long, as at a poll every 250
+/// ms. BNB Chain's waits one interval.
+const MIN_BACKOFF: Duration = Duration::from_millis(250);
 
 /// What the desk list's and the state map's URLs are told of who asks, by default.
 const DEFAULT_USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
@@ -113,7 +118,7 @@ pub struct EfficientPropFeed {
 }
 
 /// Builds an [`EfficientPropFeed`] from the shared [`BookFeedConfig`] and a JSON-RPC URL of its
-/// chain. Every poll is a few JSON-RPC batches, all reads of a full node
+/// chain. Every poll is one JSON-RPC batch or a few, all reads of a full node
 /// ([`EfficientPropFeedBuilder::default_feed_config`] counts them).
 pub struct EfficientPropFeedBuilder {
     book_config: BookFeedConfig,
@@ -258,8 +263,8 @@ impl EfficientPropFeedBuilder {
     /// output. To serve checked sources alone, name those whose code cannot change and whose
     /// answer comes from their own stored prices and the clock alone: a listing is then served
     /// only where every source it is bound to, its primary and its backup (record word 10 of the
-    /// front's storage, read with its settings at each poll's block, so a rebinding is seen on the
-    /// next poll), is one of these.
+    /// front's storage, read with its settings by each poll that asks the doors, so the next of
+    /// those sees a rebinding), is one of these.
     ///
     /// A listing's two tokens can do the same: their code runs inside the fill and can tell it
     /// from a quote in the same ways, and the feed does not screen them. It serves the listings
@@ -444,33 +449,42 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// The feed tuning a new builder on `chain` starts from: the feed polls every 250 ms, on
+    /// The feed tuning a new builder on `chain` starts from: the feed polls every 50 ms, on
     /// Ethereum and BNB Chain every 100 ms, gives a poll's requests 2 s, on BNB Chain 800 ms, and
     /// withdraws a snapshot 4 s (`MAX_READ_LAG_SECS`) after its last refresh. A poll slower than
     /// the interval is followed by the next as soon as it answers, so a slow node is read as often
-    /// as it answers and no more.
+    /// as it answers and no more. After a failed poll it waits 250 ms, on BNB Chain 100 ms, and
+    /// twice as long after each one more, up to eight times that.
     ///
     /// # The load on the node
     ///
-    /// These are the figures of a poll that asks every size everything. Most polls of a listing
-    /// that reads no print ask less: see the `README.md` of `efficient_prop`.
+    /// On Base, Arbitrum and Robinhood a poll that finds nothing moved asks no door: it's one HTTP
+    /// request of one `eth_call`, and every 250 ms of a second one where a listing borrows (a third
+    /// past 48 lenders). The doors are asked where something moved, and all the same every 500 ms,
+    /// or every 250 ms where a listing served reads a price print. So at 50 ms a quiet second is
+    /// two polls that ask the doors, four with a print, and eighteen or sixteen that don't. Each
+    /// post or fill turns one of these into one of those.
+    ///
+    /// The figures from here on are of a poll that asks every size everything. Most polls of a
+    /// listing that reads no print ask less: see the `README.md` of `efficient_prop`.
     ///
     /// A poll is three HTTP requests (four where a print lapses within the book's life), more where
     /// one would carry over 50 JSON-RPC calls (they then go out at once) and where a listing
     /// borrows, but a node meters each JSON-RPC call inside them. For `n` listings, each side
     /// sampled at about 16 sizes (32 door quotes a listing; a side on a depth post adds one for
     /// each rung boundary its walk crosses, at most 17), a poll makes:
-    /// - `2 + 6n` `eth_getStorageAt` calls: the front's implementation slot twice, and each
-    ///   listing's settings, session, source, live-source and two board words;
-    /// - `eth_call`s of `Multicall3.aggregate3`: `ceil((n + 10 + d) / 48)` reading the listings,
-    ///   where `d` is how many approved desks' words are read, eight a poll at most, each 256 words
-    ///   of the front's storage (about 0.54M gas, and 16 KB of hex each way), `ceil(6n / 48)`
-    ///   asking each door's front, listing, base and fills and how many lenders its pool has,
-    ///   `ceil(36n / 48)` for the quotes at the read's block, with four calls to each listing's
-    ///   pool, its code version, its compliance hook, its tokens' count and its safety hooks, and
-    ///   one for each lender it has, and `ceil(32n / 45)` for the quotes at the life's end, under a
-    ///   block override (listings whose words end at another block within the life are asked there,
-    ///   in `eth_call`s of their own);
+    /// - `2 + 6n` `eth_getStorageAt` calls: the front's implementation slot twice (once on a poll
+    ///   that a move set off), and each listing's settings, session, source, live-source and two
+    ///   board words;
+    /// - `eth_call`s of `Multicall3.aggregate3`: `ceil((n + 11 + 2s + d) / 48)` reading the
+    ///   listings and the stops of the front and of `s` pools, where `d` is how many approved
+    ///   desks' words are read, eight a poll at most, each 256 words of the front's storage (about
+    ///   0.54M gas, and 16 KB of hex each way), `ceil(6n / 48)` asking each door's front, listing,
+    ///   base and fills and how many lenders its pool has, `ceil(36n / 48)` for the quotes at the
+    ///   read's block, with four calls to each listing's pool, its code version, its compliance
+    ///   hook, its tokens' count and its safety hooks, and one for each lender it has, and
+    ///   `ceil(32n / 45)` for the quotes at the life's end, under a block override (listings whose
+    ///   words end at another block within the life are asked there, in `eth_call`s of their own);
     /// - where `p` of the listings read a price print, `ceil(4p / 45)` more under each block
     ///   override at the last block of each second of the life between the read's block and its
     ///   last, asking each of their sides two quotes: `4p` quotes for each second asked. That is
@@ -479,8 +493,8 @@ impl EfficientPropFeedBuilder {
     ///   latest block trails the wall clock by a few hundred milliseconds on Base), at most twelve,
     ///   since a read more than four seconds behind fails at the first request: so 7 to 12 more
     ///   `eth_call`s a poll for up to 11 such listings, and 28 to 48 more quotes a poll for each.
-    ///   At eight, one such listing adds 32 calls and 128 quotes a second at 250 ms. A listing that
-    ///   reads no print adds none;
+    ///   At eight, one such listing adds 32 calls and 128 quotes a second. A listing that reads no
+    ///   print adds none;
     /// - where `g` of those listings read a guarded source, `ceil(32g / 45)` more under each block
     ///   override at each block of its lane's hold after the read's block, through the first at or
     ///   past its end, asking every size of both sides: two blocks where the lane holds 400 ms on a
@@ -495,24 +509,24 @@ impl EfficientPropFeedBuilder {
     /// A credit listing served is sampled at up to ten sizes more a side, seven even steps and
     /// three about the end of its pool's own tokens. It asks the front's plan at each, and the
     /// door's quote and, where the pool answers that, its `swapSteps` at each or at the few that
-    /// decide: one to three calls a size.
-    /// Its pool is asked six calls more, two for what it holds of the pair, two for what its direct
-    /// lane pays of that and two for the lender steps it can take.
-    /// Where a side of it may route, a request before the doors' asks its door at the read's block
-    /// across its token's scale, 17 to 34 sizes and a few more where its maker's depth goes past
-    /// 953,674 whole tokens, how far the route reaches, and the pool's `swapSteps` beside them
-    /// where a swap can take two lender steps. A side whose route reaches past its pool's own
-    /// tokens is then sampled at those of them it fills and at eight sizes up to the next, up to
-    /// about 31 more, or 41 where its maker's depth goes that far, at two about the end of the
-    /// first of two steps, and at up to sixteen that narrow the gaps the last poll left. Each is
-    /// asked at a routed fill's gas, several times a plain quote's. On Base a poll that asks every
-    /// size everything makes 23 calls for one such listing, which hold about 580 of the front's,
-    /// its door's and its pool's, and 212 for ten. Most polls make 13, which hold about 140, and
-    /// 122. They go out in several requests at once, which a node answers side by side: about 9 for
-    /// the first of those polls and 4 for the others, 13 where it reads a price print, 20 where
-    /// that print's source is guarded, and up to 35 where such a print lapses within the life. On
-    /// BNB Chain, where they are smaller, it is about 21, or 32 where the listing carries. The
-    /// `README.md` of `efficient_prop` says what they cost the node.
+    /// decide: one to three calls a size. Its pool is asked seven calls more, two for what it holds
+    /// of the pair, two for what its direct lane pays of that, two for the lender steps it can take
+    /// and one for its router, which is asked whether it's stopped. Where a side of it may route, a
+    /// request before the doors' asks its door at the read's block across its token's scale, 17 to
+    /// 34 sizes and a few more where its maker's depth goes past 953,674 whole tokens, how far the
+    /// route reaches, and the pool's `swapSteps` beside them where a swap can take two lender
+    /// steps. A side whose route reaches past its pool's own tokens is then sampled at those of
+    /// them it fills and at eight sizes up to the next, up to about 31 more, or 41 where its
+    /// maker's depth goes that far, at two about the end of the first of two steps, and at up to
+    /// sixteen that narrow the gaps the last poll left. Each is asked at a routed fill's gas,
+    /// several times a plain quote's. On Base a poll that asks every size everything makes 24 calls
+    /// for one such listing, which hold about 585 of the front's, its door's and its pool's, and
+    /// 214 for ten. Most polls that ask the doors make 14, which hold about 150, and 124. They go
+    /// out in several requests at once, which a node answers side by side: about 9 for the first of
+    /// those polls and 4 for the others, 13 where it reads a price print, 20 where that print's
+    /// source is guarded, and up to 35 where such a print lapses within the life. On BNB Chain,
+    /// where they are smaller, it is about 21, or 32 where the listing carries. The `README.md` of
+    /// `efficient_prop` says what they cost the node.
     ///
     /// Where the listings are of several pools, each pool's doors are asked in requests of their
     /// own, 64 pools at a time, and a listing that borrows counts as a pool of its own, since its
@@ -531,14 +545,14 @@ impl EfficientPropFeedBuilder {
     /// hold books of one pool: each book names its pool in its `pool_address` static attribute.
     ///
     /// One listing reading no print makes 12 calls a poll, 8 `eth_getStorageAt` and 4 `eth_call`,
-    /// which run 42 door quotes of about 70k to 110k gas each: at 250 ms, 48 calls and 168 quotes a
-    /// second; reading a print, 18 calls a poll (72 a second, 392 quotes). Ten listings of one pool
-    /// make 75 calls a poll (300 a second, 1,680 quotes), and 88 (352 a second, 3,920 quotes) when
-    /// each reads a print. A print living four seconds and posted every second lapses within each
-    /// poll's life: such a listing makes 19 calls a poll on Base (76 a second, 536 quotes). The
-    /// default therefore needs a node that allows that rate: a rate-limited endpoint answers with
-    /// errors, the polls fail, and the snapshots are withdrawn 4 s after the last refresh. For such
-    /// an endpoint, set a longer `poll_interval` with [`Self::feed_config`].
+    /// which run 42 door quotes of about 70k to 110k gas each: 42 calls and 84 quotes in a quiet
+    /// second at 50 ms; reading a print, 18 calls a poll (88 a second, 392 quotes). Ten listings
+    /// of one pool make 75 calls a poll (168 a second, 840 quotes), and 88 (368 a second, 3,920
+    /// quotes) when each reads a print. A print living four seconds and posted every second lapses
+    /// within each poll's life: such a listing makes 19 calls a poll on Base (92 a second, 536
+    /// quotes). The default therefore needs a node that allows that rate: a rate-limited endpoint
+    /// answers with errors, the polls fail, and the snapshots are withdrawn 4 s after the last
+    /// refresh. For such an endpoint, set a longer `poll_interval` with [`Self::feed_config`].
     ///
     /// On Ethereum a poll that samples is four requests to the node and one POST to each state URL,
     /// sent with the first: ten POSTs a second to each URL at 100 ms. The first request is the
@@ -581,6 +595,7 @@ impl EfficientPropFeedBuilder {
             } else {
                 DEFAULT_REQUEST_TIMEOUT
             },
+            min_backoff: if chain == Chain::Bsc { Duration::ZERO } else { MIN_BACKOFF },
             max_snapshot_age: Some(Duration::from_secs(MAX_READ_LAG_SECS)),
             ..default_http_feed_config()
         }
@@ -758,6 +773,7 @@ impl EfficientPropFeedBuilder {
         reader.pool_timeout = cadence.pool_timeout(poll_timeout / 2);
         reader.lender_parts = cadence.lender_parts();
         reader.pools_within = poll_timeout * 9 / 10;
+        reader.whole_every = reader.whole_every.min(poll_timeout / 2);
         Ok(EfficientPropFeed {
             feed_config: self.feed_config,
             source: EfficientPropBookSource {
@@ -914,13 +930,21 @@ impl EfficientPropBookSource {
                 },
             )
             .await?;
+        self.publish(read)
+            .inspect_err(|_| self.reader.last_whole.forget())
+    }
+
+    /// The books of a poll's `read`, or why it's refused.
+    fn publish(
+        &self,
+        mut read: DoorsRead,
+    ) -> Result<(BookSnapshot<ReceivedAt>, PollOutcome), FeedError> {
         if self.reader.desks.wants_a_list() {
             return Err(FeedError::Connection(
                 "Efficient PropAMM desk list was not read yet, and no other desk is approved"
                     .into(),
             ));
         }
-        let mut read = read;
         let now_ms = (self.clock)();
         let now = now_ms / 1000;
         let timestamp = read.timestamp;
@@ -1281,6 +1305,7 @@ mod tests {
         },
         pamm::protocols::efficient_prop::{
             desks::READ_EVERY,
+            look::{DoorWatch, WHOLE_EVERY},
             steps::NO_LENDER_GAS_LIMIT,
             test_support::{
                 approved_desks, book_config, bytes, cbbtc_address, deployment, desk_cell, door_of,
@@ -1321,12 +1346,13 @@ mod tests {
 
     /// The source `builder` gives, its wall clock stopped at `now_ms`, each pool's doors and each
     /// state URL given a minute: a machine that runs every test at once answers slower than a node
-    /// does.
+    /// does. Each poll reads the doors whole.
     fn patient(builder: EfficientPropFeedBuilder, now_ms: u64) -> EfficientPropBookSource {
         let mut source = builder.build().unwrap().source;
         source.clock = Arc::new(move || now_ms);
         source.reader.pool_timeout = Duration::from_secs(60);
         source.reader.pools_within = Duration::from_secs(120);
+        source.reader.whole_every = Duration::ZERO;
         if let Some(next_block) = &mut source.reader.next_block {
             next_block.client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
@@ -4295,8 +4321,8 @@ mod tests {
     /// none is Moolah's, whichever of the pair's tokens they lend, and what its pool's custody pays
     /// alone anywhere else: on a Moolah lender, with none, or with a count that is no pool's. One
     /// no longer live, fenced off or in bad debt is not one of them: no route draws on it. The pool
-    /// is asked its three views, how many lenders it has and each of them, two for what it holds of
-    /// the pair and two for what its direct lane pays of that.
+    /// is asked its three views, how many lenders it has, the router they sit at and each of them,
+    /// two for what it holds of the pair and two for what its direct lane pays of that.
     #[rstest]
     #[case::one_lender(vec![FakeLender::of(0)], true)]
     #[case::one_lending_the_base(vec![FakeLender { tokens: (1, 0), ..FakeLender::of(0) }], true)]
@@ -4347,7 +4373,7 @@ mod tests {
         let books = books(node).await;
 
         assert_eq!(routes(&books, &listing), routed);
-        assert_eq!(views.load(Ordering::SeqCst), 4 + 1 + known.unwrap_or(0) + 2 + 2);
+        assert_eq!(views.load(Ordering::SeqCst), 4 + 2 + known.unwrap_or(0) + 2 + 2);
     }
 
     /// The flags of a lender that is live and lends.
@@ -4599,7 +4625,7 @@ mod tests {
     }
 
     /// What a poll asks the front of its listings costs the same at ten reserved ids and at four
-    /// thousand: with one approved desk and its one listing, twelve calls in one `eth_call`. The
+    /// thousand: with one approved desk and its one listing, thirteen calls in one `eth_call`. The
     /// listing trades a token the feed was not given, so the poll asks nothing past them: its two
     /// requests are that one and the implementation slot's second read.
     #[rstest]
@@ -4623,19 +4649,19 @@ mod tests {
         after_polls(&source, 1).await;
 
         let after = counts();
-        assert_eq!([after[0] - before[0], after[1] - before[1]], [12, 1], "calls, `eth_call`s");
+        assert_eq!([after[0] - before[0], after[1] - before[1]], [13, 1], "calls, `eth_call`s");
         assert_eq!(after[2] - before[2], 2, "storage words");
         assert_eq!(node.request_count() - requests, 2);
     }
 
-    /// What a poll asks the front of its listings, each approved desk holding one: its own nine
+    /// What a poll asks the front of its listings, each approved desk holding one: its own ten
     /// calls, one view a listing, its last desk id, and the slot words of at most eight desks. At
     /// three hundred desks that is seven `eth_call`s, still in one request; the poll's other is
     /// the implementation slot's second read, as no listing's token is the feed's.
     #[rstest]
-    #[case::one(1, 12, 1)]
-    #[case::eight(8, 26, 1)]
-    #[case::three_hundred(300, 318, 7)]
+    #[case::one(1, 13, 1)]
+    #[case::eight(8, 27, 1)]
+    #[case::three_hundred(300, 319, 7)]
     #[tokio::test]
     async fn what_a_poll_costs_by_its_approved_desks(
         #[case] desks: u32,
@@ -5229,14 +5255,14 @@ mod tests {
         assert_eq!(after_polls(&source, 3).await, ids([1, 2]));
     }
 
-    /// A new feed polls every 250 ms, on Ethereum every 100 ms, and gives a poll 2 s. On BNB Chain,
+    /// A new feed polls every 50 ms, on Ethereum every 100 ms, and gives a poll 2 s. On BNB Chain,
     /// where a side good for one block alone must be published within about 300 ms of the head and
     /// one that carries within about 750 ms, it polls every 100 ms and gives a poll 800 ms.
     #[rstest]
     #[case::ethereum(Chain::Ethereum, 100, 2_000)]
-    #[case::base(Chain::Base, 250, 2_000)]
-    #[case::arbitrum(Chain::Arbitrum, 250, 2_000)]
-    #[case::robinhood(Chain::Robinhood, 250, 2_000)]
+    #[case::base(Chain::Base, 50, 2_000)]
+    #[case::arbitrum(Chain::Arbitrum, 50, 2_000)]
+    #[case::robinhood(Chain::Robinhood, 50, 2_000)]
     #[case::bnb(Chain::Bsc, 100, 800)]
     fn a_new_feed_polls_at_its_chains_pace(
         #[case] chain: Chain,
@@ -5249,6 +5275,54 @@ mod tests {
 
         assert_eq!(builder.feed_config.poll_interval, Duration::from_millis(interval_ms));
         assert_eq!(builder.feed_config.request_timeout, Duration::from_millis(timeout_ms));
+    }
+
+    /// A node that fails every poll, by an error or by no answer at all, is asked at the times it
+    /// was at a poll every 250 ms. So no limit of failed polls ends a feed sooner: twenty errors
+    /// take 33.75 s.
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_node_uses_up_no_limit_sooner_than_at_250_ms(
+        #[values(Chain::Ethereum, Chain::Base, Chain::Arbitrum, Chain::Robinhood)] chain: Chain,
+        #[values(false, true)] silent: bool,
+    ) {
+        let asked_at = |config: HttpFeedConfig| async move {
+            let start = tokio::time::Instant::now();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let node = {
+                let asked = Arc::clone(&asked);
+                move || {
+                    asked
+                        .lock()
+                        .unwrap()
+                        .push(start.elapsed().as_millis());
+                    async move {
+                        if silent {
+                            std::future::pending::<()>().await;
+                        }
+                        Err(FeedError::Connection("no answer".to_string()))
+                    }
+                }
+            };
+            let (publisher, _books) = Publisher::<u32>::channel();
+            let config = HttpFeedConfig { max_consecutive_failures: Some(20), ..config };
+            assert!(run_http_poll_feed(config, publisher, node)
+                .await
+                .is_err());
+            let asked = asked.lock().unwrap().clone();
+            asked
+        };
+        let new = EfficientPropFeedBuilder::default_feed_config(chain);
+        let at_250_ms = HttpFeedConfig {
+            poll_interval: Duration::from_millis(250),
+            request_timeout: new.request_timeout,
+            ..default_http_feed_config()
+        };
+
+        let asked = asked_at(new).await;
+
+        assert_eq!(asked, asked_at(at_250_ms).await);
+        assert_eq!((asked.len(), silent || asked[19] == 33_750), (20, true));
     }
 
     /// The caller may set how often a feed polls.
@@ -7313,6 +7387,34 @@ mod tests {
             assert_eq!(gas(bid[0].0), BigUint::from(110_000u64));
             let quote = if through_the_router { 150_000 } else { 0 };
             assert_eq!(gas(bid.last().unwrap().0), BigUint::from(direct + quote));
+        }
+
+        /// A credit listing whose pool's router is stopped is quoted what the pool holds itself:
+        /// the loans past it would revert, which no quote shows.
+        #[rstest]
+        #[case::running(false)]
+        #[case::stopped(true)]
+        #[tokio::test]
+        async fn a_stop_of_the_router_leaves_the_pools_own_tokens(#[case] router_stopped: bool) {
+            let listings = vec![FakeListing::ethereum_credit(1)];
+            let node = FakeNode { router_stopped, ..FakeNode::ethereum(listings.clone()) }
+                .spawn()
+                .await;
+            let state = spawn_state_server(next_map(&[(1, false)])).await;
+            let builder = next_block_builder(ethereum_config(), &node.url(), [state.url()]);
+
+            let books = source_at(builder, NOW_MS)
+                .fetch()
+                .await
+                .unwrap()
+                .books;
+
+            let bid = samples(state_for(&books, &listings[0]), SwapDirection::BaseToQuote);
+            assert_eq!(
+                bid.iter()
+                    .all(|&(size, _)| size <= credit_prefix()),
+                router_stopped
+            );
         }
 
         /// The least bid the credit listing's route fills: 0.1 WETH and over.
@@ -11064,6 +11166,7 @@ mod tests {
                                 pair: lender.pair,
                                 kind: lender.kind,
                                 flags: flags[id],
+                                ..FakeLender::of(0)
                             })
                             .collect(),
                         swap_steps: Some((steps(own[0]), steps(own[1]))),
@@ -11844,6 +11947,589 @@ mod tests {
         }
     }
 
+    /// What a poll looks at before it asks the doors anything (`look.rs`).
+    mod looks {
+        use super::{
+            swap_steps::{steps_on, two_sided_credit},
+            *,
+        };
+        use crate::{
+            pamm::protocols::efficient_prop::{
+                look::LENDER_READ_GAS,
+                steps::StepOp,
+                test_support::{Once, IMPLEMENTATION},
+            },
+            snapshot_feed::http::test_support::MockHttpServer,
+        };
+
+        /// The implementation the front is upgraded to, which its deployment names too.
+        const NEXT: Address = Address::repeat_byte(0x1b);
+
+        /// A source whose whole reads are due again only where a look finds one moved, and its
+        /// node.
+        struct Watched {
+            source: EfficientPropBookSource,
+            node: Arc<Mutex<FakeNode>>,
+            server: MockHttpServer,
+        }
+
+        impl Watched {
+            /// As its first two polls leave it: the first read of a pool has nothing yet that a
+            /// look can be held against.
+            async fn on(chain: Chain, node: FakeNode) -> Self {
+                let config = BookFeedConfig { chain, ..book_config() };
+                let node = Arc::new(Mutex::new(node));
+                let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+                let deployment = EfficientPropDeployment {
+                    implementations: [IMPLEMENTATION, NEXT]
+                        .map(bytes)
+                        .to_vec(),
+                    ..deployment()
+                };
+                let mut source =
+                    known_source(feed_builder(config, server.url()).with_deployment(deployment));
+                source.reader.whole_every = Duration::MAX;
+                source.reader.lenders_every = Duration::ZERO;
+                let watched = Self { source, node, server };
+                for _ in 0..2 {
+                    assert_eq!(watched.poll().await.1, PollOutcome::Sampled);
+                }
+                watched
+            }
+
+            async fn base(listing: FakeListing) -> Self {
+                Self::on(Chain::Base, FakeNode::new(vec![listing])).await
+            }
+
+            async fn poll(&self) -> (HashMap<String, Book>, PollOutcome) {
+                let (snapshot, outcome) = self.source.poll().await.unwrap();
+                (Arc::try_unwrap(snapshot.books).unwrap(), outcome)
+            }
+
+            fn change(&self, change: impl FnOnce(&mut FakeNode)) {
+                change(&mut self.node.lock().unwrap());
+            }
+        }
+
+        /// What a sale of 1 WETH is paid.
+        fn paid(books: &HashMap<String, Book>) -> BigUint {
+            state_of(books, 1)
+                .get_amount_out(eth(1_000), &weth(), &usdc())
+                .unwrap()
+                .amount
+        }
+
+        /// A poll that finds nothing moved asks no door: it's one request of one `eth_call`, and
+        /// publishes the last read again.
+        #[tokio::test]
+        async fn a_quiet_listing_is_asked_no_quote() {
+            let watched = Watched::base(FakeListing::weth_usdc(1)).await;
+            let (counts, quotes) = {
+                let node = watched.node.lock().unwrap();
+                (asked(&node), Arc::clone(&node.door_quotes))
+            };
+            let (before, requests) = (counts(), watched.server.request_count());
+            let quotes_before = quotes.load(Ordering::SeqCst);
+
+            let (books, outcome) = watched.poll().await;
+
+            assert_eq!(outcome, PollOutcome::Reused);
+            assert_eq!(ids_of(&books), ids([1]));
+            let after = counts();
+            assert_eq!([0, 1, 2].map(|count| after[count] - before[count]), [14, 1, 0]);
+            assert_eq!(watched.server.request_count() - requests, 1);
+            assert_eq!(quotes.load(Ordering::SeqCst), quotes_before);
+        }
+
+        /// The poll after a maker's post serves it, on each chain whose makers store their words;
+        /// so it does after a fill, which moves other words of the listing's record, and after an
+        /// upgrade of the front.
+        #[rstest]
+        #[case::a_post(|node: &mut FakeNode| node.listings[0].maker_ms += 1)]
+        #[case::a_fill(|node: &mut FakeNode| node.listings[0].conf_mul += 1)]
+        #[case::an_upgrade(|node: &mut FakeNode| {
+            node.implementation = NEXT;
+            node.pinned_implementation = NEXT;
+        })]
+        #[tokio::test]
+        async fn a_post_between_two_whole_polls_is_served_after_one_look(
+            #[case] moves: fn(&mut FakeNode),
+            #[values(Chain::Base, Chain::Arbitrum, Chain::Robinhood)] chain: Chain,
+        ) {
+            let listings = vec![FakeListing::weth_usdc(1)];
+            let node = if chain == Chain::Base {
+                FakeNode::new(listings)
+            } else {
+                FakeNode { chain_id: chain.id(), ..FakeNode::arbitrum(listings) }
+            };
+            let watched = Watched::on(chain, node).await;
+            let price =
+                |node: &mut FakeNode| node.listings[0].bid.price = U256::from(2_980_000_000u64);
+
+            // The door's price alone, which nothing a look reads shows.
+            watched.change(price);
+            let (books, outcome) = watched.poll().await;
+            assert_eq!((paid(&books), outcome), (2_990_000_000u64.into(), PollOutcome::Reused));
+
+            watched.change(moves);
+            let (books, outcome) = watched.poll().await;
+
+            assert_eq!((paid(&books), outcome), (2_980_000_000u64.into(), PollOutcome::Sampled));
+            assert_eq!(watched.poll().await.1, PollOutcome::Reused);
+        }
+
+        /// A stop ends the books it refuses at the next poll, though a listing's view shows its own
+        /// alone.
+        #[rstest]
+        #[case::of_the_front(|node: &mut FakeNode| node.front_settings = U256::from(1u8) << 160)]
+        #[case::of_its_pool(|node: &mut FakeNode| node.listings[0].stops = [true, false])]
+        #[case::of_its_pools_risk(|node: &mut FakeNode| node.listings[0].stops = [false, true])]
+        #[case::of_the_listing(|node: &mut FakeNode| node.listings[0].retired = true)]
+        #[tokio::test]
+        async fn a_stop_ends_its_books_at_the_next_look(
+            #[case] stops: fn(&mut FakeNode),
+            #[values(FakeListing::weth_usdc(1), two_sided_credit())] listing: FakeListing,
+        ) {
+            let watched = Watched::base(listing).await;
+            assert_eq!(watched.poll().await.1, PollOutcome::Reused);
+
+            watched.change(stops);
+
+            assert!(watched.poll().await.0.is_empty());
+        }
+
+        /// A stop of the router a pool's lenders sit at, which no quote shows, takes the sizes that
+        /// need a new loan out of the next book: those that pay one back or free a pledge stay, and
+        /// what the pool holds itself. A pool that doesn't name its steps keeps its own coins
+        /// alone.
+        #[rstest]
+        #[case::a_first_loan(Some(StepOp::BorrowFirst), false)]
+        #[case::a_further_loan(Some(StepOp::BorrowOwing), false)]
+        #[case::a_loan_paid_in_part(Some(StepOp::RepayPartial), true)]
+        #[case::a_loan_paid_whole(Some(StepOp::RepayFullAndFree), true)]
+        #[case::a_pledge_freed(Some(StepOp::FreeZeroDebtPledge), true)]
+        #[case::unnamed(None, false)]
+        #[tokio::test]
+        async fn a_stop_of_the_router_leaves_out_every_new_loan(
+            #[case] op: Option<StepOp>,
+            #[case] stays: bool,
+        ) {
+            let mut listing = two_sided_credit();
+            match op {
+                Some(op) => {
+                    for ask in [false, true] {
+                        steps_on(&mut listing, ask)
+                            .step1
+                            .as_mut()
+                            .unwrap()
+                            .op = op;
+                    }
+                }
+                None => listing.swap_steps = None,
+            }
+            let watched = Watched::base(listing).await;
+            let quoted = |books: &HashMap<String, Book>| {
+                let sizes = [
+                    (
+                        SwapDirection::BaseToQuote,
+                        50_000_000_000_000_000u64,
+                        800_000_000_000_000_000,
+                    ),
+                    (SwapDirection::QuoteToBase, 150_000_000, 2_400_000_000),
+                ];
+                sizes.map(|(direction, own, lent)| {
+                    [own, lent].map(|size| {
+                        charged(state_of(books, 1), direction, U256::from(size)).is_ok()
+                    })
+                })
+            };
+            assert_eq!(quoted(&watched.poll().await.0), [[true; 2]; 2]);
+
+            watched.change(|node| node.router_stopped = true);
+
+            assert_eq!(quoted(&watched.poll().await.0), [[true, stays]; 2]);
+        }
+
+        /// What a lender can lend, or give back of a pledge, starts a whole read where it falls
+        /// under the most that the doors' samples pay past what the pool holds of that token: a
+        /// loan pays its own token, a pledge freed its own. What moves above it starts none.
+        #[rstest]
+        #[tokio::test]
+        async fn a_lenders_cash_below_the_largest_need_starts_a_whole_poll(
+            #[values(0, 1)] lender: usize,
+            #[values(0, 1)] of_its_pledge: usize,
+            #[values(0, 1)] under: u8,
+        ) {
+            let listing = two_sided_credit();
+            let watched = Watched::base(listing.clone()).await;
+            let (books, _) = watched.poll().await;
+            let (pledge, loan) = listing.lenders[lender].tokens;
+            let paid = [loan, pledge][of_its_pledge];
+            // Token 1 is the quote, which a sale of the base is paid.
+            let direction =
+                if paid == 1 { SwapDirection::BaseToQuote } else { SwapDirection::QuoteToBase };
+            let (_, most) = *state_of(&books, 1)
+                .side(direction)
+                .points()
+                .last()
+                .unwrap();
+            let (held, _) = listing
+                .custody(paid, NODE_TIMESTAMP * 1000)
+                .unwrap();
+            assert!(most > held);
+
+            watched.change(|node| {
+                node.listings[0].lenders[lender].cash[of_its_pledge] =
+                    most - held - U256::from(under);
+            });
+
+            let expected = if under == 0 { PollOutcome::Reused } else { PollOutcome::Sampled };
+            assert_eq!(watched.poll().await.1, expected);
+            assert_eq!(watched.poll().await.1, PollOutcome::Reused);
+        }
+
+        /// What the lenders have left is looked at once their last answers are due, and until then
+        /// those stand: a whole read that something else sets off meanwhile is held against them.
+        #[tokio::test]
+        async fn what_lenders_have_left_is_held_against_their_last_answers() {
+            let mut watched = Watched::base(two_sided_credit()).await;
+            let counts = asked(&watched.node.lock().unwrap());
+            watched.source.reader.lenders_every = Duration::MAX;
+            watched.change(|node| node.listings[0].lenders[0].cash = [U256::ZERO; 2]);
+            let before = counts();
+
+            assert_eq!(watched.poll().await.1, PollOutcome::Reused);
+
+            assert_eq!(counts()[1] - before[1], 1);
+            watched.change(|node| node.listings[0].maker_ms += 1);
+            assert_eq!(watched.poll().await.1, PollOutcome::Sampled);
+            watched.source.reader.lenders_every = Duration::ZERO;
+            assert_eq!(watched.poll().await.1, PollOutcome::Sampled);
+            // Asked by a look that finds nothing moved, they are due again that much later.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(watched.poll().await.1, PollOutcome::Reused);
+            watched.source.reader.lenders_every = Duration::from_millis(500);
+            let before = counts();
+            assert_eq!(watched.poll().await.1, PollOutcome::Reused);
+            assert_eq!(counts()[1] - before[1], 1);
+        }
+
+        /// Two listings of one pool draw on the same lender, so the larger need of the two counts.
+        #[rstest]
+        #[tokio::test]
+        async fn a_lender_of_two_listings_is_held_to_the_larger_need(
+            #[values(0, 1)] larger: usize,
+        ) {
+            let mut listings = [1, 2].map(|id| {
+                let FakeListing { door_listing, desk, word_index, .. } = FakeListing::weth_usdc(id);
+                let pool = own_pool(1);
+                FakeListing { id, door_listing, desk, word_index, pool, ..two_sided_credit() }
+            });
+            listings[1 - larger].bid.max_in /= U256::from(2u8);
+            let watched = Watched::on(Chain::Base, FakeNode::new(listings.to_vec())).await;
+            let (books, _) = watched.poll().await;
+            let most = [1, 2].map(|id| {
+                state_of(&books, id)
+                    .side(SwapDirection::BaseToQuote)
+                    .points()
+                    .last()
+                    .unwrap()
+                    .1
+            });
+            assert!(most[larger] > most[1 - larger]);
+            let (held, _) = listings[0]
+                .custody(1, NODE_TIMESTAMP * 1000)
+                .unwrap();
+
+            // Token 1 is lent by the first lender.
+            watched.change(|node| {
+                for listing in &mut node.listings {
+                    listing.lenders[0].cash[0] = most[larger] - held - U256::from(1u8);
+                }
+            });
+
+            assert_eq!(watched.poll().await.1, PollOutcome::Sampled);
+        }
+
+        /// A lender the pool takes on later has nothing yet that a look can be held against at the
+        /// first read that finds it, so the next one is whole too.
+        #[tokio::test]
+        async fn a_lender_taken_on_later_is_looked_at_from_its_second_read() {
+            let watched = Watched::base(two_sided_credit()).await;
+            watched.change(|node| {
+                node.listings[0]
+                    .lenders
+                    .push(FakeLender::of(0));
+                node.listings[0].maker_ms += 1;
+            });
+
+            let mut outcomes = Vec::new();
+            for _ in 0..3 {
+                outcomes.push(watched.poll().await.1);
+            }
+
+            use PollOutcome::{Reused, Sampled};
+            assert_eq!(outcomes, [Sampled, Sampled, Reused]);
+            watched.change(|node| node.listings[0].lenders[2].cash = [U256::ZERO; 2]);
+            assert_eq!(watched.poll().await.1, Sampled);
+        }
+
+        /// A lender that burns all the gas its `eth_call` is given leaves every lender of that call
+        /// unread, as a node does that refuses the call, and nothing else: the stops are seen all
+        /// the same, no price rests on it, and what lenders have left waits for the next whole
+        /// read.
+        #[rstest]
+        #[case::within_its_gas(LENDER_READ_GAS, u64::MAX, PollOutcome::Sampled)]
+        #[case::four_times_its_gas(4 * LENDER_READ_GAS, u64::MAX, PollOutcome::Reused)]
+        #[case::all_of_it(u64::MAX / 2, u64::MAX, PollOutcome::Reused)]
+        #[case::refused(0, LENDER_READ_GAS, PollOutcome::Reused)]
+        #[tokio::test]
+        async fn a_lender_that_burns_its_gas_hides_no_stop(
+            #[case] read_gas: u64,
+            #[case] gas_cap: u64,
+            #[case] once_empty: PollOutcome,
+        ) {
+            let mut listing = two_sided_credit();
+            let quiet = Watched::base(listing.clone())
+                .await
+                .poll()
+                .await
+                .0;
+            listing.lenders[1].read_gas = read_gas;
+            let node = FakeNode { gas_cap, ..FakeNode::new(vec![listing]) };
+            let watched = Watched::on(Chain::Base, node).await;
+            let (books, outcome) = watched.poll().await;
+            assert_eq!(outcome, PollOutcome::Reused);
+            for direction in [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase] {
+                let [side, unburnt] = [&books, &quiet].map(|books| {
+                    state_of(books, 1)
+                        .side(direction)
+                        .points()
+                });
+                assert_eq!(side, unburnt);
+            }
+
+            watched.change(|node| node.listings[0].lenders[0].cash = [U256::ZERO; 2]);
+            assert_eq!(watched.poll().await.1, once_empty);
+
+            watched.change(|node| node.listings[0].stops = [true, false]);
+            assert!(watched.poll().await.0.is_empty());
+        }
+
+        /// The most lenders a pool has are looked at in two `eth_call`s beside the first, each
+        /// within the gas a node grants one, however much of its share each takes.
+        #[tokio::test]
+        async fn sixty_four_lenders_are_looked_at_in_two_calls() {
+            let lender = FakeLender { read_gas: LENDER_READ_GAS, ..FakeLender::of(0) };
+            let watched = Watched::base(credit_on(1, vec![lender; 64])).await;
+            let counts = asked(&watched.node.lock().unwrap());
+            let (before, requests) = (counts(), watched.server.request_count());
+
+            assert_eq!(watched.poll().await.1, PollOutcome::Reused);
+
+            assert_eq!(counts()[1] - before[1], 3);
+            assert_eq!(watched.server.request_count() - requests, 1);
+            watched.change(|node| node.listings[0].lenders[63].cash = [U256::ZERO; 2]);
+            assert_eq!(watched.poll().await.1, PollOutcome::Sampled);
+        }
+
+        /// A poll that fails leaves no read to hand out again: the next one reads the doors whole,
+        /// though nothing moved.
+        #[tokio::test]
+        async fn a_failed_look_is_followed_by_a_whole_poll() {
+            let watched = Watched::base(FakeListing::weth_usdc(1)).await;
+            let refusal = Once { holds: Vec::new(), skip: 0, takes: None };
+            watched.change(|node| node.once = Arc::new(Mutex::new(Some(refusal))));
+
+            assert!(watched.source.poll().await.is_err());
+
+            assert_eq!(watched.poll().await.1, PollOutcome::Sampled);
+            assert_eq!(watched.poll().await.1, PollOutcome::Reused);
+        }
+
+        /// A backend a block behind the last one answers the post before the one served: the later
+        /// read stands.
+        #[tokio::test]
+        async fn an_older_blocks_answer_keeps_the_last_read() {
+            let watched = Watched::base(FakeListing::weth_usdc(1)).await;
+
+            watched.change(|node| {
+                node.block -= 1;
+                node.listings[0].maker_ms -= 1;
+                node.listings[0].bid.price = U256::from(2_980_000_000u64);
+            });
+
+            let (books, outcome) = watched.poll().await;
+            assert_eq!((paid(&books), outcome), (2_990_000_000u64.into(), PollOutcome::Reused));
+        }
+
+        /// A read handed out again keeps the end it was sampled to hold until, 8 s after its poll
+        /// began, on the front's clock: so for 2 s it can still be served until it's withdrawn and
+        /// land. The node, 3 s behind here, isn't taken for one that stopped, as each look finds a
+        /// later block.
+        #[rstest]
+        #[case::while_it_holds(2, 2, None)]
+        #[case::past_it(3, 3, Some("too late"))]
+        #[case::a_front_a_second_ahead(2, 6, Some("too late"))]
+        #[tokio::test]
+        async fn a_read_handed_out_again_keeps_its_own_end(
+            #[case] now_s: u64,
+            #[case] block_s: u64,
+            #[case] refusal: Option<&str>,
+        ) {
+            let node = FakeNode::new(vec![FakeListing::weth_usdc(1)]);
+            let node = FakeNode { timestamp: NODE_TIMESTAMP - 3, ..node };
+            let mut watched = Watched::on(Chain::Base, node).await;
+            watched.change(|node| {
+                node.block += 1;
+                node.timestamp += block_s;
+            });
+            watched.source.clock = Arc::new(move || (NODE_TIMESTAMP + now_s) * 1000);
+
+            let polled = watched.source.poll().await;
+
+            match refusal {
+                None => assert_eq!(polled.unwrap().1, PollOutcome::Reused),
+                Some(refusal) => {
+                    let error = polled.err().unwrap().to_string();
+                    assert!(error.contains(refusal), "{error}");
+                }
+            }
+        }
+
+        /// A whole read that the feed refuses, as one of a block before the last, is not handed out
+        /// again by a look that finds a later block.
+        #[tokio::test]
+        async fn a_read_refused_for_its_block_is_not_handed_out_again() {
+            let mut watched = Watched::base(FakeListing::weth_usdc(1)).await;
+            watched.source.reader.whole_every = Duration::ZERO;
+            watched.change(|node| {
+                node.block -= 1;
+                node.listings[0].bid.price = U256::from(2_980_000_000u64);
+            });
+            let refused = watched
+                .source
+                .poll()
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(refused.contains("older than block"), "{refused}");
+            watched.source.reader.whole_every = Duration::MAX;
+            watched.change(|node| {
+                node.block += 1;
+                node.listings[0].bid.price = U256::from(2_990_000_000u64);
+            });
+
+            let (books, outcome) = watched.poll().await;
+
+            assert_eq!((paid(&books), outcome), (2_990_000_000u64.into(), PollOutcome::Sampled));
+        }
+
+        /// A post on a listing of a token the feed was not given asks nothing of the others' doors;
+        /// one on a listing it serves does.
+        #[rstest]
+        #[case::of_a_token_not_given(1, PollOutcome::Reused)]
+        #[case::served(0, PollOutcome::Sampled)]
+        #[tokio::test]
+        async fn a_post_on_a_pair_the_feed_does_not_trade_sets_off_no_read(
+            #[case] posted: usize,
+            #[case] outcome: PollOutcome,
+        ) {
+            let other =
+                FakeListing { base: Address::repeat_byte(0x77), ..FakeListing::weth_usdc(2) };
+            let node = FakeNode::new(vec![FakeListing::weth_usdc(1), other]);
+            let watched = Watched::on(Chain::Base, node).await;
+
+            watched.change(|node| node.listings[posted].maker_ms += 1);
+
+            let (books, polled) = watched.poll().await;
+            assert_eq!((ids_of(&books), polled), (ids([1]), outcome));
+        }
+
+        /// A listing that reads a price print, whose posts no look sees, is read whole every 250
+        /// ms; one that reads none waits for its own time.
+        #[rstest]
+        #[case::a_print(FENCE_PRINT, PollOutcome::Sampled)]
+        #[case::none(FENCE_WORD, PollOutcome::Reused)]
+        #[tokio::test]
+        async fn a_listing_with_a_print_is_read_whole_every_250_ms(
+            #[case] fence: u64,
+            #[case] outcome: PollOutcome,
+        ) {
+            let watched = Watched::base(FakeListing { fence, ..FakeListing::weth_usdc(1) }).await;
+
+            tokio::time::sleep(Duration::from_millis(250)).await;
+
+            assert_eq!(watched.poll().await.1, outcome);
+        }
+
+        /// A read that the node left out an answer of is handed out again as any other, for 250 ms:
+        /// a word it never answers keeps no poll whole.
+        #[tokio::test]
+        async fn a_read_answered_in_part_is_read_whole_every_250_ms() {
+            let unread = FakeListing { unread_words: vec![13], ..FakeListing::weth_usdc(2) };
+            let watched =
+                Watched::on(Chain::Base, FakeNode::new(vec![FakeListing::weth_usdc(1), unread]))
+                    .await;
+            let whole = watched
+                .source
+                .reader
+                .last_whole
+                .sooner();
+            assert_eq!(whole, Some(true));
+
+            tokio::time::sleep(Duration::from_millis(250)).await;
+
+            let (books, outcome) = watched.poll().await;
+            assert_eq!((ids_of(&books), outcome), (ids([1, 2]), PollOutcome::Sampled));
+        }
+
+        /// Polls that posts keep whole don't put off the search for new listings, which a look
+        /// leaves out.
+        #[tokio::test]
+        async fn a_new_listing_is_found_while_posts_keep_every_poll_whole() {
+            let mut watched = Watched::base(FakeListing::weth_usdc(1)).await;
+            watched.source.reader.whole_every = Duration::from_millis(200);
+            let new = FakeListing { desk: 1, word_index: 1, ..FakeListing::weth_usdc(20) };
+            watched.change(|node| node.listings.push(new));
+
+            let found = async {
+                loop {
+                    watched.change(|node| node.listings[0].maker_ms += 1);
+                    if ids_of(&watched.poll().await.0) == ids([1, 20]) {
+                        break;
+                    }
+                }
+            };
+
+            assert!(tokio::time::timeout(Duration::from_secs(20), found)
+                .await
+                .is_ok());
+        }
+
+        /// A read is handed out again for half a poll's own timeout at the most, so that it's
+        /// never too old to serve.
+        #[rstest]
+        #[case::by_default(2_000, WHOLE_EVERY)]
+        #[case::a_short_timeout(500, Duration::from_millis(250))]
+        fn a_kept_read_is_handed_out_until_it_is_too_old(
+            #[case] timeout_ms: u64,
+            #[case] whole_every: Duration,
+        ) {
+            let feed = feed_builder(book_config(), "http://node".to_string())
+                .feed_config(HttpFeedConfig {
+                    request_timeout: Duration::from_millis(timeout_ms),
+                    ..EfficientPropFeedBuilder::default_feed_config(Chain::Base)
+                })
+                .build()
+                .unwrap();
+
+            assert_eq!(feed.source.reader.whole_every, whole_every);
+            assert_eq!(feed.source.reader.lenders_every, Duration::from_millis(250));
+        }
+    }
+
     /// The front a new builder names on every chain, and the fronts a caller names.
     mod deployments {
         use alloy::primitives::keccak256;
@@ -12192,6 +12878,7 @@ mod tests {
                     credit: None,
                     priced: None,
                     stands_by: None,
+                    watch: DoorWatch::default(),
                 }],
             };
 
@@ -12601,8 +13288,8 @@ mod tests {
             let delta = bound >> 8usize;
 
             let lenders = vec![
-                FakeLender { flags: LENDING, pair: 0, tokens: (0, 1), kind: 0 },
-                FakeLender { flags: LENDING, pair: 0, tokens: (0, 1), kind: 1 },
+                FakeLender { flags: LENDING, ..FakeLender::of(0) },
+                FakeLender { flags: LENDING, ..FakeLender::of(1) },
             ];
             let bid_cap = StepCapability {
                 multi_lender_pair: allow_multi,
@@ -13415,7 +14102,7 @@ mod tests {
         }
 
         // Both directions have direct custody followed by an independently priced loan.
-        fn two_sided_credit() -> FakeListing {
+        pub(super) fn two_sided_credit() -> FakeListing {
             let mut listing = credit_on(1, opposing_lenders(0));
             let ask_custody = U256::from(300_000_000u64);
             listing.ask = FakeSide {
@@ -13437,7 +14124,7 @@ mod tests {
             listing
         }
 
-        fn steps_on(listing: &mut FakeListing, ask: bool) -> &mut FakeSideSteps {
+        pub(super) fn steps_on(listing: &mut FakeListing, ask: bool) -> &mut FakeSideSteps {
             let (bid_steps, ask_steps) = listing.swap_steps.as_mut().unwrap();
             if ask {
                 ask_steps
@@ -13846,19 +14533,19 @@ mod tests {
         /// What a poll asks of a pool whose listings borrow, each at one lender or two each way
         /// among all the pool's, once the gaps between its sizes are narrowed: `aggregate3`'s
         /// calls, the `eth_call`s that hold them, storage words and requests. Each listing is asked
-        /// in requests of its own. A poll that asks every size everything makes 577 calls in 9
-        /// requests for the first.
+        /// in requests of its own. A poll that finds nothing moved asks `look` alone.
         #[rstest]
-        #[case::one(1, 1, false, [140, 5, 8, 4])]
-        #[case::one_with_two_lenders_each_way(1, 2, false, [324, 10, 8, 6])]
-        #[case::ten(10, 1, false, [1_488, 51, 71, 31])]
-        #[case::ten_of_one_pool(10, 1, true, [1_488, 51, 71, 31])]
+        #[case::one(1, 1, false, [148, 6, 8, 4], [15, 1, 0, 1])]
+        #[case::one_with_two_lenders_each_way(1, 2, false, [334, 11, 8, 6], [15, 1, 0, 1])]
+        #[case::ten(10, 1, false, [1_550, 53, 71, 31], [42, 1, 0, 1])]
+        #[case::ten_of_one_pool(10, 1, true, [1_532, 52, 71, 31], [24, 1, 0, 1])]
         #[tokio::test]
         async fn what_a_poll_costs_by_the_listings_that_borrow(
             #[case] listings: u8,
             #[case] each_way: u8,
             #[case] one_pool: bool,
-            #[case] asks: [usize; 4],
+            #[case] whole: [usize; 4],
+            #[case] look: [usize; 4],
         ) {
             let lenders: Vec<_> = (1..=listings)
                 .flat_map(|quote| {
@@ -13909,19 +14596,23 @@ mod tests {
                 token.address = bytes(Address::repeat_byte(quote));
                 tokens.insert(token.address.clone(), token);
             }
-            let source = unpolled_source(
+            let mut source = unpolled_source(
                 feed_builder(config, node.url())
                     .with_approved_desks(cells(1..=u32::from(listings))),
             );
             after_polls(&source, 8).await;
-            let (before, requests) = (counts(), node.request_count());
+            for (whole_every, asks) in [(Duration::ZERO, whole), (Duration::MAX, look)] {
+                source.reader.whole_every = whole_every;
+                source.reader.lenders_every = whole_every;
+                let (before, requests) = (counts(), node.request_count());
 
-            let served = after_polls(&source, 1).await;
+                let served = after_polls(&source, 1).await;
 
-            assert_eq!(served.len(), usize::from(listings));
-            let after = counts();
-            let [calls, eth_calls, words] = [0, 1, 2].map(|count| after[count] - before[count]);
-            assert_eq!([calls, eth_calls, words, node.request_count() - requests], asks);
+                assert_eq!(served.len(), usize::from(listings));
+                let after = counts();
+                let [calls, eth_calls, words] = [0, 1, 2].map(|count| after[count] - before[count]);
+                assert_eq!([calls, eth_calls, words, node.request_count() - requests], asks);
+            }
         }
 
         /// A pair can have Morpho Blue lend one way and Aave V3 the other: each step is charged its
@@ -14867,8 +15558,8 @@ mod tests {
             let delta = bound >> 8usize;
 
             let lenders = vec![
-                FakeLender { flags: LENDING, pair: 0, tokens: (0, 1), kind: 0 },
-                FakeLender { flags: LENDING, pair: 0, tokens: (0, 1), kind: 0 },
+                FakeLender { flags: LENDING, ..FakeLender::of(0) },
+                FakeLender { flags: LENDING, ..FakeLender::of(0) },
             ];
             let cap =
                 StepCapability { multi_lender_pair: true, two_way_cross: false, max_pool_steps: 2 };

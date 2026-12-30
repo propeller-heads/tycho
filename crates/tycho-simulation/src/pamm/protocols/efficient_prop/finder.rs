@@ -13,9 +13,11 @@
 //! Each poll asks the front, in its first request, the view of every listing known, the last desk
 //! id it has given, and the words of at most [`DESKS_A_POLL`] approved desks, in turn
 //! ([`ListingFinder::asks`]); the listings those words name are asked from the next poll on
-//! ([`ListingFinder::take`]). The desk id of an approved desk contract is found by deriving the
+//! ([`ListingFinder::take`]). A poll that only looks whether anything moved asks no desk's words
+//! ([`Asks::leave_out_desks`]). The desk id of an approved desk contract is found by deriving the
 //! contract of every id the front has given, between polls, a bounded number at a time and each
-//! once ([`ListingFinder::place`]). So a source serves from its third poll after a start.
+//! once ([`ListingFinder::place`]). So a source serves from its third poll after a start, or, where
+//! polls look first, from the one after the second that asks desks' words: some 550 ms.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -69,6 +71,11 @@ pub(super) struct Asks {
 }
 
 impl Asks {
+    /// Asks no desk's words, as a poll that looks at the listings known alone does.
+    pub(super) fn leave_out_desks(&mut self) {
+        self.desks.clear();
+    }
+
     /// The slots of the front's store read, by `extSloads` call: its `ids` word, then the words of
     /// each desk.
     pub(super) fn slots(&self) -> impl Iterator<Item = Vec<B256>> + '_ {
@@ -86,7 +93,7 @@ impl Asks {
 }
 
 /// Slot `index` of the front's store.
-fn store_slot(index: u8) -> U256 {
+pub(super) fn store_slot(index: u8) -> U256 {
     U256::from_be_bytes(STORE_NAMESPACE.0) + U256::from(index)
 }
 

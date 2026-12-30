@@ -224,6 +224,36 @@ limit: with less gas the swap can fail.
 - Each of its quotes runs the pool's lenders, so its calls go out in several HTTP requests at once.
   Where the node refuses one of them, that listing alone is left out of the poll, on Ethereum and
   BNB Chain after its calls were asked once more.
+- On Base, Arbitrum One and Robinhood Chain most polls don't ask the doors. A poll's first request
+  looks at what their quotes are made from: each listing's whole `doorView`, the front's
+  implementation, the stops of the front, the pools and the router the lenders sit at, and every 250
+  ms what each lender can lend and give back of a pledge. For a listing with one lender each way
+  that's 15 calls in one `eth_call`, and every 250 ms 2 more in one of their own. Where none of it
+  moved, that is the whole poll. Where any did, the same poll goes on to ask the doors. They are
+  asked all the same 500 ms after the last poll that looked for new listings too, or half of
+  `request_timeout` where that is less, and after 250 ms where a listing reads a price print or the
+  node left out an answer.
+- What no such look sees waits that long: a new listing, a limit or the price source of a listing,
+  any other change to a pool's tokens, settings or lenders, a price or rate that the pool or a
+  lender reads, a stock's halt, a print. Until then the book can show a size that the door refuses
+  or the pool can't pay, and a swap of it reverts.
+- A second of it, counted on this module's test node with 25 ms a request. In the busy one a maker
+  posts every 200 ms. The listings that borrow have one lender each way. A longer `poll_interval`
+  (`feed_config`, 50 ms by default on these chains) asks for less.
+
+  | Listings | HTTP requests, quiet | busy | `eth_call`s and storage reads, quiet | busy |
+  |---|---:|---:|---:|---:|
+  | One that doesn't borrow | 22 | 27 | 39 | 80 |
+  | One that borrows | 24 | 32 | 46 | 88 |
+  | Three that borrow | 34 | 68 | 89 | 232 |
+
+- What a lender can lend, or give back, counts as moved only where it falls under what the sizes
+  quoted need of it, or moves there.
+- The read of a lender is given 1,000,000 gas, in an `eth_call` of the lenders alone. 48 of them go
+  into one, at 49M gas with the call's own part, under the 50M a node grants by default. A pool with
+  more, 64 at the most, takes a second one. Where they take more than that, or the node refuses such
+  a call, the lenders in it go unread and wait for the next poll that asks the doors. The stops are
+  read all the same.
 - Every poll that asks the doors asks each size's price anew, at its own block: the front's plan of
   the size (`quoteFrom` with `PLAN_ONLY`), which walks the maker's quote without the pool. What
   neighbouring sizes share it asks at a few of them: whether the pool pays all of that (the door's
@@ -238,12 +268,12 @@ limit: with less gas the swap can fail.
 - Every size is asked everything on a listing's first poll, on the one after a poll that had to ask
   every size after all without a search, and at the latest 10 s after the last poll that did. Such a
   poll first searches how far each side reaches. On the others the last poll's end stands for the
-  search, and the sizes around it are asked. A side with no route is searched on every poll, unless
-  its door reports the maker's whole depth.
-- On every poll every size is asked everything for a listing that reads a price print or trades a
-  tokenized stock, for a pool with a safety hook, a Lista lender, a lender of an unknown kind or one
-  that didn't answer, or no `swapSteps`, and where a side's route ends more than a quarter under the
-  next size refused.
+  search, and the sizes around it are asked. A side with no route is searched each time, unless its
+  door reports the maker's whole depth.
+- On every such poll every size is asked everything for a listing that reads a price print or trades
+  a tokenized stock, for a pool with a safety hook, a Lista lender, a lender of an unknown kind or
+  one that didn't answer, or no `swapSteps`, and where a side's route ends more than a quarter under
+  the next size refused.
 - A listing that doesn't borrow is asked the door's `quote` at each size at the poll's block, and at
   the later moments at the ends alone.
 - What a poll that asks every size everything makes, by how many moments it asks each size at:
@@ -267,11 +297,11 @@ limit: with less gas the swap can fail.
   that carry to the block after are asked at two moments too, about 230M. A side whose maker's depth
   goes past about 950,000 whole tokens is asked up to ten sizes more. The requests were counted on
   this module's test node.
-- The polls between ask less. On the test node a listing with one lender each way made 140 calls in
-  4 requests in place of 577 in 9 with two moments (Base, Arbitrum One and Robinhood Chain). On BNB
-  Chain it made about half the requests, or fewer where its quotes carry to the block after. By the
-  same reckoning that is about 50M gas at one moment and 60M at two. With two lenders each way it
-  made 324 calls in 6 requests, with two moments.
+- The other polls that ask the doors ask less. On the test node a listing with one lender each way
+  made 148 calls in 4 requests in place of 585 in 9 with two moments (Base, Arbitrum One and
+  Robinhood Chain). On BNB Chain it made about half the requests, or fewer where its quotes carry to
+  the block after. By the same reckoning that is about 50M gas at one moment and 60M at two. With
+  two lenders each way it made 334 calls in 6 requests, with two moments.
 - Each further listing of a pool takes the same gas again. A poll that takes longer than
   `poll_interval` is followed by the next one at once.
 - Beside others a listing is given half of `request_timeout`, a second by default, and all are asked
