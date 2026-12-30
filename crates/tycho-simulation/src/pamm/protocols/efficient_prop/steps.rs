@@ -162,14 +162,15 @@ const SECOND_STEP_GAS: u64 = 115_000;
 
 /// A swap that the pool pays from its own tokens after it read its lender (`path == 2`), as near
 /// the end of those tokens. The least such fill cost 794,376 at Venus, on a copy of BNB Chain with
-/// new loans shut, 441,428 at Aave V3, at a test pool on Base's state, and 421,188 at Lista, on a
-/// copy of BNB Chain. The first two leave room for a pair of tokens that is cheaper to read. At
-/// Morpho Blue it is charged as if no lender were read. Once a loan is paid back and new loans are
-/// shut the pool can name this path with a lender it doesn't read, and the fill then costs less
-/// than it is charged.
+/// new loans shut, 421,188 at Lista, on a copy of BNB Chain, and at test pools on Base's state
+/// 370,740 at Aave V3 and 271,121 at Morpho Blue. Venus's leaves room for a pair of tokens that is
+/// cheaper to read. On Ethereum Morpho Blue's read wasn't measured, and is charged as if there were
+/// none. Once a loan is paid back and new loans are shut the pool can name this path with a lender
+/// it doesn't read, and the fill then costs less than it is charged.
 const VENUS_READ_GAS: u64 = 780_000;
-const AAVE_READ_GAS: u64 = 410_000;
+const AAVE_READ_GAS: u64 = 370_000;
 const LISTA_READ_GAS: u64 = 420_000;
+const MORPHO_READ_GAS: u64 = 270_000;
 
 /// What one swap adds to a transaction's gas limit where no lender is open to it: what its dearest
 /// call needs through the listing's door, 402,590 by the pool's own swap, the most that the
@@ -429,7 +430,7 @@ pub(super) fn gas_limit_addition(max_steps: u8, kinds: &[VenueKind]) -> u64 {
 const HOOK_TOKEN_GAS_LIMIT: u64 = 35_000;
 
 /// What a tokenized stock adds, reckoned: its checks, which a routed fill runs twice, its price
-/// reads, and transfers of it dearer than a plain token's.
+/// reads, and up to seven transfers of it, dearer than a plain token's.
 const STOCK_GAS_LIMIT: u64 = 500_000;
 
 /// What a pool's `hooks` safety hooks and a tokenized stock's checks add to that limit, on a pool
@@ -628,13 +629,13 @@ impl StepGasClass {
         }
     }
 
-    /// What a fill of this class is charged on `chain`, where the pool can reach lenders of
+    /// What a fill of this class is charged on `chain`, where the lender read, if any, is one of
     /// `kinds`.
     pub(super) fn gas(self, chain: Chain, kinds: &[VenueKind]) -> u64 {
         match self {
             Self::OwnCoinsCheapFill => credit_direct_gas(chain),
             Self::OwnCoinsNoLenderRead => own_tokens_route_gas(chain),
-            // The plan doesn't name the lender read: the least of them, where all are known.
+            // The plan doesn't name the lender read: the least of `kinds`, where all are known.
             Self::OwnCoinsAfterLenderRead => {
                 let known = !kinds
                     .iter()
@@ -645,7 +646,13 @@ impl StepGasClass {
                         VenueKind::VenusCore | VenueKind::Unknown(_) => VENUS_READ_GAS,
                         VenueKind::AaveV3 | VenueKind::AaveV4(_) => AAVE_READ_GAS,
                         VenueKind::ListaMoolah => LISTA_READ_GAS,
-                        VenueKind::MorphoBlue | VenueKind::MorphoProof => 0,
+                        VenueKind::MorphoBlue | VenueKind::MorphoProof => {
+                            if chain == Chain::Ethereum {
+                                0
+                            } else {
+                                MORPHO_READ_GAS
+                            }
+                        }
                     })
                     .min()
                     .unwrap_or_default();
@@ -659,17 +666,15 @@ impl StepGasClass {
     /// Stability key for comparing a sample's `swapSteps` plan across moments of a book's window:
     /// `(path_bucket, step_count, gas)`.
     ///
-    /// Two classes in the same bucket that are charged the same (such as routed own-coins `path 1`
-    /// vs `path 2` at a lender whose read has no charge of its own, or two 1-step ops sharing one
-    /// charge) share one stability key so interest accrual across the window does not drop an
-    /// otherwise-stable rung.
-    pub(super) fn window_key(self, chain: Chain, kinds: &[VenueKind]) -> (u8, u8, u64) {
-        let gas = self.gas(chain, kinds);
+    /// Two 1-step ops of one charge share a key, and so do all routed swaps from the pool's own
+    /// tokens, whether they read a lender or not, so interest accrual across the window does not
+    /// drop an otherwise-stable rung.
+    pub(super) fn window_key(self, chain: Chain) -> (u8, u8, u64) {
         match self {
-            Self::OwnCoinsCheapFill => (0, 0, gas),
-            Self::OwnCoinsNoLenderRead | Self::OwnCoinsAfterLenderRead => (1, 0, gas),
-            Self::OneStep(_) => (3, 1, gas),
-            Self::TwoStep(_, _) => (3, 2, gas),
+            Self::OwnCoinsCheapFill => (0, 0, 0),
+            Self::OwnCoinsNoLenderRead | Self::OwnCoinsAfterLenderRead => (1, 0, 0),
+            Self::OneStep(_) => (3, 1, self.gas(chain, &[])),
+            Self::TwoStep(_, _) => (3, 2, self.gas(chain, &[])),
         }
     }
 }
@@ -1584,16 +1589,20 @@ mod tests {
         }
     }
 
-    /// Routed own-coins classes (`path 1` and `path 2`) share a window key where they are charged
-    /// the same, and split beside a lender whose read has a charge of its own.
+    /// Routed own-coins classes (`path 1` and `path 2`) share a window key, and the direct lane has
+    /// another.
     #[test]
-    fn window_key_groups_same_gas_routed_own_coins_and_respects_reachable_kinds() {
-        let keys = |kinds: &[VenueKind]| {
-            [StepGasClass::OwnCoinsNoLenderRead, StepGasClass::OwnCoinsAfterLenderRead]
-                .map(|class| class.window_key(Chain::Ethereum, kinds))
-        };
-        assert_eq!(keys(&[VenueKind::MorphoBlue]), [(1, 0, 255_000); 2]);
-        assert_eq!(keys(&[VenueKind::AaveV3]), [(1, 0, 255_000), (1, 0, 410_000)]);
+    fn window_key_groups_routed_own_coins() {
+        for chain in CHAINS {
+            let [direct, without, after] = [
+                StepGasClass::OwnCoinsCheapFill,
+                StepGasClass::OwnCoinsNoLenderRead,
+                StepGasClass::OwnCoinsAfterLenderRead,
+            ]
+            .map(|class| class.window_key(chain));
+            assert_eq!(without, after);
+            assert_ne!(without, direct);
+        }
     }
 
     /// Venue pairs containing Venus use the following capability rules.
@@ -1796,23 +1805,28 @@ mod tests {
     fn own_tokens_are_charged_by_chain_and_by_the_lender_read() {
         let direct = CHAINS.map(|chain| StepGasClass::OwnCoinsCheapFill.gas(chain, &[]));
         assert_eq!(direct, [110_000, 130_000, 105_000, 105_000, 105_000]);
-        for (kinds, elsewhere) in [
-            (vec![VenueKind::VenusCore], 780_000),
-            (vec![VenueKind::AaveV3], 410_000),
-            (vec![VenueKind::AaveV4(16)], 410_000),
-            (vec![VenueKind::ListaMoolah], 420_000),
-            (vec![VenueKind::VenusCore, VenueKind::ListaMoolah], 420_000),
-            (vec![VenueKind::MorphoBlue, VenueKind::AaveV3], 210_000),
-            (vec![VenueKind::MorphoBlue, VenueKind::MorphoProof], 210_000),
-            (vec![VenueKind::MorphoBlue, VenueKind::Unknown(40)], 780_000),
-            (vec![], 210_000),
+        for (kinds, ethereum, elsewhere) in [
+            (vec![VenueKind::VenusCore], 780_000, 780_000),
+            (vec![VenueKind::AaveV3], 370_000, 370_000),
+            (vec![VenueKind::AaveV4(16)], 370_000, 370_000),
+            (vec![VenueKind::ListaMoolah], 420_000, 420_000),
+            (vec![VenueKind::MorphoBlue], 255_000, 270_000),
+            (vec![VenueKind::VenusCore, VenueKind::ListaMoolah], 420_000, 420_000),
+            (vec![VenueKind::MorphoBlue, VenueKind::AaveV3], 255_000, 270_000),
+            (vec![VenueKind::MorphoBlue, VenueKind::MorphoProof], 255_000, 270_000),
+            (vec![VenueKind::MorphoBlue, VenueKind::Unknown(40)], 780_000, 780_000),
+            (vec![], 255_000, 210_000),
         ] {
             for chain in CHAINS {
-                let own = if chain == Chain::Ethereum { 255_000 } else { 210_000 };
+                let (own, read) = if chain == Chain::Ethereum {
+                    (255_000, ethereum)
+                } else {
+                    (210_000, elsewhere)
+                };
                 assert_eq!(StepGasClass::OwnCoinsNoLenderRead.gas(chain, &kinds), own);
                 assert_eq!(
                     StepGasClass::OwnCoinsAfterLenderRead.gas(chain, &kinds),
-                    elsewhere.max(own),
+                    read,
                     "{kinds:?} on {chain:?}"
                 );
             }

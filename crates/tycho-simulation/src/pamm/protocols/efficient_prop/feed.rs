@@ -493,8 +493,9 @@ impl EfficientPropFeedBuilder {
     ///   and one where it steps a second, each asking every size of their sides.
     ///
     /// A credit listing served is sampled at up to ten sizes more a side, seven even steps and
-    /// three about the end of its pool's own tokens. It asks the front's plan beside each of its
-    /// quotes, and its pool's `swapSteps` where the pool answers that: two or three calls a size.
+    /// three about the end of its pool's own tokens. It asks the front's plan at each, and the
+    /// door's quote and, where the pool answers that, its `swapSteps` at each or at the few that
+    /// decide: one to three calls a size.
     /// Its pool is asked six calls more, two for what it holds of the pair, two for what its direct
     /// lane pays of that and two for the lender steps it can take.
     /// Where a side of it may route, a request before the doors' asks its door at the read's block
@@ -502,15 +503,16 @@ impl EfficientPropFeedBuilder {
     /// 953,674 whole tokens, how far the route reaches, and the pool's `swapSteps` beside them
     /// where a swap can take two lender steps. A side whose route reaches past its pool's own
     /// tokens is then sampled at those of them it fills and at eight sizes up to the next, up to
-    /// about 31 more, at two about the end of the first of two steps, and at up to sixteen that
-    /// narrow the gaps the last poll left. Each is asked at a routed fill's gas, several times a
-    /// plain quote's. On Base one such listing makes 23 calls a poll, which hold
-    /// about 580 of the front's, its door's and its pool's, and ten make 212. They go out in
-    /// several requests at once, which a node answers side by side: about 9 a poll for one such
-    /// listing, 13 where it reads a price print, 20 where that print's source is guarded, and up to
-    /// 35 where such a print lapses within the life. On BNB Chain, where they are smaller, it is
-    /// about 21, or 32 where the listing carries. The `README.md` of `efficient_prop` says what
-    /// they cost the node.
+    /// about 31 more, or 41 where its maker's depth goes that far, at two about the end of the
+    /// first of two steps, and at up to sixteen that narrow the gaps the last poll left. Each is
+    /// asked at a routed fill's gas, several times a plain quote's. On Base a poll that asks every
+    /// size everything makes 23 calls for one such listing, which hold about 580 of the front's,
+    /// its door's and its pool's, and 212 for ten. Most polls make 13, which hold about 140, and
+    /// 122. They go out in several requests at once, which a node answers side by side: about 9 for
+    /// the first of those polls and 4 for the others, 13 where it reads a price print, 20 where
+    /// that print's source is guarded, and up to 35 where such a print lapses within the life. On
+    /// BNB Chain, where they are smaller, it is about 21, or 32 where the listing carries. The
+    /// `README.md` of `efficient_prop` says what they cost the node.
     ///
     /// Where the listings are of several pools, each pool's doors are asked in requests of their
     /// own, 64 pools at a time, and a listing that borrows counts as a pool of its own, since its
@@ -529,15 +531,14 @@ impl EfficientPropFeedBuilder {
     /// hold books of one pool: each book names its pool in its `pool_address` static attribute.
     ///
     /// One listing reading no print makes 12 calls a poll, 8 `eth_getStorageAt` and 4 `eth_call`,
-    /// which run 64 door quotes of about 70k to 110k gas each: at 250 ms, 48 calls and 256 quotes a
-    /// second; reading a print, at eight seconds asked, 20 calls a poll (80 a second, 384 quotes).
-    /// Ten listings of one pool make 81 calls a poll (324 a second, 2,560 quotes), and 89 (356 a
-    /// second, 3,840 quotes) when each reads a print. A print living four seconds and posted every
-    /// second lapses within each poll's life: such a listing makes 25 calls a poll on Base (100 a
-    /// second, 1,024 quotes). The default therefore needs a node that allows that rate: a
-    /// rate-limited endpoint answers with errors, the polls fail, and the snapshots are withdrawn
-    /// 4 s after the last refresh. For such an endpoint, set a longer `poll_interval` with
-    /// [`Self::feed_config`].
+    /// which run 42 door quotes of about 70k to 110k gas each: at 250 ms, 48 calls and 168 quotes a
+    /// second; reading a print, 18 calls a poll (72 a second, 392 quotes). Ten listings of one pool
+    /// make 75 calls a poll (300 a second, 1,680 quotes), and 88 (352 a second, 3,920 quotes) when
+    /// each reads a print. A print living four seconds and posted every second lapses within each
+    /// poll's life: such a listing makes 19 calls a poll on Base (76 a second, 536 quotes). The
+    /// default therefore needs a node that allows that rate: a rate-limited endpoint answers with
+    /// errors, the polls fail, and the snapshots are withdrawn 4 s after the last refresh. For such
+    /// an endpoint, set a longer `poll_interval` with [`Self::feed_config`].
     ///
     /// On Ethereum a poll that samples is four requests to the node and one POST to each state URL,
     /// sent with the first: four POSTs a second to each URL at 250 ms. The first request is the
@@ -549,8 +550,8 @@ impl EfficientPropFeedBuilder {
     /// the latest block, from which the accounts each listing is asked under are picked. Every
     /// quote is asked at one block, the next, and again at the block after for the listings that
     /// carry: `ceil(35n / 46)` `eth_call`s for the quotes and the pools' three calls, at each time
-    /// that block is asked at, and `ceil(32c / 46)` more for `c` carrying listings. No print or
-    /// hold asks are made. On BNB Chain the second request, the listings', also reads the head's
+    /// that block is asked at, and up to `ceil(32c / 46)` more for `c` carrying listings. No print
+    /// or hold asks are made. On BNB Chain the second request, the listings', also reads the head's
     /// parent's header (`eth_getBlockByNumber`), for the time between the two.
     ///
     /// What the node answered at a head by its hash with no override is not asked again there: the
@@ -10369,6 +10370,42 @@ mod tests {
                     self.lenders.len() > 2
                 }
 
+                /// The lenders' flags in state `k`.
+                fn flags(&self, k: usize) -> Vec<u8> {
+                    self.states[..=k]
+                        .iter()
+                        .rev()
+                        .find_map(|state| state.flags.clone())
+                        .unwrap_or_else(|| {
+                            self.lenders
+                                .iter()
+                                .map(|lender| lender.flags)
+                                .collect()
+                        })
+                }
+
+                /// Whether a few sizes can stand for the others in state `k`: no pair has two
+                /// lenders that lend, or Lista's.
+                fn settles(&self, k: usize) -> bool {
+                    let flags = self.flags(k);
+                    let lending: Vec<_> = self
+                        .lenders
+                        .iter()
+                        .zip(flags)
+                        .filter(|(_, flags)| flags & 67 == 1)
+                        .map(|(lender, _)| lender)
+                        .collect();
+                    (0..2).all(|pair| {
+                        lending
+                            .iter()
+                            .filter(|lender| lender.pair == pair)
+                            .count() <
+                            2
+                    }) && lending
+                        .iter()
+                        .all(|lender| lender.kind != 3)
+                }
+
                 /// `runs` as the pool answers them, each two steps with where the first ends.
                 fn paid(&self, runs: &[(String, String)]) -> Vec<PaidRun> {
                     let mut from = U256::from(1u8);
@@ -10429,10 +10466,7 @@ mod tests {
                         .later
                         .as_ref()
                         .unwrap_or(&state.now);
-                    let flags = self.states[..=k]
-                        .iter()
-                        .rev()
-                        .find_map(|state| state.flags.clone());
+                    let flags = self.flags(k);
                     let own = [0, 1].map(|side| amount(&state.own[side]));
                     let side = |side: FakeSide, own: U256, max_in: u64, route: u64| FakeSide {
                         max_in: U256::from(max_in),
@@ -10467,9 +10501,7 @@ mod tests {
                                 tokens: (lender.takes, lender.out),
                                 pair: lender.pair,
                                 kind: lender.kind,
-                                flags: flags
-                                    .as_ref()
-                                    .map_or(lender.flags, |flags| flags[id]),
+                                flags: flags[id],
                             })
                             .collect(),
                         swap_steps: Some((steps(own[0]), steps(own[1]))),
@@ -10542,11 +10574,27 @@ mod tests {
                 }
             }
 
-            /// The next poll's doors at `polled`'s front, its latest block a new one, `head`.
+            /// The next poll's door of `listing` alone.
             async fn read(polled: &Polled, listing: &FakeListing, head: u64) -> DoorRead {
+                let [door] = read_all(polled, &[listing], head)
+                    .await
+                    .try_into()
+                    .unwrap();
+                door
+            }
+
+            /// The next poll's doors at `polled`'s front, its latest block a new one, `head`.
+            async fn read_all(
+                polled: &Polled,
+                listings: &[&FakeListing],
+                head: u64,
+            ) -> Vec<DoorRead> {
                 {
                     let mut node = polled.node.lock().unwrap();
-                    node.listings = vec![listing.clone()];
+                    node.listings = listings
+                        .iter()
+                        .map(|&listing| listing.clone())
+                        .collect();
                     node.head_hash = Some(B256::from(U256::from(0xbeef_0000 + head)));
                 }
                 let hold = Hold {
@@ -10557,15 +10605,60 @@ mod tests {
                 };
                 let decimals =
                     |token: &Address| Some(if *token == weth_address() { 18 } else { 6 });
-                let doors = polled
+                polled
                     .source
                     .reader
                     .read(decimals, hold)
                     .await
                     .unwrap()
-                    .doors;
-                assert_eq!(doors.len(), 1);
-                doors.into_iter().next().unwrap()
+                    .doors
+            }
+
+            /// Case `k` of the shared ones.
+            fn case(k: usize) -> Case {
+                let Cases { mut cases } =
+                    serde_json::from_str(include_str!("testdata/deciding.json")).unwrap();
+                cases.swap_remove(k)
+            }
+
+            /// Until when each side's sizes that decide stand for the others.
+            fn stands(polled: &Polled) -> Vec<Option<tokio::time::Instant>> {
+                let kept = polled
+                    .source
+                    .reader
+                    .kept_sides
+                    .lock()
+                    .unwrap();
+                kept.values()
+                    .map(|kept| kept.until)
+                    .collect()
+            }
+
+            /// Lets them stand until `until`, each side's own.
+            fn stand(polled: &Polled, until: &[Option<tokio::time::Instant>]) {
+                let mut kept = polled
+                    .source
+                    .reader
+                    .kept_sides
+                    .lock()
+                    .unwrap();
+                for (kept, until) in kept.values_mut().zip(until) {
+                    kept.until = *until;
+                }
+            }
+
+            /// The largest size that `samples` quote, and the next above it, which was refused.
+            fn end(samples: &[(U256, Option<U256>)]) -> (U256, Option<U256>) {
+                let top = samples
+                    .iter()
+                    .rposition(|(_, output)| output.is_some())
+                    .unwrap();
+                (
+                    samples[top].0,
+                    samples
+                        .get(top + 1)
+                        .map(|(size, _)| *size),
+                )
             }
 
             /// The quotes and the sized plans the node was asked.
@@ -10613,7 +10706,8 @@ mod tests {
             /// each change of the pool from the first poll on, the door read is the same whether
             /// every size is asked everything or not, and what it quotes past the pool's own
             /// tokens the case pays. Where one lender of each pair lends and nothing changes, the
-            /// first way asks fewer than half the sized plans, and fewer quotes.
+            /// first way asks fewer than half the sized plans, and fewer quotes. Two lenders of a
+            /// pair that lend, and Lista's, are always asked every size.
             #[rstest]
             #[case::a_word_stands(Chain::Base, false)]
             #[case::ethereum(Chain::Ethereum, true)]
@@ -10651,14 +10745,13 @@ mod tests {
                     let (mut all, ..) = polled(chain, carry).await;
                     all.source.reader.every_size = true;
                     let mut head = 0;
-                    // Two lenders of a pair that lend, and Lista's, are always asked every size.
-                    let settles = !case.two_lend() && case.lenders[0].kind != 3;
-                    let polls = if settles { 3 } else { 1 };
                     for k in 0..case.states.len() {
                         let listing = case.listing(k, base.clone(), later_from_ms);
-                        for poll in 0..polls {
+                        for poll in 0..3 {
                             let what = format!("{}, state {k}, poll {poll}", case.name);
                             head += 1;
+                            // After a read that didn't settle both search how far the sides reach.
+                            stand(&all, &stands(&few));
                             let before = [asked(&few), asked(&all)];
                             let got = read(&few, &listing, head).await;
                             let want = read(&all, &listing, head).await;
@@ -10672,7 +10765,11 @@ mod tests {
                                     });
                                 let quoted = !got.bid.is_empty() && !got.ask.is_empty();
                                 assert!(
-                                    !quoted || (few[0] <= all[0] && 2 * few[1] < all[1]),
+                                    if case.settles(k) {
+                                        !quoted || (few[0] <= all[0] && 2 * few[1] < all[1])
+                                    } else {
+                                        few == all
+                                    },
                                     "{what}: {few:?} of {all:?}"
                                 );
                             }
@@ -10710,6 +10807,194 @@ mod tests {
                 assert!(asked(&few)[0] < asked(&all)[0]);
             }
 
+            /// The size a side's own tokens end at is no end of the last read's runs once they
+            /// have fallen, and the door may refuse it later, or fill it by the pool's swap: it
+            /// reads the same either way.
+            #[rstest]
+            #[case::refused_later(0, "none")]
+            #[case::by_the_route_later(2, "read")]
+            #[tokio::test]
+            async fn own_tokens_that_fall_are_asked_where_they_end(
+                #[case] credit_mode: u8,
+                #[case] past: &str,
+            ) {
+                let (few, _, later_from_ms) = polled(Chain::Base, false).await;
+                let (mut all, ..) = polled(Chain::Base, false).await;
+                all.source.reader.every_size = true;
+                let pays = case(0).paid(&[(String::new(), past.into())]);
+                let paid = |now| FakePaid { now, later: pays.clone(), later_from_ms };
+                let steps = || FakeSideSteps {
+                    capability: case(0).capability(),
+                    custody_max: U256::MAX,
+                    ..FakeSideSteps::second_step_off(2)
+                };
+                let mut listing = FakeListing {
+                    credit_mode,
+                    paid: Some([paid(Vec::new()), paid(Vec::new())]),
+                    swap_steps: Some((steps(), steps())),
+                    ..FakeListing::walked(1, 0)
+                };
+                let whole = listing.bid.max_in;
+                let mut head = 0;
+                for (own, later) in [(whole, whole), (whole >> 2usize, whole >> 3usize)] {
+                    listing.bid.credit_route = Some((own, listing.bid.price));
+                    listing.bid.custody_most = Some(own);
+                    listing.bid_prefix_from = Some((later_from_ms, later));
+                    for poll in 0..3 {
+                        head += 1;
+                        let got = read(&few, &listing, head).await;
+                        assert_eq!(got, read(&all, &listing, head).await, "{own}, poll {poll}");
+                        let (top, _) = end(&got.bid);
+                        assert!(top <= later && later <= top << 1usize, "{top} of {later}");
+                    }
+                }
+            }
+
+            /// A side with none of its own tokens keeps its least size quoted as its price falls,
+            /// and is asked no more for it.
+            #[tokio::test]
+            async fn a_price_that_falls_keeps_the_least_size() {
+                let (polled, base, later_from_ms) = polled(Chain::Base, false).await;
+                let mut listing = case(0).listing(0, base, later_from_ms);
+                listing.bid.credit_route = Some((U256::ZERO, U256::from(2_980_000_000u64)));
+                listing.bid.custody_most = Some(U256::ZERO);
+                let mut asks = Vec::new();
+                for (head, price) in (1..).zip([0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 25]) {
+                    let price = 2_980_000_000 - price * 298_000u64;
+                    listing.bid.credit_route = Some((U256::ZERO, U256::from(price)));
+                    let before = asked(&polled);
+                    let got = read(&polled, &listing, head).await;
+                    let now = asked(&polled);
+                    asks.push([now[0] - before[0], now[1] - before[1]]);
+                    assert!(got.bid[0].1.is_some(), "{head}: {:?}", got.bid);
+                }
+                let most = asks[6..9].iter().max();
+                assert!(asks[9..].iter().max() <= most, "{asks:?}");
+            }
+
+            /// The front's plan stands for the door at no size where it names another amount than
+            /// the door: each such poll serves what the door quotes.
+            #[tokio::test]
+            async fn a_plan_that_names_another_amount_stands_for_no_size() {
+                let (few, base, later_from_ms) = polled(Chain::Base, false).await;
+                let (mut all, ..) = polled(Chain::Base, false).await;
+                all.source.reader.every_size = true;
+                let mut listing = case(0).listing(0, base, later_from_ms);
+                let (own, _) = listing.bid.credit_route.unwrap();
+                for head in 1..7 {
+                    listing.bid_plan_lies = (head > 4).then_some((own, U256::MAX));
+                    stand(&all, &stands(&few));
+                    let got = read(&few, &listing, head).await;
+                    assert_eq!(got, read(&all, &listing, head).await, "{head}");
+                    assert_eq!(stands(&few)[1].is_none(), head > 4, "{head}");
+                }
+            }
+
+            /// Where the next size refused lies more than a quarter over a route's end, that end
+            /// isn't kept: the next poll searches again how far it reaches.
+            #[tokio::test]
+            async fn an_end_far_under_the_next_refusal_is_searched_again() {
+                let mut far = 0;
+                for top in (3_000..9_000).step_by(250) {
+                    let (polled, base, later_from_ms) = polled(Chain::Base, false).await;
+                    let mut listing = case(0).listing(0, base, later_from_ms);
+                    listing.bid.credit_route = Some((U256::ZERO, U256::from(2_980_000_000u64)));
+                    listing.bid.custody_most = Some(U256::ZERO);
+                    listing.paid.as_mut().unwrap()[0].now[0].up_to =
+                        U256::from(top) * U256::from(10u8).pow(U256::from(15u8));
+                    let mut calls = Vec::new();
+                    let mut keeps = true;
+                    for head in 1..3 {
+                        let before = asked(&polled)[0];
+                        let got = read(&polled, &listing, head).await;
+                        calls.push(asked(&polled)[0] - before);
+                        if head == 1 {
+                            keeps = [&got.bid, &got.ask]
+                                .into_iter()
+                                .all(|side| {
+                                    let (top, refused) = end(side);
+                                    refused.is_some_and(|refused| refused - top <= top >> 2usize)
+                                });
+                        }
+                    }
+                    far += u8::from(!keeps);
+                    assert_eq!(2 * calls[1] < calls[0], keeps, "{top}: {calls:?}");
+                }
+                assert!((1..24).contains(&far), "{far}");
+            }
+
+            /// The poll after one that didn't settle searches how far each side reaches and asks
+            /// every size everything, and the one after that a few.
+            #[tokio::test]
+            async fn a_read_that_did_not_settle_is_whole_the_next_time() {
+                let (polled, base, later_from_ms) = polled(Chain::Base, false).await;
+                let case = case(1);
+                let mut asks = Vec::new();
+                for (head, state) in (1..).zip([0, 0, 0, 1, 1, 1]) {
+                    let listing = case.listing(state, base.clone(), later_from_ms);
+                    let before = (asked(&polled), polled._servers.0.request_count());
+                    read(&polled, &listing, head).await;
+                    let now = (asked(&polled), polled._servers.0.request_count());
+                    asks.push([now.0[0] - before.0[0], now.0[1] - before.0[1], now.1 - before.1]);
+                }
+                let [first, _, few, _, next, after] =
+                    <[_; 6]>::try_from(asks.as_slice()).expect("six polls");
+                assert!(next[2] == first[2] && next[1] > 2 * few[1], "{asks:?}");
+                assert!(after[2] == few[2] && 2 * after[1] < next[1], "{asks:?}");
+            }
+
+            /// A route that comes to reach much further is quoted as far as one that is searched
+            /// on every poll within three polls.
+            #[rstest]
+            #[case::twice_as_far("6200000000000000000")]
+            #[case::to_the_whole_depth("")]
+            #[tokio::test]
+            async fn a_route_that_grows_is_found(#[case] up_to: &str) {
+                let (few, base, later_from_ms) = polled(Chain::Base, false).await;
+                let (searches, ..) = polled(Chain::Base, false).await;
+                let case = case(1);
+                for (head, state) in (1..5).zip([1; 4]) {
+                    let listing = case.listing(state, base.clone(), later_from_ms);
+                    read(&few, &listing, head).await;
+                    read(&searches, &listing, head).await;
+                }
+                let mut listing = case.listing(1, base, later_from_ms);
+                for run in {
+                    let paid = &mut listing.paid.as_mut().unwrap()[0];
+                    [&mut paid.now[0], &mut paid.later[0]]
+                } {
+                    run.up_to = amount(up_to);
+                }
+                let mut tops = Vec::new();
+                for head in 5..8 {
+                    stand(&searches, &[None; 2]);
+                    let [few, all] =
+                        [read(&few, &listing, head).await, read(&searches, &listing, head).await]
+                            .map(|read| end(&read.bid).0);
+                    tops.push((few, all));
+                }
+                let (few, all) = tops[2];
+                assert!(few + (few >> 6usize) >= all, "{tops:?}");
+            }
+
+            /// What was kept of a listing goes with it.
+            #[tokio::test]
+            async fn a_listing_that_has_left_keeps_nothing() {
+                let (polled, base, _) = polled(Chain::Base, false).await;
+                let other = FakeListing { id: 2, door_listing: 2, ..FakeListing::weth_usdc(2) };
+                assert_eq!(
+                    read_all(&polled, &[&base, &other], 1)
+                        .await
+                        .len(),
+                    2
+                );
+                assert_eq!(stands(&polled).len(), 4);
+
+                read(&polled, &base, 2).await;
+
+                assert_eq!(stands(&polled).len(), 2);
+            }
+
             /// How far a side reaches is searched again on each poll until something past what its
             /// door reports is refused, but not where that report is the maker's whole depth.
             #[rstest]
@@ -10739,7 +11024,7 @@ mod tests {
                     requests.push(polled._servers.0.request_count() - before);
                 }
 
-                assert_eq!(requests[3] == requests[0], own_alone, "{requests:?}");
+                assert_eq!(requests, if own_alone { [8; 4] } else { [6, 4, 4, 4] });
             }
 
             /// A listing can come to read a price print between two polls: the next asks it every
@@ -10757,39 +11042,65 @@ mod tests {
                 #[case] credit_mode: u8,
                 #[case] change: fn(&mut FakeListing),
             ) {
-                let Cases { cases } =
-                    serde_json::from_str(include_str!("testdata/deciding.json")).unwrap();
-                let (few, base, later_from_ms) = polled(Chain::Base, false).await;
-                let (mut all, ..) = polled(Chain::Base, false).await;
-                all.source.reader.every_size = true;
-                let mut listing = cases[0].listing(0, base, later_from_ms);
-                listing.credit_mode = credit_mode;
-                for head in 1..4 {
-                    read(&few, &listing, head).await;
-                    read(&all, &listing, head).await;
+                // The first pays a loan back on the one side and takes one on the other: after one
+                // read the ends of its runs are few, its largest size late among all of them.
+                for (of, polls) in [(16, 1), (0, 3)] {
+                    let (few, base, later_from_ms) = polled(Chain::Base, false).await;
+                    let (mut all, ..) = polled(Chain::Base, false).await;
+                    all.source.reader.every_size = true;
+                    let mut listing = case(of).listing(0, base, later_from_ms);
+                    listing.credit_mode = credit_mode;
+                    for head in 1..=polls {
+                        read(&few, &listing, head).await;
+                        read(&all, &listing, head).await;
+                    }
+                    listing.fence = FENCE_PRINT;
+                    listing.print_ends_ms = Some(NODE_TIMESTAMP * 1000 + print_left);
+                    change(&mut listing);
+                    let before = [asked(&few), asked(&all)];
+
+                    let got = read(&few, &listing, 4).await;
+
+                    assert_eq!(got, read(&all, &listing, 4).await);
+                    for side in [&got.bid, &got.ask] {
+                        assert!(side
+                            .iter()
+                            .any(|(_, output)| output.is_some()));
+                    }
+                    let after = [asked(&few), asked(&all)];
+                    assert_eq!(after[0][0] - before[0][0], after[1][0] - before[1][0]);
+                }
+            }
+
+            /// A size that the door refuses at one second of a print's life is not quoted, though
+            /// it fills at the read and at the life's end, and though the route refused a larger
+            /// one all along.
+            #[tokio::test]
+            async fn a_size_refused_at_one_second_is_not_quoted() {
+                let (polled, base, later_from_ms) = polled(Chain::Base, false).await;
+                let mut listing = case(4).listing(0, base, later_from_ms);
+                for paid in listing.paid.as_mut().unwrap() {
+                    paid.later = paid.now.clone();
                 }
                 listing.fence = FENCE_PRINT;
-                listing.print_ends_ms = Some(NODE_TIMESTAMP * 1000 + print_left);
-                change(&mut listing);
-                let before = [asked(&few), asked(&all)];
+                listing.print_ends_ms = Some(NODE_TIMESTAMP * 1000 + 60_000);
+                let (top, refused) = end(&read(&polled, &listing, 1).await.bid);
+                assert!(refused.is_some());
+                let second = NODE_TIMESTAMP * 1000 + 1_000;
+                listing.bid_refused = Some((second, second + 1_000, top, U256::MAX));
 
-                let got = read(&few, &listing, 4).await;
+                let got = read(&polled, &listing, 2).await;
 
-                assert_eq!(got, read(&all, &listing, 4).await);
-                assert!(!got.bid.is_empty() && !got.ask.is_empty());
-                let after = [asked(&few), asked(&all)];
-                assert_eq!(after[0][0] - before[0][0], after[1][0] - before[1][0]);
+                assert!(end(&got.bid).0 < top, "{:?}", got.bid);
             }
 
             /// Once a listing's credit mode is switched off, the next poll asks it no size that its
             /// route alone reached: it reads as a listing that never had a mode.
             #[tokio::test]
             async fn a_listing_whose_credit_ends_keeps_no_reach() {
-                let Cases { cases } =
-                    serde_json::from_str(include_str!("testdata/deciding.json")).unwrap();
                 let (once, base, later_from_ms) = polled(Chain::Base, false).await;
                 let (never, ..) = polled(Chain::Base, false).await;
-                let mut listing = cases[0].listing(0, base, later_from_ms);
+                let mut listing = case(0).listing(0, base, later_from_ms);
                 for head in 1..4 {
                     read(&once, &listing, head).await;
                 }
@@ -10807,6 +11118,11 @@ mod tests {
             #[case::a_moment_later(|_: &mut FakeListing| (), false, false)]
             #[case::ten_seconds_later(|_: &mut FakeListing| (), true, true)]
             #[case::a_safety_hook(|listing: &mut FakeListing| listing.safety_hooks = 1, false, true)]
+            #[case::hooks_unanswered(
+                |listing: &mut FakeListing| listing.pool_answers = vec![(PoolView::SafetyHooks, None)],
+                false,
+                true
+            )]
             #[case::no_steps(|listing: &mut FakeListing| listing.swap_steps = None, false, true)]
             #[tokio::test]
             async fn every_size_is_asked_again(
@@ -10814,12 +11130,10 @@ mod tests {
                 #[case] later: bool,
                 #[case] whole: bool,
             ) {
-                let Cases { cases } =
-                    serde_json::from_str(include_str!("testdata/deciding.json")).unwrap();
                 let (few, base, later_from_ms) = polled(Chain::Base, false).await;
                 let (mut all, ..) = polled(Chain::Base, false).await;
                 all.source.reader.every_size = true;
-                let mut listing = cases[0].listing(0, base, later_from_ms);
+                let mut listing = case(0).listing(0, base, later_from_ms);
                 change(&mut listing);
                 for head in 1..4 {
                     read(&few, &listing, head).await;
@@ -12742,7 +13056,7 @@ mod tests {
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, U256::from(300_000_000_000_000_000u64))
                     .unwrap(),
-                BigUint::from(410_000u64)
+                BigUint::from(370_000u64)
             );
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, U256::from(600_000_000_000_000_000u64))
@@ -12757,7 +13071,7 @@ mod tests {
         #[rstest]
         #[case::pledged_by_the_bid(1, (1, 0), 2, [840_000, 270_000])]
         #[case::pledged_by_the_ask(1, (0, 1), 2, [270_000, 840_000])]
-        #[case::at_morpho_blue(1, (1, 0), 0, [270_000, 270_000])]
+        #[case::at_morpho_blue(1, (1, 0), 0, [330_000, 270_000])]
         #[case::no_hook(0, (1, 0), 2, [210_000, 210_000])]
         #[tokio::test]
         async fn a_pool_with_safety_hooks_is_charged_as_one_that_reads_its_lender(
@@ -12850,15 +13164,16 @@ mod tests {
         /// What a poll asks of a pool whose listings borrow, each at two lenders of its own pair
         /// among all the pool's, once the gaps between its sizes are narrowed: `aggregate3`'s
         /// calls, the `eth_call`s that hold them, storage words and requests. Each listing is asked
-        /// in requests of its own: one that opens it, then its sizes at the read's block in two
-        /// `eth_call`s and the few that decide at its life's end in one more. A poll that asks
-        /// every size everything makes 577 calls in 9 requests for the first.
+        /// in requests of its own. A poll that asks every size everything makes 577 calls in 9
+        /// requests for the first.
         #[rstest]
-        #[case::one(1, [195, 6, 8, 4])]
-        #[case::ten(10, [2_038, 61, 71, 41])]
+        #[case::one(1, false, [140, 5, 8, 4])]
+        #[case::ten(10, false, [1_488, 51, 71, 31])]
+        #[case::ten_of_one_pool(10, true, [1_488, 51, 71, 31])]
         #[tokio::test]
         async fn what_a_poll_costs_by_the_listings_that_borrow(
             #[case] listings: u8,
+            #[case] one_pool: bool,
             #[case] asks: [usize; 4],
         ) {
             let lenders: Vec<_> = (1..=listings)
@@ -12877,7 +13192,8 @@ mod tests {
                         listing.id = u32::from(quote);
                         listing.desk = u32::from(quote);
                         listing.door_listing = u32::from(quote);
-                        listing.pool = own_pool(u32::from(quote));
+                        listing.pool = own_pool(if one_pool { 1 } else { u32::from(quote) });
+                        listing.quote = Address::repeat_byte(quote);
                         listing.quote_index = Some(quote);
                         listing.lenders = lenders.clone();
                         for ask in [false, true] {
@@ -12897,13 +13213,23 @@ mod tests {
             );
             let counts = asked(&node);
             let node = node.spawn().await;
-            let source = unpolled(&node.url(), cells(1..=u32::from(listings)));
+            let mut config = book_config();
+            let tokens = Arc::make_mut(&mut config.tokens);
+            for quote in 1..=listings {
+                let mut token = usdc();
+                token.address = bytes(Address::repeat_byte(quote));
+                tokens.insert(token.address.clone(), token);
+            }
+            let source = unpolled_source(
+                feed_builder(config, node.url())
+                    .with_approved_desks(cells(1..=u32::from(listings))),
+            );
             after_polls(&source, 8).await;
             let (before, requests) = (counts(), node.request_count());
 
             let served = after_polls(&source, 1).await;
 
-            assert_eq!(served, ids(1..=u32::from(listings)));
+            assert_eq!(served.len(), usize::from(listings));
             let after = counts();
             let [calls, eth_calls, words] = [0, 1, 2].map(|count| after[count] - before[count]);
             assert_eq!([calls, eth_calls, words, node.request_count() - requests], asks);

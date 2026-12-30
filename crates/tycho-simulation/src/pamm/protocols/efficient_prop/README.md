@@ -17,10 +17,10 @@ transaction, rounded down to 5,000: on that chain where one was measured there, 
 named below. It counts the whole transaction, net of its refund, less 44,000 for the transaction's
 base and what surrounds the front's call. A fill whose lender's market or tokens were already
 touched, in its block or by hops of its route, can cost less. So can one at a lender its pool has
-used before: up to about a seventh less, on a copy of Base. The fill behind each figure, with its
-chain, its block or fork and its pool, stands beside the constant in `steps.rs` and `state.rs`. A
-charge ranks a route. Nothing in this repository takes a gas limit from it: see [The gas
-limit](#the-gas-limit).
+used before: up to about a seventh less, on a copy of Base. The very first loan at a lender costs
+about a sixth more. The fill behind each figure, with its chain, its block or fork and its pool,
+stands beside the constant in `steps.rs` and `state.rs`. A charge ranks a route. Nothing in this
+repository takes a gas limit from it: see [The gas limit](#the-gas-limit).
 
 | Paid from the pool's own tokens | Ethereum | Base | BNB Chain, Arbitrum, Robinhood |
 |---|---:|---:|---:|
@@ -88,15 +88,28 @@ On top of these:
   with its lender's read where it has one, which wasn't measured. By simulation on Base it added
   173,262 more to a first loan at Morpho Blue than `tycho-execution`'s estimator counts. A payback
   and the other lenders weren't measured through it.
-- A tokenized stock's checks aren't charged. None was measured in a pool.
+- A tokenized stock's checks aren't charged. No real stock was measured in a pool. With a stand-in
+  for one, on a copy of Ethereum, they added about 20,000 to a swap from the pool's own tokens.
 
 Where a swap's output at the upper edge of the pool's price band would pass the pool's own tokens,
-the pool reads its lender and then pays from its own tokens. `swapSteps` says so for each size
-(path 2), so the feed holds no width of the band. Such a swap is charged 780,000 at Venus, 410,000
-at Aave V3 and V4 and 420,000 at Lista, and at Morpho Blue like every swap from the pool's own
-tokens. Venus's and Aave V3's leave room beyond the rounding: 794,376 and 441,428 were measured. The
-pool doesn't name the lender it read, so a pair of several is charged the least of theirs, and
-Venus's where one of them is of a kind not known or didn't answer.
+the pool reads its lender and then pays from its own tokens. `swapSteps` says so for each size (path
+2), so the feed holds no width of the band. Such a swap is charged 780,000 at Venus, 370,000 at Aave
+V3 and V4, 420,000 at Lista and 270,000 at Morpho Blue. On Ethereum Morpho Blue's read wasn't
+measured, so there it is charged 255,000, like every swap from the pool's own tokens. Venus's leaves
+room beyond the rounding: 794,376 was measured. Behind Aave V3's read two kinds of fill were
+measured: 370,740 with a payback as the next larger size, and 441,428 with a small rest of a pledge
+left and new loans shut. No answer of the pool tells them apart, so the lesser is charged.
+
+The pool doesn't name the lender it read, but the next larger size that takes a step does. Where
+that one first pays back a loan or releases collateral, it does so at the lender that was read, and
+that lender's figure is charged. Where it first takes a loan, its lender's figure is charged too, as
+soon as the two sizes are within 1/128, if no other lender of that pair lends. Some sizes stay
+charged too low there: until the two are that near, where two lenders of a pair lend, and before a
+loan at a pool with safety hooks or one that didn't say whether it has any, the least of the
+lenders' figures is charged, and Venus's where one of them is of a kind not known or didn't answer.
+That can be up to 187,000 too little at a pool with Morpho Blue and Aave V3, and up to 540,000 with
+Venus beside Morpho Blue.
+
 Where a pair has two markets of one lender the pool can read both, which may cost more than one such
 charge: no such pair was measured. Where the pool can use no lender on that side (`maxPoolSteps` 0)
 it reads none, and is charged as if by its own swap alone. After a loan was paid back and new loans
@@ -153,17 +166,18 @@ A pair's debt cap counts what is owed at each of its lenders, so a loan at one r
 those fenced off or in bad debt among them. A lender that didn't answer is counted as one of a kind
 not known.
 
-The limit counts the lenders that the pool had when the book was read. One added before the swap
-lands can take more than the limit holds: the swap then runs out of gas and reverts, at the cost of
-that gas, until the next poll has read it. A first lender at Morpho Blue still fits a swap that the
-pool pays from its own tokens.
+The limit counts the lenders that the pool had when the book was read. One added or opened again
+before the swap lands can take more than the limit holds: the swap then runs out of gas and reverts,
+at the cost of that gas, until the next poll has read it. A first lender at Morpho Blue still fits a
+swap that the pool pays from its own tokens.
 
 A book names the sum of what applies to its pool. Four hooks and 64 tokens are counted where the
 pool didn't answer how many it has. What a stock's checks add, what hooks add for a token and at a
 lender other than Morpho Blue and Aave V3, and what a second lender adds are reckoned, not measured.
 A listing without a credit mode takes no lender step, so it counts lenders for the hooks alone. A
 listing with a credit mode names twice its figure through the fallback router, whose quote runs the
-listing's route once more.
+listing's route once more. The Tycho Router's own transfer of the input and its checks are not in
+it.
 
 One transaction may have at most 16,777,216 on Ethereum, Base and BNB Chain. On a pool of two tokens
 with a safety hook the figure alone passes that with nine lenders at Venus or of a kind not known,
@@ -190,33 +204,36 @@ limit: with less gas the swap can fail.
   they take another step, and nothing between two sizes with a refused one between them or of which
   one takes another step. On any other pair a refused size ends the side.
 - Nor is anything quoted between the end of the pool's own part and the first size past it.
-- Each poll that asks the doors asks every such gap at its two ends and at two sizes between them.
-  So within a few of them it narrows to about 1/128 of the size, or to at most three times the
-  stretch the pool itself refuses there. The end of a side that borrows is found the same way, as
-  the door names no such size. On Ethereum and BNB Chain a poll asks the doors once a block, and
-  again when a maker updates.
+- Each poll that asks the doors asks up to 16 sizes in such gaps: of a wide gap its two ends and two
+  sizes between them, of a narrow one two about its middle. The end of a side that borrows is one,
+  as the door names no such size, and is asked first. So within a few polls a gap narrows to about
+  1/128 of the size, or to at most three times the stretch the pool itself refuses there. On
+  Ethereum and BNB Chain a poll asks the doors once a block, and again when a maker updates.
 
 ## What a listing that borrows asks of the node
 
 - Each of its quotes runs the pool's lenders, so its calls go out in several HTTP requests at once.
   Where the node refuses one of them, that listing alone is left out of the poll, on Ethereum and
   BNB Chain after its calls were asked once more.
-- Every poll that asks the doors asks each size's quote anew, at its own block. What can't differ
-  between two sizes it asks at a few of them: a size's lender steps, and its quote at the later
-  moments of the book's life. Those few are the ends of each run of sizes that the last poll saw
-  paid in the same steps, and every size it saw in no run. Where one of them answers otherwise than
-  that rests on, the poll asks every size everything.
-- Every size is asked everything on a listing's first poll, and at the latest 10 s after the last
-  poll that did. Such a poll first searches how far each side reaches. On the others, and on one
-  that asks everything because an end changed, the last poll's end stands for the search, and the
-  sizes around it are asked. A side with no route is searched on every poll, unless its door reports
-  the maker's whole depth.
+- Every poll that asks the doors asks each size's price anew, at its own block: the front's plan of
+  the size (`quoteFrom` with `PLAN_ONLY`), which walks the maker's quote without the pool. What
+  neighbouring sizes share it asks at a few of them: whether the pool pays all of that (the door's
+  `quote`), a size's lender steps, and its quote at the later moments of the book's life.
+  Those few are the ends of each run of sizes that the last poll saw paid in the same steps, and
+  every size it saw in no run. Where one of them answers otherwise than that rests on, or the door
+  another amount than the plan, the poll asks every size everything after them. Such a poll costs
+  both, about 190M gas at one moment and 290M at two by the reckoning below.
+- Every size is asked everything on a listing's first poll, on the one after a poll that had to ask
+  every size after all, and at the latest 10 s after the last poll that did. Such a poll first
+  searches how far each side reaches. On the others the last poll's end stands for the search, and
+  the sizes around it are asked. A side with no route is searched on every poll, unless its door
+  reports the maker's whole depth.
 - On every poll every size is asked everything for a listing that reads a price print or trades a
   tokenized stock, for a pool with a safety hook, a Lista lender, two lenders of one pair that lend,
   a lender of an unknown kind or one that didn't answer, or no `swapSteps`, and where a side's route
   ends more than a quarter under the next size refused.
-- A listing that doesn't borrow is asked its quotes the same way: each size at the poll's block, and
-  at the later moments the ends alone.
+- A listing that doesn't borrow is asked the door's `quote` at each size at the poll's block, and at
+  the later moments at the ends alone.
 - What a poll that asks every size everything makes, by how many moments it asks each size at:
 
 | Chain and price source | Moments | Requests, one listing | Requests, each further listing of the pool | Gas, one listing |
@@ -238,10 +255,10 @@ limit: with less gas the swap can fail.
   that carry to the block after are asked at two moments too, about 230M. A side whose maker's depth
   goes past about 950,000 whole tokens is asked up to ten sizes more. The requests were counted on
   this module's test node.
-- The polls between ask less. On the test node a listing with one lender each way made 195 calls in
+- The polls between ask less. On the test node a listing with one lender each way made 140 calls in
   4 requests in place of 577 in 9 with two moments (Base, Arbitrum One and Robinhood Chain), and on
   BNB Chain about half the requests, or fewer where its quotes carry to the block after. By the same
-  reckoning that is about 70M gas at one moment and 80M at two.
+  reckoning that is about 50M gas at one moment and 60M at two.
 - Each further listing of a pool takes the same gas again. A poll that takes longer than
   `poll_interval` is followed by the next one at once.
 - Beside others a listing is given half of `request_timeout`, a second by default, and all are asked
@@ -253,9 +270,10 @@ limit: with less gas the swap can fail.
   A slower poll also quotes fewer sides, since a maker's quote has to outlive it by
   `landing_allowance` and 200 ms, 2.2 s by default. The builder refuses `request_timeout`,
   `max_snapshot_age` and `landing_allowance` that come to 30 s or more together.
-- On BNB Chain a listing beside others is given 225 ms, in which three round trips have to fit. A
-  poll that doesn't search takes two. One that asks every size after all takes one more, so four at
-  the most. A longer `request_timeout` doesn't lengthen the 225 ms. Run the feed near its node.
+- On BNB Chain a listing beside others is given 225 ms, in which up to four round trips have to fit:
+  two on a poll that doesn't search, three on one that does, and one more where a poll asks every
+  size after all. A longer `request_timeout` doesn't lengthen the 225 ms, but it does lengthen how
+  long a book has to hold. Run the feed near its node.
 
 ## Contact
 

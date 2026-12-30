@@ -144,9 +144,9 @@
 //! A listing of credit mode 1 or 2 fills an input past its pool's custody whole through the pool's
 //! credit route, at the pool's own preview, which may pay less than a smaller input, so a chord
 //! across that step could quote more than the door fills, and a fill there costs several times a
-//! custody fill. Each of its sizes is asked of the front's plan (`quoteFrom` with `PLAN_ONLY`)
-//! beside the door's quote, in the same call at every moment sampled, which tags it custody or
-//! route; a size whose path differs between two moments of its life is not quoted, and the state
+//! custody fill. Each of its sizes is asked of the front's plan (`quoteFrom` with `PLAN_ONLY`),
+//! with the door's quote of those that decide in the same call, which tags it custody or route; a
+//! size whose path differs between two moments of its life is not quoted, and the state
 //! quotes nothing between the largest custody size and the least routed one, each charged its own
 //! path's gas. On Base a routed size's output is the pool's preview of the front's own planned
 //! price; the route adds refusals (a pause, a debt cap, a rate ceiling the lender's accrual nears),
@@ -224,7 +224,7 @@
 //! word) fills only while the front takes that print: past the print's source window or the
 //! listing's maximum age the door refuses every size, a SESSION listing's until its closed phase
 //! begins. A book is served only as far as the print it read is taken, no later print assumed. So
-//! in the same call as its samples, under block overrides, each side of such a listing is asked
+//! beside its samples, under block overrides, each side of such a listing is asked
 //! whether the door still fills its smallest and its largest sampled size at the last block of each
 //! second of the life between the read's block and its last; the samples at the life's end ask it
 //! there. The front refuses every size while it refuses the print, so a fill of either size at an
@@ -322,8 +322,8 @@
 //! what one swap's call adds to a transaction's gas limit: what the dearest call needs in hand with
 //! the lenders open to it, and more, with room for what reading a lender's account can take. It is
 //! 550,000 with no lender, and from 1,650,000 for one step at Morpho Blue to 5,650,000 for two at
-//! Venus or a lender not known; a second lender on a pair, safety hooks and a tokenized stock add
-//! to it. The README has the table. Size no limit from a charge: it is net of a
+//! Venus or a lender not known; each further lender on a pair, safety hooks and a tokenized stock
+//! add to it. The README has the table. Size no limit from a charge: it is net of a
 //! refund, each nested call holds back a 64th of the gas it is given, and on a listing with a
 //! credit mode the front routes a fill wherever the pool's custody falls short when it lands,
 //! whatever its book quoted. A listing with a credit mode names twice its figure through the
@@ -519,9 +519,10 @@
 //! Ethereum runs the block's second as its clock; one on any other clock ends the feed.
 //!
 //! Past its pool's custody a listing of credit mode 1 or 2 fills an input whole through the pool's
-//! credit route, and the door's quote there is the pool's own preview. So beside each door quote
-//! the poll asks the front's `quoteFrom` with `PLAN_ONLY` (bit 253 of its tip word, at no tip, the
-//! door as the taker), the front's own decision of whether the size routes: an answer tagged
+//! credit route, and the door's quote there is the pool's own preview. So of each size the poll
+//! asks the front's `quoteFrom` with `PLAN_ONLY` (bit 253 of its tip word, at no tip, the door as
+//! the taker), the front's own decision of whether the size routes, beside the door's quote of the
+//! sizes that decide: an answer tagged
 //! `ROUTED` (bit 255) shows a size the route fills, an untagged one equal to the door's quote a
 //! size its pool's custody fills, and any other answer leaves the size unsampled. In the block
 //! after, a size whose path differs from the next block's is left out. A side's samples are its
@@ -544,14 +545,17 @@
 //! fills the whole of the maker's depth, and the route fills an input whole or not at all. So a
 //! side that may route is first asked how far it reaches, in one more batch of a poll that serves
 //! such a listing (`reaches` in `reader.rs`): its door's `quote` at 17 sizes a factor of four apart
-//! across the token's scale and, where it reports some fillable, also at up to 17 sizes above
-//! that, a 64th more and that step doubled. The largest answered is its reach. The
-//! side is then sampled at the reach and the sizes under it, and at eight even steps from the
-//! reach to the first size refused. Its pool is asked at every read what it pays of its own tokens
-//! by its direct lane (`laneStateOf`). Where the door reports more than that, the side is sampled
-//! just under and just over their end, so that few sizes between its two runs go unquoted. Every
-//! sample is still the door's own answer beside the front's plan in one batch: the first asks only
-//! choose the sizes.
+//! across the token's scale, and up to the maker's depth where that goes further, and, where it
+//! reports some fillable, also at up to 17 sizes above that, a 64th more and that step doubled. The
+//! largest answered is its reach. The side is then sampled at the reach and the sizes under it, and
+//! at eight even steps from the reach to the first size refused. Its pool is asked at every read
+//! what it pays of its own tokens by its direct lane (`laneStateOf`). Where the door reports more
+//! than that, the side is sampled just under and just over their end, so that few sizes between its
+//! two runs go unquoted. The first asks only choose the sizes. A sample is what the door answers in
+//! the batch behind them, or what the front plans for a size between two that the door pays as
+//! planned: the door's `quote` runs the pool's lenders, so it is asked at the ends of each run of
+//! sizes paid alike, and at every size where an answer differs, every 10 s, and on the listings the
+//! README names.
 //!
 //! A credit listing keeps its routed sizes beside the other listings of its pool. A route borrows
 //! or repays inside the swap: it pays out what the pool holds of one token, borrows the rest of it,
@@ -822,9 +826,9 @@ pub const EXPECTED_GAS_ATTRIBUTE: &str = "expected_gas";
 
 /// Static attribute holding what one swap's call adds to a transaction's gas limit, big-endian:
 /// 550,000 where no lender is open to a swap, else 1,650,000 to 5,650,000 by the dearest lender
-/// that is and by how many steps the pool takes, with more for a second lender on a pair, safety
-/// hooks and a tokenized stock, and twice that for a listing with a credit mode sent through the
-/// fallback router.
+/// that is and by how many steps the pool takes, with more for each further lender on a pair,
+/// safety hooks and a tokenized stock, and twice that for a listing with a credit mode sent through
+/// the fallback router.
 /// An addition for the swap's call, not the transaction's limit, and it never covers the pool a
 /// solver falls back on. See the module doc, Gas.
 pub const GAS_LIMIT_ADDITION_ATTRIBUTE: &str = "gas_limit_addition";

@@ -428,19 +428,23 @@ impl FakeSide {
 
     /// The door's output for `amount_in`, or `None` where it refuses it.
     pub(super) fn quote(&self, amount_in: U256) -> Option<U256> {
-        self.quote_discounted(amount_in, 0)
-    }
-
-    /// The output for `amount_in` with every level's price cut by `discount` ppm, as the front
-    /// cuts an aged listing's levels: once, before the output is rounded down.
-    pub(super) fn quote_discounted(&self, amount_in: U256, discount: u64) -> Option<U256> {
-        if self.max_in.is_zero() || amount_in < self.min_in || amount_in > self.max_in {
+        if self.refuses(amount_in) {
             return None;
         }
-        if self
-            .refused
+        self.walked(amount_in, 0)
+    }
+
+    /// Whether the side's own range refuses `amount_in`.
+    fn refuses(&self, amount_in: U256) -> bool {
+        self.refused
             .is_some_and(|(from, to)| from < amount_in && amount_in <= to)
-        {
+    }
+
+    /// The front's walk of `amount_in`, whatever the pool says of it, with every level's price cut
+    /// by `discount` ppm, as the front cuts an aged listing's levels: once, before the output is
+    /// rounded down.
+    fn walked(&self, amount_in: U256, discount: u64) -> Option<U256> {
+        if self.max_in.is_zero() || amount_in < self.min_in || amount_in > self.max_in {
             return None;
         }
         if let Some((walk, under)) = &self.walk {
@@ -479,8 +483,7 @@ impl FakeSide {
         Some(out / self.per)
     }
 
-    /// The output the front's plan gives `amount_in` on the credit route, which reads no
-    /// preview: the ladder's own price, as if custody held the output.
+    /// The ladder's own price of `amount_in`, as if custody held the output.
     fn planned(&self, amount_in: U256) -> Option<U256> {
         Self { credit_route: None, step2_route: None, refused: None, ..self.clone() }
             .quote(amount_in)
@@ -1254,6 +1257,18 @@ impl FakeListing {
         amount_in: U256,
         now_ms: u64,
     ) -> Option<U256> {
+        self.walked_at(token_in, token_out, amount_in, now_ms)
+            .and_then(|(out, refused)| (!refused).then_some(out))
+    }
+
+    /// The front's own walk of that, and whether the pool refuses to pay it.
+    fn walked_at(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+        now_ms: u64,
+    ) -> Option<(U256, bool)> {
         let bid = (token_in, token_out) == (self.base, self.quote);
         let side = &self.side_at(token_in, token_out, now_ms)?;
         let expires = if bid { self.bid_depth_expires } else { self.ask_depth_expires };
@@ -1264,20 +1279,19 @@ impl FakeListing {
                 .is_some_and(|fed| fed > now_ms) ||
             (self.asset_module &&
                 self.module_refuses_from_ms
-                    .is_some_and(|from| now_ms >= from)) ||
+                    .is_some_and(|from| now_ms >= from))
+        {
+            return None;
+        }
+        let mut refused = side.refuses(amount_in) ||
             (bid && self
                 .bid_refused
                 .is_some_and(|(from, to, least, most)| {
                     (from..to).contains(&now_ms) && (least..=most).contains(&amount_in)
-                }))
-        {
-            return None;
-        }
+                }));
         if let (Some(paid), Some((own, _))) = (&self.paid, side.credit_route) {
             let run = paid[usize::from(!bid)].run(amount_in, now_ms);
-            if amount_in > own && !run.is_some_and(|run| run.fills) {
-                return None;
-            }
+            refused |= amount_in > own && !run.is_some_and(|run| run.fills);
         }
         if let (false, Some((at_ms, rate))) = (bid, self.ask_refill) {
             let refilled = U256::from(rate * now_ms.abs_diff(at_ms) / 1000);
@@ -1286,9 +1300,7 @@ impl FakeListing {
             } else {
                 side.max_in.saturating_sub(refilled)
             };
-            if amount_in > room {
-                return None;
-            }
+            refused |= amount_in > room;
         }
         let held = self
             .held
@@ -1298,27 +1310,17 @@ impl FakeListing {
             .aging
             .discount(bid, self.maker_ms, now_ms) +
             held;
-        let out = side.quote_discounted(amount_in, discount)?;
-        if bid &&
-            self.bid_out_cap
-                .is_some_and(|cap| out > cap)
-        {
-            return None;
-        }
-        if !bid &&
-            self.ask_out_cap
-                .is_some_and(|cap| out > cap)
-        {
-            return None;
-        }
+        let out = side.walked(amount_in, discount)?;
+        let cap = if bid { self.bid_out_cap } else { self.ask_out_cap };
+        refused |= cap.is_some_and(|cap| out > cap);
         let quoted = if bid { out } else { amount_in };
-        (!out.is_zero() && quoted >= self.min_fill_amount()).then_some(out)
+        (!out.is_zero() && quoted >= self.min_fill_amount()).then_some((out, refused))
     }
 
-    /// What the front's tip-taking `quoteFrom` with `PLAN_ONLY` answers at `now_ms`: where the
-    /// door fills `amount_in` past the side's custody prefix, the route's planned output tagged
-    /// with bit 255; where it fills it inside custody, the door's own quote (unless the plan is
-    /// set to disagree); and zero where the door refuses it.
+    /// What the front's tip-taking `quoteFrom` with `PLAN_ONLY` answers at `now_ms`: past the
+    /// side's custody prefix the front's walk of `amount_in` tagged with bit 255, whatever the
+    /// pool would pay; inside custody the door's own quote, and zero where the door refuses it. One
+    /// more where the plan is set to disagree.
     pub(super) fn plan_at(
         &self,
         token_in: Address,
@@ -1326,23 +1328,20 @@ impl FakeListing {
         amount_in: U256,
         now_ms: u64,
     ) -> U256 {
-        let Some(out) = self.quote_at(token_in, token_out, amount_in, now_ms) else {
+        let Some((out, refused)) = self.walked_at(token_in, token_out, amount_in, now_ms) else {
             return U256::ZERO;
         };
         let bid = (token_in, token_out) == (self.base, self.quote);
         let side = self
             .side_at(token_in, token_out, now_ms)
             .unwrap();
+        let lies = bid &&
+            self.bid_plan_lies
+                .is_some_and(|(least, most)| (least..=most).contains(&amount_in));
+        let out = out + U256::from(u8::from(lies));
         match side.credit_route {
-            Some((prefix, _)) if amount_in > prefix => {
-                side.planned(amount_in).unwrap() | (U256::from(1u8) << 255usize)
-            }
-            _ if bid &&
-                self.bid_plan_lies
-                    .is_some_and(|(least, most)| (least..=most).contains(&amount_in)) =>
-            {
-                out + U256::from(1u8)
-            }
+            Some((prefix, _)) if amount_in > prefix => out | (U256::from(1u8) << 255usize),
+            _ if refused => U256::ZERO,
             _ => out,
         }
     }
