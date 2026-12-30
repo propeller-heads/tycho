@@ -124,6 +124,7 @@ COMPILE_TIMEOUT = 1800
 KEY = re.compile(r"0x[0-9a-f]{8}|empty")
 TRANSACTION = re.compile(r"0x[0-9a-f]{64}")
 ADDRESS = re.compile(r"0x[0-9a-f]{40}")
+UNMODELLED = "unmodelled"  # begins the name of an access that the decompiler has no construct for
 TRANSIENT = "transient."  # in front of the name of a construct of transient storage
 MAX_ARRAY_SLOTS = 2**64  # solc limits the length of a dynamic array to this
 HASHED_SLOT = 2**64  # a constant slot from here on is a hash, and not a position in the storage layout
@@ -431,7 +432,7 @@ def branches(relations: Relations) -> list[dict]:
 @dataclass(frozen=True)
 class Write:
     """An entry key under which the code writes a construct."""
-    construct: str  # the name of what it writes, or `unmodelled`
+    construct: str  # the name of what it writes, `unmodelled` when the decompiler has none
     key: str
 
 
@@ -519,18 +520,22 @@ def slots(name: str) -> Slots:
 def overlap(one: str, other: str, keys: frozenset[int]) -> bool:
     """Whether two constructs can share bytes. One storage location can have several names: the element 3 of the
     array of 9 at slot 5 is `array(0x5, 9)` where the index is a variable and `slot(0x8)` where it is a constant.
-    A value of a mapping under a constant key is `slot(<hash>)`, and is recognised when `keys` has the key."""
+    A value of a mapping under a constant key is `slot(<hash>)`, and is recognised when `keys` has the key. An access
+    the decompiler has no name for can be to any construct of the same storage."""
+    if one.startswith(TRANSIENT) != other.startswith(TRANSIENT):
+        return False
+    one, other = one.removeprefix(TRANSIENT), other.removeprefix(TRANSIENT)
+    if one.startswith(UNMODELLED) or other.startswith(UNMODELLED):
+        return True
     (name, low, high), (other_name, other_low, other_high) = slot_bytes(one), slot_bytes(other)
-    transient, other_transient = name.startswith(TRANSIENT), other_name.startswith(TRANSIENT)
-    return transient == other_transient and low <= other_high and other_low <= high \
-        and slots(name.removeprefix(TRANSIENT)).meet(slots(other_name.removeprefix(TRANSIENT)), keys)
+    return low <= other_high and other_low <= high and slots(name).meet(slots(other_name), keys)
 
 
 def unknown_slots(read: list[str], written: list[str], keys: frozenset[int]) -> set[str]:
     """A diagnostic for each hash that is a slot in one of the lists of constructs, when it can be a value of a
     mapping or an element of an array in the other list and nothing shows which. Transient storage has no mappings
     or arrays that solc lays out."""
-    places = [[slots(slot_bytes(name)[0]) for name in names if name != "unmodelled" and not name.startswith(TRANSIENT)]
+    places = [[slots(slot_bytes(name)[0]) for name in names if not name.startswith((UNMODELLED, TRANSIENT))]
               for names in (read, written)]
     structures = [{dataclasses.replace(structure, first=0, last=MAX_STRUCT_SLOTS - 1)
                    for place in some for structure in place.structures()} for some in places]
@@ -544,11 +549,9 @@ def unknown_slots(read: list[str], written: list[str], keys: frozenset[int]) -> 
 
 
 def writers(read: dict, candidates: list[Write], keys: frozenset[int]) -> list[dict]:
-    """The entry keys that write what `read` reads. An access the decompiler has no name for can be to
-    any construct."""
+    """The entry keys that write what `read` reads."""
     construct = read["id"].removeprefix("read:")
-    found = {write.key for write in candidates
-             if "unmodelled" in (read["kind"], write.construct) or overlap(construct, write.construct, keys)}
+    found = {write.key for write in candidates if overlap(construct, write.construct, keys)}
     return [{"selector": key} for key in sorted(found, key=key_order)]
 
 
@@ -976,7 +979,7 @@ class CallTree:
                 entered = [w for w in self.analysis(guest).writes if keys is ALL_KEYS or w.key in keys | {"other"}]
                 for read in result["reads"]:
                     read["writers"] += [writer | {"code": guest} for writer in writers(read, entered, tried)]
-        read_constructs = [read["id"].removeprefix("read:") for read in result["reads"] if read["kind"] != "unmodelled"]
+        read_constructs = [read["id"].removeprefix("read:") for read in result["reads"]]
         result["contract"]["diagnostics"] = sorted(
             {*result["contract"]["diagnostics"], *unknown_slots(read_constructs, written, tried)})
         return result

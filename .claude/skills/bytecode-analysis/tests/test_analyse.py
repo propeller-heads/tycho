@@ -218,6 +218,12 @@ class Overlap(unittest.TestCase):
         self.check(True, ("array(0x2).length", "slot(0x2)[0:31]"))
         self.check(False, ("array(0x2).length", "array(0x2)[0:31]"))
 
+    def test_an_access_without_a_name(self):
+        self.check(True, ("unmodelled@0x14", "slot(0x1)[0:3]"), ("unmodelled@0x14", "unmodelled"),
+                   ("transient.unmodelled@0x14", "transient.slot(0x1)[0:31]"))
+        self.check(False, ("unmodelled@0x14", "transient.slot(0x1)[0:31]"), ("unmodelled@0x14", "transient.unmodelled"),
+                   ("transient.unmodelled@0x14", "slot(0x1)[0:31]"))
+
     def test_members_of_a_struct(self):
         self.check(True, ("mapping(0x3)+1[0:31]", "mapping(0x3)+1[0:3]"))
         self.check(False, ("mapping(0x3)+1[0:31]", "mapping(0x3)[0:31]"), ("mapping(0x3)[0:31]", "mapping(0x4)[0:31]"),
@@ -232,6 +238,12 @@ class ZeroSelector(unittest.TestCase):
     def test_it_is_found_as_a_writer(self):
         writers = {w["selector"] for r in analysed("ekubo_v3_core", (LOCK,))["reads"] for w in r["writers"]}
         self.assertIn("0x00000000", writers)
+
+    def test_a_function_that_writes_only_transient_storage(self):
+        # `lock()` stores the locker with TSTORE.
+        reads = analysed("ekubo_v3_core", ("0x00000000",))["reads"]
+        self.assertEqual({r["id"].startswith("read:transient.") for r in reads if LOCK in
+                          {w["selector"] for w in r["writers"]}}, {True})
 
     def test_it_is_not_named_like_the_fallback_function(self):
         self.assertEqual(analysed("ekubo_v3_core", ("0x00000000",))["entrypoints"], {"0x00000000": None})
@@ -780,7 +792,7 @@ class Join(unittest.TestCase):
                          "read:slot(0x1)[0:31]\tslot\t0x3c\tSLOAD\tempty\n"
                          "read:slot(0x1)[0:31]\tslot\t0x3d\tSLOAD\t0xaaaaaaaa\n"
                          "read:mapping(mapping(0x2))[0:31]\tmapping\t0x3e\tSLOAD\tempty\n"
-                         "read:unmodelled@0x3f\tunmodelled\t0x3f\tTLOAD\tempty\n",
+                         "read:unmodelled@0x3f\tunmodelled\t0x3f\tSLOAD\tempty\n",
         "Write": "slot(0x1)[0:31]\t0xbbbbbbbb\nslot(0x1)[0:19]\t0xcccccccc\nslot(0x9)[0:31]\tother\n",
         # Call 80 has one target. Call 81 has two and others the code does not fix.
         "CallSite": "0x50\tSTATICCALL\t0xaaaaaaaa\n0x50\tSTATICCALL\tempty\n0x51\tCALL\t0xaaaaaaaa\n",
@@ -830,7 +842,7 @@ class Join(unittest.TestCase):
                  "writers": [{"selector": "0xbbbbbbbb"},
                              {"selector": "0xcccccccc"}]},
                 {"id": "read:unmodelled@0x3f", "kind": "unmodelled",
-                 "sites": [{"pc": "0x3f", "op": "TLOAD", "entrypoints": ["empty"]}],
+                 "sites": [{"pc": "0x3f", "op": "SLOAD", "entrypoints": ["empty"]}],
                  "writers": [{"selector": "0xbbbbbbbb"},
                              {"selector": "0xcccccccc"}, {"selector": "other"}]},
             ],

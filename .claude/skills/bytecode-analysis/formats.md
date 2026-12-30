@@ -132,15 +132,16 @@ what the given entry keys can reach in one contract.
   `array(0x5).length` is the length of the array, without a byte range, and
   `transient.` in front marks transient storage. `kind` is `slot`, `mapping`, `array` or
   `unmodelled` (the decompiler could not name the construct; one entry per site, `id`
-  `read:unmodelled@<pc>`).
+  `read:unmodelled@<pc>`, or `read:transient.unmodelled@<pc>`).
   One location can have two names: element 3 of `array(0x5, 9)` is `slot(0x8)` where the code gives
   the index as a constant, and a value of a mapping under a constant key is `slot(<hash>)`. Such
   reads are separate entries, and `writers` goes by the location.
   `writers` lists every entry key under which a statement that writes bytes of the construct is
   reached, listed keys or not. `selector` is a selector, `empty`, or `other` for any other
   input: 1 to 3 bytes, or a selector the code compares against nothing. An unmodelled read has
-  every key that reaches a storage write. `code` is given for a writer in another contract that
-  runs on the same storage by DELEGATECALL, and names it. Who may call a writer is not listed.
+  every key that reaches a write of the same storage, persistent or transient. `code` is given for
+  a writer in another contract that runs on the same storage by DELEGATECALL, and names it. Who may
+  call a writer is not listed.
 - `calls` holds one entry per CALL, STATICCALL, DELEGATECALL and CALLCODE reachable from an entry
   key, `id` `call:<pc>`. `targets` holds every constant address it can call, over all
   places a shared helper is called from, and `unknown` when it can call an address that is not a

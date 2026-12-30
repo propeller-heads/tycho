@@ -203,13 +203,18 @@ UnmodelledAccess(s) :- (StorageRead(s, _) ; StorageWrite(s)), !AccessConstruct(s
 
 // -------------------------------------------------------------------- reads
 
+// The name of an access without a construct. Its opcode still tells the storage.
+.decl UnmodelledName(s: Statement, name: symbol)
+UnmodelledName(s, "unmodelled") :- SLOAD(s, _, _) ; SSTORE(s, _, _).
+UnmodelledName(s, "transient.unmodelled") :- TLOAD(s, _, _) ; TSTORE(s, _, _).
+
 // The read item a reading statement belongs to: the construct it reads, or the statement's own item when the model has
 // no name for what it reads.
 .decl StatementRead(s: Statement, id: symbol, kind: symbol)
 StatementRead(s, cat("read:", name), kind) :-
   StorageRead(s, _), AccessConstruct(s, loc, cons), ConstructName(loc, cons, name, kind).
-StatementRead(s, cat("read:unmodelled@", pc), "unmodelled") :-
-  StorageRead(s, _), StmtPc(s, pc), (UnmodelledAccess(s) ; UnnamedAccess(s)).
+StatementRead(s, cat("read:", cat(name, cat("@", pc))), "unmodelled") :-
+  StorageRead(s, _), StmtPc(s, pc), (UnmodelledAccess(s) ; UnnamedAccess(s)), UnmodelledName(s, name).
 
 // A read item: a construct read under a listed key, or one unmodelled read.
 .decl ReadSite(id: symbol, kind: symbol, pc: symbol, op: symbol, key: symbol)
@@ -230,8 +235,8 @@ ReachedWrite(s, k) :- StorageWrite(s), Reach(k, b), Statement_Block(s, b).
 .decl UnmodelledWrite(s: Statement)
 UnmodelledWrite(s) :- StorageWrite(s), (UnmodelledAccess(s) ; UnnamedAccess(s)).
 
-// The construct a statement writes, by name, or "unmodelled". analyse.py joins the writes with the reads, because other
+// The construct a statement writes, by name. analyse.py joins the writes with the reads, because other
 // contracts can write the same storage.
 .decl Write(name: symbol, key: symbol)
 Write(name, k) :- ReachedWrite(s, k), AccessConstruct(s, loc, cons), ConstructName(loc, cons, name, _).
-Write("unmodelled", k) :- ReachedWrite(s, k), UnmodelledWrite(s).
+Write(name, k) :- ReachedWrite(s, k), UnmodelledWrite(s), UnmodelledName(s, name).
