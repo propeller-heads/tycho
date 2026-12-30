@@ -791,7 +791,8 @@ pub enum RPCError {
     #[error("Failed to parse response: {0}")]
     ParseResponse(String),
 
-    /// The requested block is outside the server's retention window.
+    /// The server has no state for the requested block: it is outside the retention window, or the
+    /// server has not received it yet.
     #[error("Snapshot block is stale: {0}")]
     StaleBlock(String),
 
@@ -814,14 +815,18 @@ impl RPCError {
     /// Converts an HTTP response body parse failure into the correct `RPCError`.
     ///
     /// The tycho server returns plain-text error messages (not JSON) when a requested block falls
-    /// outside its retention window. Detecting these here gives callers a typed signal to retry
-    /// with a more recent block rather than treating it as an unrecoverable parse failure.
+    /// outside its retention window, or when it has not received the block yet. Detecting these
+    /// here gives callers a typed signal to retry with a more recent block rather than treating it
+    /// as an unrecoverable parse failure.
     ///
     /// NOTE: The string matching below is coupled to the server's error message text. If those
     /// messages change server-side this silently regresses to `ParseResponse`. Replace with a
     /// structured error code if the server ever returns typed error responses.
     fn from_parse_error(err: &serde_json::Error, body: &str) -> Self {
-        if body.contains("version is older than") || body.contains("Could not find Block") {
+        if ["version is older than", "Could not find Block", "Could not find Version"]
+            .iter()
+            .any(|message| body.contains(message))
+        {
             RPCError::StaleBlock(body.to_string())
         } else if body.starts_with("Unknown extractor:") {
             RPCError::UnknownExtractor(body.to_string())
@@ -3345,6 +3350,31 @@ mod tests {
         // Should have waited at least 1 second due to retry-after header
         assert!(elapsed >= Duration::from_millis(900)); // Allow some tolerance
         assert!(elapsed <= Duration::from_millis(2000)); // Upper bound for test stability
+    }
+
+    #[rstest]
+    #[case::block_before_the_plan_window("version is older than the 5 minute limit on this plan")]
+    #[case::block_not_stored("Could not find Block with id `Number((Ethereum, 101))`!")]
+    #[case::block_not_received_yet(
+        "Could not find Version with id `Block(Number((Ethereum, 101)))`!"
+    )]
+    #[tokio::test]
+    async fn test_answer_without_the_requested_block_asks_for_a_later_one(#[case] body: &str) {
+        let mut server = Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/v1/protocol_state")
+            .with_status(404)
+            .with_body(body)
+            .create_async()
+            .await;
+        let client =
+            HttpRPCClient::new(server.url().as_str(), HttpRPCClientOptions::default()).unwrap();
+
+        let result = client
+            .get_protocol_states(ProtocolStatesParams::new(Chain::Ethereum, "uniswap_v2"))
+            .await;
+
+        assert!(matches!(result, Err(RPCError::StaleBlock(_))), "{result:?}");
     }
 
     #[tokio::test]
