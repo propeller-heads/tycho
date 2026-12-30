@@ -93,7 +93,13 @@ what the given entry keys can reach in one contract.
   versions with one skeleton differ in these values and in nothing else.
 - `contract.unreferenced_unreachable_blocks` lists the pcs of the other blocks the decompiler
   found no path to. It is information, the list is complete without them.
-- `contract.diagnostics` lists the places where the list is complete but wider than the code:
+- `contract.diagnostics` lists the places where the list is complete but wider than the code, and
+  slots to look up:
+  - `slot of unknown origin <slot>`: a hash that is a slot of a read or a write. It can be a value
+    of a mapping under a constant key, or an element of an array, that other code accesses under a
+    variable one. The analysis tried numbers below 256 and the constants of the code as keys. Look
+    the slot up in the source: if it is such a value, `writers` can lack the functions that write
+    it, or that write the mapping. Slots for proxies and for namespaced storage are not;
   - `dynamic internal call <pc>`: a jump through a function pointer, taken to reach every private
     function;
   - `value lost by the decompiler <pc>`, `selector comparison unresolved <pc>`: the value is
@@ -128,7 +134,8 @@ what the given entry keys can reach in one contract.
   `unmodelled` (the decompiler could not name the construct; one entry per site, `id`
   `read:unmodelled@<pc>`).
   One location can have two names: element 3 of `array(0x5, 9)` is `slot(0x8)` where the code gives
-  the index as a constant. Such reads are separate entries, and `writers` goes by the location.
+  the index as a constant, and a value of a mapping under a constant key is `slot(<hash>)`. Such
+  reads are separate entries, and `writers` goes by the location.
   `writers` lists every entry key under which a statement that writes bytes of the construct is
   reached, listed keys or not. `selector` is a selector, `empty`, or `other` for any other
   input: 1 to 3 bytes, or a selector the code compares against nothing. An unmodelled read has

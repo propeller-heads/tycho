@@ -19,6 +19,7 @@ usage:
 import hashlib
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 PUSH1 = 0x60
@@ -28,19 +29,21 @@ METADATA = re.compile(rb"\xa2(?:\x64ipfs\x58\x22\x12\x20|\x65bzzr1\x58\x20)(.{32
                       re.DOTALL)
 
 
+def pushes(code: bytes) -> Iterator[tuple[int, bytes]]:
+    """The pc and the operand of every PUSH1 to PUSH32, the operand shorter where the code ends in it."""
+    pc = 0
+    while pc < len(code):
+        operand_len = code[pc] - PUSH1 + 1 if PUSH1 <= code[pc] <= PUSH32 else 0
+        if operand_len:
+            yield pc, code[pc + 1:pc + 1 + operand_len]
+        pc += 1 + operand_len
+
+
 def constants(code: bytes) -> dict[int, bytes]:
     """The operand of every PUSH32 by the pc of its opcode, shorter where the code ends in it, and the hash and
     the compiler version in the metadata by the offset of the byte before each."""
-    found = {}
     metadata = METADATA.search(code)
-    end = metadata_start(code)
-    pc = 0
-    while pc < end:
-        opcode = code[pc]
-        operand_len = opcode - PUSH1 + 1 if PUSH1 <= opcode <= PUSH32 else 0
-        if opcode == PUSH32:
-            found[pc] = code[pc + 1:min(pc + 1 + operand_len, end)]
-        pc += 1 + operand_len
+    found = {pc: operand for pc, operand in pushes(code[:metadata_start(code)]) if code[pc] == PUSH32}
     if metadata:
         found |= {metadata.start(group) - 1: metadata[group] for group in (1, 2)}
     return found

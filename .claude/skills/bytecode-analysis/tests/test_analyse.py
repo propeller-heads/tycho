@@ -152,11 +152,11 @@ class WritesOfComputedSlots(unittest.TestCase):
 class Overlap(unittest.TestCase):
     """Constructs that can and cannot be the same storage."""
 
-    def check(self, expected: bool, *pairs: tuple[str, str]):
+    def check(self, expected: bool, *pairs: tuple[str, str], keys: frozenset[int] = frozenset()):
         for one, other in pairs:
             with self.subTest(one=one, other=other):
-                self.assertEqual(analyse.overlap(one, other), expected)
-                self.assertEqual(analyse.overlap(other, one), expected)
+                self.assertEqual(analyse.overlap(one, other, keys), expected)
+                self.assertEqual(analyse.overlap(other, one, keys), expected)
 
     def test_a_fixed_array_and_its_elements(self):
         self.check(True, ("array(0x5, 9)[0:31]", "slot(0x5)[0:3]"), ("array(0x5, 9)[0:31]", "slot(0xd)[0:31]"),
@@ -173,6 +173,46 @@ class Overlap(unittest.TestCase):
         element = "slot(0x405787fa12a823e0f2b7631cc41b3ba8828b3321ca811111fa75cd3aa3bb5ad1)[0:31]"
         self.check(True, ("array(0x2)[0:31]", element))
         self.check(False, ("array(0x3)[0:31]", element), ("mapping(0x2)[0:31]", element))
+
+    # `cast index uint256 7 0`: the value of the mapping at slot 0 under the key 7.
+    VALUE_OF_7 = 0x870253054e3d98b71abec8fff9ebf8a15d167f15909091a800d4acaab9266d2b
+    # `cast index uint256 7 $(cast index address 0x0000000000000000000000000000000000000005 1)`: under the keys 5 and 7
+    # of the mapping of mappings at slot 1.
+    NESTED_VALUE = 0xffb808d55d6e0ba06e6408cb5e7c649f2292d70f470f81d9d5354194920201e1
+
+    def test_the_value_of_a_mapping_under_a_constant_key(self):
+        value, second_member = f"slot({self.VALUE_OF_7:#x})[0:31]", f"slot({self.VALUE_OF_7 + 1:#x})[0:31]"
+        nested = f"slot({self.NESTED_VALUE:#x})[0:31]"
+        self.check(True, ("mapping(0x0)[0:31]", value), ("mapping(0x0)+1[0:31]", second_member),
+                   ("mapping(mapping(0x1))[0:31]", nested), keys=frozenset({5, 7}))
+        self.check(False, ("mapping(0x0)+1[0:31]", value), ("mapping(0x1)[0:31]", value), ("array(0x0)[0:31]", value),
+                   ("mapping(mapping(0x0))[0:31]", value), keys=frozenset({5, 7}))
+        self.check(False, ("mapping(0x0)[0:31]", value), keys=frozenset({5}))
+
+    def test_keys_tried_are_small_numbers_and_constants_of_the_code(self):
+        # PUSH2 3000, PUSH1 7, PUSH2 0x0101, and at 0x0101 a JUMPDEST: 0x0101 is a jump target.
+        code = bytes.fromhex("610bb8" "6007" "610101") + bytes(249) + b"\x5b"
+        keys = analyse.mapping_keys(code)
+        self.assertIn(3000, keys)
+        self.assertIn(255, keys)
+        self.assertNotIn(0x0101, keys)
+        self.assertNotIn(256, keys)
+
+    def test_a_hashed_slot_of_unknown_origin(self):
+        value, unknown = f"slot({self.VALUE_OF_7:#x})[0:31]", [f"slot of unknown origin {self.VALUE_OF_7:#x}"]
+        for expected, read, written, key in (
+                ([], [value], ["mapping(0x0)[0:31]"], 7),
+                (unknown, [value], ["mapping(0x0)[0:31]"], 5),
+                (unknown, ["mapping(0x0)[0:31]"], [value], 5),
+                (unknown, [f"mapping({self.VALUE_OF_7:#x})[0:31]"], ["mapping(mapping(0x0))[0:31]"], 5),
+                ([], [f"mapping({self.VALUE_OF_7:#x})[0:31]"], ["mapping(mapping(0x0))[0:31]"], 7),
+                ([], [value], ["slot(0x1)[0:31]", "unmodelled"], 5),
+                ([], ["transient." + value], ["mapping(0x0)[0:31]"], 5),
+                # The implementation slot of EIP-1967.
+                ([], ["slot(0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc)[0:19]"],
+                 ["mapping(0x0)[0:31]"], 5)):
+            with self.subTest(read=read, written=written, key=key):
+                self.assertEqual(sorted(analyse.unknown_slots(read, written, frozenset({key}))), expected)
 
     def test_the_length_of_a_dynamic_array(self):
         self.check(True, ("array(0x2).length", "slot(0x2)[0:31]"))
@@ -761,7 +801,7 @@ class Join(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for relation, rows in (self.RELATIONS | changed).items():
                 (Path(directory) / f"{relation}.csv").write_text(rows)
-            return analyse.list_file(analyse.Relations(Path(directory)), {"partial": ["fallback mode"]})
+            return analyse.list_file(analyse.Relations(Path(directory)), {"partial": ["fallback mode"]}, b"")
 
     def test_list_file(self):
         self.assertEqual(self.join(), {
@@ -834,7 +874,7 @@ class Join(unittest.TestCase):
 
     def test_missing_relation_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory, self.assertRaises(SystemExit) as raised:
-            analyse.list_file(analyse.Relations(Path(directory)), {"partial": []})
+            analyse.list_file(analyse.Relations(Path(directory)), {"partial": []}, b"")
         self.assertIn("did not write the relation Fatal", str(raised.exception))
 
 
@@ -883,7 +923,7 @@ class FollowedCalls(unittest.TestCase):
         if address in self.unusable:
             raise analyse.Unusable("no Gigahorse run completed")
         return analyse.Analysis(
-            {"contract": {"partial": list(self.partial.get(address, []))}, "calls": self.calls[address],
+            {"contract": {"partial": list(self.partial.get(address, [])), "diagnostics": []}, "calls": self.calls[address],
              "reads": [{"id": read, "kind": "slot", "writers": []} for read in self.reads.get(address, [])]},
             self.writes.get(address, []), self.delegates[address], b"\x01", "")
 

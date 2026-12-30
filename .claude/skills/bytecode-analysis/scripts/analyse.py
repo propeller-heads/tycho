@@ -96,7 +96,7 @@ import yaml
 from Crypto.Hash import keccak
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from skeleton import code_hash, constants, metadata_start, parse_hex, skeleton  # noqa: E402
+from skeleton import code_hash, constants, metadata_start, parse_hex, pushes, skeleton  # noqa: E402
 from source_lines import NoSource, fetch, source_lines  # noqa: E402
 
 GIGAHORSE_COMMIT = "e5a3a26a13bb6684bf66dad68a78546bbd623473"
@@ -126,6 +126,15 @@ TRANSACTION = re.compile(r"0x[0-9a-f]{64}")
 ADDRESS = re.compile(r"0x[0-9a-f]{40}")
 TRANSIENT = "transient."  # in front of the name of a construct of transient storage
 MAX_ARRAY_SLOTS = 2**64  # solc limits the length of a dynamic array to this
+HASHED_SLOT = 2**64  # a constant slot from here on is a hash, and not a position in the storage layout
+JUMPDEST = 0x5B
+MAX_STRUCT_SLOTS = 2**16  # gigahorse/rules/storage.dl has no larger offset in a struct
+SMALL_KEYS = 256  # the numbers below it are tried as the key of any mapping
+MAX_HASHES = 3_000_000  # tried per mapping, about ten seconds
+# The slots of EIP-1967 for the implementation, the admin and the beacon of a proxy.
+PROXY_SLOTS = {0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc,
+               0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103,
+               0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50}
 ROUTERS = Path(__file__).resolve().parents[4] / "crates" / "tycho-execution" / "config" / "router_addresses.json"
 # The functions of an executor by how the router (`Dispatcher.sol`) uses them. With DELEGATECALL:
 SWAP, HANDLE_CALLBACK = "0x6df0e4a8", "0x7003fdf4"
@@ -448,19 +457,48 @@ class Slots:
     def moved(self, by: int, more: int = 0) -> "Slots":
         return dataclasses.replace(self, first=self.first + by, last=self.last + by + more)
 
-    def meet(self, other: "Slots") -> bool:
+    def meet(self, other: "Slots", keys: frozenset[int]) -> bool:
         if self.kind == other.kind:
             return self.first <= other.last and other.first <= self.last \
-                and (self.parent is None or self.parent.meet(other.parent))
-        return self.holds_constant(other) or other.holds_constant(self)
+                and (self.parent is None or self.parent.meet(other.parent, keys))
+        return self.holds_constant(other, keys) or other.holds_constant(self, keys)
 
-    def holds_constant(self, other: "Slots") -> bool:
-        """Whether `other` is a slot the compiler calculated for an element of this dynamic array."""
-        if self.kind != "array" or self.parent.kind or other.kind:
+    def holds_constant(self, other: "Slots", keys: frozenset[int]) -> bool:
+        """Whether `other` is a slot the compiler calculated for a value of this mapping under one of `keys`, or for an
+        element of this dynamic array."""
+        if not self.kind or other.kind or other.last < HASHED_SLOT:
             return False
-        starts = (int.from_bytes(keccak.new(digest_bits=256, data=slot.to_bytes(32)).digest())
-                  for slot in range(self.parent.first, self.parent.last + 1))
-        return any(start <= other.last and other.first < start + MAX_ARRAY_SLOTS for start in starts)
+        first, last = (0, MAX_ARRAY_SLOTS - 1) if self.kind == "array" else (self.first, self.last)
+        return any(start + first <= other.last and other.first <= start + last
+                   for start in starts(self.kind, self.parent, keys))
+
+    def structures(self) -> "list[Slots]":
+        """The mapping or dynamic array it lies in, and those around that one."""
+        return [self, *self.parent.structures()] if self.parent else []
+
+    def constant(self) -> "Slots":
+        """The constant slots that the calculation of its slots begins with."""
+        return self.parent.constant() if self.parent else self
+
+
+@functools.cache
+def starts(kind: str, parent: Slots, keys: frozenset[int]) -> list[int]:
+    """Where the values of the mapping at `parent` start under each of `keys`, or the elements of the dynamic array
+    there. None when these are too many to try."""
+    before = starts(parent.kind, parent.parent, keys) if parent.kind else [0]
+    tried = [b""] if kind == "array" else [key.to_bytes(32) for key in keys]
+    if len(before) * (parent.last - parent.first + 1) * len(tried) > MAX_HASHES:
+        return []
+    return [int.from_bytes(keccak.new(digest_bits=256, data=key + ((start + n) % 2**256).to_bytes(32)).digest())
+            for start in before for n in range(parent.first, parent.last + 1) for key in tried]
+
+
+@functools.cache
+def mapping_keys(code: bytes) -> frozenset[int]:
+    """The values to try as a constant key of a mapping: small numbers and the constants of the code. A constant that
+    is a jump target is most likely only that."""
+    values = {int.from_bytes(operand) for _, operand in pushes(code)}
+    return frozenset(range(SMALL_KEYS)) | {v for v in values if v >= len(code) or code[v] != JUMPDEST}
 
 
 def slots(name: str) -> Slots:
@@ -478,25 +516,43 @@ def slots(name: str) -> Slots:
     raise ValueError(f"no construct is named {name}")
 
 
-def overlap(one: str, other: str) -> bool:
+def overlap(one: str, other: str, keys: frozenset[int]) -> bool:
     """Whether two constructs can share bytes. One storage location can have several names: the element 3 of the
-    array of 9 at slot 5 is `array(0x5, 9)` where the index is a variable and `slot(0x8)` where it is a constant."""
+    array of 9 at slot 5 is `array(0x5, 9)` where the index is a variable and `slot(0x8)` where it is a constant.
+    A value of a mapping under a constant key is `slot(<hash>)`, and is recognised when `keys` has the key."""
     (name, low, high), (other_name, other_low, other_high) = slot_bytes(one), slot_bytes(other)
     transient, other_transient = name.startswith(TRANSIENT), other_name.startswith(TRANSIENT)
     return transient == other_transient and low <= other_high and other_low <= high \
-        and slots(name.removeprefix(TRANSIENT)).meet(slots(other_name.removeprefix(TRANSIENT)))
+        and slots(name.removeprefix(TRANSIENT)).meet(slots(other_name.removeprefix(TRANSIENT)), keys)
 
 
-def writers(read: dict, candidates: list[Write]) -> list[dict]:
+def unknown_slots(read: list[str], written: list[str], keys: frozenset[int]) -> set[str]:
+    """A diagnostic for each hash that is a slot in one of the lists of constructs, when it can be a value of a
+    mapping or an element of an array in the other list and nothing shows which. Transient storage has no mappings
+    or arrays that solc lays out."""
+    places = [[slots(slot_bytes(name)[0]) for name in names if name != "unmodelled" and not name.startswith(TRANSIENT)]
+              for names in (read, written)]
+    structures = [{dataclasses.replace(structure, first=0, last=MAX_STRUCT_SLOTS - 1)
+                   for place in some for structure in place.structures()} for some in places]
+    found = set()
+    for some, others in zip(places, reversed(structures)):
+        for slot in {place.constant() for place in some}:
+            if others and slot.last >= HASHED_SLOT and slot.first not in PROXY_SLOTS \
+                    and not any(s.holds_constant(slot, keys) for s in structures[0] | structures[1]):
+                found.add(f"slot of unknown origin {slot.first:#x}")
+    return found
+
+
+def writers(read: dict, candidates: list[Write], keys: frozenset[int]) -> list[dict]:
     """The entry keys that write what `read` reads. An access the decompiler has no name for can be to
     any construct."""
     construct = read["id"].removeprefix("read:")
-    keys = {write.key for write in candidates
-            if "unmodelled" in (read["kind"], write.construct) or overlap(construct, write.construct)}
-    return [{"selector": key} for key in sorted(keys, key=key_order)]
+    found = {write.key for write in candidates
+             if "unmodelled" in (read["kind"], write.construct) or overlap(construct, write.construct, keys)}
+    return [{"selector": key} for key in sorted(found, key=key_order)]
 
 
-def reads(relations: Relations) -> list[dict]:
+def reads(relations: Relations, mapping_keys: frozenset[int]) -> list[dict]:
     kinds = {}
     sites: dict[str, dict[tuple[int, str], set[str]]] = collections.defaultdict(lambda: collections.defaultdict(set))
     for read, kind, pc, op, key in relations.rows("ReadSite"):
@@ -509,7 +565,7 @@ def reads(relations: Relations) -> list[dict]:
         record: dict = {"id": read, "kind": kinds[read]}
         record["sites"] = [{"pc": hex(pc), "op": op, "entrypoints": sorted(keys, key=key_order)}
                            for (pc, op), keys in sorted(sites[read].items())]
-        record["writers"] = writers(record, own_writes)
+        record["writers"] = writers(record, own_writes, mapping_keys)
         records.append(record)
     return records
 
@@ -554,7 +610,7 @@ def env(relations: Relations) -> list[dict]:
             for pc, op in sorted(keys)]
 
 
-def list_file(relations: Relations, contract: dict) -> dict:
+def list_file(relations: Relations, contract: dict, code: bytes) -> dict:
     """Joins the client's relations into the list file."""
     fatal = relations.rows("Fatal")
     if fatal:
@@ -585,7 +641,7 @@ def list_file(relations: Relations, contract: dict) -> dict:
         # A selector with several known signatures has none that can be named.
         "entrypoints": {key: next(iter(signatures[key])) if len(signatures[key]) == 1 else None for key in keys},
         "branches": branches(relations),
-        "reads": reads(relations),
+        "reads": reads(relations, mapping_keys(code)),
         "calls": calls(relations),
         "env": env(relations),
     }
@@ -621,7 +677,7 @@ def analyse(chain: str, address: str, block: int, code: bytes, keys: tuple[str, 
                     "constants": {hex(pc): "0x" + value.hex() for pc, value in constants(code).items()},
                     "gigahorse": gigahorse, "partial": partial}
         relations = Relations(relations_dir)
-        result = list_file(relations, contract)
+        result = list_file(relations, contract, code)
         refuse_code_in_metadata(result, metadata_start(code))
         return Analysis(result, writes(relations), calls(relations, "DelegateSite"),
                         code, decompiled_code(relations, (relations_dir / "contract.tac").read_text()))
@@ -898,6 +954,7 @@ class CallTree:
         result = copy.deepcopy(self.analysis(address).result)
         if self.router in self.contracts[address].storages and result["reads"]:
             result["contract"]["partial"].append("writers in the router not listed")
+        written, tried = [], mapping_keys(self.code(address))
         guests: dict[str, set[str] | None] = {address: ALL_KEYS}
         for storage in self.contracts[address].storages:
             for guest, keys in self.guests[storage].items():
@@ -910,13 +967,18 @@ class CallTree:
                 continue
             for site in self.incomplete.get(guest, {}).values():
                 result["contract"]["partial"].append(not_followed(site, other))
+            written += [write.construct for write in self.analysis(guest).writes]
             if other:
+                tried |= mapping_keys(self.code(guest))
                 if guest not in self.contracts:  # it has no list of its own that says so
                     result["contract"]["partial"] += [
                         f"{reason} in {guest}" for reason in self.analysis(guest).result["contract"]["partial"]]
                 entered = [w for w in self.analysis(guest).writes if keys is ALL_KEYS or w.key in keys | {"other"}]
                 for read in result["reads"]:
-                    read["writers"] += [writer | {"code": guest} for writer in writers(read, entered)]
+                    read["writers"] += [writer | {"code": guest} for writer in writers(read, entered, tried)]
+        read_constructs = [read["id"].removeprefix("read:") for read in result["reads"] if read["kind"] != "unmodelled"]
+        result["contract"]["diagnostics"] = sorted(
+            {*result["contract"]["diagnostics"], *unknown_slots(read_constructs, written, tried)})
         return result
 
     def text(self) -> str:

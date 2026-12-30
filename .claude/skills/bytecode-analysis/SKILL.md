@@ -92,7 +92,8 @@ Read the result in this order:
    **Vyper is not supported**: the analysis loses the dispatcher of Vyper contracts, and with it
    most of a swap. Research such a contract from its source and traces, and tell the person that
    the check does not cover it.
-2. `contract.diagnostics`. The list is complete there, but wider than the code.
+2. `contract.diagnostics`. The list is complete there, but wider than the code. Only a `slot of
+   unknown origin` can mean that writers are missing: look it up (`formats.md`).
 3. `reads` with their `writers`, `calls` (one entry for a shared helper, with the
    constant targets of all its callers), `env`, then `branches`.
 
