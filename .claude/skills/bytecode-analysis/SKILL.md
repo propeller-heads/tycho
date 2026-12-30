@@ -51,8 +51,9 @@ contract calls. It then exits with 1 and says what to add. Repeat it with the ad
 exits with 0.
 
 Every contract in which a swap or a quote executes code needs a list, except a traded token that the
-swap calls only through the standard ERC-20 selectors. Any other exclusion needs evidence and is a
-decision for the person. List a contract that the command did not reach, such as a quoter, with
+swap calls only through the standard ERC-20 selectors. Name each contract left out, tokens included,
+under `excluded` in the declaration file (`formats.md`), and pass that with `--declaration`. Any
+exclusion but such a token needs evidence and is a decision for the person. List a contract that the command did not reach, such as a quoter, with
 `--entry <selector>` in place of `--follow`. The docstring of `analyse.py` describes this and every
 other argument.
 

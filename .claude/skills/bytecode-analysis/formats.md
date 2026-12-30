@@ -266,7 +266,7 @@ excluded:
   - { chain: base, address: "0x…", reason: "traded token, standard ERC-20 selectors only" }
 ```
 
-`examples` is optional and gives `analyse.py --examples` the targets of calls that the code and the
+`examples` is optional and gives `analyse.py --declaration` the targets of calls that the code and the
 storage do not determine. `code` and `call` are the contract and the pc of the call, as the command
 prints them. `key` is the entry key of the call's input, needed when the list's `selector` is null.
 `target: none` says that the call is not made in what is analysed. An example is one address the call
@@ -278,7 +278,7 @@ examples:
   - { chain: base, code: "0x…", call: 0x162e, target: none }
 ```
 
-`analyse.py --examples` reads `examples` and `excluded` only, so a file with these two serves an
+`analyse.py --declaration` reads `examples` and `excluded` only, so a file with these two serves an
 analysis that has no protocol system.
 
 Items and the decisions that close them:

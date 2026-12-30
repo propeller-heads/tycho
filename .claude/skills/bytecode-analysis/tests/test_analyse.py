@@ -1002,7 +1002,7 @@ class Examples(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "examples.yaml"
             path.write_text(text)
-            return analyse.load_examples(path, "base")
+            return analyse.read_declaration(path, "base")
 
     def test_only_the_chain_is_read(self):
         examples, excluded = self.load(

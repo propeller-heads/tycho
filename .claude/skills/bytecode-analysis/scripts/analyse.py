@@ -13,7 +13,7 @@ bytecode (`.hex`) and the decompiled code (`.tac`).
 
 usage:
   analyse.py --chain <chain> --address <0x…> [--block <n>] --out <dir> [--code <file with hex runtime bytecode>]
-             (--entry <key>... | --all-public | --follow [--examples <file>] [--transaction <hash>]...)
+             (--entry <key>... | --all-public | --follow [--declaration <file>] [--transaction <hash>]...)
 
 An entry key is a 4-byte selector (`0x1a019e37`) or `empty`. A selector the dispatcher does not
 compare against is listed with what a call with an unknown selector reaches. `--all-public` lists
@@ -36,8 +36,8 @@ block. A target that is a constant of the code is followed, and so is one read f
 with the value the slot holds. A call to the caller goes to the contracts found to call the function. Any
 other target needs an example: a call that a transaction given
 with `--transaction` made at that place (the RPC has to support `debug_traceTransaction`), or an
-entry of `examples` in the YAML file given with `--examples`, whose `excluded`
-names the contracts that are not entered. `formats.md` defines both under the declaration file. The
+entry of `examples` in the declaration file given with `--declaration`, whose `excluded`
+names the contracts that are not entered. `formats.md` defines the file. The
 calls that lack an example are printed at the end, and the exit code is 1.
 
 Code that runs on the storage of another contract by DELEGATECALL can write what that contract
@@ -602,7 +602,7 @@ class Contract:
         return set(self.entered)
 
 
-def load_examples(path: Path, chain: str) -> tuple[dict[tuple[str, str], set[Example]], set[str]]:
+def read_declaration(path: Path, chain: str) -> tuple[dict[tuple[str, str], set[Example]], set[str]]:
     """The examples of the chain by code address and pc, and the excluded addresses."""
     try:
         root = yaml.safe_load(path.read_text()) or {}
@@ -867,7 +867,7 @@ def main() -> None:
     parser.add_argument("--block", type=int)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--code", type=Path)
-    parser.add_argument("--examples", type=Path)
+    parser.add_argument("--declaration", type=Path)
     parser.add_argument("--transaction", action="append", default=[])
     keys = parser.add_mutually_exclusive_group(required=True)
     keys.add_argument("--entry", nargs="+", action="extend", metavar="KEY")
@@ -880,8 +880,8 @@ def main() -> None:
         parser.error(f"--address: expected 0x and 40 hex digits, found {args.address}")
     if not re.fullmatch(r"[a-z0-9_]+", args.chain):
         parser.error(f"--chain: expected a lowercase chain name, found {args.chain}")
-    if not args.follow and (args.examples or args.transaction):
-        parser.error("--examples and --transaction are for --follow")
+    if not args.follow and (args.declaration or args.transaction):
+        parser.error("--declaration and --transaction are for --follow")
     requested = [ALL_PUBLIC] if args.all_public else sorted({key.lower() for key in args.entry or []}, key=key_order)
     for key in requested:
         if key != ALL_PUBLIC and not KEY.fullmatch(key):
@@ -908,7 +908,7 @@ def main() -> None:
     router = json.loads(ROUTERS.read_text()).get(args.chain)
     if not router:
         fail(f"{ROUTERS} has no router on {args.chain}")
-    examples, excluded = load_examples(args.examples, args.chain) if args.examples else ({}, set())
+    examples, excluded = read_declaration(args.declaration, args.chain) if args.declaration else ({}, set())
     for transaction in args.transaction:
         for place, found in traced_calls(args.chain, transaction).items():
             examples[place] = examples.get(place, set()) | found
@@ -928,8 +928,8 @@ def main() -> None:
     if tree.missing:
         problems.append("the targets of the calls below are not known. Find real swaps of the venue, through any "
                         "router, and pass each with --transaction <hash>. For a call that no such swap makes, "
-                        "such as the executor's call to the pool, add an entry to `examples` in a YAML file "
-                        "(formats.md) and pass it with --examples.\n  "
+                        "such as the executor's call to the pool, add an entry to `examples` in the "
+                        "declaration file (formats.md) and pass it with --declaration.\n  "
                         + "\n  ".join(sorted(tree.missing)))
     if problems:
         fail("\n".join(problems))
