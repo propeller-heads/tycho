@@ -13,17 +13,16 @@ bytecode (`.hex`) and the decompiled code (`.tac`).
 
 usage:
   analyse.py --chain <chain> --address <0x…> [--block <n>] --out <dir> [--code <file with hex runtime bytecode>]
-             (--entry <key>... | --all-public | --follow [--declaration <file>] [--transaction <hash>]...)
+             (--entry <key>... | --follow [--declaration <file>] [--transaction <hash>]...)
 
 An entry key is a 4-byte selector (`0x1a019e37`) or `empty`. A selector the dispatcher does not
-compare against is listed with what a call with an unknown selector reaches. `--all-public` lists
-every selector the dispatcher compares the call data against, and `empty`. The code is read with
+compare against is listed with what a call with an unknown selector reaches. The code is read with
 `eth_getCode` from the RPC in the environment variable `RPC_URL` for ethereum and `<CHAIN>_RPC_URL`
 for any other chain, at `--block` or at the latest finalized block. `--code` reads the code from a
 file, to be analysed under `--address`.
 
-`--entry` and `--all-public` list the one contract at `--address`; for a proxy, give the address of
-the implementation. The block is recorded in `contract.block` of the lists: pass it to further runs
+`--entry` lists the one contract at `--address`; for a proxy, give the address of the
+implementation. The block is recorded in `contract.block` of the lists: pass it to further runs
 whose lists have to describe the same state.
 
 `--follow` starts at an executor and enters it as the router does: `swap` and `handleCallback` run on
@@ -118,7 +117,6 @@ COMPILE_TIMEOUT = 1800
 
 KEY = re.compile(r"0x[0-9a-f]{8}|empty")
 ADDRESS = re.compile(r"0x[0-9a-f]{40}")
-ALL_PUBLIC = "all-public"  # as the only entry key: every selector of the contract, and `empty`
 ROUTERS = Path(__file__).resolve().parents[4] / "crates" / "tycho-execution" / "config" / "router_addresses.json"
 # The functions of an executor by how the router (`Dispatcher.sol`) uses them. With DELEGATECALL:
 SWAP, HANDLE_CALLBACK = "0x6df0e4a8", "0x7003fdf4"
@@ -549,7 +547,7 @@ class Analysis:
 
 @functools.cache
 def analyse(chain: str, address: str, block: int | None, code: bytes, keys: tuple[str, ...]) -> Analysis:
-    """One contract under the given entry keys, or under all its selectors for (`all-public`,)."""
+    """One contract under the given entry keys."""
     with tempfile.TemporaryDirectory(prefix="tycho-bytecode-analysis-") as directory:
         run_dir = Path(directory)
         (run_dir / "contract.hex").write_text(code.hex())
@@ -871,7 +869,6 @@ def main() -> None:
     parser.add_argument("--transaction", action="append", default=[])
     keys = parser.add_mutually_exclusive_group(required=True)
     keys.add_argument("--entry", nargs="+", action="extend", metavar="KEY")
-    keys.add_argument("--all-public", action="store_true")
     keys.add_argument("--follow", action="store_true")
     args = parser.parse_args()
 
@@ -882,9 +879,9 @@ def main() -> None:
         parser.error(f"--chain: expected a lowercase chain name, found {args.chain}")
     if not args.follow and (args.declaration or args.transaction):
         parser.error("--declaration and --transaction are for --follow")
-    requested = [ALL_PUBLIC] if args.all_public else sorted({key.lower() for key in args.entry or []}, key=key_order)
+    requested = sorted({key.lower() for key in args.entry or []}, key=key_order)
     for key in requested:
-        if key != ALL_PUBLIC and not KEY.fullmatch(key):
+        if not KEY.fullmatch(key):
             parser.error(f"--entry: expected a selector (0x and 8 hex digits) or `empty`, found {key}")
 
     block = args.block

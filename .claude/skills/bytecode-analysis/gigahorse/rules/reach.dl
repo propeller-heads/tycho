@@ -61,10 +61,11 @@ SelTaint(v) :-
 
 // ---------------------------------------------------------------- entry keys
 
-// The requested entry keys, one per line: a selector as 8 hex digits ("0x00d8088a"), "empty", or "all-public" for every
-// selector of the contract plus "empty". The file sits at a fixed place in the container.
-.decl EntryRequest(key: symbol)
-.input EntryRequest(filename="/analysis/entry_keys.facts")
+// The keys the list file describes, one per line: a selector as 8 hex digits ("0x00d8088a") or "empty". The file sits at
+// a fixed place in the container. Reachability is computed for every key, because the writers of a storage construct are
+// looked for under all of them.
+.decl Listed(key: symbol)
+.input Listed(filename="/analysis/entry_keys.facts")
 
 // Constants the code compares the selector with, and the selectors of the decompiler's public functions. Those
 // functions alone are not enough:
@@ -89,7 +90,7 @@ ContractSelector(val) :-
 // key: the selector as the list file writes it; val: its canonical value.
 .decl SelKey(key: symbol, val: symbol)
 SelKey(PAD_SELECTOR(val), val) :- ContractSelector(val).
-SelKey(key, val) :- EntryRequest(key), key != "empty", key != "all-public", val = @hex_normalized(key).
+SelKey(key, val) :- Listed(key), key != "empty", val = @hex_normalized(key).
 SelKey("other", "OTHER").
 
 // Keys of calls with calldata.
@@ -100,13 +101,6 @@ DataKey(key) :- SelKey(key, _).
 .decl Key(key: symbol)
 Key(key) :- DataKey(key).
 Key("empty").
-
-// The keys the list file describes. Reachability is computed for every key, because the writers of a storage construct
-// are looked for under all of them.
-.decl Listed(key: symbol)
-Listed(key) :- EntryRequest(key), key != "all-public".
-Listed(PAD_SELECTOR(val)) :- EntryRequest("all-public"), ContractSelector(val).
-Listed("empty") :- EntryRequest("all-public").
 
 // ------------------------------------------- per-block value definitions
 

@@ -30,6 +30,8 @@ import analyse  # noqa: E402
 SWAP_EXACT_IN = "0x1a019e37"
 # setPocket(address) of the same contract.
 SET_POCKET = "0x03fa0d0b"
+# lock() of the Ekubo V3 core.
+LOCK = "0xf83d08ba"
 
 
 def image_exists() -> bool:
@@ -54,8 +56,7 @@ DEPLOYED = {"jump_to_fallback": ("base", "0x96386042b06da6886a0d815c56dc52f5500c
 
 @functools.cache
 def outputs(name: str, keys: tuple[str, ...]) -> tuple[dict, str]:
-    """The list file and the decompiled code analyse.py writes for a fixture under the given entry keys, or all
-    public ones for none."""
+    """The list file and the decompiled code analyse.py writes for a fixture under the given entry keys."""
     if name in DEPLOYED:
         chain, address = DEPLOYED[name]
     else:
@@ -67,7 +68,7 @@ def outputs_of_code(code: Path, chain: str, address: str, keys: tuple[str, ...])
     with tempfile.TemporaryDirectory() as out:
         run = subprocess.run(
             [sys.executable, "-I", str(SKILL / "scripts" / "analyse.py"), "--chain", chain, "--address", address,
-             "--code", str(code), "--out", out, *(("--entry", *keys) if keys else ("--all-public",))],
+             "--code", str(code), "--out", out, "--entry", *keys],
             capture_output=True, text=True)
         if run.returncode:
             raise AssertionError(f"analyse.py failed on {code.name}:\n{run.stderr}")
@@ -120,8 +121,9 @@ class ZeroSelector(unittest.TestCase):
     """The swap of the Ekubo V3 core is `swap_6269342730()`, whose selector is 0x00000000 (`cast sig`).
     The recorded transactions are swaps that call it."""
 
-    def test_it_is_a_public_entry_key(self):
-        self.assertIn("0x00000000", analysed("ekubo_v3_core", ())["entrypoints"])
+    def test_it_is_found_as_a_writer(self):
+        writers = {w["selector"] for r in analysed("ekubo_v3_core", (LOCK,))["reads"] for w in r["writers"]}
+        self.assertIn("0x00000000", writers)
 
 
 @needs_image
@@ -131,7 +133,7 @@ class UnknownSelector(unittest.TestCase):
     def test_last_comparison_of_the_dispatcher_is_a_subtraction(self):
         # The Ekubo V3 core compares the selector of startPayments() with SUB. It has a receive function
         # and no fallback, so a call with an unknown selector reverts and writes nothing.
-        writers = {w["selector"] for r in analysed("ekubo_v3_core", ())["reads"] for w in r["writers"]}
+        writers = {w["selector"] for r in analysed("ekubo_v3_core", (LOCK,))["reads"] for w in r["writers"]}
         self.assertIn("0xf9b6a796", writers)
         self.assertNotIn("other", writers)
 
@@ -349,7 +351,7 @@ class DecompiledCode(unittest.TestCase):
     """The .tac file names the pc of each statement, also where the decompiler renumbered it."""
 
     def test_every_listed_position_is_found(self):
-        listed, tac = outputs("univ2", ())
+        listed, tac = outputs("univ2", tuple(executed("univ2")["executed"]))
         found = {(line.rpartition("  // ")[2], opcode) for line in tac.splitlines() if "  // " in line
                  for opcode in ("JUMPI", "CALL", "STATICCALL", "DELEGATECALL", "SLOAD", "TLOAD") if f" {opcode} " in line}
         # The JUMPI of the dispatcher at 0x19 is moved, the SLOAD at 0x2496 is in a copied block.
