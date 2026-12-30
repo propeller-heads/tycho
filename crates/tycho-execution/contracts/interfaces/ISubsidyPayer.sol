@@ -5,8 +5,8 @@ pragma solidity ^0.8.26;
 ///         executor in the router wraps the hop's executor (the inner
 ///         executor) and calls `pay` after it runs.
 struct Subsidy {
-    // Must be the router's caller or tx.origin, or `pay` skips with
-    // CallerMismatch
+    // Must be the router's caller, tx.origin, or the swap sender a trusted
+    // forwarder reports, or `pay` skips with CallerMismatch
     address boundTo;
     // tokenOut of the hop; ETH_ADDRESS for native ETH
     address token;
@@ -30,7 +30,8 @@ interface ISubsidyPayer {
         Expired,
         // The signature does not recover to `signer`
         InvalidSignature,
-        // boundTo is neither the router's caller nor tx.origin
+        // boundTo is not the router's caller, tx.origin, or the swap sender
+        // a trusted forwarder reports
         CallerMismatch,
         // The hop's input is below minAmountIn
         BelowMinAmountIn,

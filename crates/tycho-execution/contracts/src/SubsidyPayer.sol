@@ -12,6 +12,7 @@ import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {ISubsidyPayer, Subsidy} from "@interfaces/ISubsidyPayer.sol";
+import {ISwapForwarder} from "@interfaces/ISwapForwarder.sol";
 import {ETH_ADDRESS} from "../lib/NativeETH.sol";
 
 error SubsidyPayer__NotRouter();
@@ -45,7 +46,7 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
         keccak256("SIGNER_SETTER_ROLE");
     // Gates `withdraw`
     bytes32 public constant BUDGET_ROLE = keccak256("BUDGET_ROLE");
-    // Gates `setRouter`
+    // Gates `setRouter` and `setForwarder`
     bytes32 public constant ROUTER_SETTER_ROLE =
         keccak256("ROUTER_SETTER_ROLE");
     // Gates `unpause`
@@ -76,8 +77,13 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
     // Unordered nonces: word `nonce >> 8`, bit `nonce & 0xff`
     mapping(uint256 => uint256) private _nonceBitmap;
 
+    // Contracts trusted to report the sender of the swap they send to the
+    // router, through `ISwapForwarder.swapSender`
+    mapping(address => bool) public isForwarder;
+
     event SignerUpdated(address indexed oldSigner, address indexed newSigner);
     event RouterUpdated(address indexed oldRouter, address indexed newRouter);
+    event ForwarderUpdated(address indexed forwarder, bool trusted);
     event NoncesInvalidated(uint256 indexed word, uint256 mask);
     event Withdrawal(
         address indexed token, uint256 amount, address indexed receiver
@@ -195,6 +201,23 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
         router = newRouter;
     }
 
+    /**
+     * @notice Trusts or distrusts `forwarder` to report the sender of the
+     *         swap it sends to the router. A trusted forwarder decides who
+     *         earns the subsidies of the swaps it sends, so trust only a
+     *         contract that reports its own caller.
+     */
+    function setForwarder(address forwarder, bool trusted)
+        external
+        onlyRole(ROUTER_SETTER_ROLE)
+    {
+        if (forwarder == address(0)) {
+            revert SubsidyPayer__AddressZero();
+        }
+        isForwarder[forwarder] = trusted;
+        emit ForwarderUpdated(forwarder, trusted);
+    }
+
     /// @notice Sends `amount` of `token` from the budget to `to`. Use
     ///         ETH_ADDRESS for native ETH.
     function withdraw(address token, address to, uint256 amount)
@@ -278,11 +301,16 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
         //   integrator contracts that call the router directly.
         // - `tx.origin` covers a user EOA that calls the router through an
         //   integrator contract, so the router's caller is the integrator.
-        // A copied signature sent by anyone else matches neither and is
+        // - A trusted forwarder's `swapSender` covers any sender, EOA or
+        //   contract, that calls the router through the forwarder.
+        // A copied signature sent by anyone else matches none of them and is
         // skipped without using the nonce.
-        // forge-lint: disable-next-line(tx-origin) tx.origin only decides who earns the subsidy; it guards no funds.
-        if (subsidy.boundTo != routerMsgSender && subsidy.boundTo != tx.origin)
-        {
+        // tx.origin only decides who earns the subsidy; it guards no funds.
+        bool sentByOrigin = subsidy.boundTo == tx.origin;
+        if (
+            subsidy.boundTo != routerMsgSender && !sentByOrigin
+                && !_isForwardedFor(routerMsgSender, subsidy.boundTo)
+        ) {
             return SkipReason.CallerMismatch;
         }
         if (hopAmountIn < subsidy.minAmountIn) {
@@ -293,6 +321,22 @@ contract SubsidyPayer is ISubsidyPayer, AccessControl, Pausable, EIP712 {
             return SkipReason.InsufficientBalance;
         }
         return SkipReason.None;
+    }
+
+    /// @dev Whether `forwarder` is trusted and reports `boundTo` as the sender
+    ///      of the swap it sends. False when the call reverts or returns fewer
+    ///      than 32 bytes, so `pay` skips instead of reverting.
+    function _isForwardedFor(address forwarder, address boundTo)
+        private
+        view
+        returns (bool)
+    {
+        if (!isForwarder[forwarder]) return false;
+        bytes memory call = abi.encodeCall(ISwapForwarder.swapSender, ());
+        // forge-lint: disable-next-line(low-level-calls) A low-level call, so malformed return data skips the subsidy instead of reverting the swap.
+        (bool ok, bytes memory sender) = forwarder.staticcall(call);
+        return ok && sender.length >= 32
+            && abi.decode(sender, (uint256)) == uint256(uint160(boundTo));
     }
 
     function _isSignedBySigner(

@@ -126,6 +126,9 @@ executor carry over.
 Via the safe wallet UI:
 
 7. Set the executor on the router with `setExecutors`. It takes effect after 1 day.
+8. Optional: trust a swap forwarder, a contract that calls the router for its own callers, with
+   `setForwarder(forwarder, true)` on the payer (`ROUTER_SETTER_ROLE`). With no forwarder set, the payer pays only a
+   quoted sender that is the router's caller or `tx.origin`.
 
 ### Publish the deployment
 
