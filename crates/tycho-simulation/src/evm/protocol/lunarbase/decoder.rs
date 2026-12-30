@@ -20,6 +20,8 @@ mod attrs {
     pub const MAX_PUNISHMENT_X24: &str = "max_punishment_x24";
     pub const BLOCK_DELAY: &str = "block_delay";
     pub const PAUSED: &str = "paused";
+    pub const TWAP_GUARD_ENABLED: &str = "twap_guard_enabled";
+    pub const TWAP_THRESHOLD_PPM: &str = "twap_threshold_ppm";
 }
 
 impl TryFromWithBlock<ComponentWithState, BlockHeader> for LunarBaseState {
@@ -58,6 +60,8 @@ pub fn encode_state(state: &LunarBaseState) -> HashMap<String, Bytes> {
         (attrs::MAX_PUNISHMENT_X24.to_owned(), Bytes::from(state.max_punishment_x24)),
         (attrs::BLOCK_DELAY.to_owned(), Bytes::from(state.block_delay)),
         (attrs::PAUSED.to_owned(), Bytes::from([u8::from(state.paused)])),
+        (attrs::TWAP_GUARD_ENABLED.to_owned(), Bytes::from([u8::from(state.twap_guard_enabled)])),
+        (attrs::TWAP_THRESHOLD_PPM.to_owned(), Bytes::from(state.twap_threshold_ppm)),
     ])
 }
 
@@ -83,6 +87,12 @@ pub fn apply_delta(
             }
             attrs::BLOCK_DELAY => next.block_delay = decode_uint(&name, &value, 48, 8)?.to(),
             attrs::PAUSED => next.paused = decode_bool(attrs::PAUSED, &value)?,
+            attrs::TWAP_GUARD_ENABLED => {
+                next.twap_guard_enabled = decode_bool(attrs::TWAP_GUARD_ENABLED, &value)?;
+            }
+            attrs::TWAP_THRESHOLD_PPM => {
+                next.twap_threshold_ppm = decode_uint(&name, &value, 32, 4)?.to();
+            }
             "block_number" => next.head_block = decode_uint(&name, &value, 64, 8)?.to(),
             _ => {}
         }
@@ -147,6 +157,18 @@ pub fn decode_lunarbase_snapshot(
         .to(),
         paused: decode_bool(attrs::PAUSED, required_attr(attrs, attrs::PAUSED)?)?,
         head_block: 0,
+        twap_guard_enabled: decode_bool(
+            attrs::TWAP_GUARD_ENABLED,
+            required_attr(attrs, attrs::TWAP_GUARD_ENABLED)?,
+        )?,
+        twap_threshold_ppm: decode_uint(
+            attrs::TWAP_THRESHOLD_PPM,
+            required_attr(attrs, attrs::TWAP_THRESHOLD_PPM)?,
+            32,
+            4,
+        )?
+        .to(),
+        twap_block_volume: Default::default(),
     })
 }
 
@@ -272,6 +294,9 @@ mod tests {
             block_delay: 2,
             paused: false,
             head_block: 100,
+            twap_guard_enabled: false,
+            twap_threshold_ppm: 0,
+            twap_block_volume: Default::default(),
         }
     }
 
@@ -305,6 +330,17 @@ mod tests {
         assert_eq!(state.fee_bid_x24, 21);
         assert_eq!(state.latest_update_block, 101);
         assert_eq!(state.reserve_x, 1_000_000);
+    }
+
+    #[test]
+    fn guard_delta_keeps_a_configured_zero_threshold() {
+        let mut state = LunarBaseState { twap_threshold_ppm: 51_704, ..state() };
+        let delta = HashMap::from([
+            (attrs::TWAP_GUARD_ENABLED.to_owned(), Bytes::from([1u8])),
+            (attrs::TWAP_THRESHOLD_PPM.to_owned(), Bytes::from(0u32)),
+        ]);
+        apply_delta(&mut state, delta).unwrap();
+        assert_eq!((state.twap_guard_enabled, state.twap_threshold_ppm), (true, 0));
     }
 
     #[test]
@@ -361,6 +397,8 @@ mod tests {
             (attrs::LATEST_UPDATE_BLOCK, Bytes::from(1u64 << 48)),
             (attrs::BLOCK_DELAY, Bytes::from(1u64 << 48)),
             (attrs::PAUSED, Bytes::from([2u8])),
+            (attrs::TWAP_GUARD_ENABLED, Bytes::from([2u8])),
+            (attrs::TWAP_THRESHOLD_PPM, Bytes::from(vec![0u8; 5])),
             ("block_number", Bytes::from(vec![0u8; 9])),
         ];
         for (name, value) in cases {

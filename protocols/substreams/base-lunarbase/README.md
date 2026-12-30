@@ -44,7 +44,7 @@ partner execution assumes that the Pool has whitelisted the Tycho router.
 
 ## State schema and quote compatibility
 
-Package 0.2.0 requires the corresponding Tycho simulator using
+Package 0.2.0 and later require the corresponding Tycho simulator using
 `lunarbase-pmm-math` 0.4.1. The Pool's v0.4 punishment affects the current trade;
 successful swaps also change stored directional fees for subsequent quotes.
 
@@ -66,6 +66,28 @@ Partner routing does not bypass that check: a blacklisted origin can receive les
 than the simulator quotes. Tycho's simulator has no transaction-origin input; this
 integration does not index the origin blacklist or model its fees. Partner quotes
 assume a non-blacklisted origin.
+
+Package 0.3.0 adds `twap_guard_enabled` (one byte) and `twap_threshold_ppm` (four
+big-endian bytes). With the guard enabled, the Pool prices inputs above a threshold with an
+unpublished helper that reads a Uniswap V3 TWAP and pool liquidity
+([#2030](https://github.com/propeller-heads/tycho/issues/2030)). The simulator refuses those
+inputs and caps `get_limits` there. An input crosses the threshold when its value in
+`token_y` exceeds `floor(wealth * twap_threshold_ppm / 1e6)`, where `wealth` is `reserve_y`
+plus `reserve_x` valued at the anchor with two Q96 floors. The cap is conservative: at Base
+64132080 it stops at 1,498 USDC, while the Pool still quotes up to 15,235 USDC.
+
+Since block 138750940 the BSC Pool also adds the value already swapped in the same direction
+in the current block. The simulator counts its own simulated swaps in the returned state and
+resets on a new block; volume from other transactions in the block is not visible to it.
+
+The guard comes from `PancakeGuardConfigSet((address,address,address,uint32,uint32,uint32))`,
+which the published Pool ABI omits. It was emitted with every observed write of slot
+`0x3bf4445d…0302` (Base 61189172 and 64132080, BSC 134946027 and 136557773). Its fields match
+`pancakeGuardConfig` in LunarBase's
+[Diamond V2 guide](https://github.com/Lunarbase-Lab/LunarBaseIntegrations/blob/b92c1b041879d835e2f86b507653ebed583c4d37/docs/diamond-v2.md):
+pool, quoter, wrappedNative, twapWindowSeconds, maxOverpayPpm and minSwapWealthPpm (the
+threshold). The guard is enabled when the window and wrappedNative are both non-zero. After any
+upgrade, check the event and the slot again.
 
 Fee-accounting buckets remain unindexed. Reserve transitions assume standard
 tokens and sufficient capacity for all fees to be credited to their buckets.
@@ -99,7 +121,7 @@ parameter; changing only `initialBlock` loses component discovery.
 
 For an existing pool, `bootstrap_states` supplies the complete state at the end of
 the parent block. Its value is a JSON object keyed by lowercase pool address; each
-entry contains `block_number`, `block_hash` and all nine fixed-width
+entry contains `block_number`, `block_hash` and all eleven fixed-width
 `attributes`. The exact JSON is embedded in both module parameter strings. The WASM
 does not read a fixture file or make a runtime snapshot request.
 
@@ -114,6 +136,9 @@ expected byte widths. At bootstrap it verifies the actual parent block hash once
 when consuming each pool's snapshot, seeds the complete
 attributes and active reserve balances, then applies the bootstrap block's events.
 A mismatched parent hash stops indexing.
+
+A snapshot after the guard upgrades must set both guard attributes from slot `0x3bf4445d…0302`:
+window bits 160–191, reference token bits 0–159, threshold bits 224–255.
 
 Without `bootstrap_states`, initialization starts paused with zero price, reserves,
 fees and maximum punishment, and block delay two. These defaults are appropriate
@@ -162,7 +187,7 @@ at Base block **52636217**. Native regressions replay the captured events to the
 stop-state getters and compare simulator outputs/fees with the six RPC quotes.
 These checks do not establish a full Substreams/indexer/router execution pass.
 
-The production manifest and original `bootstrap/base.json` remain unchanged.
+The production manifest and `bootstrap/base.json` keep their original snapshot block.
 The separate manifest is needed because bootstrap parameters belong to the
 manifest, while the shared harness only configures the replay range.
 
@@ -196,14 +221,16 @@ Before publishing or enabling either updated feed:
 2. Compare quotes and simulated swaps in both directions with on-chain execution,
    using the partner router. Include fee changes after a swap, punishment
    cap boundaries, reserve limits and the exact freshness boundary.
-3. Publish the matching Substreams schema and simulator together, rebuilding
-   snapshots by replay, using a complete verified parent snapshot when starting after
-   deployment. Version 0.1 snapshots lack the required punishment field and encode
-   the anchor at the old width.
+3. Publish the matching Substreams feed first, rebuilding snapshots by replay and
+   using a complete verified parent snapshot when starting after deployment, then
+   release the simulator. The previous simulator ignores the new attributes, but the
+   new simulator rejects snapshots without them. Version 0.2 snapshots lack
+   `twap_guard_enabled` and `twap_threshold_ppm`; version 0.1 snapshots also lack the
+   punishment field and encode the anchor at the old width.
 4. Release each manifest separately using package `base-lunarbase` and config file
    `base-lunarbase` or `bsc-lunarbase`, following the package release instructions.
 
-For the release workflow, select the `base-lunarbase-0.2.0` tag and dispatch
+For the release workflow, select the `base-lunarbase-0.3.0` tag and dispatch
 the `Release Substreams` workflow once with `package=base-lunarbase,
 config_file=base-lunarbase`, and once with `package=base-lunarbase,
 config_file=bsc-lunarbase`. The release script's default manifest search uses the
@@ -221,8 +248,8 @@ manifest to a local file:
 
 ```bash
 cargo build --locked --package base-lunarbase --target wasm32-unknown-unknown --release
-substreams pack base-lunarbase/base-lunarbase.yaml -o /tmp/base-lunarbase-v0.2.0.spkg
-substreams pack base-lunarbase/bsc-lunarbase.yaml -o /tmp/bsc-lunarbase-v0.2.0.spkg
+substreams pack base-lunarbase/base-lunarbase.yaml -o /tmp/base-lunarbase-v0.3.0.spkg
+substreams pack base-lunarbase/bsc-lunarbase.yaml -o /tmp/bsc-lunarbase-v0.3.0.spkg
 ```
 
 The BSC manifest enables indexing configuration only. The repository has no

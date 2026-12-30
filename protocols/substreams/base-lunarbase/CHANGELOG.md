@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.0
+
+- Index the Pool's TWAP guard as `twap_guard_enabled` and `twap_threshold_ppm`
+  (#2030). The simulator refuses inputs above the threshold. Bootstrap snapshots
+  need the new attributes, and existing feeds need a fresh replay.
+
 ## v0.2.0
 
 - Update indexed state for LunarBase v0.4 punishment: track maximum punishment,
