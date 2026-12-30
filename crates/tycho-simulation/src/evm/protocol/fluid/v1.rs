@@ -133,8 +133,8 @@ enum StateSource {
     /// The local VM runs the resolver and reads Liquidity against the storage DCI indexed. A
     /// delta without reserves reads them again.
     Vm,
-    /// The indexer reads each pool itself and emits its state on every block that can change it
-    /// (Arbitrum). A delta without reserves leaves the state as it is.
+    /// The indexer reads every pool itself and emits its state (Arbitrum); the package README
+    /// lists the blocks it reads on. A delta without reserves leaves the state as it is.
     Indexer,
 }
 
@@ -4784,19 +4784,51 @@ mod test {
         #[test]
         fn delta_with_state_updates_reserves_and_liquidity() {
             let mut pool = indexed_pool();
-            let before = pool.clone();
             let (_, _, template) = setup_fluid_pool(U256::ONE);
             let one_more = |account, slot| low_bits(account, slot) + U256::ONE;
-            let delta = ProtocolStateDelta {
-                updated_attributes: indexed_attributes(&template, SYNC_TIME + 12, one_more),
-                ..Default::default()
-            };
+            let mut attributes = indexed_attributes(&template, SYNC_TIME + 12, one_more);
+            let mut reserves = vm::sample_pool_with_reserves();
+            reserves.fee = U256::from(99u64);
+            reserves.centerPrice = U256::from(98u64);
+            reserves
+                .collateralReserves
+                .token0RealReserves = U256::from(101u64);
+            reserves.debtReserves.token1Debt = U256::from(112u64);
+            reserves
+                .limits
+                .withdrawableToken0
+                .available = U256::from(121u64);
+            attributes.extend(vm::pending_state_attributes(
+                alloy::sol_types::SolValue::abi_encode(&reserves),
+                SYNC_TIME + 12,
+            ));
+            let liquidity = vm::decode_liquidity_storage(
+                &template.pool_address,
+                template.liquidity_token_keys(),
+                &attributes[vm::LIQUIDITY_STORAGE_ATTRIBUTE],
+            )
+            .expect("decodes");
+            let delta = ProtocolStateDelta { updated_attributes: attributes, ..Default::default() };
 
             pool.delta_transition(delta, &HashMap::new(), &Balances::default())
                 .expect("state decodes");
 
             assert_eq!(pool.sync_time, SYNC_TIME + 12);
-            assert_ne!(pool.liquidity, before.liquidity);
+            assert_eq!(pool.fee, U256::from(99u64));
+            assert_eq!(pool.center_price, U256::from(98u64));
+            assert_eq!(
+                pool.collateral_reserves
+                    .token0_real_reserves,
+                U256::from(101u64)
+            );
+            assert_eq!(pool.debt_reserves.token1_debt, U256::from(112u64));
+            assert_eq!(
+                pool.dex_limits
+                    .withdrawable_token0
+                    .available,
+                U256::from(121u64)
+            );
+            assert_eq!(pool.liquidity, liquidity);
             assert_eq!(pool.state_source, StateSource::Indexer);
         }
 

@@ -22,6 +22,11 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for FluidV1 {
 
     /// Takes the state the indexer emitted (`pool_reserves_adjusted` and `liquidity_storage`) when
     /// the snapshot carries it, as on Arbitrum; otherwise reads the pool in the local VM.
+    ///
+    /// On Arbitrum the VM holds no Fluid account, so a snapshot without the emitted state fails
+    /// to decode. Clients subscribe only once the indexer reaches the chain head, past the
+    /// package's `resolver_calls[start_block]`, so every pool has been read by then, except one
+    /// whose resolver call has reverted since its initialization.
     async fn try_from_with_header(
         snapshot: ComponentWithState,
         _block: BlockHeader,

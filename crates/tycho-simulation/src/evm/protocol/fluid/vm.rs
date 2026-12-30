@@ -180,8 +180,8 @@ where
 }
 
 /// Reads [`liquidity_state`] from the indexer's `liquidity_storage` attribute: 84-byte records of
-/// account (20 bytes), slot (32) and value (32). A slot the state needs and the attribute lacks
-/// is an error.
+/// account (20 bytes), slot (32, big-endian) and value (32, big-endian). A slot the state needs
+/// and the attribute lacks is an error.
 pub(super) fn decode_liquidity_storage(
     pool: &Address,
     token_keys: [&[u8]; 2],
@@ -944,7 +944,10 @@ mod test {
     fn decode_liquidity_storage_matches_the_engine_read() {
         let (pool, [wbtc, cbbtc], records) = wbtc_cbbtc_storage();
         let mut accounts: HashMap<alloy::primitives::Address, HashMap<U256, U256>> = HashMap::new();
-        for record in records.as_chunks::<84>().0 {
+        for record in records
+            .as_chunks::<{ super::LIQUIDITY_STORAGE_RECORD_LEN }>()
+            .0
+        {
             accounts
                 .entry(alloy::primitives::Address::from_slice(&record[..20]))
                 .or_default()
@@ -966,7 +969,8 @@ mod test {
     #[test]
     fn decode_liquidity_storage_refuses_a_missing_slot() {
         let (pool, [wbtc, cbbtc], records) = wbtc_cbbtc_storage();
-        let records = Bytes::from(records[..records.len() - 84].to_vec());
+        let records =
+            Bytes::from(records[..records.len() - super::LIQUIDITY_STORAGE_RECORD_LEN].to_vec());
 
         let error =
             super::decode_liquidity_storage(&pool, [wbtc.as_slice(), cbbtc.as_slice()], &records)
