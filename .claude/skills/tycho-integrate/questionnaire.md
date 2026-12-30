@@ -77,9 +77,10 @@ Pitfalls that burned earlier integrations:
    contract, and each one it calls that has no list, with `--entry <selector>`. Every contract of §1
    in which a quote or a swap executes code has a list, with the entry keys the traced calls
    entered; analyse one that the command did not reach separately, and say why it was not reached. A
-   contract is left out only when it is a traded token that the swap calls solely through the
-   standard ERC-20 selectors; propose any other exclusion with its evidence. Then reconcile the
-   lists with the rest of the spec:
+   contract is left out only when it is a traded token and neither the quote nor the swap depends on
+   more than the token moving the requested amounts (`.claude/skills/bytecode-analysis/SKILL.md` §
+   Static lists). Show this once for the venue. Propose any other exclusion with its evidence. Then
+   reconcile the lists with the rest of the spec:
    - every slot of the read set belongs to a listed read, and a listed read that no trace touched
      is a row of the read set too, marked as not exercised, with the configuration that reaches it
      when you can find one;

@@ -263,7 +263,7 @@ code:
     entrypoints: ["0xf36089ec"]
     decisions: []
 excluded:
-  - { chain: base, address: "0x…", reason: "traded token, standard ERC-20 selectors only" }
+  - { chain: base, address: "0x…", reason: "traded token, the swap only needs its transfers" }
 ```
 
 `examples` is optional and gives `analyse.py --declaration` the targets of calls that the code and the
