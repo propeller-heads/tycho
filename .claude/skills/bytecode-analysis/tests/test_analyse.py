@@ -509,6 +509,16 @@ class ProxyCall(unittest.TestCase):
     def test_input_from_another_place_is_not_the_call_data(self):
         self.assertEqual(self.forwards(self.COPY + "60006000" "36" "6020" + self.TARGET + "5af4" "00"), ([False], True))
 
+    def test_minimal_proxy(self):
+        # The runtime code of ERC-1167, with 0x11…11 for the implementation.
+        self.assertEqual(self.forwards("363d3d373d3d3d363d" + self.TARGET + "5af43d82803e903d91602b57fd5bf3"),
+                         ([True], False))
+
+    def test_overwritten_selector(self):
+        # MSTORE(0, GAS) after the copy
+        self.assertEqual(self.forwards(self.COPY + "5a600052" + "60006000" "36" "6000" + self.TARGET + "5af4" "00"),
+                         ([False], True))
+
     def test_call_that_forwards_is_not_a_proxy(self):
         self.assertEqual(self.forwards(self.COPY + "60006000" "36" "6000" "6000" + self.TARGET + "5af1" "00"),
                          ([True], True))

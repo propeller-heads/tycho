@@ -172,10 +172,24 @@ Trusted(v) :-
   Statement_Uses(s, a, 0), Trusted(a),
   Statement_Uses(s, c, 1), Trusted(c).
 
+// The contract's first instructions, up to the first call or jump target. Each runs at most once, before any call.
+.decl AtStart(pc: symbol)
+AtStart("0x0").
+AtStart(next) :-
+  AtStart(pc), RawNext(pc, next), RawOpcode(pc, op), op != "JUMPDEST",
+  op != "CALL", op != "CALLCODE", op != "DELEGATECALL", op != "STATICCALL", op != "CREATE", op != "CREATE2".
+
+// RETURNDATASIZE is zero before the first call. Minimal proxies use it as a cheap 0.
+.decl EmptyReturnData(v: Variable)
+EmptyReturnData(v) :- RETURNDATASIZE(s, v), StmtPc(s, pc), AtStart(pc).
+
+Trusted(v) :- EmptyReturnData(v).
+
 // The decompiler writes some values with leading zero digits. Values are compared as strings below, so every value
 // enters in the canonical form the arithmetic functors return: lower case, without leading zeros.
 .decl TrustedValue(v: Variable, val: symbol)
 TrustedValue(v, val) :- Trusted(v), Variable_Value(v, raw), val = @hex_normalized(raw).
+TrustedValue(v, "0x0") :- EmptyReturnData(v).
 
 // `v` always has the constant value `val`.
 .decl Const1(v: Variable, val: symbol)
