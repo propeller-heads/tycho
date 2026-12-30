@@ -1276,7 +1276,7 @@ mod tests {
         },
         pamm::protocols::efficient_prop::{
             desks::READ_EVERY,
-            state::GAS_LIMIT_ADDITION,
+            steps::NO_LENDER_GAS_LIMIT,
             test_support::{
                 approved_desks, book_config, bytes, cbbtc_address, deployment, desk_cell, door_of,
                 own_pool, token, usdc, usdc_address, weth, weth_address, FakeAging, FakeClock,
@@ -3439,15 +3439,19 @@ mod tests {
     /// A book names the one figure its swaps are charged, and what to add to a gas limit. A credit
     /// listing's names no figure, for its swaps are charged by their path.
     #[rstest]
-    #[case::of_no_credit_mode(0, Some(91_000))]
-    #[case::of_a_credit_mode(2, None)]
+    #[case::of_no_credit_mode(0, Some(91_000), 550_000)]
+    #[case::of_a_credit_mode(2, None, 2_500_000)]
     #[tokio::test]
-    async fn a_base_book_names_its_gas(#[case] credit_mode: u8, #[case] expected: Option<u64>) {
+    async fn a_base_book_names_its_gas(
+        #[case] credit_mode: u8,
+        #[case] expected: Option<u64>,
+        #[case] limit: u64,
+    ) {
         let listing = FakeListing { credit_mode, ..FakeListing::weth_usdc(1) };
 
         let books = books(FakeNode::new(vec![listing])).await;
 
-        assert_names_gas(&books[&id(1).to_string()], expected, 3_790_000);
+        assert_names_gas(&books[&id(1).to_string()], expected, limit);
     }
 
     /// A pool's safety hooks are charged to each of its swaps, more by the direct lane than through
@@ -3455,15 +3459,15 @@ mod tests {
     /// the pool does not show are charged nothing and counted as four, the most a pool runs. A hook
     /// can read every token of the pool, which counts as 64, the most, where it doesn't say.
     #[rstest]
-    #[case::one_hook(Some(1), Some(2), 0, false, [280_000, 450_000], 4_190_000)]
-    #[case::three_hooks(Some(3), Some(2), 0, false, [320_000, 490_000], 4_410_000)]
-    #[case::three_hooks_at_venus(Some(3), Some(2), 2, false, [320_000, 1_350_000], 5_710_000)]
-    #[case::hooks_not_shown(None, Some(2), 0, false, [130_000, 390_000], 4_520_000)]
-    #[case::ten_tokens(Some(1), Some(10), 0, false, [280_000, 450_000], 4_470_000)]
-    #[case::tokens_not_shown(Some(1), None, 0, false, [280_000, 450_000], 6_360_000)]
-    #[case::ten_tokens_and_no_hook(Some(0), Some(10), 0, false, [130_000, 390_000], 3_790_000)]
-    #[case::a_stock(Some(0), Some(2), 0, true, [130_000, 390_000], 3_950_000)]
-    #[case::a_stock_and_a_hook(Some(1), Some(2), 0, true, [280_000, 450_000], 4_350_000)]
+    #[case::one_hook(Some(1), Some(2), 0, false, [280_000, 450_000], 2_900_000)]
+    #[case::three_hooks(Some(3), Some(2), 0, false, [320_000, 490_000], 3_120_000)]
+    #[case::three_hooks_at_venus(Some(3), Some(2), 2, false, [320_000, 1_350_000], 7_570_000)]
+    #[case::hooks_not_shown(None, Some(2), 0, false, [130_000, 390_000], 3_230_000)]
+    #[case::ten_tokens(Some(1), Some(10), 0, false, [280_000, 450_000], 3_180_000)]
+    #[case::tokens_not_shown(Some(1), None, 0, false, [280_000, 450_000], 5_070_000)]
+    #[case::ten_tokens_and_no_hook(Some(0), Some(10), 0, false, [130_000, 390_000], 2_500_000)]
+    #[case::a_stock(Some(0), Some(2), 0, true, [130_000, 390_000], 2_500_000 + 500_000)]
+    #[case::a_stock_and_a_hook(Some(1), Some(2), 0, true, [280_000, 450_000], 2_900_000 + 500_000)]
     #[tokio::test]
     async fn a_pools_hooks_are_charged_and_its_checks_counted_in_the_limit(
         #[case] hooks: Option<usize>,
@@ -3505,8 +3509,8 @@ mod tests {
     /// them in its limit, what a hook reads of its tokens and lenders too, and not twice through
     /// the fallback router, whose quote of it runs none.
     #[rstest]
-    #[case::one_lender(vec![FakeLender::of(0)], 4_350_000)]
-    #[case::three_at_venus(vec![FakeLender::of(2); 3], 8_390_000)]
+    #[case::one_lender(vec![FakeLender::of(0)], 550_000 + 330_000 + 70_000 + 500_000)]
+    #[case::three_at_venus(vec![FakeLender::of(2); 3], 550_000 + 330_000 + 3 * 1_370_000 + 500_000)]
     #[tokio::test]
     async fn a_pools_checks_are_counted_in_the_limit_without_a_credit_mode(
         #[case] lenders: Vec<FakeLender>,
@@ -6837,12 +6841,12 @@ mod tests {
 
             assert_eq!(books.len(), 2);
             let (system, credit_limit) = if through_the_router {
-                (FALLBACK_PROTOCOL_SYSTEM, 7_580_000)
+                (FALLBACK_PROTOCOL_SYSTEM, 5_000_000)
             } else {
-                (PROTOCOL_SYSTEM, 3_790_000)
+                (PROTOCOL_SYSTEM, 2_500_000)
             };
             for (listing, expected, limit, charge) in
-                [(1, Some(91_000), 3_790_000, 91_000u64), (2, None, credit_limit, 110_000)]
+                [(1, Some(91_000), 550_000, 91_000u64), (2, None, credit_limit, 110_000)]
             {
                 let id = component_id(
                     system,
@@ -6865,14 +6869,14 @@ mod tests {
             }
         }
 
-        /// A listing whose pool can take two lender steps at Venus names 5,250,000, and twice that
+        /// A listing whose pool can take two lender steps at Venus names 5,650,000, and twice that
         /// through the fallback router.
         #[rstest]
-        #[case::sent_direct(|builder| builder, PROTOCOL_SYSTEM, 5_250_000)]
+        #[case::sent_direct(|builder| builder, PROTOCOL_SYSTEM, 5_650_000)]
         #[case::through_the_router(
             EfficientPropFeedBuilder::with_fallback_router,
             FALLBACK_PROTOCOL_SYSTEM,
-            10_500_000
+            11_300_000
         )]
         #[tokio::test]
         async fn a_listing_that_can_take_two_steps_names_their_limit(
@@ -7722,7 +7726,7 @@ mod tests {
 
             assert_eq!(books.len(), 1);
             assert!(!routes(&books, &credit));
-            assert_names_gas(&books[&id(1).to_string()], None, 3_790_000);
+            assert_names_gas(&books[&id(1).to_string()], None, 4_500_000);
             let state = state_for(&books, &credit);
             let bid = samples(state, SwapDirection::BaseToQuote);
             assert_eq!(bid, door_quotes(&credit, &bid, true, ETHEREUM_NEXT_TIME));
@@ -10137,9 +10141,9 @@ mod tests {
 
                 let plain = least_charges(state_for(&books, &plain));
                 assert_eq!(plain, [91_000u64; 2].map(BigUint::from));
-                assert_names_gas(&books[&id(1).to_string()], Some(91_000), 3_790_000);
+                assert_names_gas(&books[&id(1).to_string()], Some(91_000), 550_000);
                 assert!(routes(&books, &credit));
-                assert_names_gas(&books[&id(2).to_string()], None, 3_790_000);
+                assert_names_gas(&books[&id(2).to_string()], None, 5_650_000);
             }
 
             /// A front keeping its makers' updates in another chain's lane kind ends the feed, as
@@ -10643,7 +10647,7 @@ mod tests {
                     ask_walk: None,
                     tip_cap_wei: None,
                     direct_gas: 91_000,
-                    gas_limit_addition: GAS_LIMIT_ADDITION,
+                    gas_limit_addition: NO_LENDER_GAS_LIMIT,
                     bid_holds,
                     ask_holds: true,
                     bid_until_ms: now_ms + 10_000,
@@ -10679,7 +10683,7 @@ mod tests {
 
         use super::*;
         use crate::pamm::protocols::efficient_prop::{
-            steps::{StepCapability, StepDesc, StepOp, VenueKind, TWO_STEP_GAS_LIMIT},
+            steps::{StepCapability, StepDesc, StepOp, VenueKind},
             test_support::{
                 spawn_state_server, state_map, FakeSideSteps, RawCapabilityOverride,
                 ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT,
@@ -10723,8 +10727,8 @@ mod tests {
 
         /// Exact bit-for-bit preservation for legacy pools (where `swapSteps(0)` reverts):
         /// emits only the two capability probes (`amountIn == 0`), zero `amountIn > 0` `swapSteps`
-        /// calls, keeps `gas_limit_addition == 3,790,000`, and charges a routed fill its lender's
-        /// least step, with identical quotes and limits.
+        /// calls, names the limit of two steps at its lender, and charges a routed fill its
+        /// lender's least step, with identical quotes and limits.
         #[tokio::test]
         async fn legacy_pool_is_bit_for_bit_unchanged_with_zero_sized_swap_steps_calls() {
             let custody_most = U256::from(100_000_000_000_000_000u64);
@@ -10751,11 +10755,12 @@ mod tests {
             assert_eq!(cap_calls.load(Ordering::SeqCst), 4);
             assert_eq!(sized_calls.load(Ordering::SeqCst), 0);
 
-            for (listing, expected_route_gas) in
-                [(&morpho, ROUTE_GAS), (&venus, VENUS_REPAY_FULL_AND_FREE_GAS)]
-            {
+            for (listing, expected_route_gas, limit) in [
+                (&morpho, ROUTE_GAS, 2_500_000),
+                (&venus, VENUS_REPAY_FULL_AND_FREE_GAS, 5_650_000),
+            ] {
                 let book = &published[&id(listing.id).to_string()];
-                assert_eq!(gas_limit_attr(book), 3_790_000);
+                assert_eq!(gas_limit_attr(book), limit);
                 let state = state_for(&published, listing);
                 assert_eq!(
                     charged(
@@ -10871,7 +10876,7 @@ mod tests {
                 let book = &published[&id(listing_id).to_string()];
                 assert_eq!(
                     gas_limit_attr(book),
-                    GAS_LIMIT_ADDITION,
+                    if kind == VenueKind::MorphoBlue { 1_650_000 } else { 4_200_000 },
                     "limit mismatch for kind={kind_code}, op={op:?}"
                 );
                 let state = state_for(&published, &listing);
@@ -11013,7 +11018,7 @@ mod tests {
             };
 
             let book = &published[&id(1).to_string()];
-            assert_eq!(gas_limit_attr(book), GAS_LIMIT_ADDITION);
+            assert_eq!(gas_limit_attr(book), 2_500_000);
 
             let state = state_for(&published, &listing);
             let bid_points = state
@@ -11131,8 +11136,8 @@ mod tests {
                 .side(SwapDirection::BaseToQuote)
                 .routes());
             let book = &published[&id(1).to_string()];
-            // The two steps' limit and the second lender's read.
-            assert_eq!(gas_limit_attr(book), 5_850_000);
+            // Two steps at Aave V3, the dearer, its read beside Morpho Blue's and a second loan.
+            assert_eq!(gas_limit_attr(book), 2_900_000 + 600_000 + 600_000);
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, bound - delta).unwrap(),
                 BigUint::from(MORPHO_BORROW_FIRST_GAS)
@@ -11210,7 +11215,7 @@ mod tests {
                 ask_custody.clone(),
             ));
             let published = books(FakeNode::new(vec![unmeasured_cross.clone()])).await;
-            assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), TWO_STEP_GAS_LIMIT);
+            assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 4_500_000);
             let state = state_for(&published, &unmeasured_cross);
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, bound - delta).unwrap(),
@@ -11224,10 +11229,10 @@ mod tests {
             // 2. Unmeasured 1-step lender kinds (codes 4, 40, 16) on a 1-step pool with capability
             //    bit set: do NOT close the pool, and are charged Morpho Blue's row (4), Venus's
             //    (40) or Aave V3's (16), with the one step's limit.
-            for (listing_id, kind_code, gas) in [
-                (2u32, 4u8, MORPHO_BORROW_FIRST_GAS),
-                (3, 40, VENUS_BORROW_FIRST_GAS),
-                (4, 16, 755_000),
+            for (listing_id, kind_code, gas, limit) in [
+                (2u32, 4u8, MORPHO_BORROW_FIRST_GAS, 4_200_000),
+                (3, 40, VENUS_BORROW_FIRST_GAS, 4_200_000),
+                (4, 16, 755_000, 2_500_000),
             ] {
                 let kind = VenueKind::from_u8(kind_code).unwrap();
                 let mut unmeasured = credit_on(listing_id, vec![FakeLender::of(kind_code)]);
@@ -11250,10 +11255,7 @@ mod tests {
                     ask_custody.clone(),
                 ));
                 let published = books(FakeNode::new(vec![unmeasured.clone()])).await;
-                assert_eq!(
-                    gas_limit_attr(&published[&id(listing_id).to_string()]),
-                    GAS_LIMIT_ADDITION
-                );
+                assert_eq!(gas_limit_attr(&published[&id(listing_id).to_string()]), limit);
                 let state = state_for(&published, &unmeasured);
                 assert_eq!(
                     charged(state, SwapDirection::BaseToQuote, bound).unwrap(),
@@ -11632,10 +11634,10 @@ mod tests {
         /// across either direction and all reachable venue kinds, even when current depth only
         /// reaches 1-step), and lowers strictly ONLY when `maxPoolSteps <= 1` on both directions.
         #[rstest]
-        #[case::two_step_bid_even_with_one_step_depth_only(2, 1, 2, TWO_STEP_GAS_LIMIT)]
-        #[case::two_step_ask_only_keeps_two_step_limit(1, 2, 2, TWO_STEP_GAS_LIMIT)]
-        #[case::two_steps_at_morpho_blue_alone(2, 2, 0, GAS_LIMIT_ADDITION)]
-        #[case::max_steps_one_both_ways_lowers_to_one_step_limit(1, 1, 2, GAS_LIMIT_ADDITION)]
+        #[case::two_step_bid_even_with_one_step_depth_only(2, 1, 2, 5_650_000)]
+        #[case::two_step_ask_only_keeps_two_step_limit(1, 2, 2, 5_650_000)]
+        #[case::two_steps_at_morpho_blue_alone(2, 2, 0, 2_500_000)]
+        #[case::max_steps_one_both_ways_lowers_to_one_step_limit(1, 1, 2, 4_200_000)]
         #[tokio::test]
         async fn gas_limit_addition_stays_at_pool_worst_case_and_lowers_only_when_max_steps_le_1(
             #[case] bid_max_steps: u8,
@@ -11964,9 +11966,9 @@ mod tests {
                         venue_id: second,
                     });
                     let (expected, limit) = if cross {
-                        (MORPHO_CROSS_GAS, 3_790_000)
+                        (MORPHO_CROSS_GAS, 2_500_000)
                     } else {
-                        (MORPHO_TWO_BORROWS_GAS, 3_955_000)
+                        (MORPHO_TWO_BORROWS_GAS, 3_265_000)
                     };
                     check_two_sides(
                         listing,
@@ -12001,7 +12003,7 @@ mod tests {
                     let side = steps_on(&mut listing, ask);
                     side.step1.as_mut().unwrap().kind = VenueKind::VenusCore;
                     side.raw_capability_override = Some(bad);
-                    check_two_sides(listing, ask, None, Some(455_000), 5_250_000).await;
+                    check_two_sides(listing, ask, None, Some(455_000), 5_650_000).await;
                 }
             }
 
@@ -12016,7 +12018,7 @@ mod tests {
                 steps_on(&mut listing, ask).raw_capability_override =
                     Some(RawCapabilityOverride::Bytes(reserved.to_be_bytes_vec()));
             }
-            check_two_sides(listing, false, None, None, 5_250_000).await;
+            check_two_sides(listing, false, None, None, 5_650_000).await;
         }
 
         #[tokio::test]
@@ -12031,7 +12033,7 @@ mod tests {
                     steps_on(&mut listing, ask)
                         .capability
                         .multi_lender_pair = bit;
-                    check_two_sides(listing.clone(), ask, Some(455_000), Some(455_000), 3_955_000)
+                    check_two_sides(listing.clone(), ask, Some(455_000), Some(455_000), 2_415_000)
                         .await;
                 }
             }
@@ -12050,32 +12052,32 @@ mod tests {
                     multi_lender_pair: false,
                     max_pool_steps: 2,
                 };
-                check_two_sides(listing, ask, None, Some(455_000), 5_250_000 + 1_370_000).await;
+                check_two_sides(listing, ask, None, Some(455_000), 5_650_000 + 1_370_000).await;
             }
         }
 
         /// A pair's debt cap counts what is owed at each of its lenders, so a loan at one reads
         /// those fenced off or in bad debt too, and the limit holds them. A retired one isn't read.
         #[rstest]
-        #[case::morpho_blue(0, 165_000)]
-        #[case::aave_v3(1, 600_000)]
-        #[case::venus(2, 1_370_000)]
+        #[case::morpho_blue(0, 165_000 + 600_000)]
+        #[case::aave_v3(1, 600_000 + 600_000)]
+        #[case::venus(2, 1_370_000 + 600_000)]
         #[tokio::test]
         async fn a_lender_that_no_step_can_use_is_in_the_limit(
             #[case] kind: u8,
-            #[case] read: u64,
+            #[case] beside: u64,
         ) {
             for (flags, more) in [
-                (LENDING | 0b10, read),
-                (0b11, read),
-                (LENDING | 0b100_0000, read),
+                (LENDING | 0b10, beside),
+                (0b11, beside),
+                (LENDING | 0b100_0000, beside),
                 (LENDING & !1, 0),
             ] {
                 let mut listing = two_sided_credit();
                 listing
                     .lenders
                     .push(FakeLender { flags, ..FakeLender::of(kind) });
-                check_two_sides(listing, false, Some(455_000), Some(455_000), 3_790_000 + more)
+                check_two_sides(listing, false, Some(455_000), Some(455_000), 1_650_000 + more)
                     .await;
             }
         }
@@ -12092,22 +12094,22 @@ mod tests {
                     if ask { (0, 1_000_000_000_000_000_000) } else { (1, 3_000_000_000) };
                 base.pool_answers =
                     vec![(PoolView::Custody(token), Some(answer(&[word(held), word(0)])))];
-                check_two_sides(base.clone(), ask, Some(210_000), None, 3_790_000).await;
+                check_two_sides(base.clone(), ask, Some(210_000), None, 550_000).await;
 
                 let mut unreadable = base.clone();
                 unreadable
                     .pool_answers
                     .push((PoolView::LenderCount, None));
-                check_two_sides(unreadable, ask, Some(210_000), None, 3_790_000).await;
+                check_two_sides(unreadable, ask, Some(210_000), None, 4_200_000).await;
 
                 let mut idle = base.clone();
                 idle.pool_answers =
                     vec![(PoolView::Custody(token), Some(answer(&[word(held), word(held)])))];
-                check_two_sides(idle, ask, None, None, 3_790_000).await;
+                check_two_sides(idle, ask, None, None, 550_000).await;
 
                 let side = steps_on(&mut base, ask);
                 side.raw_capability_override = Some(RawCapabilityOverride::Revert);
-                check_two_sides(base, ask, None, None, 3_790_000).await;
+                check_two_sides(base, ask, None, None, 550_000).await;
             }
         }
 
@@ -12130,7 +12132,7 @@ mod tests {
                     ));
                     side.capability = echoed;
                     steps_on(&mut listing, !ask).capability = echoed;
-                    check_two_sides(listing, ask, None, Some(455_000), 3_790_000).await;
+                    check_two_sides(listing, ask, None, Some(455_000), 2_500_000).await;
                 }
             }
         }
@@ -12254,7 +12256,7 @@ mod tests {
 
             let published = books(FakeNode::new(vec![listing.clone()])).await;
 
-            assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 5_560_000 + 1_370_000);
+            assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 5_970_000 + 1_370_000);
             let state = state_for(&published, &listing);
             for (direction, amount) in [
                 (SwapDirection::BaseToQuote, 800_000_000_000_000_000u64),
@@ -12268,8 +12270,8 @@ mod tests {
         /// A pool may have many lenders, of several kinds: each listing goes by those of its own
         /// pair, wherever they stand among them, and the others add nothing to its charge or limit.
         #[rstest]
-        #[case::aave_v3_at_the_last(62, VenueKind::AaveV3, 755_000, 5_250_000)]
-        #[case::morpho_blue_past_the_eighth(9, VenueKind::MorphoBlue, 455_000, 3_790_000)]
+        #[case::aave_v3_at_the_last(62, VenueKind::AaveV3, 755_000, 2_900_000)]
+        #[case::morpho_blue_past_the_eighth(9, VenueKind::MorphoBlue, 455_000, 2_500_000)]
         #[tokio::test]
         async fn a_listing_goes_by_its_own_pairs_lenders_among_many(
             #[case] first: u8,
@@ -12364,7 +12366,7 @@ mod tests {
 
         /// A pair can have Morpho Blue lend one way and Aave V3 the other: each step is charged its
         /// own lender's figure, a swap over both the figure measured with the two in that order,
-        /// and the limit counts the dearer lender and the other's read.
+        /// and the limit is the dearer lender's.
         #[rstest]
         #[case::morpho_blue_first(0, 1, 455_000, 1_000_000)]
         #[case::aave_v3_first(1, 0, 755_000, 925_000)]
@@ -12393,15 +12395,15 @@ mod tests {
             ask.step1_bound_in = 1_400_000_000;
             ask.step2 = Some(StepDesc { op: StepOp::BorrowFirst, kind: second, venue_id: 1 });
 
-            check_two_sides(listing, true, Some(crossing), Some(opposite), 5_250_000).await;
+            check_two_sides(listing, true, Some(crossing), Some(opposite), 2_900_000).await;
         }
 
         /// Quotes Venus Core two-step crossings at their measured pair and the two steps' limit,
         /// closes invalid 2-step pairings (`BorrowFirst -> BorrowFirst` without bit 254), charges
         /// valid unmeasured 2-step pairs (`BorrowFirst -> BorrowFirst` with bit 254) their dearer
-        /// step and 115,000, keeps `3,790,000` when bits 253 and 254 are both 0, and bills legacy
-        /// reverting pools at Venus's least step while bit-255-enabled pools bill per-op Venus
-        /// 1-step rows.
+        /// step and 115,000, names one step's limit when bits 253 and 254 are both 0, and bills
+        /// legacy reverting pools at Venus's least step while bit-255-enabled pools bill per-op
+        /// Venus 1-step rows.
         #[tokio::test]
         async fn measured_venus_two_step_crossing_uses_production_gas_table_and_4m_limit() {
             let custody_most = U256::from(100_000_000_000_000_000u64);
@@ -12463,8 +12465,7 @@ mod tests {
             ));
             let published = books(FakeNode::new(vec![crossing.clone()])).await;
             let book = &published[&id(1).to_string()];
-            assert_eq!(gas_limit_attr(book), TWO_STEP_GAS_LIMIT);
-            assert_eq!(gas_limit_attr(book), 5_250_000);
+            assert_eq!(gas_limit_attr(book), 5_650_000);
             let state = state_for(&published, &crossing);
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, U256::from(50_000_000_000_000_000u64))
@@ -12506,7 +12507,7 @@ mod tests {
                 });
             }
             let partial = books(FakeNode::new(vec![missing_bit254.clone()])).await;
-            assert_eq!(gas_limit_attr(&partial[&id(1).to_string()]), 5_250_000);
+            assert_eq!(gas_limit_attr(&partial[&id(1).to_string()]), 5_650_000);
             let partial_state = state_for(&partial, &missing_bit254);
             assert_eq!(
                 charged(partial_state, SwapDirection::BaseToQuote, bound).unwrap(),
@@ -12523,7 +12524,7 @@ mod tests {
                 ask_steps.capability.multi_lender_pair = true;
             }
             let fallback = books(FakeNode::new(vec![valid_unmeasured.clone()])).await;
-            assert_eq!(gas_limit_attr(&fallback[&id(1).to_string()]), 5_250_000);
+            assert_eq!(gas_limit_attr(&fallback[&id(1).to_string()]), 5_650_000);
             let fallback_state = state_for(&fallback, &valid_unmeasured);
             assert_eq!(
                 charged(fallback_state, SwapDirection::BaseToQuote, bound).unwrap(),
@@ -12534,8 +12535,8 @@ mod tests {
                 BigUint::from(1_815_000u64)
             );
 
-            // 3. Bits 253 == 0 && 254 == 0 on Venus: stays 3,790,000, while legacy reverting pool
-            //    keeps Venus's least step and bit-255-enabled pool bills per-op Venus 1-step gas.
+            // 3. Bits 253 == 0 && 254 == 0 on Venus: one step's limit. A legacy reverting pool
+            //    names two steps' and keeps Venus's least step; a bit-255-enabled one bills per op.
             let legacy_venus = credit_on(2, venus_lenders.clone());
             let mut off_venus = legacy_venus.clone();
             off_venus.swap_steps = Some((
@@ -12554,8 +12555,8 @@ mod tests {
             ));
             let legacy_books = books(FakeNode::new(vec![legacy_venus.clone()])).await;
             let off_books = books(FakeNode::new(vec![off_venus.clone()])).await;
-            assert_eq!(gas_limit_attr(&legacy_books[&id(2).to_string()]), 3_790_000);
-            assert_eq!(gas_limit_attr(&off_books[&id(2).to_string()]), 3_790_000);
+            assert_eq!(gas_limit_attr(&legacy_books[&id(2).to_string()]), 5_650_000);
+            assert_eq!(gas_limit_attr(&off_books[&id(2).to_string()]), 4_200_000);
             assert_eq!(
                 charged(state_for(&legacy_books, &legacy_venus), SwapDirection::BaseToQuote, bound)
                     .unwrap(),
@@ -13146,16 +13147,16 @@ mod tests {
 
             let mut empty = base.clone();
             empty.lenders.clear();
-            check_two_sides(empty, false, None, None, 3_790_000).await;
+            check_two_sides(empty, false, None, None, 550_000).await;
 
             let mut unknown_count = base.clone();
             unknown_count.pool_answers = vec![(PoolView::LenderCount, None)];
-            check_two_sides(unknown_count, false, None, None, 5_250_000).await;
+            check_two_sides(unknown_count, false, None, None, 5_650_000).await;
 
             for ask in [false, true] {
                 let mut unreadable = base.clone();
                 unreadable.pool_answers = vec![(PoolView::Lender(u8::from(ask)), None)];
-                check_two_sides(unreadable, ask, None, Some(455_000), 5_250_000 + 1_370_000).await;
+                check_two_sides(unreadable, ask, None, Some(455_000), 5_650_000 + 1_370_000).await;
 
                 let mut mixed = base.clone();
                 mixed.lenders[usize::from(ask)].kind = 3;
@@ -13164,14 +13165,14 @@ mod tests {
                     .as_mut()
                     .unwrap();
                 step.kind = VenueKind::ListaMoolah;
-                check_two_sides(mixed, ask, Some(780_000), Some(455_000), 5_250_000).await;
+                check_two_sides(mixed, ask, Some(780_000), Some(455_000), 4_500_000).await;
             }
 
             let mut too_many = base.clone();
             too_many
                 .lenders
                 .extend((2u8..65).map(|pair| FakeLender { pair, ..FakeLender::of(0) }));
-            check_two_sides(too_many, false, None, None, 5_250_000).await;
+            check_two_sides(too_many, false, None, None, 5_650_000).await;
 
             let mut lista = base;
             lista.lenders = opposing_lenders(3);
@@ -13179,7 +13180,7 @@ mod tests {
                 let side = steps_on(&mut lista, ask);
                 side.step1.as_mut().unwrap().kind = VenueKind::ListaMoolah;
             }
-            check_two_sides(lista, false, Some(780_000), Some(780_000), 5_250_000).await;
+            check_two_sides(lista, false, Some(780_000), Some(780_000), 4_500_000).await;
         }
 
         /// Each crossing is billed for the ordered pair of operations on that side.
@@ -13258,8 +13259,7 @@ mod tests {
 
             let published = books(FakeNode::new(vec![listing.clone()])).await;
             let book = &published[&id(1).to_string()];
-            assert_eq!(gas_limit_attr(book), GAS_LIMIT_ADDITION);
-            assert_eq!(gas_limit_attr(book), 3_790_000);
+            assert_eq!(gas_limit_attr(book), 2_500_000);
             let state = state_for(&published, &listing);
 
             // Base to quote repays in full, then borrows for the first time.
@@ -13289,7 +13289,7 @@ mod tests {
                 side.step1.as_mut().unwrap().op = first;
                 side.step2.as_mut().unwrap().op = second;
                 let published = books(FakeNode::new(vec![listing.clone()])).await;
-                assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 3_790_000);
+                assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 2_500_000);
                 let state = state_for(&published, &listing);
                 assert_eq!(
                     charged(state, SwapDirection::BaseToQuote, bid_bound + bid_delta).unwrap(),
@@ -13354,10 +13354,7 @@ mod tests {
             // 1. Borrow both (`BorrowFirst -> BorrowFirst`): the dearer and 115,000.
             let borrow_both = make_listing(1, StepOp::BorrowFirst, StepOp::BorrowFirst);
             let published = books(FakeNode::new(vec![borrow_both.clone()])).await;
-            assert_eq!(
-                gas_limit_attr(&published[&id(1).to_string()]),
-                GAS_LIMIT_ADDITION + 165_000
-            );
+            assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 3_265_000);
             let state = state_for(&published, &borrow_both);
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, bound - delta).unwrap(),
@@ -13371,10 +13368,7 @@ mod tests {
             // 2. Repay both whole (`RepayFullAndFree -> RepayFullAndFree`).
             let repay_both = make_listing(2, StepOp::RepayFullAndFree, StepOp::RepayFullAndFree);
             let published = books(FakeNode::new(vec![repay_both.clone()])).await;
-            assert_eq!(
-                gas_limit_attr(&published[&id(2).to_string()]),
-                GAS_LIMIT_ADDITION + 165_000
-            );
+            assert_eq!(gas_limit_attr(&published[&id(2).to_string()]), 3_265_000);
             let state = state_for(&published, &repay_both);
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, bound + delta).unwrap(),
@@ -13394,7 +13388,7 @@ mod tests {
             ] {
                 let listing = make_listing(3, op1, op2);
                 let published = books(FakeNode::new(vec![listing.clone()])).await;
-                assert_eq!(gas_limit_attr(&published[&id(3).to_string()]), 3_955_000);
+                assert_eq!(gas_limit_attr(&published[&id(3).to_string()]), 3_265_000);
                 let state = state_for(&published, &listing);
                 assert_eq!(
                     charged(state, SwapDirection::BaseToQuote, bound + delta).unwrap(),
@@ -13409,7 +13403,7 @@ mod tests {
             for ask in [false, true] {
                 for flags in [LENDING | 0b10, LENDING | 0b100_0000, 0b100] {
                     for (kind, read) in [(0, 165_000), (2, 1_370_000)] {
-                        let limit = 3_790_000 + read * u64::from(flags & 1);
+                        let limit = 2_500_000 + read * u64::from(flags & 1);
                         let mut listing = two_sided_credit();
                         let venue = &mut listing.lenders[usize::from(ask)];
                         venue.flags = flags;
@@ -13436,7 +13430,7 @@ mod tests {
                 side.capability.max_pool_steps = 2;
                 side.step1.as_mut().unwrap().kind = VenueKind::VenusCore;
             }
-            check_two_sides(listing, false, None, None, 3_790_000 + 2 * 1_370_000).await;
+            check_two_sides(listing, false, None, None, 550_000 + 2 * 1_370_000).await;
         }
 
         #[tokio::test]
@@ -13458,7 +13452,7 @@ mod tests {
                     venue_id: 2,
                 });
                 let published = books(FakeNode::new(vec![listing.clone()])).await;
-                assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 3_790_000 + 165_000);
+                assert_eq!(gas_limit_attr(&published[&id(1).to_string()]), 3_265_000);
                 let state = state_for(&published, &listing);
                 let bid = SwapDirection::BaseToQuote;
                 let offer = SwapDirection::QuoteToBase;
@@ -13488,7 +13482,7 @@ mod tests {
                     let mut listing = two_sided_credit();
                     let side = steps_on(&mut listing, ask);
                     side.step1 = Some(StepDesc { op: StepOp::BorrowFirst, kind, venue_id: id });
-                    check_two_sides(listing, ask, None, Some(455_000), 3_790_000).await;
+                    check_two_sides(listing, ask, None, Some(455_000), 1_650_000).await;
                 }
             }
         }

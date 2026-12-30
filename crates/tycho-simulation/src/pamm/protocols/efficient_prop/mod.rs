@@ -319,11 +319,11 @@
 //! asset module's checks add their own.
 //!
 //! Each book carries two more figures, as static attributes. [`GAS_LIMIT_ADDITION_ATTRIBUTE`] is
-//! what one swap's call adds to a transaction's gas limit: what the dearest call of the kinds the
-//! pool can make needs in hand, and a tenth more, with room for what reading a lender's account can
-//! take. It is 3,790,000 where a swap takes one lender step at most or two at Morpho Blue, and
-//! 5,250,000 where it can take two with another lender's among them; a second lender on a pair,
-//! safety hooks and a tokenized stock add to it. Size no limit from a charge: it is net of a
+//! what one swap's call adds to a transaction's gas limit: what the dearest call needs in hand with
+//! the lenders open to it, and more, with room for what reading a lender's account can take. It is
+//! 550,000 with no lender, and from 1,650,000 for one step at Morpho Blue to 5,650,000 for two at
+//! Venus or a lender not known; a second lender on a pair, safety hooks and a tokenized stock add
+//! to it. The README has the table. Size no limit from a charge: it is net of a
 //! refund, each nested call holds back a 64th of the gas it is given, and on a listing with a
 //! credit mode the front routes a fill wherever the pool's custody falls short when it lands,
 //! whatever its book quoted. A listing with a credit mode names twice its figure through the
@@ -821,9 +821,10 @@ pub const ASK_VALID_UNTIL_MS_ATTRIBUTE: &str = "ask_valid_until_ms";
 pub const EXPECTED_GAS_ATTRIBUTE: &str = "expected_gas";
 
 /// Static attribute holding what one swap's call adds to a transaction's gas limit, big-endian:
-/// 3,790,000, or 5,250,000 where a swap can take two lender steps and a lender it can reach is not
-/// Morpho Blue's, with more for a second lender on a pair, safety hooks and a tokenized stock, and
-/// twice that for a listing with a credit mode sent through the fallback router.
+/// 550,000 where no lender is open to a swap, else 1,650,000 to 5,650,000 by the dearest lender
+/// that is and by how many steps the pool takes, with more for a second lender on a pair, safety
+/// hooks and a tokenized stock, and twice that for a listing with a credit mode sent through the
+/// fallback router.
 /// An addition for the swap's call, not the transaction's limit, and it never covers the pool a
 /// solver falls back on. See the module doc, Gas.
 pub const GAS_LIMIT_ADDITION_ATTRIBUTE: &str = "gas_limit_addition";

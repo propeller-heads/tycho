@@ -117,43 +117,57 @@ and 557,359 behind calls that touched those two and Lido's rate.
 ## The gas limit
 
 `gas_limit_addition` is what one swap adds to a transaction's gas limit: what the dearest call needs
-in hand, and a tenth more. The needs behind the first three rows are reckoned, with room for what
-reading a lender's account can take: 3,429,373 for one step and 4,761,092 for two, both at Venus,
-where 3,262,683 and 4,572,851 were measured. These are needs at the door's call. The calls above it
-each keep a 64th of the gas, so over the whole transaction about 7 % is left of the tenth.
+in hand with the lenders open on the listing's pairs, and more. The dearest of them sets it, by how
+many lender steps the pool takes in one swap (`maxPoolSteps`, the larger of the two sides). A pool
+that doesn't say counts two.
 
-| What a swap of the pool can do | Limit |
+| Dearest lender open to a swap | One step at most | Two steps |
+|---|---:|---:|
+| None | 550,000 | 550,000 |
+| Morpho Blue | 1,650,000 | 2,500,000 |
+| Aave V3 | 2,500,000 | 2,900,000 |
+| Lista, Aave V4 | 2,500,000 | 4,500,000 |
+| Venus, Morpho Blue read through proofs, any other | 4,200,000 | 5,650,000 |
+
+| On top of that | |
 |---|---:|
-| One lender step at most, or two at Morpho Blue | 3,790,000 |
-| Two lender steps, one of them at another lender | 5,250,000 |
 | Each lender on a pair beside its cheapest to read, one fenced off or in bad debt too | 165,000 at Morpho Blue, 600,000 at Aave V3, 850,000 at Lista and Aave V4, 1,370,000 at Venus and any other |
+| Such a second lender on any pair of the listing, once | 600,000 |
 | Safety hooks | 330,000 for the first and 110,000 for each further one |
 | Each token past the second of a pool with safety hooks, for one that reads what the pool holds | 35,000 |
 | Each lender of a pool with safety hooks, for one that reads what the pool holds there | 70,000 at Morpho Blue, 165,000 at Aave V3, 850,000 at Lista and Aave V4, 1,370,000 at Venus and any other |
-| A tokenized stock | 160,000 |
+| A tokenized stock: 100,000 for its checks, the most the front gives them, and 400,000 for dearer transfers | 500,000 |
 
-With the third row a limit holds, and a tenth more, what a swap needs that takes a loan at each of
-two lenders on one side of a pair with many lenders and a debt cap: 2,502,151 at two of Morpho Blue
-and 3,668,365 at two deployments of Aave V3. With a second account at Venus on a pair the
-limit has next to nothing to spare. It holds two steps with both open, 6,317,989, with 1.5 % left.
-Where one of the two is fenced off, one step in the dearest state reckoned can need up to 1 % more
-than it leaves.
+The needs behind the rows are reckoned from the dearest fills measured, with room for a loan whose
+size the pool looks for twice and for what reading a lender's account can take. At the door's call
+they are 402,590 with no lender, 1,384,128 for one step and 2,188,349 for two at Morpho Blue,
+2,070,403 and 2,486,802 at Aave V3, and 3,429,374 and 4,947,852 at Venus, where 3,262,683 and
+4,572,851 were measured. No two steps at Lista or Aave V4 were. The calls above the door each keep a
+64th of the gas. With them a tenth or more is left with one kind of lender open, and at least 4 %
+with a second lender on a pair. With two kinds, one each way, less can be: 3 % for two steps at
+Morpho Blue and Aave V4, and 5 % or more otherwise. A token whose price is read over another token's
+takes a second price source: about 28,000 measured, 34,200 reckoned. The rows hold that for both
+tokens of a listing.
 
 A pair's debt cap counts what is owed at each of its lenders, so a loan at one reads the others too,
 those fenced off or in bad debt among them. A lender that didn't answer is counted as one of a kind
 not known.
 
-A book names the sum of what applies to its pool, the larger of its two sides'. Four hooks and 64
-tokens are counted where the pool didn't answer how many it has. What a stock's checks add, what
-hooks add for a token and at a lender other than Morpho Blue and Aave V3, and what a second lender
-of a kind other than Morpho Blue, Aave V3 and Venus adds are reckoned, not measured. A listing
-without a credit mode takes no lender step, so it counts lenders for the hooks alone. A listing with
-a credit mode names twice its figure through the fallback router, whose quote runs the listing's
-route once more.
+The limit counts the lenders that the pool had when the book was read. One added before the swap
+lands can take more than the limit holds: the swap then runs out of gas and reverts, at the cost of
+that gas, until the next poll has read it. A first lender at Morpho Blue still fits a swap that the
+pool pays from its own tokens.
+
+A book names the sum of what applies to its pool. Four hooks and 64 tokens are counted where the
+pool didn't answer how many it has. What a stock's checks add, what hooks add for a token and at a
+lender other than Morpho Blue and Aave V3, and what a second lender adds are reckoned, not measured.
+A listing without a credit mode takes no lender step, so it counts lenders for the hooks alone. A
+listing with a credit mode names twice its figure through the fallback router, whose quote runs the
+listing's route once more.
 
 One transaction may have at most 16,777,216 on Ethereum, Base and BNB Chain. On a pool of two tokens
-with a safety hook the figure alone passes that with ten lenders at Venus or of a kind not known,
-nine where a swap can take two steps, and through the fallback router with four and three. It does
+with a safety hook the figure alone passes that with nine lenders at Venus or of a kind not known,
+eight where a swap can take two steps, and through the fallback router with three and two. It does
 sooner where several are the pair's own, since each of those beside the cheapest adds its read too,
 one fenced off or that didn't answer included. One that didn't answer counts twice on a pool with a
 safety hook: as the pair's and for the hook.

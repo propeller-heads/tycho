@@ -13,10 +13,7 @@ use tycho_common::models::Chain;
 
 use crate::pamm::protocols::efficient_prop::{
     ladder::FillPath,
-    state::{
-        charge, credit_direct_gas, own_tokens_route_gas, FALLBACK_LENDER_QUOTE_GAS,
-        GAS_LIMIT_ADDITION,
-    },
+    state::{charge, credit_direct_gas, own_tokens_route_gas, FALLBACK_LENDER_QUOTE_GAS},
 };
 
 sol! {
@@ -57,7 +54,7 @@ const STEP_NONE_SENTINEL: u8 = 0xff;
 pub(super) const STEP_EMPTY_WORD: u32 = 0x00ff_ff00;
 
 /// Maximum lender operations a single swap may execute.
-const MAX_STEPS: u8 = 2;
+pub(super) const MAX_STEPS: u8 = 2;
 
 /// The least gas a fill with one lender step was measured to cost, by lender, in the order of
 /// [`StepOp`]: a part of a loan paid back, a whole one with its pledge, a pledge with no loan
@@ -174,13 +171,17 @@ const VENUS_READ_GAS: u64 = 780_000;
 const AAVE_READ_GAS: u64 = 410_000;
 const LISTA_READ_GAS: u64 = 420_000;
 
-/// `gas_limit_addition` where a swap can take two lender steps and a lender it can reach isn't
-/// Morpho Blue's: what the dearest needs in all through the listing's door, 4,761,092, and a tenth
-/// more. That is a pledge freed and a first loan at Venus with its first price source late,
-/// reckoned with room for what reading a lender's account can take. On a copy of BNB Chain it
-/// needed 4,572,851. Two steps at Morpho Blue needed less than 1,200,000, are reckoned at 1,607,619
-/// so, and take [`GAS_LIMIT_ADDITION`].
-pub(super) const TWO_STEP_GAS_LIMIT: u64 = 5_250_000;
+/// What one swap adds to a transaction's gas limit where no lender is open to it: what its dearest
+/// call needs through the listing's door, 402,590 by the pool's own swap, the most that the
+/// fallback router adds to it, 74,415, and a tenth more.
+///
+/// Every need named for a gas limit is the least limit that a call fills under, so what each nested
+/// call holds back of the gas it is given is in it.
+pub(super) const NO_LENDER_GAS_LIMIT: u64 = 550_000;
+
+/// What a pair with a second lender adds to that limit, once a listing, beside what the lender
+/// takes to read ([`VenueKind::read_gas_limit`]): a swap can take a loan at each of the two.
+pub(super) const SECOND_LENDER_GAS_LIMIT: u64 = 600_000;
 
 /// Mask of every defined non-zero bit in the 256-bit `swapSteps` word.
 /// Trailing zero bytes of `step1` (`56..63`) and `step2` (`88..95`) plus reserved bits
@@ -324,11 +325,26 @@ impl VenueKind {
         }
     }
 
+    /// What one swap adds to a transaction's gas limit on a pool that takes at most one lender step
+    /// and on one that takes two, where this is the dearest lender open to it: what the dearest
+    /// call needs, and a tenth more. The needs are reckoned from the dearest fills measured, with
+    /// room for a loan whose size the pool looks for twice and for what reading a lender's account
+    /// can take. At this lender alone, through the listing's door: 1,384,128 and 2,188,349 at
+    /// Morpho Blue, 2,070,403 and 2,486,802 at Aave V3, 3,429,374 and 4,947,852 at Venus, where
+    /// 3,262,683 and 4,572,851 were measured. Lista and Aave V4 weren't measured with two steps.
+    /// Beside a cheaper lender the other way less than a tenth is left.
+    const fn step_gas_limits(self) -> [u64; 2] {
+        match self {
+            Self::MorphoBlue => [1_650_000, 2_500_000],
+            Self::AaveV3 => [2_500_000, 2_900_000],
+            Self::ListaMoolah | Self::AaveV4(_) => [2_500_000, 4_500_000],
+            Self::VenusCore | Self::MorphoProof | Self::Unknown(_) => [4_200_000, 5_650_000],
+        }
+    }
+
     /// What reading a second lender of this kind on a pair adds to a swap's gas limit, with room
     /// for what reading its account can take: 150,000 is reckoned at Morpho Blue and 555,100 at
-    /// Aave V3. With it the limit holds what a swap needs, and a tenth more, that takes a loan at
-    /// each of two lenders on one side of a pair with many of them and a debt cap. At a second
-    /// account at Venus it holds the need alone.
+    /// Aave V3.
     pub(super) const fn read_gas_limit(self) -> u64 {
         match self {
             Self::MorphoBlue => 165_000,
@@ -398,23 +414,23 @@ fn two_step_gas(chain: Chain, first: StepDesc, second: StepDesc) -> u64 {
 }
 
 /// What one swap adds to a transaction's gas limit on a pool that takes at most `max_steps` lender
-/// steps, at lenders of `kinds`. No kind known is any kind.
+/// steps, where lenders of `kinds` are open to it: the dearest one's figure.
 pub(super) fn gas_limit_addition(max_steps: u8, kinds: &[VenueKind]) -> u64 {
-    let cheap = !kinds.is_empty() &&
-        kinds
-            .iter()
-            .all(|&kind| kind == VenueKind::MorphoBlue);
-    if max_steps < MAX_STEPS || cheap {
-        GAS_LIMIT_ADDITION
-    } else {
-        TWO_STEP_GAS_LIMIT
-    }
+    kinds
+        .iter()
+        .map(|kind| kind.step_gas_limits()[usize::from(max_steps >= MAX_STEPS)])
+        .max()
+        .unwrap_or(NO_LENDER_GAS_LIMIT)
 }
 
 /// What a hook that reads what the pool holds adds to that limit for each token past the second:
 /// its price, its balance and its worth, about 32,000 by reckoning, and a tenth more. The pools the
 /// hooks were measured at had two tokens.
 const HOOK_TOKEN_GAS_LIMIT: u64 = 35_000;
+
+/// What a tokenized stock's checks add, reckoned: 100,000, the most the front gives its asset
+/// module, and eight transfers of it at 50,000 over a plain token's.
+const STOCK_GAS_LIMIT: u64 = 500_000;
 
 /// What a pool's `hooks` safety hooks and a tokenized stock's checks add to that limit, on a pool
 /// of `tokens` tokens and with lenders of the kinds `lenders`. On pools without a lender a call to
@@ -426,7 +442,7 @@ pub(super) fn checks_gas_limit(hooks: u64, stock: bool, tokens: u64, lenders: &[
         .sum::<u64>() +
         tokens.saturating_sub(2) * HOOK_TOKEN_GAS_LIMIT;
     let hooks = if hooks == 0 { 0 } else { 330_000 + (hooks - 1) * 110_000 + read };
-    hooks + if stock { 160_000 } else { 0 }
+    hooks + if stock { STOCK_GAS_LIMIT } else { 0 }
 }
 
 /// One lender step descriptor `(op, kind, venueId)` decoded from its 32-bit slot.
@@ -1481,7 +1497,7 @@ mod tests {
         assert_eq!(borrow_off.step2, None);
         assert_eq!(borrow_off.step1_bound_in, 0);
         assert_eq!(encode_plan(borrow_off), borrow_off_word);
-        assert_eq!(gas_limit_addition(1, venus), GAS_LIMIT_ADDITION);
+        assert_eq!(gas_limit_addition(1, venus), 4_200_000);
 
         // 6. Crossing: loan paid whole (`id = 0`), first loan of other coin (`id = 1`), tested both
         //    with zero and with a realistic non-zero `step1BoundIn` in the middle 16 bytes.
@@ -1518,7 +1534,7 @@ mod tests {
                 .gas_class(FillPath::Route)
                 .unwrap();
             assert_eq!(cross_class.gas(chain, venus), 2_410_000);
-            assert_eq!(gas_limit_addition(2, venus), TWO_STEP_GAS_LIMIT);
+            assert_eq!(gas_limit_addition(2, venus), 5_650_000);
         }
     }
 
@@ -1803,61 +1819,51 @@ mod tests {
         }
     }
 
-    /// A pool that takes two steps at a lender that isn't Morpho Blue, or at one not known, has the
-    /// limit of the dearest two steps measured, with a tenth to spare. Safety hooks, a stock's
-    /// checks and a second lender to read come on top.
+    /// The dearest lender open to a swap sets its gas limit, by how many steps the pool takes: a
+    /// lender of a kind not known counts as the dearest. Safety hooks and a stock's checks come on
+    /// top.
     #[test]
-    fn a_gas_limit_covers_the_dearest_swap_a_pool_can_make() {
+    fn a_gas_limit_goes_by_the_dearest_lender_and_the_steps() {
         let (morpho, venus) = (VenueKind::MorphoBlue, VenueKind::VenusCore);
         for kind in (0..=254).filter_map(VenueKind::from_u8) {
-            let two = if kind == morpho { GAS_LIMIT_ADDITION } else { TWO_STEP_GAS_LIMIT };
-            assert_eq!(gas_limit_addition(0, &[kind]), GAS_LIMIT_ADDITION);
-            assert_eq!(gas_limit_addition(1, &[kind]), GAS_LIMIT_ADDITION);
-            assert_eq!(gas_limit_addition(2, &[kind]), two);
-            assert_eq!(gas_limit_addition(2, &[morpho, kind]), two);
+            let [one, two] = match kind {
+                VenueKind::MorphoBlue => [1_650_000, 2_500_000],
+                VenueKind::AaveV3 => [2_500_000, 2_900_000],
+                VenueKind::ListaMoolah | VenueKind::AaveV4(_) => [2_500_000, 4_500_000],
+                VenueKind::VenusCore | VenueKind::MorphoProof | VenueKind::Unknown(_) => {
+                    [4_200_000, 5_650_000]
+                }
+            };
+            for kinds in [vec![kind], vec![morpho, kind], vec![kind, morpho]] {
+                assert_eq!(
+                    [0, 1, 2].map(|steps| gas_limit_addition(steps, &kinds)),
+                    [one, one, two]
+                );
+            }
         }
-        assert_eq!(gas_limit_addition(2, &[]), TWO_STEP_GAS_LIMIT);
-        assert_eq!((GAS_LIMIT_ADDITION, TWO_STEP_GAS_LIMIT), (3_790_000, 5_250_000));
-        // What the dearest calls need, reckoned with room for what reading a lender's account can
-        // take: at Venus with one step and two, and at Morpho Blue with two. The first two were
-        // measured at 3,262,683 and 4,572,851.
-        const { assert!(GAS_LIMIT_ADDITION * 10 >= 3_429_373 * 11) };
-        const { assert!(TWO_STEP_GAS_LIMIT * 10 >= 4_761_092 * 11) };
-        const { assert!(GAS_LIMIT_ADDITION * 10 >= 1_607_619 * 11) };
-        // The same for a pair with many lenders and a debt cap where one side has several of them:
-        // the lenders read beside the cheapest once a pair, and the need of two steps.
-        let aave = VenueKind::AaveV3;
-        for (one_step, beside, needed) in [
-            (true, vec![morpho], 2_502_151),
-            (true, vec![morpho; 9], 3_721_198),
-            (false, vec![aave], 3_668_365),
-            (false, vec![aave; 2], 4_232_276),
-            (false, vec![venus], 5_302_456),
-        ] {
-            let limit = if one_step { GAS_LIMIT_ADDITION } else { TWO_STEP_GAS_LIMIT };
-            let reads: u64 = beside
-                .iter()
-                .map(|kind| kind.read_gas_limit())
-                .sum();
-            assert!((limit + reads) * 10 >= needed * 11, "{beside:?} beside another");
-        }
-        // A second account at Venus on one side: the need, without the whole tenth.
-        assert!(TWO_STEP_GAS_LIMIT + venus.read_gas_limit() >= 6_317_989);
-        // What one more lender's read is reckoned at. Aave V3's holds it without the whole tenth.
-        assert!(morpho.read_gas_limit() * 10 >= 150_000 * 11);
-        assert!(aave.read_gas_limit() >= 555_100);
+        assert_eq!([0, 1, 2].map(|steps| gas_limit_addition(steps, &[])), [550_000; 3]);
+        // The pool's own swap through the fallback router, and a tenth more.
+        const { assert!(NO_LENDER_GAS_LIMIT * 10 >= (402_590 + 74_415) * 11) };
+        // The same swap direct, where each token's price is read over another token's: a second
+        // source each, reckoned at 34,200.
+        const { assert!(NO_LENDER_GAS_LIMIT * 63 * 63 >= (402_590 + 69_486) * 64 * 64) };
+        // A first lender opened after a book was read: at Morpho Blue its read still fits a swap
+        // that the pool pays from its own tokens.
+        const { assert!(NO_LENDER_GAS_LIMIT * 63 * 63 >= 518_956 * 64 * 64) };
 
         assert_eq!(checks_gas_limit(0, false, 2, &[venus]), 0);
         assert_eq!(checks_gas_limit(1, false, 2, &[]), 330_000);
-        assert_eq!(checks_gas_limit(4, true, 2, &[]), 820_000);
+        assert_eq!(checks_gas_limit(4, true, 2, &[]), 1_160_000);
         assert_eq!(checks_gas_limit(1, false, 2, &[morpho; 14]), 1_310_000);
         assert_eq!(checks_gas_limit(1, false, 2, &[VenueKind::AaveV3; 14]), 2_640_000);
         // The most tokens and lenders a pool can have, each lender of the dearest.
-        assert_eq!(checks_gas_limit(4, true, 64, &[VenueKind::Unknown(40); 64]), 90_670_000);
-        // Twice the figure, as through the fallback router, stays within what one transaction may
-        // have where a pool of two tokens has a hook and two lenders at Venus.
-        let two_at_venus = checks_gas_limit(1, false, 2, &[venus; 2]);
-        assert!((TWO_STEP_GAS_LIMIT + two_at_venus) * 2 < 16_777_216);
+        assert_eq!(checks_gas_limit(4, true, 64, &[VenueKind::Unknown(40); 64]), 91_010_000);
+        // Twice the dearest figure, as through the fallback router, stays within what one
+        // transaction may have. With a safety hook beside two lenders at Venus once the figure
+        // does.
+        let two_steps = gas_limit_addition(2, &[venus]);
+        assert!(two_steps * 2 < 16_777_216);
+        assert!(two_steps + checks_gas_limit(1, false, 2, &[venus; 2]) < 16_777_216);
         // What a hook was reckoned to need at a pool of 64 tokens, and a tenth more.
         assert!(checks_gas_limit(1, false, 64, &[]) * 10 >= (211_309 + 62 * 32_000) * 11);
         for dearest in [venus, VenueKind::MorphoProof, VenueKind::Unknown(40)] {

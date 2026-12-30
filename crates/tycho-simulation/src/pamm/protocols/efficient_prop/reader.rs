@@ -91,12 +91,12 @@ use crate::{
             },
             slots::{HeadWords, ListingSlots, SLOT_RULE},
             state::{
-                credit_direct_gas, hooks_gas, own_tokens_route_gas, PricedBlock,
-                GAS_LIMIT_ADDITION, OWN_TOKENS_GAS,
+                credit_direct_gas, hooks_gas, own_tokens_route_gas, PricedBlock, OWN_TOKENS_GAS,
             },
             steps::{
                 checks_gas_limit, decode_plan, gas_limit_addition, swapStepsCall, RungGas,
                 StepCapability, StepDesc, StepGasClass, StepStatus, SwapStepsMode, VenueKind,
+                MAX_STEPS, SECOND_LENDER_GAS_LIMIT,
             },
             telemetry::{self, Fault, NotCovered, NotKept, PollOutcome, Warned},
             walk::{Quote, SideWalk},
@@ -4203,31 +4203,31 @@ impl DoorsReader {
             .and_then(whole::<tokenCountCall>)
             .and_then(|count| u64::try_from(count).ok())
             .map_or(MAX_TOKENS, |count| count.min(MAX_TOKENS));
-        let mut scan = routable_with_steps(views, door.lenders, door.indices, self.chain);
-        // A lender that didn't answer is of a kind not known.
-        if door.credit && scan.incomplete {
-            scan.reachable_kinds
-                .push(VenueKind::Unknown(u8::MAX));
-        }
+        let scan = routable_with_steps(views, door.lenders, door.indices, self.chain);
         // Hooks the pool didn't show are charged nothing, and the limit counts the most, as it does
         // of tokens.
         let hooks_shown = hooks.unwrap_or(MAX_HOOKS as u64);
         let checks = checks_gas_limit(hooks_shown, door.stock, tokens, &scan.held_at);
-        let (lenders, limit) = match door.step_mode {
+        // The most steps a swap takes. A side that doesn't say can take two, and without a credit
+        // mode a swap takes none.
+        let steps = match door.step_mode {
+            SwapStepsMode::Legacy => MAX_STEPS * u8::from(door.credit),
+            SwapStepsMode::Enabled { bid, ask } => {
+                let steps =
+                    |cap: Option<StepCapability>| cap.map_or(MAX_STEPS, |cap| cap.max_pool_steps);
+                steps(bid).max(steps(ask))
+            }
+        };
+        let limit = scan.limit(door.credit, steps);
+        let lenders = match door.step_mode {
             SwapStepsMode::Legacy => {
                 let route_gas = door
                     .credit
                     .then(|| routable(views, door.lenders, door.indices, self.chain))
                     .flatten();
-                // Without a credit mode a swap takes no lender step.
-                let more_reads = if door.credit { scan.more_reads } else { 0 };
-                let limit = GAS_LIMIT_ADDITION + more_reads;
-                (StepsLenderScan { route_gas, ..Default::default() }, limit)
+                StepsLenderScan { route_gas, ..Default::default() }
             }
-            SwapStepsMode::Enabled { bid, ask } => {
-                let limit = scan.limit(bid).max(scan.limit(ask));
-                (scan, limit)
-            }
+            SwapStepsMode::Enabled { .. } => scan,
         };
         let hooks = hooks.unwrap_or_default();
         let direct_gas = if door.credit { credit_direct_gas(self.chain) } else { OWN_TOKENS_GAS };
@@ -5544,9 +5544,9 @@ struct StepsLenderScan {
     // Whether an open lender takes the token that a bid pays out as its pledge, and that an ask
     // does.
     pledged: [bool; 2],
-    // What a swap's limit needs for the lenders it reads beside the cheapest of each pair, those
-    // fenced off or in bad debt among them.
-    more_reads: u64,
+    // What a swap's limit needs for the lenders of a pair beside its cheapest, those fenced off or
+    // in bad debt among them.
+    beside: u64,
     incomplete: bool,
 }
 
@@ -5566,20 +5566,14 @@ impl StepsLenderScan {
                 .contains(&VenueKind::ListaMoolah)
     }
 
-    /// What one swap adds to a transaction's gas limit on a side whose pool answers `cap`. A
-    /// lender not read can be of any kind, and where all were read and none is open no swap takes a
-    /// step.
-    fn limit(&self, cap: Option<StepCapability>) -> u64 {
-        let steps = cap.map_or(2, |cap| cap.max_pool_steps);
-        let kinds = &self.reachable_kinds[..];
-        let limit = if self.incomplete {
-            gas_limit_addition(steps, &[])
-        } else if kinds.is_empty() {
-            GAS_LIMIT_ADDITION
+    /// What one swap adds to a transaction's gas limit on a pool that takes at most `steps` lender
+    /// steps, on a listing with a `credit` mode or without, where no swap takes one.
+    fn limit(&self, credit: bool, steps: u8) -> u64 {
+        if credit {
+            gas_limit_addition(steps, &self.reachable_kinds) + self.beside
         } else {
-            gas_limit_addition(steps, kinds)
-        };
-        limit + self.more_reads
+            gas_limit_addition(0, &[])
+        }
     }
 }
 
@@ -5595,6 +5589,7 @@ fn routable_with_steps(
         return StepsLenderScan {
             incomplete: true,
             pledged: [true; 2],
+            reachable_kinds: vec![VenueKind::Unknown(u8::MAX)],
             held_at: vec![VenueKind::Unknown(u8::MAX)],
             ..Default::default()
         };
@@ -5647,17 +5642,26 @@ fn routable_with_steps(
                 .map_or(gas, |prior| prior.min(gas)),
         );
     }
+    // A lender that didn't answer is of a kind not known.
+    if scan.incomplete {
+        scan.reachable_kinds
+            .push(VenueKind::Unknown(u8::MAX));
+    }
     // A swap reads every lender of a pair ahead of its steps, fenced off or in bad debt too, as the
     // pair's debt cap counts what is owed at each. A step counts one of them, and a lender that
-    // didn't answer can be of any pair and kind.
-    scan.more_reads = reads
+    // didn't answer can be of any pair and kind. Two loans at one pair are the most a swap takes.
+    let second = reads
+        .values()
+        .any(|(of_pair, _)| of_pair.len() > 1);
+    scan.beside = reads
         .values()
         .map(|(of_pair, open)| {
             let counted = of_pair.iter().min().filter(|_| *open);
             of_pair.iter().sum::<u64>() - counted.copied().unwrap_or(0)
         })
         .sum::<u64>() +
-        unread;
+        unread +
+        if second { SECOND_LENDER_GAS_LIMIT } else { 0 };
     scan
 }
 
@@ -7308,11 +7312,6 @@ mod tests {
             let count = u8::try_from(views.len() - POOL_VIEWS - 2).unwrap();
             routable_with_steps(views, Some(count), (0, 1), Chain::Ethereum)
         };
-        let no_multi =
-            StepCapability { multi_lender_pair: false, two_way_cross: true, max_pool_steps: 2 };
-        let multi =
-            StepCapability { multi_lender_pair: true, two_way_cross: false, max_pool_steps: 2 };
-
         let scan = scan_of(&views);
         let step = StepDesc {
             op: crate::pamm::protocols::efficient_prop::steps::StepOp::BorrowFirst,
@@ -7324,8 +7323,7 @@ mod tests {
         assert!(!scan.accepts(StepDesc { venue_id: 1, ..step }));
         assert!(!scan.accepts(StepDesc { venue_id: 2, ..step }));
         assert!(scan.holes());
-        // A swap can read Aave V3's market beside the one it takes.
-        assert_eq!(scan.limit(Some(no_multi)), 5_250_000 + 600_000);
+        assert_eq!(scan.limit(true, 2), 2_900_000 + 600_000 + 600_000);
         assert_eq!(scan.route_gas, Some(420_000));
         assert!(!scan.incomplete);
         assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue, VenueKind::AaveV3]);
@@ -7358,7 +7356,7 @@ mod tests {
                     (_, 2) => 1_370_000,
                     (_, _) => 850_000,
                 };
-                assert_eq!(sole.limit(Some(no_multi)), 3_790_000 + read);
+                assert_eq!(sole.limit(true, 2), 550_000 + read);
 
                 let mixed = [
                     shut,
@@ -7376,7 +7374,8 @@ mod tests {
                 assert!(!scan.holes());
                 assert_eq!(scan.venues, vec![None, Some(VenueKind::MorphoBlue)]);
                 assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue]);
-                assert_eq!(scan.limit(Some(multi)), 3_790_000 + read);
+                let second = if read == 0 { 0 } else { 600_000 };
+                assert_eq!(scan.limit(true, 2), 2_500_000 + read + second);
             }
         }
         // Whichever of a pair's lenders is the cheapest to read is the one a step counts.
@@ -7391,7 +7390,7 @@ mod tests {
             );
             for shut in &lenders[1..] {
                 let scan = scan_of(&views_of_lenders(&[lenders[0], *shut]));
-                assert_eq!(scan.more_reads, more, "{open} beside {shut:?}");
+                assert_eq!(scan.beside, more + 600_000, "{open} beside {shut:?}");
             }
         }
         let mixed = [
@@ -7405,9 +7404,102 @@ mod tests {
             let lista = success.then_some(VenueKind::ListaMoolah);
             assert_eq!(scan.venues, vec![lista, Some(VenueKind::MorphoBlue)]);
             assert_eq!(scan.incomplete, !success);
-            let limit = 5_250_000 + if success { 0 } else { 1_370_000 };
-            assert_eq!(scan.limit(Some(no_multi)), limit);
-            assert_eq!(scan.limit(None), limit);
+            let limit = if success { 4_500_000 } else { 5_650_000 + 1_370_000 };
+            assert_eq!(scan.limit(true, 2), limit);
         }
+    }
+
+    /// The limit holds what a swap needs at the listing's door, with what the router's and the
+    /// executor's calls above it hold back, whatever lenders stand on the pair's two sides, fenced
+    /// off ones among them. The needs are reckoned: the dearest fills measured, a loan whose size
+    /// the pool looks for twice, room for what reading a lender's account can take, and a debt cap
+    /// where a pair has several lenders.
+    #[rstest]
+    #[case::none(2, &[], &[], 402_590, 550_000)]
+    #[case::morpho_blue(1, &[], &[(0, true)], 1_384_128, 1_650_000)]
+    #[case::morpho_blue_each_way(1, &[(0, true)], &[(0, true)], 1_384_128, 1_650_000)]
+    #[case::aave_v3(1, &[], &[(1, true)], 1_817_755, 2_500_000)]
+    #[case::aave_v3_each_way(1, &[(1, true)], &[(1, true)], 2_070_403, 2_500_000)]
+    #[case::morpho_blue_and_aave_v3(1, &[(0, true)], &[(1, true)], 2_256_872, 2_500_000)]
+    #[case::lista_each_way(1, &[(3, true)], &[(3, true)], 1_698_724, 2_500_000)]
+    #[case::aave_v3_and_v4(1, &[(1, true)], &[(16, true)], 2_108_593, 2_500_000)]
+    #[case::venus_each_way(1, &[(2, true)], &[(2, true)], 3_429_374, 4_200_000)]
+    #[case::morpho_blue_and_venus(1, &[(0, true)], &[(2, true)], 3_822_602, 4_200_000)]
+    #[case::two_steps_at_morpho_blue(2, &[(0, true)], &[(0, true)], 2_188_349, 2_500_000)]
+    #[case::two_steps_at_aave_v3(2, &[(1, true)], &[(1, true)], 2_486_802, 2_900_000)]
+    #[case::two_steps_at_morpho_blue_and_aave_v3(2, &[(0, true)], &[(1, true)], 2_583_894, 2_900_000)]
+    #[case::two_steps_at_lista(2, &[(3, true)], &[(3, true)], 3_155_364, 4_500_000)]
+    #[case::two_steps_at_morpho_blue_and_lista(2, &[(0, true)], &[(3, true)], 4_086_016, 4_500_000)]
+    #[case::two_steps_at_morpho_blue_and_aave_v4(2, &[(0, true)], &[(16, true)], 4_232_838, 4_500_000)]
+    #[case::two_steps_at_venus(2, &[(2, true)], &[(2, true)], 4_947_852, 5_650_000)]
+    #[case::two_steps_at_aave_v3_and_venus(2, &[(1, true)], &[(2, true)], 5_186_618, 5_650_000)]
+    #[case::two_at_morpho_blue(2, &[(0, true)], &[(0, true), (0, true)], 2_502_151, 3_265_000)]
+    #[case::two_at_aave_v3(2, &[(1, true)], &[(1, true), (1, true)], 3_735_166, 4_100_000)]
+    #[case::both_on_one_side(2, &[(1, true)], &[(0, true), (1, true)], 3_298_764, 4_100_000)]
+    #[case::both_on_both_sides(2, &[(0, true), (1, true)], &[(0, true), (1, true)], 3_467_130, 4_700_000)]
+    #[case::two_at_aave_v3_beside_morpho_blue(2, &[(0, true)], &[(1, true), (1, true)], 3_780_022, 4_100_000)]
+    #[case::two_at_venus(2, &[(2, true)], &[(2, true), (2, true)], 6_363_573, 7_620_000)]
+    #[case::morpho_blue_fenced(1, &[(0, true)], &[(0, true), (0, false)], 1_677_004, 2_415_000)]
+    #[case::aave_v3_fenced(1, &[(1, true)], &[(1, true), (1, false)], 2_774_809, 3_700_000)]
+    #[case::lista_fenced(1, &[(3, true)], &[(3, true), (3, false)], 2_530_013, 3_950_000)]
+    #[case::aave_v4_fenced(1, &[(16, true)], &[(16, true), (16, false)], 2_687_234, 3_950_000)]
+    #[case::venus_fenced(1, &[(2, true)], &[(2, true), (2, false)], 4_834_631, 6_170_000)]
+    #[case::venus_fenced_beside_morpho_blue(1, &[(0, true)], &[(0, true), (2, false)], 2_789_385, 3_620_000)]
+    #[case::two_steps_beside_aave_v3_fenced(2, &[(1, true)], &[(1, true), (1, false)], 3_201_672, 4_100_000)]
+    #[case::two_steps_beside_venus_fenced(2, &[(2, true)], &[(2, true), (2, false)], 6_363_573, 7_620_000)]
+    #[case::ten_at_morpho_blue(2, &[], &[(0, true); 10], 3_721_198, 4_585_000)]
+    #[case::the_most_at_morpho_blue(2, &[], &[(0, true); 64], 11_949_770, 13_495_000)]
+    fn a_limit_holds_what_the_pairs_lenders_need(
+        #[case] steps: u8,
+        #[case] one_side: &[(u8, bool)],
+        #[case] other_side: &[(u8, bool)],
+        #[case] need: u64,
+        #[case] expected: u64,
+    ) {
+        use crate::pamm::protocols::efficient_prop::test_support::FakeLender;
+        let sides = [(one_side, 0, (1, 0)), (other_side, 1, (0, 1))];
+        let lenders = sides
+            .into_iter()
+            .flat_map(|(side, pair, tokens)| {
+                side.iter()
+                    .map(move |&(kind, open)| FakeLender {
+                        flags: LENDER_LIVE | LENDER_LENDS | if open { 0 } else { LENDER_FENCED },
+                        pair,
+                        tokens,
+                        kind,
+                    })
+            });
+        let mut views =
+            vec![Call3Result { success: true, returnData: AlloyBytes::new() }; POOL_VIEWS + 2];
+        views.extend(lenders.map(|lender| Call3Result {
+            success: true,
+            returnData: lender.words().abi_encode().into(),
+        }));
+        let count = u8::try_from(views.len() - POOL_VIEWS - 2).unwrap();
+
+        let limit =
+            routable_with_steps(&views, Some(count), (0, 1), Chain::Ethereum).limit(true, steps);
+
+        assert_eq!(limit, expected);
+        assert!(limit * 63 * 63 >= need * 64 * 64, "{limit} for {need}");
+        // One kind of lender, one a side: a tenth more through the door too.
+        if one_side.len().max(other_side.len()) < 2 &&
+            (one_side == other_side || one_side.is_empty())
+        {
+            assert!(limit * 10 >= need * 11, "{limit} for {need}");
+        }
+    }
+
+    /// A listing without a credit mode takes no lender step.
+    #[test]
+    fn a_limit_without_a_credit_mode() {
+        let scan = StepsLenderScan {
+            reachable_kinds: vec![VenueKind::MorphoBlue],
+            beside: 765_000,
+            ..Default::default()
+        };
+        assert_eq!(scan.limit(false, 0), 550_000);
+        assert_eq!(scan.limit(true, 1), 1_650_000 + 765_000);
+        assert_eq!(scan.limit(true, 2), 2_500_000 + 765_000);
     }
 }

@@ -105,16 +105,6 @@ pub(super) const fn hooks_gas(hooks: u64, routed: bool) -> u64 {
 /// read where it has one, which wasn't measured.
 pub(super) const FALLBACK_LENDER_QUOTE_GAS: u64 = 150_000;
 
-/// What one swap's call adds to a transaction's gas limit, named by every book
-/// (`gas_limit_addition`), where a swap takes at most one lender step: what the dearest call needs
-/// in all through the listing's door, 3,429,373, and a tenth more. That is at Venus with its first
-/// price source late, and reckoned, with room for what reading a lender's account can take. The
-/// dearest measured, a pledge freed there on a copy of BNB Chain, needed 3,262,683. What was
-/// measured is the least limit the call fills under, so what each nested call holds back of the gas
-/// it is given is in it. See [`super::steps`] for what a second step, a second lender on a pair,
-/// safety hooks and a tokenized stock's checks add.
-pub(super) const GAS_LIMIT_ADDITION: u64 = 3_790_000;
-
 /// The moment a side stops quoting: on this process's monotonic clock, and the wall clock's Unix
 /// milliseconds it was set from. Two deadlines are equal where they name the same millisecond:
 /// the `Instant` is this process's own reading of it, which a state read back makes afresh.
@@ -807,6 +797,7 @@ mod tests {
     use super::*;
     use crate::pamm::protocols::efficient_prop::{
         reader::sizes,
+        steps::{checks_gas_limit, NO_LENDER_GAS_LIMIT},
         test_support::{usdc, weth, weth_usdc_credit_state, weth_usdc_state},
         walk::SideWalk,
     };
@@ -884,17 +875,16 @@ mod tests {
         assert_eq!([0, 1, 4].map(|hooks| hooks_gas(hooks, true)), [0, 60_000, 120_000]);
     }
 
-    /// The dearest call measured of each class, before refunds: the one gas limit covers each and
-    /// the most the fallback router adds to a fill from the pool's own tokens, 74,415.
+    /// The dearest call measured of each class that takes no lender, before refunds, one with three
+    /// safety hooks among them: the limit covers each and the most the fallback router adds to a
+    /// fill from the pool's own tokens, 74,415.
     #[rstest]
-    fn the_gas_limit_covers_every_fill_measured(
-        #[values(
-            134_257, 159_216, 187_070, 529_512, 180_326, 376_622, 672_392, 842_251, 1_224_789,
-            2_305_335
-        )]
-        dearest: u64,
+    fn the_gas_limit_covers_every_fill_measured_without_a_lender(
+        #[values((134_257, 0), (159_216, 0), (187_070, 0), (180_326, 0), (376_622, 0), (529_512, 3))]
+        (dearest, hooks): (u64, u64),
     ) {
-        assert!(GAS_LIMIT_ADDITION >= dearest + 74_415);
+        let limit = NO_LENDER_GAS_LIMIT + checks_gas_limit(hooks, false, 2, &[]);
+        assert!(limit * 10 >= (dearest + 74_415) * 11);
     }
 
     /// A swap through the fallback router is charged its fill's own figure, as one sent direct.
