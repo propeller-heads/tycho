@@ -8042,7 +8042,7 @@ mod tests {
         assert!(!scan.incomplete);
         assert_eq!(scan.reachable_kinds, vec![VenueKind::MorphoBlue, VenueKind::AaveV3]);
 
-        for (kind_code, least) in [(1u8, 675_000), (4, 420_000), (5, 1_250_000), (16, 675_000)] {
+        for (kind_code, least) in [(1u8, 675_000), (4, 420_000), (5, 1_250_000), (16, 735_000)] {
             let unmeasured = [FakeLender {
                 flags: LENDER_LIVE | LENDER_LENDS,
                 pair: 0,

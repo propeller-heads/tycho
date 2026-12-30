@@ -12084,13 +12084,13 @@ mod tests {
                 BigUint::from(895_000u64)
             );
 
-            // 2. Unmeasured 1-step lender kinds (codes 4, 40, 16) on a 1-step pool with capability
-            //    bit set: do NOT close the pool, and are charged Morpho Blue's row (4), Venus's
-            //    (40) or Aave V3's (16), with the one step's limit.
+            // 2. 1-step lender kinds not measured (codes 4, 40), and Aave V4 (16), on a 1-step pool
+            //    with capability bit set: do NOT close the pool, and are charged Morpho Blue's row
+            //    (4), Venus's (40) or Aave V4's (16), with the one step's limit.
             for (listing_id, kind_code, gas, limit) in [
                 (2u32, 4u8, MORPHO_BORROW_FIRST_GAS, 4_200_000),
                 (3, 40, VENUS_BORROW_FIRST_GAS, 4_200_000),
-                (4, 16, 755_000, 2_500_000),
+                (4, 16, 940_000, 2_500_000),
             ] {
                 let kind = VenueKind::from_u8(kind_code).unwrap();
                 let mut unmeasured = credit_on(listing_id, vec![FakeLender::of(kind_code)]);

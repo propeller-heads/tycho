@@ -447,7 +447,7 @@ A SESSION listing quotes in two phases. In the open phase its last price print i
 {% hint style="warning" %}
 **Efficient PropAMM: fills that borrow, and gas limits**
 
-A credit-mode listing fills sizes past its pool's own tokens through the pool's lender, which borrows or repays inside the swap. The simulator charges each swap by what pays its fill. Each charge is the least gas a fill of its kind was measured to cost in a fresh block, alone in its transaction, after refunds, rounded down: on its own chain where one was measured there, else on another. So a swap can cost more than its charge: on Arbitrum One it always does, since its gas has a part for Ethereum's data, and the very first loan at a lender costs about a sixth more. It can cost less where its lender's market or tokens were already touched, in its block or by hops of your route, and by up to about a seventh at a lender its pool has used before.
+A credit-mode listing fills sizes past its pool's own tokens through the pool's lender, which borrows or repays inside the swap. The simulator charges each swap by what pays its fill. Each charge is the least gas a fill of its kind was measured to cost in a fresh block, alone in its transaction, after refunds, rounded down: on its own chain where one was measured there, else on another. So a swap can cost more than its charge: on Arbitrum One it always does, since its gas has a part for Ethereum's data, and the very first loan at a lender costs up to about a sixth more. It can cost less where its lender's market or tokens were already touched, in its block or by hops of your route, and by up to about a seventh at a lender its pool has used before.
 
 | A fill that | Ethereum | Base | BNB Chain, Arbitrum, Robinhood |
 |---|---:|---:|---:|
@@ -456,6 +456,7 @@ A credit-mode listing fills sizes past its pool's own tokens through the pool's 
 | goes through the pool's own swap, paid from its own tokens | 255,000 | 210,000 | 210,000 |
 | takes one step at Morpho Blue | 420,000 to 550,000 | 390,000 to 455,000 | 390,000 to 455,000 |
 | takes one step at Aave V3 | 675,000 to 755,000 | 675,000 to 755,000 | 675,000 to 755,000 |
+| takes one step at Aave V4 | 735,000 to 940,000 | 735,000 to 940,000 | 735,000 to 940,000 |
 | takes one step at Lista (BNB Chain) | | | 655,000 to 780,000 |
 | takes one step at Venus (BNB Chain) | | | 1,250,000 to 1,700,000 |
 | takes two steps, one at Morpho Blue and one at Aave V3 | 850,000 to 1,195,000 | 850,000 to 1,195,000 | 850,000 to 1,195,000 |

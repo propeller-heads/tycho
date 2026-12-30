@@ -89,6 +89,10 @@ const MORPHO: Steps = [422_435, 421_374, 390_859, 459_857, 458_862];
 /// Aave V3, the WETH/USDC pool and a test pool on Base's state, at the pool itself.
 const AAVE: Steps = [727_533, 692_421, 696_611, 759_338, 678_060];
 
+/// Aave V4, the cheapest of four pairs, each at another of its spokes, on Ethereum's state near
+/// block 26,741,550: transactions of 849,599, 832,937, 780,636, 987,373 and 911,294.
+const AAVE_V4: Steps = [805_599, 788_937, 736_636, 943_373, 867_294];
+
 /// Venus's core pool, the USDC/USDT pool on copies of BNB Chain (from block 140,838,285 on):
 /// 1,384,647, 1,318,914, 1,328,500, 1,765,284 and 1,539,578, less 65,105 on a payback or a release
 /// and 62,000 on a loan, so each lies a little under today's cost.
@@ -308,9 +312,9 @@ impl VenueKind {
         }
     }
 
-    /// One lender step here ([`Steps`]) and two ([`Pairs`]) on `chain`. Aave V4 wasn't measured and
-    /// is charged as Aave V3, which costs less, and Morpho Blue with proofs as Morpho Blue. A
-    /// lender this build doesn't know is charged as Venus, the dearest measured.
+    /// One lender step here ([`Steps`]) and two ([`Pairs`]) on `chain`. Aave V4 wasn't measured
+    /// with two and is charged as Aave V3, where each step costs less, and Morpho Blue with proofs
+    /// as Morpho Blue. A lender this build doesn't know is charged as Venus, the dearest measured.
     fn rows(self, chain: Chain) -> (&'static Steps, Pairs) {
         match self {
             Self::MorphoBlue | Self::MorphoProof => {
@@ -320,7 +324,8 @@ impl VenueKind {
                     (&MORPHO, MORPHO_PAIRS)
                 }
             }
-            Self::AaveV3 | Self::AaveV4(_) => (&AAVE, AAVE_PAIRS),
+            Self::AaveV3 => (&AAVE, AAVE_PAIRS),
+            Self::AaveV4(_) => (&AAVE_V4, AAVE_PAIRS),
             Self::VenusCore | Self::Unknown(_) => (&VENUS, VENUS_PAIRS),
             Self::ListaMoolah => (&LISTA, &[]),
         }
@@ -1690,8 +1695,8 @@ mod tests {
     #[case::of_compounds_design(Chain::Bsc, 24, [1_315, 1_250, 1_260, 1_700, 1_475])]
     #[case::unknown(Chain::Robinhood, 5, [1_315, 1_250, 1_260, 1_700, 1_475])]
     #[case::unknown_past_the_families(Chain::Base, 40, [1_315, 1_250, 1_260, 1_700, 1_475])]
-    #[case::aave_v4(Chain::Ethereum, 16, [725, 690, 695, 755, 675])]
-    #[case::the_last_aave_v4(Chain::Base, 23, [725, 690, 695, 755, 675])]
+    #[case::aave_v4(Chain::Ethereum, 16, [805, 785, 735, 940, 865])]
+    #[case::the_last_aave_v4(Chain::Base, 23, [805, 785, 735, 940, 865])]
     #[case::unknown_on_ethereum(Chain::Ethereum, 32, [1_315, 1_250, 1_260, 1_700, 1_475])]
     fn one_step_is_charged_by_its_lender_and_chain(
         #[case] chain: Chain,
@@ -1788,7 +1793,7 @@ mod tests {
         assert_eq!(crossing(VenueKind::MorphoBlue, VenueKind::AaveV3), 1_000_000);
         assert_eq!(crossing(VenueKind::AaveV3, VenueKind::MorphoBlue), 925_000);
         // Repaid in full, then borrowed first.
-        for (one, two, charge) in [(0, 2, 1_815_000), (0, 5, 1_815_000), (1, 16, 870_000)] {
+        for (one, two, charge) in [(0, 2, 1_815_000), (0, 5, 1_815_000), (1, 16, 1_055_000)] {
             let [one, two] = [one, two].map(|code| VenueKind::from_u8(code).unwrap());
             let steps = StepGasClass::TwoStep(
                 step(StepOp::RepayFullAndFree, one),
