@@ -1,5 +1,5 @@
 networks:
-  arbitrum:
+  arbitrum-one:
     initialBlock:
       map_dex_deployed: 269528370
     params:
@@ -68,7 +68,7 @@ modules:
       - store: store_pool_list
     output:
       type: proto:tycho.evm.v1.BlockChanges
-network: arbitrum
+network: arbitrum-one
 package:
   name: arbitrum_fluid_v1
   version: v0.4.0

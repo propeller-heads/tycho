@@ -1,11 +1,5 @@
 # Name of the substreams config file in your substreams module. Usually "./substreams.yaml"
 substreams_yaml_path: ./substreams.yaml
-# Name of the adapter contract, usually: ProtocolSwapAdapter"
-adapter_contract: "FluidAdapter"
-# Constructor signature of the Adapter contract"
-adapter_build_signature: "constructor(address)"
-# A comma separated list of args to be passed to the contructor of the Adapter contract"
-adapter_build_args: "0xb387f9C2092cF7c4943F97842887eBff7AE96EB3"
 # Vault like structure
 skip_balance_check: true
 # A list of accounts that need to be indexed to run the tests properly.
