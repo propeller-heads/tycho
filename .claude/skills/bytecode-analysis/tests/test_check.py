@@ -538,6 +538,25 @@ class ReadDecisionTest(CheckCase):
         self.assertIn("- `read:slot(0x1)[20:31]` (slot, read at pc 0x96, written by `0x03fa0d0b`): not used by a swap",
                       out.splitlines())
 
+    def test_a_read_of_the_whole_slot_next_to_reads_of_its_parts(self):
+        def add_whole_read(data):
+            whole = json.loads(json.dumps(data["reads"][0]))
+            data["reads"].append(whole | {"id": "read:slot(0x1)"})
+
+        self.edit_pools(add_whole_read)
+        self.declare("tracked: attribute:pocket",
+                     'tracked: { "[0:19]": attribute:pocket }\n        accepted: { "[0:31]": only written back }')
+        code, out, _ = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("- `read:slot(0x1)` (slot, read at pc 0x96, written by `0x03fa0d0b`): only written back",
+                      out.splitlines())
+
+    def test_the_whole_slot_does_not_stand_for_its_parts(self):
+        self.declare("tracked: attribute:pocket", 'accepted: { "[0:31]": only written back }')
+        code, out, _ = self.check()
+        self.assertEqual(code, 1)
+        self.assertIn("- `read:slot(0x1)[0:31]`: the decision names an item that does not exist", out.splitlines())
+
     def test_byte_range_without_a_decision_is_open(self):
         self.split_slot()
         self.declare("tracked: attribute:pocket", 'tracked: { "[0:19]": attribute:pocket }')

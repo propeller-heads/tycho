@@ -252,6 +252,16 @@ For its reads give one of these, for all of them or per byte range (`"[0:11]": <
 - `constant: true`: the read must have no writers, and the list must not be partial;
 - `accepted: <reason>`.
 
+`"[0:31]"` names the read without a byte range, next to those of single bytes. Code that changes a
+part of a slot reads all of it to write the rest back, and the list shows that as such a read. It
+can be accepted when at none of its sites the value goes anywhere but into that write:
+
+```yaml
+slot(0x6):
+  tracked: { "[0:19]": attribute:sqrt_price_x96, "[20:22]": attribute:tick }
+  accepted: { "[0:31]": only written back around the changed bytes }
+```
+
 A key of `writers` is the function's signature, or its selector when the signature is not known, or
 `empty` or `other`.
 

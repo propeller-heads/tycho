@@ -76,6 +76,7 @@ SHOWN_MAPPING_KEYS = 3
 EXECUTOR_ROLE = "executor"
 UNKNOWN_TARGET = "unknown"
 BYTE_RANGE = re.compile(r"\[[0-9]+:[0-9]+\]")
+WHOLE_SLOT = "[0:31]"
 SIGNATURE = re.compile(r"[A-Za-z_$][\w$]*\([\w$,()\[\]]*\)")
 BRANCH_EDGE = re.compile(r"0x(0|[1-9a-f][0-9a-f]*)/(taken|fallthrough)")
 STATE_DECISIONS = ("tracked", "constant", "accepted")
@@ -396,9 +397,10 @@ class Read:
         return all(site.op == "TLOAD" for site in self.sites)
 
     def names(self) -> list[str]:
-        """Its construct as the declaration names it: with its byte range, and without."""
+        """Its construct as the declaration names it: with its byte range, `[0:31]` when it has none, and without."""
         name = self.id.removeprefix("read:").removeprefix("transient.")
-        return list(dict.fromkeys([name, re.sub(BYTE_RANGE.pattern + "$", "", name)]))
+        construct = re.sub(BYTE_RANGE.pattern + "$", "", name)
+        return [name, construct] if construct != name else [name, name + WHOLE_SLOT]
 
 
 @dataclass
