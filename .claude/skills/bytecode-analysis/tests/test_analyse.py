@@ -801,8 +801,10 @@ class FollowedCalls(unittest.TestCase):
     implementation reads slot 0x1, which only the admin code writes, and the implementation reaches
     the admin code from its fallback, at a constant address."""
 
-    ROOT, POOL, IMPLEMENTATION, ADMIN = ("0x" + digit * 40 for digit in "abcd")
-    SWAP, SET_FEE = "0x11111111", "0x22222222"
+    ROOT, POOL, IMPLEMENTATION, ADMIN, ROUTER = ("0x" + digit * 40 for digit in "abcde")
+    SWAP, SET_FEE = "0x6df0e4a8", "0x22222222"  # the first is the executor's swap(uint256,bytes,address)
+    GET_TRANSFER_DATA, FUNDS_EXPECTED_ADDRESS, GET_CALLBACK_TRANSFER_DATA, HANDLE_CALLBACK = (
+        "0xa5a38e98", "0xa44abc53", "0xee3dbf9b", "0x7003fdf4")
 
     def setUp(self):
         self.calls = {
@@ -842,7 +844,7 @@ class FollowedCalls(unittest.TestCase):
             self.writes.get(address, []), self.delegates[address], b"\x01", "")
 
     def tree(self, *examples: analyse.Example) -> analyse.CallTree:
-        tree = analyse.CallTree("ethereum", 1, self.ROOT, b"\x01", [self.SWAP],
+        tree = analyse.CallTree("ethereum", 1, self.ROOT, b"\x01", self.ROUTER,
                                 {(self.ROOT, "0xa"): set(examples)} if examples else {}, self.excluded)
         tree.build()
         return tree
@@ -859,7 +861,8 @@ class FollowedCalls(unittest.TestCase):
         tree = self.tree(self.pool())
         self.assertEqual(tree.missing, set())
         self.assertEqual({a: (c.keys, c.storages) for a, c in tree.contracts.items()}, {
-            self.ROOT: ({self.SWAP}, {self.ROOT}), self.POOL: ({self.SWAP}, {self.POOL}),
+            self.ROOT: ({self.SWAP, self.GET_TRANSFER_DATA, self.FUNDS_EXPECTED_ADDRESS}, {self.ROOT, self.ROUTER}),
+            self.POOL: ({self.SWAP}, {self.POOL}),
             self.IMPLEMENTATION: ({self.SWAP}, {self.POOL})})
 
     def test_writer_in_code_no_swap_executes(self):
@@ -889,24 +892,52 @@ class FollowedCalls(unittest.TestCase):
         self.assertEqual(self.tree(self.pool()).missing,
                          {f"{self.POOL} call 0x14: DELEGATECALL with a target from read:slot(0x5)[0:19]"})
 
-    def test_callback_goes_to_the_caller_of_the_proxy(self):
-        # The implementation calls its caller, which is the caller of the pool: the root.
+    def test_callback_enters_the_executor_through_the_router(self):
+        # The implementation calls its caller, which is the caller of the pool: the router, on whose storage
+        # the executor runs. The router queries the executor and runs it for the pool's call.
         self.calls[self.IMPLEMENTATION] = [self.call(40, "CALL", ["CALLER"], selector="0x44444444")]
         tree = self.tree(self.pool())
         self.assertEqual(tree.missing, set())
-        self.assertEqual(tree.contracts[self.ROOT].keys, {self.SWAP, "0x44444444"})
-        self.assertIn(f"    0x28 CALL         {self.ROOT} 0x44444444 (caller)", tree.text().splitlines())
+        self.assertEqual(tree.contracts[self.ROOT].entered, {
+            self.ROUTER: {self.SWAP: {"unknown"}, self.HANDLE_CALLBACK: {self.POOL}},
+            self.ROOT: {key: {self.ROUTER} for key in (
+                self.GET_TRANSFER_DATA, self.FUNDS_EXPECTED_ADDRESS, self.GET_CALLBACK_TRANSFER_DATA)}})
+        self.assertNotIn(self.ROUTER, tree.contracts)
+        self.assertIn(f"    0x28 CALL         {self.ROUTER} 0x44444444 (caller, router)", tree.text().splitlines())
+
+    def test_callback_with_a_selector_from_the_input(self):
+        self.calls[self.IMPLEMENTATION] = [self.call(40, "CALL", ["CALLER"])]
+        tree = self.tree(self.pool())
+        self.assertEqual(tree.missing, set())
+        self.assertIn(self.HANDLE_CALLBACK, tree.contracts[self.ROOT].keys)
+
+    def test_callback_of_a_transaction_through_another_router(self):
+        self.calls[self.POOL] = [self.call(40, "CALL", ["CALLER"], selector="0x44444444")]
+        tree = analyse.CallTree("ethereum", 1, self.ROOT, b"\x01", self.ROUTER, {
+            (self.ROOT, "0xa"): {self.pool()},
+            (self.POOL, "0x28"): {analyse.Example(self.ADMIN, "0x44444444", "transaction")}}, set())
+        tree.build()
+        self.assertEqual(set(tree.contracts), {self.ROOT, self.POOL})
+
+    def test_call_of_the_executor_to_the_router_is_no_callback(self):
+        self.calls[self.ROOT] = [self.call(10, "STATICCALL", [], [self.ROUTER], selector="0x44444444")]
+        self.assertNotIn(self.HANDLE_CALLBACK, self.tree().contracts[self.ROOT].keys)
+
+    def test_storage_of_the_router_makes_the_list_partial(self):
+        self.reads[self.ROOT] = ["read:slot(0x1)"]
+        self.assertEqual(self.tree(self.pool()).list_of(self.ROOT)["contract"]["partial"],
+                         ["writers in the router not listed"])
 
     def test_code_entered_with_other_keys_on_its_own_storage(self):
-        # The root runs the admin code on its own storage for a swap, which calls the pool, and queries the
-        # admin contract with a function that calls nothing. So the root is the pool's only caller.
+        # The root runs the admin code on the router's storage for a swap, which calls the pool, and queries
+        # the admin contract with a function that calls nothing. So the router is the pool's only caller.
         self.calls[self.ROOT] = [self.call(10, "DELEGATECALL", [], [self.ADMIN], selector=self.SWAP),
                                  self.call(11, "STATICCALL", [], [self.ADMIN], selector=self.SET_FEE)]
         self.calls[self.ADMIN] = [self.call(12, "CALL", [], [self.POOL], selector=self.SWAP, keys=[self.SWAP])]
         tree = self.tree()
         self.assertEqual(tree.contracts[self.ADMIN].entered, {
-            self.ROOT: {self.SWAP: {"unknown"}}, self.ADMIN: {self.SET_FEE: {self.ROOT}}})
-        self.assertEqual(tree.contracts[self.POOL].entered, {self.POOL: {self.SWAP: {self.ROOT}}})
+            self.ROUTER: {self.SWAP: {"unknown"}}, self.ADMIN: {self.SET_FEE: {self.ROUTER}}})
+        self.assertEqual(tree.contracts[self.POOL].entered, {self.POOL: {self.SWAP: {self.ROUTER}}})
 
     def test_callback_goes_to_the_callers_of_its_function(self):
         # The root swaps with the pool, which calls back. The admin contract only queries the pool.
@@ -917,20 +948,19 @@ class FollowedCalls(unittest.TestCase):
         self.calls[self.IMPLEMENTATION] = [self.call(40, "CALL", ["CALLER"], selector="0x44444444")]
         tree = self.tree(self.pool())
         self.assertEqual(tree.contracts[self.IMPLEMENTATION].entered,
-                         {self.POOL: {self.SWAP: {self.ROOT}, query: {self.ADMIN}}})
+                         {self.POOL: {self.SWAP: {self.ROUTER}, query: {self.ADMIN}}})
         self.assertEqual(tree.contracts[self.ADMIN].keys, {self.SET_FEE})
-        self.assertEqual(tree.contracts[self.ROOT].keys, {self.SWAP, "0x44444444"})
+        self.assertIn(self.HANDLE_CALLBACK, tree.contracts[self.ROOT].keys)
 
     def test_delegatecall_with_another_selector_keeps_the_caller(self):
         # The pool runs the admin code with another function, which calls the caller of the pool.
         self.calls[self.POOL] = [self.call(20, "DELEGATECALL", [], [self.ADMIN], selector=self.SET_FEE)]
         self.calls[self.ADMIN] = [self.call(40, "CALL", ["CALLER"], selector="0x44444444", keys=[self.SET_FEE])]
         tree = self.tree(self.pool())
-        self.assertEqual(tree.contracts[self.ADMIN].entered, {self.POOL: {self.SET_FEE: {self.ROOT}}})
-        self.assertEqual(tree.contracts[self.ROOT].entered,
-                         {self.ROOT: {self.SWAP: {"unknown"}, "0x44444444": {self.POOL}}})
+        self.assertEqual(tree.contracts[self.ADMIN].entered, {self.POOL: {self.SET_FEE: {self.ROUTER}}})
+        self.assertEqual(tree.contracts[self.ROOT].entered[self.ROUTER][self.HANDLE_CALLBACK], {self.POOL})
 
-    def test_caller_of_the_first_contract_needs_an_example(self):
+    def test_caller_of_the_router_needs_an_example(self):
         self.calls[self.ROOT] = [self.call(50, "CALL", ["CALLER"], selector="0x44444444")]
         self.assertEqual(self.tree().missing, {f"{self.ROOT} call 0x32: CALL with a target from CALLER"})
 

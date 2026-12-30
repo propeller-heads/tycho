@@ -35,19 +35,22 @@ contracts. Analyses can run in parallel; each may use 8 GB of memory, so start o
 
 ## Static lists
 
-Start at one contract and follow its calls:
+Start at the executor and follow its calls:
 
 ```bash
 mise exec -- uv run --with pyyaml python -I .claude/skills/bytecode-analysis/scripts/analyse.py \
-  --chain <chain> --address <0x…> [--code <hex file>] --block <n> --entry <key>... \
+  --chain <chain> --address <0x…> [--code <hex file>] --block <n> \
   --follow [--transaction <hash>]... [--examples <file>] --out <run>/bytecode
 ```
 
-For an integration the start is the executor with its swap function; any other contract works the
-same way. The command analyses every contract a call can reach, reads the targets that are in
-storage at the block, and writes one list per contract and `<chain>-call-tree.txt`. It also finds the
-code that a contract runs on its own storage by DELEGATECALL, and adds what writes the storage there
-to the lists.
+The command enters the executor as the router does: `swap` runs on the router's storage, and a call
+back to the router enters `handleCallback`. The router's own code is not analysed. An executor that
+is not deployed needs `--code` with its runtime bytecode.
+
+The command analyses every contract a call can reach, reads the targets that are in storage at the
+block, and writes one list per contract and `<chain>-call-tree.txt`. It also finds the code that a
+contract runs on its own storage by DELEGATECALL, and adds what writes the storage there to the
+lists.
 
 - A target that comes from the input or from memory needs an example. Give transactions of real
   swaps with `--transaction` first: every call they made is an example. The command prints the calls
@@ -57,15 +60,15 @@ to the lists.
 - An example is one target the call can have. Another pool can run other code: the check reports code
   that a test executed and no list describes.
 
-Without `--follow` the command lists the one contract.
+With `--entry` or `--all-public` in place of `--follow` the command lists one contract, any other
+than an executor included.
 
 - An **entry key** is the selector a call enters the contract with, or `empty` for a call
   without input. `--follow` finds the keys of the contracts it reaches. Compare them with traces of
   real swaps and quotes: the selector of every frame that enters a contract, callbacks included.
-  `--all-public` lists every selector instead; use it for an executor, where every function the
-  router can call is in scope.
+  `--all-public` lists every selector instead.
 - Without `--follow`, analyse the code that runs: for a proxy, the implementation's address. For
-  bytecode that is not on chain (an executor before deployment), pass `--code <hex file>` with the
+  bytecode that is not on chain, pass `--code <hex file>` with the
   address it will be analysed under.
 - Which contracts: every contract in which a swap or a quote executes code, except a traded token
   that the swap calls only through the standard ERC-20 selectors. Any other exclusion needs

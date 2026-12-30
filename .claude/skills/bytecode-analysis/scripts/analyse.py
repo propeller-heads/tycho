@@ -8,9 +8,8 @@ writes `<out>/<chain>-<address>.json` in the list-file format of `formats.md`. N
 bytecode (`.hex`) and the decompiled code (`.tac`).
 
 usage:
-  analyse.py --chain <chain> --address <0x…> [--block <n>] --out <dir> (--entry <key>... | --all-public)
-             [--code <file with hex runtime bytecode>]
-             [--follow [--examples <file>] [--transaction <hash>]...]
+  analyse.py --chain <chain> --address <0x…> [--block <n>] --out <dir> [--code <file with hex runtime bytecode>]
+             (--entry <key>... | --all-public | --follow [--examples <file>] [--transaction <hash>]...)
 
 An entry key is a 4-byte selector (`0x1a019e37`) or `empty`. A selector the dispatcher does not
 compare against is listed with what a call with an unknown selector reaches. `--all-public` lists
@@ -19,11 +18,15 @@ every selector the dispatcher compares the call data against, and `empty`. The c
 for any other chain, at `--block` or at the latest finalized block. `--code` reads the code from a
 file and needs no RPC.
 
+`--follow` starts at an executor and enters it as the router does: `swap` and `handleCallback` run on
+the router's storage, `handleCallback` whenever a contract calls the router back. The router's own
+code is not analysed; its address is the chain's in `router_addresses.json` of tycho-execution.
+
 `--follow` also analyses the contracts the code calls, and the ones those call, and writes a list
 file for each and the calls to `<out>/<chain>-call-tree.txt`. All code and storage is read at one
 block. A target that is a constant of the code is followed, and so is one read from a storage slot,
-with the value the slot holds. A call to the caller goes to the contracts found to call the function; who
-calls the first contract is not known. Any other target needs an example: a call that a transaction given
+with the value the slot holds. A call to the caller goes to the contracts found to call the function. Any
+other target needs an example: a call that a transaction given
 with `--transaction` made at that place (the RPC has to support `debug_traceTransaction`), or an
 entry of `examples` in the YAML file given with `--examples` (which needs pyyaml), whose `excluded`
 names the contracts that are not entered. `formats.md` defines both under the declaration file. The
@@ -106,6 +109,11 @@ COMPILE_TIMEOUT = 1800
 KEY = re.compile(r"0x[0-9a-f]{8}|empty")
 ADDRESS = re.compile(r"0x[0-9a-f]{40}")
 ALL_PUBLIC = "all-public"  # as the only entry key: every selector of the contract, and `empty`
+ROUTERS = Path(__file__).resolve().parents[4] / "crates" / "tycho-execution" / "config" / "router_addresses.json"
+# The functions of an executor by how the router (`Dispatcher.sol`) uses them. With DELEGATECALL:
+SWAP, HANDLE_CALLBACK = "0x6df0e4a8", "0x7003fdf4"
+# With STATICCALL: getTransferData and fundsExpectedAddress before a swap, getCallbackTransferData in a callback.
+BEFORE_SWAP, CALLBACK_TRANSFER = ("0xa5a38e98", "0xa44abc53"), "0xee3dbf9b"
 SHARES_STORAGE = ("DELEGATECALL", "CALLCODE")  # the calls that run other code on the caller's storage
 EDGES = ("taken", "fallthrough")
 ERROR_STRING_LENGTH_OFFSET = 0x24  # of the length word, from the start of the revert data
@@ -565,7 +573,7 @@ class Example:
     origin: str
 
 
-UNKNOWN_CALLER = "unknown"  # of the first contract
+UNKNOWN_CALLER = "unknown"  # who calls the router
 
 
 @dataclass
@@ -645,14 +653,18 @@ def slot_address(source: str, chain: str, storage: str, block: int) -> str | Non
 
 
 class CallTree:
-    def __init__(self, chain: str, block: int, root: str, root_code: bytes, root_keys: list[str],
+    """The executor `root`, run by the router, and every contract its calls reach."""
+
+    def __init__(self, chain: str, block: int, root: str, root_code: bytes, router: str,
                  examples: dict[tuple[str, str], set[Example]], excluded: set[str]):
-        self.chain, self.block, self.root, self.root_code = chain, block, root, root_code
+        self.chain, self.block, self.root, self.root_code, self.router = chain, block, root, root_code, router
         self.examples, self.excluded = examples, excluded
         self.contracts = collections.defaultdict(Contract)
-        self.contracts[root].entered[root].update({key: {UNKNOWN_CALLER} for key in root_keys})
+        self.contracts[root].entered[router][SWAP] = {UNKNOWN_CALLER}
+        self.contracts[root].entered[root].update({key: {router} for key in BEFORE_SWAP})
         # The code that runs on the storage of an account, and with which entry keys.
         self.guests: dict[str, dict[str, set[str] | None]] = collections.defaultdict(dict)
+        self.guests[router][root] = {SWAP}
         self.guests[root][root] = ALL_KEYS
         self.failed: dict[str, str] = {}
         self.lines: dict[str, set[str]] = {}
@@ -667,8 +679,6 @@ class CallTree:
             return None
         # A contract that only writes the storage of another one has no keys of its own to list.
         keys = tuple(sorted(self.contracts[address].keys if address in self.contracts else ())) or ("empty",)
-        if ALL_PUBLIC in keys:
-            keys = (ALL_PUBLIC,)
         try:
             return analyse(self.chain, address, self.block, self.code(address), keys)
         except Unusable as e:
@@ -704,17 +714,18 @@ class CallTree:
         for storage in sorted(contract.storages):
             on_storage = contract.entered[storage]
             for site in self.analysis(address).result["calls"]:
-                reached = {k: on_storage.get(k, set()) | on_storage.get(ALL_PUBLIC, set()) for k in site["entrypoints"]
-                           if ALL_PUBLIC in on_storage or k in on_storage}
+                reached = {k: on_storage[k] for k in site["entrypoints"] if k in on_storage}
                 if not reached:
                     continue
                 callers = set().union(*reached.values())
                 targets, open_sources = self.targets(address, site, storage)
+                sample = {e.key for e in targets if e.key}
                 if "CALLER" in open_sources:
-                    targets |= {Example(caller, None, "caller") for caller in callers - {UNKNOWN_CALLER}}
                     if UNKNOWN_CALLER not in callers:
                         open_sources.remove("CALLER")
-                sample = {e.key for e in targets if e.key}
+                    if not open_sources:  # the caller in a transaction can be another router
+                        targets = {e for e in targets if e.origin != "transaction"}
+                    targets |= {Example(caller, None, "caller") for caller in callers - {UNKNOWN_CALLER}}
                 keys = {site["selector"]} if site["selector"] else set(reached) if site["forwards_input"] \
                     else set()
                 place = f"{address} call {site['pc']}: {site['op']} with "
@@ -723,11 +734,13 @@ class CallTree:
                 for target in sorted({e.target for e in targets}):
                     examples = [e for e in targets if e.target == target]
                     entered = keys or {e.key for e in examples if e.key} or sample
-                    why_not = self.enters(target)
+                    why_not = "router" if target == self.router else self.enters(target)
                     names = " ".join(sorted(entered)) or "unknown selector"
                     origins = ", ".join(sorted({e.origin for e in examples}) + ([why_not] if why_not else []))
                     self.lines.setdefault(address, set()).add(
                         f"  {site['pc']:>6} {site['op']:<12} {target} {names} ({origins})")
+                    if target == self.router and storage != self.router:
+                        self.call_back(storage)
                     if why_not:
                         continue
                     if short := sorted(key for key in entered if not KEY.fullmatch(key)):
@@ -745,6 +758,12 @@ class CallTree:
                         self.contracts[target].entered[runs_on][key] |= called_by
                     if runs_on == target:
                         self.add_guest(runs_on, target, ALL_KEYS)
+
+    def call_back(self, caller: str):
+        """Enters the executor as the router does when an account calls it during a swap."""
+        self.contracts[self.root].entered[self.root][CALLBACK_TRANSFER] |= {self.router}
+        self.contracts[self.root].entered[self.router][HANDLE_CALLBACK] |= {caller}
+        self.add_guest(self.router, self.root, {HANDLE_CALLBACK})
 
     def follow_delegates(self, storage: str, address: str, keys: set[str] | None):
         """Adds the code that a contract runs on the storage it runs on itself."""
@@ -783,6 +802,8 @@ class CallTree:
     def list_of(self, address: str) -> dict:
         """The list file of a contract with the writers of all code that runs on its storage."""
         result = copy.deepcopy(self.analysis(address).result)
+        if self.router in self.contracts[address].storages and result["reads"]:
+            result["contract"]["partial"].append("writers in the router not listed")
         guests: dict[str, set[str] | None] = {address: ALL_KEYS}
         for storage in self.contracts[address].storages:
             for guest, keys in self.guests[storage].items():
@@ -837,12 +858,12 @@ def main() -> None:
     parser.add_argument("--block", type=int)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--code", type=Path)
-    parser.add_argument("--follow", action="store_true")
     parser.add_argument("--examples", type=Path)
     parser.add_argument("--transaction", action="append", default=[])
     keys = parser.add_mutually_exclusive_group(required=True)
     keys.add_argument("--entry", nargs="+", action="extend", metavar="KEY")
     keys.add_argument("--all-public", action="store_true")
+    keys.add_argument("--follow", action="store_true")
     args = parser.parse_args()
 
     address = args.address.lower()
@@ -852,7 +873,7 @@ def main() -> None:
         parser.error(f"--chain: expected a lowercase chain name, found {args.chain}")
     if not args.follow and (args.examples or args.transaction):
         parser.error("--examples and --transaction are for --follow")
-    requested = [ALL_PUBLIC] if args.all_public else sorted({key.lower() for key in args.entry}, key=key_order)
+    requested = [ALL_PUBLIC] if args.all_public else sorted({key.lower() for key in args.entry or []}, key=key_order)
     for key in requested:
         if key != ALL_PUBLIC and not KEY.fullmatch(key):
             parser.error(f"--entry: expected a selector (0x and 8 hex digits) or `empty`, found {key}")
@@ -875,11 +896,14 @@ def main() -> None:
         write_code(args.out, args.chain, address, analysis)
         return
 
+    router = json.loads(ROUTERS.read_text()).get(args.chain)
+    if not router:
+        fail(f"{ROUTERS} has no router on {args.chain}")
     examples, excluded = load_examples(args.examples, args.chain) if args.examples else ({}, set())
     for transaction in args.transaction:
         for place, found in traced_calls(args.chain, transaction).items():
             examples[place] = examples.get(place, set()) | found
-    tree = CallTree(args.chain, block, address, code, requested, examples, excluded)
+    tree = CallTree(args.chain, block, address, code, router.lower(), examples, excluded)
     tree.build()
     args.out.mkdir(parents=True, exist_ok=True)
     for contract in sorted(tree.contracts):
