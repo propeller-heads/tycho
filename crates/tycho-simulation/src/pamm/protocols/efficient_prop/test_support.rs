@@ -917,6 +917,9 @@ pub(super) struct FakeListing {
     pub quote_index: Option<u8>,
     /// Whether it has been retired: its door still quotes here, where the front's refuses.
     pub retired: bool,
+    /// The bits of its `doorView`'s `flags` past the first: why the front refuses its every fill,
+    /// though its door still quotes here.
+    pub dark: u8,
     /// Whether its door has been opened, so has code.
     pub opened: bool,
     /// What its door answers for `FRONT` and `LISTING`.
@@ -1082,6 +1085,7 @@ impl FakeListing {
             base_index: 0,
             quote_index: None,
             retired: false,
+            dark: 0,
             opened: true,
             door_front: FRONT,
             door_listing: id,
@@ -1202,7 +1206,7 @@ impl FakeListing {
             token0,
             token1,
             pool: self.pool,
-            flags: u8::from(!self.retired),
+            flags: u8::from(!self.retired) | self.dark,
             baseIndex: self.base_index,
             quoteIndex: self
                 .quote_index

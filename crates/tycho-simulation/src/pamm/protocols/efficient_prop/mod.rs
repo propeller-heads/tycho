@@ -253,10 +253,10 @@
 //! every second.
 //!
 //! A component names what its quotes hold for in static attributes, big-endian integers: on
-//! Ethereum and BNB Chain [`VALID_FROM_BLOCK_ATTRIBUTE`], the block the book was read for and the
-//! first its quotes fill in, and on every chain [`BID_VALID_UNTIL_MS_ATTRIBUTE`] and
-//! [`ASK_VALID_UNTIL_MS_ATTRIBUTE`], the Unix millisecond from which the state refuses that
-//! side, where the side has such an end.
+//! Ethereum and BNB Chain [`VALID_FROM_BLOCK_ATTRIBUTE`], the block after the poll's latest, the
+//! first a route sent then lands in, and on every chain
+//! [`BID_VALID_UNTIL_MS_ATTRIBUTE`] and [`ASK_VALID_UNTIL_MS_ATTRIBUTE`], the Unix millisecond from
+//! which the state refuses that side, where the side has such an end.
 //!
 //! On Ethereum and BNB Chain each state also names the context its quotes were read in
 //! ([`EfficientPropState::priced_block`], a [`PricedBlock`]): the block's number and time as its
@@ -441,14 +441,15 @@
 //! block at its slot is still read. A node whose latest block is more than two slots (one missed)
 //! and the lag allowance (4 s) behind the poll's start has stalled, and that poll fails as lagging,
 //! map or none: the feed logs it as a warning and backs off, as for any failed poll, at most 250 ms
-//! × 2³ = 2 s at the default tuning, under a slot. Where no map is used the poll publishes no book
-//! and does not fail, so the feed does not back off, and the next poll reads the maps afresh. Such
-//! polls count under the outcome `no_state_map` of `efficient_prop_polls_total`, and a minute of
-//! them on end is warned of. Otherwise every later request is pinned to the latest block and runs
-//! each call there under the next block's number and time (its slot's time, as a block override)
-//! and the listings' accounts (as a state override). A node that refuses or ignores either override
-//! shows no quote, since the latest block's state alone has none: the poll fails, or, where the
-//! maps hold no update of some pool it knows, leaves out each pool it asked with a warning.
+//! × 2³ = 2 s at the default tuning, under a slot. Where no map is used the poll asks no door and
+//! publishes only the last books that stand (below). It does not fail, so the feed does not back
+//! off, and the next poll reads the maps afresh. Such polls count under the outcome `no_state_map`
+//! of `efficient_prop_polls_total`, and a minute of them on end is warned of. Otherwise every later
+//! request is pinned to the latest block and runs each call there under the next block's number and
+//! time (its slot's time, as a block override) and the listings' accounts (as a state override). A
+//! node that refuses or ignores either override shows no quote, since the latest block's state
+//! alone has none: the poll fails, or, where the maps hold no update of some pool it knows, leaves
+//! out each pool it asked with a warning.
 //!
 //! A listing is read there by one slot rule (`slots.rs`). Its maker has one desk contract, the
 //! CREATE2 child of the front at salt `(1 << 252) | desk` under the creation code hash the front
@@ -501,8 +502,9 @@
 //! contract, each with its own pair of slots, are each served from the answer that covers them. No
 //! other account or slot of any map is overridden: a map cannot move a door's quote through the
 //! front, its pool, its tokens, the desk word or another listing's slots. A listing no map covers
-//! has no update in the next block: it is not served, though its door may still fill there on a
-//! word that carries. A listing bound to no desk reads desk 0, which no maker updates, and is not
+//! has no update in the next block: it is not read there, though its door may still fill on a word
+//! that carries, and its last book is all that is served, for as long as it stands (below). A
+//! listing bound to no desk reads desk 0, which no maker updates, and is not
 //! served.
 //!
 //! Each side is sampled at the next block and, where its listing carries, at the block after under
@@ -511,10 +513,27 @@
 //! lives through the next block alone, with the next block's samples, otherwise, as when the door
 //! refuses every size in the block after. Those are the only blocks the update fills in, and the
 //! samples are the door's own answers at each of them, so they hold through the side's life
-//! whatever its word, print or source. A book's side is then served until its last block's time
-//! less the landing allowance ([`EfficientPropFeedBuilder::landing_allowance`], one second by
-//! default on Ethereum), on this process's clock: a route sent then still reaches the builder
-//! before it seals that block. A poll whose map's block is far behind the poll's start fails, as on
+//! whatever its word, print or source.
+//!
+//! The makers' updates for the next block come some time after the node's new head. Until a
+//! listing's own is in, its last book stands, so that a listing doesn't drop out at every block: a
+//! side is served until 6 s past the time of the block it was read for, less the landing allowance
+//! ([`EfficientPropFeedBuilder::landing_allowance`], one second by default on Ethereum), on this
+//! process's clock. In those seconds it is the maker's last price and size, whatever a fill has
+//! taken since, not those of the block a route lands in: there the maker's next update prices the
+//! swap, held by the route's minimum output, or none does and the door refuses it. The book goes
+//! sooner, in the first poll whose head shows the listing frozen, paused, retired, refused by its
+//! controls, or bound or set otherwise, its desk stopped or at another key epoch, or the front on
+//! another implementation, or whose desk list no longer holds its desk. It goes too with any update
+//! for the next block, taken or not, with its own where a map for its block holds it no more, and
+//! with any poll that serves nothing; a book gone comes back with its maker's next update alone. A
+//! pause of its pool or of the whole front, another safety or compliance hook, a halt of a
+//! tokenized stock or a change at a lender shows only in the next book, and so does an update
+//! withdrawn after the last poll that read a map for its block. A route sent straight to a door in
+//! the seconds after such a stop, pause or withdrawal, before a book shows it, reverts at the cost
+//! of its gas.
+//!
+//! A poll whose map's block is far behind the poll's start fails, as on
 //! Base. The rules of Pricing on which listings are served hold on Ethereum as on Base. A front on
 //! Ethereum runs the block's second as its clock; one on any other clock ends the feed.
 //!
@@ -648,9 +667,10 @@
 //!
 //! A book holds no route to the block it was read for. A route priced from it that lands in a
 //! block without the maker's update ahead of it (a block of a builder that does not carry the
-//! maker's updates, a block the update missed, or a block past the side's life) is refused by the
-//! door, the whole route reverts, and the taker pays its gas. Only the next block's updates are in
-//! the map; the books show no other block.
+//! maker's updates, or a block the update missed) is refused by the door, the whole route reverts,
+//! and the taker pays its gas. In a later block that holds the maker's next update the door pays
+//! that update's price. Only the next block's updates are in the map; the books show no other
+//! block.
 //!
 //! A listing's tip cap reads as on Base, and a stored cap of zero is none.
 //!
@@ -694,14 +714,13 @@
 //! second or the one after, so the doors are asked at the next block under each of those seconds,
 //! and at the block after under each for the listings that carry. A size is sampled at the least
 //! the door answers across them, and a size whose path (custody or route) differs between two of
-//! them is not quoted. A side lives until the head's milliseconds and 450 ms, or 900 ms where it
-//! lives through the block after, less the landing allowance (100 ms by default,
-//! [`EfficientPropFeedBuilder::landing_allowance`]): a route must reach the BAP-710 block door's
-//! builder before it seals the block. A side is served only where 50 ms of that remain, so a poll
-//! serves the next block alone only where it answers within about 300 ms of the head, which is why
-//! the feed polls every 100 ms there by default. Such a side is served until 350 ms after the head,
-//! so a solver taking it at its last moment has the landing allowance, about 100 ms, to reach the
-//! builder before the block seals; no taker's route was measured against it. A
+//! them is not quoted. The last book stands there as on Ethereum: a side is served until 2.1 s past
+//! the next block's milliseconds (the head's and 450 ms), less the landing allowance (100 ms by
+//! default, [`EfficientPropFeedBuilder::landing_allowance`]), and only where 50 ms of that remain.
+//! A route reaches the block its book was read for only where it is at the BAP-710 block door's
+//! builder before that seals it, about 350 ms after the head, which is why the feed polls every
+//! 100 ms there by default; one sent later lands in a later block, on the maker's update there. No
+//! taker's route was measured against it. A
 //! route that misses its block lands without the maker's update and the door refuses it
 //! (`NoWord`): a bundle costs nothing, a public transaction its gas. A node whose latest block is
 //! more than a second and the lag allowance (4 s) behind the poll's start has stalled.
@@ -709,17 +728,16 @@
 //! Both the 450 ms and the host's clock time a side's life, so both are checked. Each poll reads
 //! the head's parent's header beside the head's, and serves nothing where the head's header names
 //! no milliseconds, or its parent, of the hash the head names, is less than 450 ms before it: after
-//! a hard fork that shortens the chain's blocks, the next block would seal before a side timed by
-//! 450 ms ends. A head later than that (a validator that missed its turn) serves as any other. A
-//! side is served until its life's end on the host's clock, so a host clock 100 ms behind the
-//! chain's, the landing allowance, serves a side past its block's seal: a poll whose host clock
+//! a hard fork that shortens the chain's blocks, the next block would seal before the time its
+//! sides were read at. A head later than that (a validator that missed its turn) serves as any
+//! other. A side is served until its life's end on the host's clock, so a host clock behind the
+//! chain's serves it for longer by as much: a poll whose host clock
 //! reads earlier than the head's milliseconds when it ends serves nothing, here and, by the head's
 //! second, on Ethereum. A host clock behind by less than the head's age at the poll's end goes
 //! unseen, so keep the host's clock synchronised. Each condition is warned of once a minute at
 //! most, and its polls count under the outcomes `off_cadence` and `clock_behind` of
-//! `efficient_prop_polls_total`. A host clock ahead of the chain's takes its lead off the 300 ms a
-//! poll has: ahead by 0.3 s, no side good for one block is served, and by less wherever the poll
-//! answers later than what is left. No warning says so, and
+//! `efficient_prop_polls_total`. A host clock ahead of the chain's takes its lead off the 2 s a
+//! last book stands: ahead by about 2.4 s, no side is served. No warning says so, and
 //! `efficient_prop_sides_ending_too_soon_total` rises on every poll.
 //!
 //! tycho-execution runs no deployed `PropAMMExecutor` on BNB Chain, Arbitrum or Robinhood yet
@@ -806,12 +824,14 @@ pub const TIP_CAP_WEI_ATTRIBUTE: &str = "tip_cap_wei";
 
 /// Static attribute holding the first block the book's quotes fill in, big-endian, on a chain
 /// whose makers' updates land in a builder's block (Ethereum and BNB Chain): the block after the
-/// one the book was read at. A swap landing in an earlier block, or sent after the side's
-/// `*_valid_until_ms`, can revert or fill at another price.
+/// node's latest at the poll that published it. A swap landing in an earlier block, or sent after
+/// the side's `*_valid_until_ms`, can revert or fill at another price. So can one from a book that
+/// stands from the block before until its maker's next update is in: that update prices it.
 pub const VALID_FROM_BLOCK_ATTRIBUTE: &str = "valid_from_block";
 
 /// Static attribute holding the Unix time in milliseconds, big-endian, from which the state
-/// refuses the bid (a sale of the base): the end of the last block the side was sampled for, less
+/// refuses the bid (a sale of the base): 6 s past the block the side was read for on Ethereum and
+/// 2.1 s on BNB Chain, or the end of the last block it was sampled for where that is later, less
 /// the landing allowance. Absent where the side quotes for as long as the book is served.
 pub const BID_VALID_UNTIL_MS_ATTRIBUTE: &str = "bid_valid_until_ms";
 

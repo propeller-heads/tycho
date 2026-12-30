@@ -81,6 +81,17 @@ impl Cadence {
         }
     }
 
+    /// How long past the time of the block it was read for a listing's last book stands, in ms: the
+    /// makers' updates for the block after come some time behind the node's new head, and until
+    /// then the listing would quote nothing. Its sides are served for that less the landing
+    /// allowance: by default 5 s past the block on Ethereum and 2 s on BNB Chain.
+    pub(super) fn stands_ms(self) -> u64 {
+        match self {
+            Self::Slots => 6_000,
+            Self::Blocks { .. } => 2_100,
+        }
+    }
+
     /// How long a poll keeps collecting the other URLs' maps after the first map carrying an
     /// entry answers.
     fn merge_window(self) -> Duration {
@@ -442,8 +453,8 @@ impl StateMaps {
     /// else the one right after the head's. `None` where no map names both. A map for any other
     /// block is never used: one at or behind the head is for a block already made, and one further
     /// ahead was made on state the node has not seen. Nor is a map for that block at another slot:
-    /// its doors would be sampled at a time the block does not land at. That poll serves nothing,
-    /// and the next is read as usual.
+    /// its doors would be sampled at a time the block does not land at. That poll asks no door, and
+    /// the next is read as usual.
     #[cfg(test)]
     pub(super) fn for_block_after(self, head: u64, head_time: u64) -> Option<NextBlock> {
         self.for_block_after_in(head, head_time, head_time, Cadence::Slots)
@@ -516,7 +527,7 @@ pub(super) enum NotTaken {
     /// No answer writes its quote word: its maker sent no update for the block.
     NoEntry,
     /// Every answer that writes its quote word stamps a block the next block does not fill: an
-    /// older one, or another.
+    /// older one, or another. None has an entry left unread that may write it.
     Stale,
     /// The head's desk word has the desk stopped: no answer covers any listing of it.
     Stopped,
@@ -535,14 +546,22 @@ pub(super) enum NotTaken {
     /// An answer's entries write a slot the listing owns, or a price contract it needs, with
     /// different values, which does not cover it, and no answer covered it.
     Conflict,
-    /// Every answer with its maker's update has an entry that could not be read whole and may
-    /// write what the listing reads.
+    /// An answer has an entry that could not be read whole and may write what the listing reads,
+    /// and no answer covered it.
     Malformed,
     /// An answer with its maker's update does not write this account, a price contract the
     /// listing reads, and no answer covered it.
     Missing(Address),
     /// Slots of this account it would take are taken from another answer for an earlier listing.
     OtherAnswer(Address),
+}
+
+impl NotTaken {
+    /// Whether the listing's word for the next block is still to come: no answer writes one, or
+    /// only one of another block.
+    pub(super) fn is_awaited(self) -> bool {
+        matches!(self, Self::NoEntry | Self::Stale)
+    }
 }
 
 /// What the listings taken hold of one account, and from which answer.
@@ -759,10 +778,10 @@ impl NextBlock {
             NotTaken::OtherEpoch
         } else if not_held {
             NotTaken::NotHeld
-        } else if stale {
-            NotTaken::Stale
         } else if malformed {
             NotTaken::Malformed
+        } else if stale {
+            NotTaken::Stale
         } else {
             NotTaken::NoEntry
         })
@@ -2815,6 +2834,26 @@ mod tests {
         assert_eq!(served(&first), [Ok(())]);
         assert_eq!(diff_of(&first, DESK), BTreeMap::from([(quote_of(A), word(2, NEXT))]));
         assert_eq!(served(&alone), [Err(NotTaken::Malformed)]);
+    }
+
+    /// An entry left unread may be the maker's word for the next block: beside another answer that
+    /// still writes the last block's, the listing's word is not awaited.
+    #[rstest::rstest]
+    fn an_entry_left_unread_is_not_hidden_by_a_stale_word(
+        #[values(0, 1, 2, 3, 4, 5)] which: usize,
+        #[values(false, true)] first: bool,
+    ) {
+        let stale = writes(&[("a", DESK, &[(quote_of(A), word(1, HEAD))])]);
+        let mut unread = writes(&[]);
+        unread["a"] = malformed_entries().remove(which);
+        let maps = if first { vec![unread, stale.clone()] } else { vec![stale.clone(), unread] };
+
+        let alone = next_block(vec![stale]).take(&[pair(DESK, A, 0, false)]);
+        let beside = next_block(maps).take(&[pair(DESK, A, 0, false)]);
+
+        assert_eq!(served(&alone), [Err(NotTaken::Stale)]);
+        assert_eq!(served(&beside), [Err(NotTaken::Malformed)]);
+        assert!(NotTaken::Stale.is_awaited() && !NotTaken::Malformed.is_awaited());
     }
 
     /// One entry naming the desk contract twice (checksummed and lower case), or one slot twice

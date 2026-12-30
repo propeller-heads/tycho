@@ -62,8 +62,8 @@ const BNB_USD1: Address = address!("8d0D000Ee44948FC98c9B98A4FA4921476f08B0d");
 /// default on Base: ten of its 200 ms blocks.
 const DEFAULT_LANDING_ALLOWANCE: Duration = Duration::from_secs(2);
 
-/// The same on Ethereum: how long before the next block's time a route priced from its book must
-/// be sent to reach a builder of that block.
+/// The same on Ethereum: how long a route priced from a book may take to reach a builder of the
+/// block it is to land in.
 const ETHEREUM_LANDING_ALLOWANCE: Duration = Duration::from_secs(1);
 
 /// The same on BNB Chain, whose blocks come every 450 ms: the BAP-710 block door's builder takes
@@ -75,8 +75,7 @@ const BNB_LANDING_ALLOWANCE: Duration = Duration::from_millis(100);
 /// lives, is left out.
 pub(super) const MIN_SIDE_SERVED_MS: u64 = 200;
 
-/// The same on BNB Chain, where a block lasts 450 ms and a side lives through one or two of them:
-/// 200 ms would leave out most sides a poll finds.
+/// The same on BNB Chain, where a block lasts 450 ms.
 pub(super) const BNB_MIN_SIDE_SERVED_MS: u64 = 50;
 
 /// The most sizes a side may be sampled at.
@@ -89,8 +88,8 @@ const MAX_WORD_LIFE: Duration = Duration::from_secs(30);
 /// quotes move with each post.
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// The same on BNB Chain, where a side quoting for the next block alone is served only by a poll
-/// that ends within about 300 ms of the head, and a head is seen at the first poll after it.
+/// The same on BNB Chain, where a route reaches the next block only within about 350 ms of the
+/// head, and a head is seen at the first poll after it.
 const BNB_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// What the desk list's and the state map's URLs are told of who asks, by default.
@@ -390,16 +389,15 @@ impl EfficientPropFeedBuilder {
     /// side quotes only until that long before its word, or the print it reads, runs out. Two
     /// seconds by default on Base, Arbitrum and Robinhood.
     ///
-    /// On Ethereum a side quotes until its life's last block's time less this, one second by
-    /// default: a shorter allowance quotes a block's book for longer, and leaves a route sent
-    /// after a builder sealed the block to land in a later one, where the maker's next update
-    /// prices it (or none does and it reverts), held only by the route's minimum output; a longer
-    /// one serves each book for less of its slot. On BNB Chain the same, 100 ms by default, before
-    /// the next block's milliseconds (the head's and 450 ms), or the block after's where the
-    /// listing carries: a route must reach the BAP-710 block door's builder before it seals the
-    /// block. One of 400 ms or more serves no listing there that does not carry. A host clock
-    /// running behind the chain's by as much as this serves a side past its
-    /// block's seal (see the module doc of `efficient_prop`, "On BNB Chain").
+    /// On Ethereum a side quotes until 6 s past the time of the block it was read for, or until
+    /// the block after's where its listing carries, less this, one second by default. Past that
+    /// block it is the maker's last price and size, which stand until the next is in: a route sent
+    /// then lands in a later block, where the maker's next update prices it (or none does and it
+    /// reverts), held only by the route's minimum output. A longer allowance serves each book for
+    /// less of that. On BNB Chain the same, 2.1 s past the next block's milliseconds (the head's
+    /// and 450 ms) less 100 ms by default. An allowance of about 2.5 s or more serves no listing
+    /// there. A host clock running behind the chain's serves a side for longer by as much (see the
+    /// module doc of `efficient_prop`, "On BNB Chain").
     pub fn landing_allowance(mut self, landing_allowance: Duration) -> Self {
         self.landing_allowance = Some(landing_allowance);
         self
@@ -414,9 +412,10 @@ impl EfficientPropFeedBuilder {
     /// one. This is not a fallback list: for each listing, the feed picks the answer carrying its
     /// maker's newest quote (whichever URL gave it) among those that write the listing for that
     /// block and also write the price contract it reads; URL order settles only a tie between
-    /// equal-age quotes. On BNB Chain a map names its block (`blockNumber`) and no slot, and until
-    /// a URL answers one the feed serves nothing there. A URL may carry a key, in its query or its
-    /// userinfo; it is never logged, nor is any part of it.
+    /// equal-age quotes. On BNB Chain a map names its block (`blockNumber`) and no slot. Until a
+    /// URL answers one for that block, only the last books that stand are served, on both chains. A
+    /// URL may carry a key, in its query or its userinfo; it is never logged, nor is any part of
+    /// it.
     ///
     /// Each URL must be https, or http to a loopback host (a local proxy), and a redirect it
     /// answers is not followed: it is a failed read.
@@ -871,14 +870,14 @@ impl HttpSource for EfficientPropBookSource {
     /// the wall clock, at the poll's start (at
     /// the read's first request, before any door is asked) or at its end: a load-balanced or
     /// lagging node would otherwise roll the books back or publish quotes of replaced words. On
-    /// Ethereum, where a poll with no map for the next block serves nothing without failing, a
-    /// node whose latest block is more than two slots and that lag behind the poll's start fails
-    /// it too, so a stalled node is warned of rather than silent. Doors whose sides quoted nothing
-    /// are left out, so a poll where no listing fills publishes no book; so does a front with no
-    /// door open yet. A poll that has never read the desk list and has no caller-approved desk
-    /// fails ([`ApprovedDesks::wants_a_list`]); once a list has been taken, expiry publishes an
-    /// empty snapshot (or the caller's desks the list kept) with a warning rather than failing. The
-    /// read samples the doors for the books' whole life,
+    /// Ethereum, where a poll with no map for the next block serves the last books that stand, or
+    /// nothing, without failing, a node whose latest block is more than two slots and that lag
+    /// behind the poll's start fails it too, so a stalled node is warned of rather than silent.
+    /// Doors whose sides quoted nothing are left out, so a poll where no listing fills publishes no
+    /// book; so does a front with no door open yet. A poll that has never read the desk list and
+    /// has no caller-approved desk fails ([`ApprovedDesks::wants_a_list`]); once a list has been
+    /// taken, expiry publishes an empty snapshot (or the caller's desks the list kept) with a
+    /// warning rather than failing. The read samples the doors for the books' whole life,
     /// [`Self::hold_ms`] from the poll's start; a poll that ends too late for its books to be
     /// served and land within it fails.
     async fn fetch(&self) -> Result<BookSnapshot<ReceivedAt>, FeedError> {
@@ -933,6 +932,7 @@ impl EfficientPropBookSource {
             read.doors.clear();
             read.outcome = PollOutcome::ClockBehind;
         }
+        self.reader.publishes(&read.doors);
         if !read.block_lives &&
             now_ms
                 .saturating_add(read.lead_ms)
@@ -1055,8 +1055,8 @@ impl EfficientPropBookAssembler {
                 );
             }
             let number = |number: u64| Bytes::from(U256::from(number).to_be_bytes_trimmed_vec());
-            // On a builder chain the read's block is the one its quotes were sampled for: the
-            // block after the node's latest.
+            // On a builder chain the read's block is the one after the node's latest, which its
+            // quotes were sampled for, or a last book's for one before it.
             if read.block_lives {
                 book.component
                     .static_attributes
@@ -1235,7 +1235,7 @@ impl EfficientPropBookAssembler {
             )
             .with_held(bid_held, ask_held)
             .with_deadlines(bid_until, ask_until)
-            .with_priced_block(read.priced.clone()),
+            .with_priced_block(door.priced.clone()),
         )
     }
 }
@@ -5504,6 +5504,10 @@ mod tests {
         /// The wall clock of the tests: six seconds before the next block.
         const NOW_MS: u64 = (ETHEREUM_NEXT_TIME - 6) * 1000;
 
+        /// When a side read for the next block alone stops quoting, by default: 5 s past that
+        /// block.
+        const NEXT_UNTIL_MS: u64 = ETHEREUM_NEXT_TIME * 1000 + 1 + 5_000;
+
         /// The next block's map: for the block after the fake node's latest, its quote contracts'
         /// entries.
         fn next_map(desks: &[(u32, bool)]) -> serde_json::Value {
@@ -5619,10 +5623,10 @@ mod tests {
         }
 
         /// A maker's update for the next block makes its listing quotable: the book quotes the
-        /// door's own answers in that block, both ways, and each side quotes until that block's
-        /// time less the landing allowance, a second on Ethereum by default. The node never reads
-        /// BaseTime, and asks no door without the next block's number, time and state map (the
-        /// fake node asserts both).
+        /// door's own answers in that block, both ways, and each side quotes until 6 s past that
+        /// block's time less the landing allowance, a second on Ethereum by default. The node never
+        /// reads BaseTime, and asks no door without the next block's number, time and state map
+        /// (the fake node asserts both).
         #[tokio::test]
         async fn the_next_blocks_state_map_makes_a_listing_quotable() {
             let listing = FakeListing::ethereum(1);
@@ -5638,7 +5642,7 @@ mod tests {
             assert!(!bid.is_empty() && !ask.is_empty());
             assert_eq!(bid, door_quotes(&listing, &bid, true, ETHEREUM_NEXT_TIME));
             assert_eq!(ask, door_quotes(&listing, &ask, false, ETHEREUM_NEXT_TIME));
-            let deadline = ETHEREUM_NEXT_TIME * 1000 + 1 - 1000;
+            let deadline = NEXT_UNTIL_MS;
             for direction in [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase] {
                 assert_eq!(
                     state
@@ -6091,7 +6095,7 @@ mod tests {
                         .side_until(SwapDirection::BaseToQuote)
                         .unwrap()
                         .unix_ms,
-                    ETHEREUM_NEXT_TIME * 1000 + 1 - 1000
+                    NEXT_UNTIL_MS
                 );
             }
         }
@@ -6164,7 +6168,8 @@ mod tests {
         /// Where the listing and the maker's word both carry, the word fills in the block after
         /// too: each side is sampled there under the same map, quotes the least of the two
         /// blocks, and quotes until the later block's time less the allowance. Where the word does
-        /// not carry, or the listing's fence is NONE, the side lives through the next block only.
+        /// not carry, or the listing's fence is NONE, the side is read for the next block only, and
+        /// quotes until 5 s past it.
         #[rstest]
         #[case::both_carry(true, true, FENCE_WORD, true)]
         #[case::the_word_does_not(true, false, FENCE_WORD, false)]
@@ -6198,7 +6203,7 @@ mod tests {
                     .side_until(SwapDirection::BaseToQuote)
                     .unwrap()
                     .unix_ms,
-                last * 1000 + 1 - 1000
+                if lives_on { last * 1000 + 1 - 1000 } else { NEXT_UNTIL_MS }
             );
         }
 
@@ -7859,7 +7864,7 @@ mod tests {
                     .side_until(SwapDirection::BaseToQuote)
                     .unwrap()
                     .unix_ms,
-                ETHEREUM_NEXT_TIME * 1000 + 1 - 1000
+                NEXT_UNTIL_MS
             );
         }
 
@@ -8035,7 +8040,8 @@ mod tests {
         }
 
         /// Of two URLs' maps for the next block, only the one at the slot right after the node's
-        /// latest block's is read, whichever URL answers it: the book lives until that block.
+        /// latest block's is read, whichever URL answers it: the book's life counts from that
+        /// block.
         #[rstest]
         #[case::late_first(true)]
         #[case::late_last(false)]
@@ -8053,7 +8059,7 @@ mod tests {
                     .side_until(SwapDirection::BaseToQuote)
                     .unwrap()
                     .unix_ms,
-                ETHEREUM_NEXT_TIME * 1000 + 1 - 1000
+                NEXT_UNTIL_MS
             );
         }
 
@@ -8072,10 +8078,11 @@ mod tests {
         }
 
         /// A state URL already on the block after the next (ahead of the node) once a poll has
-        /// served the next block: that poll serves nothing and does not fail, so the feed does not
-        /// back off, and the next poll, answered the next block's map, serves again.
+        /// served the next block: that poll samples nothing and does not fail, so the feed does not
+        /// back off. The listing's last book stands in it, and the next poll, answered the next
+        /// block's map again, serves what the first sampled.
         #[tokio::test]
-        async fn a_state_url_ahead_of_the_node_serves_nothing_and_the_next_poll_serves() {
+        async fn a_state_url_ahead_of_the_node_samples_nothing_and_the_next_poll_serves() {
             let listing = FakeListing::ethereum(1);
             let node = FakeNode::ethereum(vec![listing.clone()])
                 .spawn()
@@ -8095,13 +8102,11 @@ mod tests {
             .await;
             let source = ethereum_source(&node.url(), vec![server.url()], NOW_MS);
 
-            let first = source.fetch().await.unwrap();
-            let second = source.fetch().await.unwrap();
-            let third = source.fetch().await.unwrap();
-
-            assert_eq!(first.books.len(), 1);
-            assert!(second.books.is_empty());
-            assert_eq!(third.books.len(), 1);
+            for polled in [PollOutcome::Sampled, PollOutcome::NoStateMap, PollOutcome::Reused] {
+                let (snapshot, outcome) = source.poll().await.unwrap();
+                assert_eq!(outcome, polled);
+                assert_eq!(snapshot.books.len(), 1);
+            }
         }
 
         /// A load-balanced pair of nodes, one a block behind the other, after a served poll: the
@@ -8560,7 +8565,7 @@ mod tests {
 
         /// The carry falls back: where the listing and its word carry but the door refuses every
         /// size in the block after (the word's life ends before it), the side keeps the next
-        /// block's samples and quotes until that block alone.
+        /// block's samples and quotes until 5 s past that block.
         #[tokio::test]
         async fn a_carried_block_refusing_every_size_keeps_the_next_blocks_book() {
             let listing = FakeListing { carry: true, life_s: 11, ..FakeListing::ethereum(1) };
@@ -8579,7 +8584,7 @@ mod tests {
                         .side_until(direction)
                         .unwrap()
                         .unix_ms,
-                    ETHEREUM_NEXT_TIME * 1000 + 1 - 1000
+                    NEXT_UNTIL_MS
                 );
             }
         }
@@ -9562,14 +9567,14 @@ mod tests {
 
         /// The feed counts what it does, through the `metrics` facade: each poll by how it ended,
         /// each listing whose door a poll's read holds, each listing it leaves out, by reason,
-        /// and how old the node's answer was. Three polls here: one samples, one finds nothing
-        /// changed, and one finds no state map for the next block (the node has moved on a
-        /// block). Each of the first two holds three doors, finds no update for the fourth
-        /// listing, no door open for the fifth, which the state answer covers, and no token of
-        /// the feed's for the seventh; all three leave out the sixth, bound to a desk not approved
-        /// since an approved one held it, in their first request. The third poll's block is ahead
-        /// of the wall clock, and its age is recorded as zero. Every outcome and reason is
-        /// registered at zero from the build.
+        /// and how old the node's answer was. Four polls here: one samples, one finds nothing
+        /// changed, one finds no state map for the next block (the node has moved on a block),
+        /// where the three books stand, and one finds that block ahead of the wall clock, serves
+        /// nothing and records its age as zero. Each of the first two holds three doors, finds no
+        /// update for the fourth listing, no door open for the fifth, which the state answer
+        /// covers, and no token of the feed's for the seventh; all four leave out the sixth, bound
+        /// to a desk not approved since an approved one held it, in their first request. Every
+        /// outcome and reason is registered at zero from the build.
         #[test]
         fn the_feed_counts_its_polls_its_listings_and_its_answers_age() {
             use metrics_util::{
@@ -9625,9 +9630,12 @@ mod tests {
                         node.timestamp += SLOT_SECS;
                         node.head_hash = Some(B256::repeat_byte(0xb2));
                     }
-                    assert!(published(&polled.source)
-                        .await
-                        .is_empty());
+                    for (now_ms, books) in [(ETHEREUM_NEXT_TIME * 1000 + 2_000, 3), (NOW_MS, 0)] {
+                        polled
+                            .now_ms
+                            .store(now_ms, Ordering::SeqCst);
+                        assert_eq!(published(&polled.source).await.len(), books);
+                    }
                 });
             });
 
@@ -9654,7 +9662,12 @@ mod tests {
                     other => panic!("{name} {label:?} is not a counter recorded: {other:?}"),
                 }
             };
-            let ended = [PollOutcome::Sampled, PollOutcome::Reused, PollOutcome::NoStateMap];
+            let ended = [
+                PollOutcome::Sampled,
+                PollOutcome::Reused,
+                PollOutcome::NoStateMap,
+                PollOutcome::ClockBehind,
+            ];
             for outcome in PollOutcome::iter() {
                 let polls = u64::from(ended.contains(&outcome));
                 let outcome = <&'static str>::from(outcome);
@@ -9662,7 +9675,7 @@ mod tests {
             }
             assert_eq!(counter(LISTINGS_COVERED, None), 6);
             let left_out = [
-                (NotCovered::DeskNotApproved, 3),
+                (NotCovered::DeskNotApproved, 4),
                 (NotCovered::UnknownToken, 2),
                 (NotCovered::NoEntry, 2),
                 (NotCovered::NotOpened, 2),
@@ -9679,8 +9692,8 @@ mod tests {
                     "{reason}"
                 );
             }
-            // The wall clock stands six seconds before the next block: six after the node's
-            // latest on the first two polls, and six before it once the node has moved on, which
+            // The wall clock stands six seconds after the node's latest block on the first two
+            // polls, two after its next one on the third, and six before that on the fourth, which
             // is recorded as zero.
             let ages = &recorded[&(MetricKind::Histogram, ANSWER_AGE.to_string(), Vec::new())];
             let DebugValue::Histogram(ages) = ages else {
@@ -9690,7 +9703,539 @@ mod tests {
                 .iter()
                 .map(|age| age.into_inner())
                 .collect();
-            assert_eq!(ages, [6.0, 6.0, 0.0]);
+            assert_eq!(ages, [6.0, 6.0, 2.0, 0.0]);
+        }
+
+        /// A listing's last book, from the block it was read for to its maker's next word.
+        mod last_books {
+            use super::*;
+            use crate::pamm::protocols::efficient_prop::desks::ApprovedDesks;
+
+            /// A source on `chain` whose first poll found the words of listings 1, 2 and 4 of
+            /// [`reuse_fixture`] for the next block, what that poll published, and that block's
+            /// time, ms.
+            async fn sampled(chain: Chain) -> (Polled, BTreeMap<String, Published>, u64) {
+                let (listings, mut map) = reuse_fixture();
+                if chain == Chain::Ethereum {
+                    let polled = Polled::new(FakeNode::ethereum(listings), map).await;
+                    let books = published(&polled.source).await;
+                    return (polled, books, ETHEREUM_NEXT_TIME * 1000);
+                }
+                map.as_object_mut()
+                    .unwrap()
+                    .remove("slot");
+                let mut polled = Polled::new(FakeNode::bnb(listings), map).await;
+                let head_ms = ETHEREUM_NEXT_TIME * 1000 + BNB_HEAD_SUB_MS;
+                polled
+                    .now_ms
+                    .store(head_ms + 50, Ordering::SeqCst);
+                let config = BookFeedConfig { chain, ..book_config() };
+                let builder = next_block_builder(config, &polled.urls.0, [polled.urls.1.clone()]);
+                polled.source = source_at(builder, 0);
+                let now_ms = Arc::clone(&polled.now_ms);
+                polled.source.clock = Arc::new(move || now_ms.load(Ordering::SeqCst));
+                let books = published(&polled.source).await;
+                (polled, books, head_ms + 450)
+            }
+
+            /// `blocks` more blocks made, the wall clock at `now_ms`, and no maker's word for the
+            /// one after them come: the state URL still answers the map it did.
+            fn made(polled: &Polled, blocks: u64, now_ms: u64) {
+                let mut node = polled.node.lock().unwrap();
+                node.block += blocks;
+                let number = node.block.to_be_bytes();
+                if let Some(hash) = &mut node.head_hash {
+                    hash[..8].copy_from_slice(&number);
+                }
+                match node.head_ms.map(|ms| ms + blocks * 450) {
+                    Some(ms) => {
+                        node.head_ms = Some(ms);
+                        node.timestamp = ms / 1000;
+                    }
+                    None => node.timestamp += blocks * SLOT_SECS,
+                }
+                // The words that landed in them are their listings' at the head.
+                for listing in &mut node.listings {
+                    listing.maker_ms += 1;
+                }
+                polled
+                    .now_ms
+                    .store(now_ms, Ordering::SeqCst);
+            }
+
+            /// What each book of `books` quotes and until when: all but the block its component
+            /// names.
+            fn quotes(
+                books: &BTreeMap<String, Published>,
+            ) -> Vec<(&String, &EfficientPropState, &[Option<u64>; 2])> {
+                books
+                    .iter()
+                    .map(|(id, (_, state, until))| (id, state, until))
+                    .collect()
+            }
+
+            /// The listings, by id, that `books` holds.
+            fn listed(books: &BTreeMap<String, Published>) -> Vec<u32> {
+                [1, 2, 3, 4]
+                    .into_iter()
+                    .filter(|&listing| books.contains_key(&id(listing).to_string()))
+                    .collect()
+            }
+
+            /// Once a block is made, and until the makers' words for the one after are in, each
+            /// listing's last book stands: the same quotes, priced for the block just made, under
+            /// the same deadlines, 5 s past that block on Ethereum and 2 s on BNB Chain. No door is
+            /// asked for it. Its component names the next block a route can land in. The first poll
+            /// at the new head sends the two requests of any, and the next sends one. Before, no
+            /// listing was quoted in that gap.
+            #[rstest]
+            #[case::ethereum(Chain::Ethereum, 5_001, MIN_SIDE_SERVED_MS)]
+            #[case::bnb_chain(Chain::Bsc, 2_001, BNB_MIN_SIDE_SERVED_MS)]
+            #[tokio::test]
+            async fn a_last_book_stands_until_the_makers_next_word(
+                #[case] chain: Chain,
+                #[case] stands_ms: u64,
+                #[case] least_ms: u64,
+            ) {
+                let (polled, books, made_ms) = sampled(chain).await;
+                assert_eq!(listed(&books), [1, 2, 4]);
+                for (.., until) in books.values() {
+                    assert_eq!(*until, [Some(made_ms + stands_ms); 2]);
+                }
+                let asked = polled.door_quotes();
+
+                made(&polled, 1, made_ms + 300);
+                for sent in [2, 1] {
+                    let before = polled._servers.0.request_count();
+                    let stand = published(&polled.source).await;
+                    assert_eq!(quotes(&stand), quotes(&books));
+                    let next =
+                        Bytes::from(U256::from(ETHEREUM_BLOCK + 2).to_be_bytes_trimmed_vec());
+                    for (component, ..) in stand.values() {
+                        assert_eq!(component.static_attributes[VALID_FROM_BLOCK_ATTRIBUTE], next);
+                    }
+                    assert_eq!(polled._servers.0.request_count() - before, sent);
+                }
+                for (left_ms, stand) in [(least_ms, vec![1, 2, 4]), (least_ms - 1, vec![])] {
+                    polled
+                        .now_ms
+                        .store(made_ms + stands_ms - left_ms, Ordering::SeqCst);
+                    assert_eq!(
+                        listed(&published(&polled.source).await),
+                        stand,
+                        "{left_ms} ms left"
+                    );
+                }
+                assert_eq!(polled.door_quotes(), asked, "a door asked for a book that stands");
+            }
+
+            /// A listing whose word fills in the block after too is served until a second before
+            /// that block while its word is in the maps. Its last book stands no longer than any
+            /// other.
+            #[tokio::test]
+            async fn a_last_book_whose_word_carries_stands_no_longer() {
+                let listings = vec![
+                    FakeListing { carry: true, ..FakeListing::ethereum(1) },
+                    FakeListing::ethereum(2),
+                ];
+                let map = next_map(&[(1, true), (2, false)]);
+                let polled = Polled::new(FakeNode::ethereum(listings), map).await;
+                let made_ms = ETHEREUM_NEXT_TIME * 1000;
+                for (blocks, ends_ms) in [(0, [11_001, 5_001]), (1, [5_001; 2]), (0, [5_001; 2])] {
+                    if blocks > 0 {
+                        made(&polled, blocks, made_ms + 300);
+                    }
+                    let books = published(&polled.source).await;
+                    for (listing, ends_ms) in [1, 2].into_iter().zip(ends_ms) {
+                        assert_eq!(books[&id(listing).to_string()].2, [Some(made_ms + ends_ms); 2]);
+                    }
+                }
+            }
+
+            /// A node that names no block by its hash is asked the desks' words for it by number.
+            #[tokio::test]
+            async fn a_last_book_stands_on_a_node_naming_no_hash_too() {
+                let (listings, map) = reuse_fixture();
+                let node = FakeNode { head_hash: None, ..FakeNode::ethereum(listings) };
+                let polled = Polled::new(node, map).await;
+                let books = published(&polled.source).await;
+
+                {
+                    let mut node = polled.node.lock().unwrap();
+                    node.block += 1;
+                    node.timestamp += SLOT_SECS;
+                }
+                polled
+                    .now_ms
+                    .store(ETHEREUM_NEXT_TIME * 1000 + 300, Ordering::SeqCst);
+                assert_eq!(quotes(&published(&polled.source).await), quotes(&books));
+
+                polled
+                    .node
+                    .lock()
+                    .unwrap()
+                    .desk_heads
+                    .insert(1, (0, true));
+                assert_eq!(listed(&published(&polled.source).await), [2, 4]);
+            }
+
+            /// A last book goes in the first poll whose head shows its listing refused by the
+            /// front, or bound or set otherwise, or its desk stopped or at another epoch, within
+            /// its seconds too: here the block just made is replaced by another that holds the
+            /// change. The other listings' books stand.
+            #[rstest]
+            #[case::its_desk_stopped(|node: &mut FakeNode| {
+                node.desk_heads.insert(1, (0, true));
+            })]
+            #[case::its_desk_at_another_epoch(|node: &mut FakeNode| {
+                node.desk_heads.insert(1, (1, false));
+            })]
+            #[case::refused_by_its_controls(|node: &mut FakeNode| node.listings[0].dark = 1 << 1)]
+            #[case::frozen(|node: &mut FakeNode| node.listings[0].dark = 1 << 2)]
+            #[case::paused_by_its_maker(|node: &mut FakeNode| node.listings[0].dark = 1 << 3)]
+            #[case::retired(|node: &mut FakeNode| node.listings[0].retired = true)]
+            #[case::another_tip_cap(|node: &mut FakeNode| node.listings[0].tip_cap = 2 | (8 << 12))]
+            #[case::another_pool(|node: &mut FakeNode| node.listings[0].pool = own_pool(9))]
+            #[case::another_confidence_factor(|node: &mut FakeNode| node.listings[0].conf_mul = 3)]
+            #[tokio::test]
+            async fn a_last_book_ends_with_what_the_head_shows(#[case] changed: fn(&mut FakeNode)) {
+                let (polled, _, made_ms) = sampled(Chain::Ethereum).await;
+                made(&polled, 1, made_ms + 300);
+                assert_eq!(listed(&published(&polled.source).await), [1, 2, 4]);
+
+                {
+                    let mut node = polled.node.lock().unwrap();
+                    changed(&mut node);
+                    node.head_hash = Some(B256::repeat_byte(0xb7));
+                }
+
+                assert_eq!(listed(&published(&polled.source).await), [2, 4]);
+            }
+
+            /// So do all of them where the front runs another implementation.
+            #[tokio::test]
+            async fn a_last_book_ends_with_its_fronts_implementation() {
+                let (polled, _, made_ms) = sampled(Chain::Ethereum).await;
+                made(&polled, 1, made_ms + 300);
+                {
+                    let mut node = polled.node.lock().unwrap();
+                    node.implementation = OTHER_IMPLEMENTATION;
+                    node.pinned_implementation = OTHER_IMPLEMENTATION;
+                }
+
+                assert!(published(&polled.source)
+                    .await
+                    .is_empty());
+            }
+
+            /// So do they all on a host's clock that reads earlier than the head, map or none, on a
+            /// node that names its head's hash and on one that does not.
+            #[rstest]
+            #[tokio::test]
+            async fn a_last_book_ends_with_a_clock_behind_the_chain(
+                #[values(Chain::Ethereum, Chain::Bsc)] chain: Chain,
+                #[values(true, false)] names_its_hash: bool,
+            ) {
+                let (polled, _, made_ms) = sampled(chain).await;
+                if !names_its_hash {
+                    polled.node.lock().unwrap().head_hash = None;
+                }
+
+                made(&polled, 1, made_ms - 1);
+                assert!(published(&polled.source)
+                    .await
+                    .is_empty());
+                made(&polled, 0, made_ms);
+                assert!(published(&polled.source)
+                    .await
+                    .is_empty());
+            }
+
+            /// So do they all in a poll that serves nothing for another reason: on BNB Chain, at a
+            /// head less than 450 ms after its parent.
+            #[tokio::test]
+            async fn a_last_book_ends_at_a_head_off_the_chains_cadence() {
+                let (polled, _, made_ms) = sampled(Chain::Bsc).await;
+                let mut next = reuse_map(ETHEREUM_BLOCK + 2, ETHEREUM_SLOT);
+                let entries = next.as_object_mut().unwrap();
+                entries.remove("slot");
+                entries.remove("desk-1");
+                *polled.map.lock().unwrap() = next;
+
+                for (spacing_ms, after_ms) in [(400, 50), (450, 500)] {
+                    made(&polled, 1, made_ms + after_ms);
+                    polled
+                        .node
+                        .lock()
+                        .unwrap()
+                        .head_spacing_ms = Some(spacing_ms);
+                    assert!(published(&polled.source)
+                        .await
+                        .is_empty());
+                }
+            }
+
+            /// So does a book of a desk that the approved list drops, at the same head.
+            #[tokio::test]
+            async fn a_last_book_ends_with_its_desks_approval() {
+                let (mut polled, _, made_ms) = sampled(Chain::Ethereum).await;
+                made(&polled, 1, made_ms + 300);
+                assert_eq!(listed(&published(&polled.source).await), [1, 2, 4]);
+
+                polled.source.reader.desks = ApprovedDesks::new(
+                    BTreeSet::from([desk_cell(2), desk_cell(4)]),
+                    None,
+                    Chain::Ethereum.id(),
+                    Duration::from_secs(60),
+                    Duration::from_secs(5),
+                    "test",
+                )
+                .unwrap();
+
+                assert_eq!(listed(&published(&polled.source).await), [2, 4]);
+            }
+
+            /// On BNB Chain blocks go on being made while a book stands, one or several between two
+            /// polls: it stands at each, and goes at the one that stops its desk.
+            #[tokio::test]
+            async fn a_last_book_stands_through_later_blocks_until_one_stops_its_desk() {
+                let (polled, books, made_ms) = sampled(Chain::Bsc).await;
+
+                made(&polled, 1, made_ms + 50);
+                assert_eq!(quotes(&published(&polled.source).await), quotes(&books));
+                made(&polled, 2, made_ms + 950);
+                assert_eq!(quotes(&published(&polled.source).await), quotes(&books));
+
+                made(&polled, 1, made_ms + 1_400);
+                polled
+                    .node
+                    .lock()
+                    .unwrap()
+                    .desk_heads
+                    .insert(1, (0, true));
+                assert_eq!(listed(&published(&polled.source).await), [2, 4]);
+                made(&polled, 1, made_ms + 1_850);
+                assert_eq!(listed(&published(&polled.source).await), [2, 4]);
+            }
+
+            /// A head that skips the block a book was read for ends nothing on BNB Chain, whose
+            /// blocks come every 450 ms, and shows none on Ethereum, where the block after it comes
+            /// 12 s later.
+            #[rstest]
+            #[case::ethereum(Chain::Ethereum, SLOT_SECS * 1000, vec![])]
+            #[case::bnb_chain(Chain::Bsc, 450, vec![1, 2, 4])]
+            #[tokio::test]
+            async fn a_head_that_skips_a_block_ends_a_last_book_by_its_age_alone(
+                #[case] chain: Chain,
+                #[case] later_ms: u64,
+                #[case] stand: Vec<u32>,
+            ) {
+                let (polled, _, made_ms) = sampled(chain).await;
+
+                made(&polled, 2, made_ms + later_ms + 100);
+
+                assert_eq!(listed(&published(&polled.source).await), stand);
+            }
+
+            /// A last book stands from its block's time on, though no block comes in that slot, or
+            /// from a map for the block after it, which shows it made ahead of the head: in a
+            /// record of 100 blocks a `/state` endpoint named the next one at each, before any
+            /// maker's word for it was in. A poll before either whose maps no longer hold its
+            /// maker's word ends it for good.
+            #[rstest]
+            #[case::at_its_blocks_time(0, ETHEREUM_BLOCK, true)]
+            #[case::before_it(1, ETHEREUM_BLOCK, false)]
+            #[case::before_it_beside_a_map_for_the_block_after(1, ETHEREUM_BLOCK + 2, true)]
+            #[tokio::test]
+            async fn a_last_book_stands_once_its_block_is_made(
+                #[case] before_ms: u64,
+                #[case] map_of: u64,
+                #[case] stands: bool,
+            ) {
+                let (polled, books, made_ms) = sampled(Chain::Ethereum).await;
+                let slot = ETHEREUM_SLOT + map_of - ETHEREUM_BLOCK - 1;
+                *polled.map.lock().unwrap() = reuse_map(map_of, slot);
+
+                for now_ms in [made_ms - before_ms, made_ms + 300] {
+                    polled
+                        .now_ms
+                        .store(now_ms, Ordering::SeqCst);
+                    let stand = published(&polled.source).await;
+                    assert_eq!(stand.is_empty(), !stands, "at {now_ms}");
+                    assert!(!stands || quotes(&stand) == quotes(&books));
+                }
+            }
+
+            /// A poll that fails publishes nothing and ends nothing: the last books stand in the
+            /// next.
+            #[tokio::test]
+            async fn a_last_book_outlives_a_poll_that_fails() {
+                let (polled, books, made_ms) = sampled(Chain::Ethereum).await;
+
+                made(&polled, 1, made_ms + 60_000);
+                assert!(polled.source.fetch().await.is_err());
+                made(&polled, 0, made_ms + 300);
+
+                assert_eq!(quotes(&published(&polled.source).await), quotes(&books));
+            }
+
+            /// A last book whose maker's word alone went from the map ends for good: the maker
+            /// withdrew it. So it does once its block's time has come, while the node does not show
+            /// that block and the map is still for it.
+            #[rstest]
+            #[tokio::test]
+            async fn a_last_book_of_a_withdrawn_word_does_not_stand(
+                #[values(Chain::Ethereum, Chain::Bsc)] chain: Chain,
+                #[values(None, Some(0), Some(300))] past_its_time_ms: Option<u64>,
+            ) {
+                let (polled, _, made_ms) = sampled(chain).await;
+                if let Some(past_ms) = past_its_time_ms {
+                    polled
+                        .now_ms
+                        .store(made_ms + past_ms, Ordering::SeqCst);
+                }
+                polled
+                    .map
+                    .lock()
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("desk-1");
+
+                assert_eq!(listed(&published(&polled.source).await), [2, 4]);
+                made(&polled, 1, made_ms + 300);
+                assert_eq!(listed(&published(&polled.source).await), [2, 4]);
+            }
+
+            /// Nor does it beside another state URL's map for the block after, which shows its
+            /// block made ahead of the node.
+            #[tokio::test]
+            async fn a_later_map_does_not_hide_a_withdrawn_word() {
+                let (mut polled, ..) = sampled(Chain::Ethereum).await;
+                let later = reuse_map(ETHEREUM_BLOCK + 2, ETHEREUM_SLOT + 1);
+                let later = spawn_shared_state_server(Arc::new(Mutex::new(later))).await;
+                polled.source = ethereum_source(
+                    &polled.urls.0,
+                    vec![polled.urls.1.clone(), later.url()],
+                    NOW_MS,
+                );
+
+                assert_eq!(listed(&published(&polled.source).await), [1, 2, 4]);
+                polled
+                    .map
+                    .lock()
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("desk-1");
+                assert_eq!(listed(&published(&polled.source).await), [2, 4]);
+            }
+
+            /// Each listing's book stands by itself: one whose maker's word is not in yet keeps its
+            /// last beside the others' new ones, and takes its new one with that word. A listing
+            /// whose word is in keeps no last book, though its new one cannot be read: here its
+            /// pool's code is of a version the feed does not know. Nor does the last one come back
+            /// once that word is gone from the map.
+            #[tokio::test]
+            async fn a_last_book_ends_with_its_makers_next_word() {
+                let (polled, books, made_ms) = sampled(Chain::Ethereum).await;
+                let first = id(1).to_string();
+                head_moves_on(&polled, 1);
+                polled
+                    .now_ms
+                    .store(made_ms + 300, Ordering::SeqCst);
+                let whole = polled.map.lock().unwrap().clone();
+                polled
+                    .map
+                    .lock()
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("desk-1");
+
+                let some = published(&polled.source).await;
+                assert_eq!(listed(&some), [1, 2, 4]);
+                for (listing, (_, state, until)) in &some {
+                    let (_, last, last_until) = &books[listing];
+                    let slots = u64::from(*listing != first);
+                    assert_eq!(
+                        *until,
+                        last_until.map(|until| until.map(|until| until + slots * SLOT_SECS * 1000))
+                    );
+                    let priced = |state: &EfficientPropState| state.priced_block().unwrap().number;
+                    assert_eq!(priced(state), priced(last) + slots);
+                }
+
+                *polled.map.lock().unwrap() = whole.clone();
+                let all = published(&polled.source).await;
+                assert_eq!(all[&first].2, some[&id(2).to_string()].2);
+
+                head_moves_on(&polled, 1);
+                polled
+                    .now_ms
+                    .store(made_ms + SLOT_SECS * 1000 + 300, Ordering::SeqCst);
+                polled.node.lock().unwrap().listings[0].pool_code_version = Some(6);
+                assert_eq!(listed(&published(&polled.source).await), [2, 4]);
+                polled
+                    .map
+                    .lock()
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("desk-1");
+                assert_eq!(listed(&published(&polled.source).await), [2, 4]);
+            }
+
+            /// Any word for the next block ends a last book, though it is not taken: written under
+            /// another desk epoch, beside a write of the desk's own word (a stop landing in that
+            /// block), or carried from the block just made, which doesn't hold it. The book doesn't
+            /// come back once that word is gone. A word of the block just made that doesn't carry
+            /// is no such word: its maker's next is still to come.
+            #[rstest]
+            #[case::under_another_epoch(ETHEREUM_BLOCK + 2, 1, None, false, false)]
+            #[case::beside_a_stop(ETHEREUM_BLOCK + 2, 0, Some(1), false, false)]
+            #[case::carried_and_not_held(ETHEREUM_BLOCK + 1, 0, None, true, false)]
+            #[case::of_the_block_just_made(ETHEREUM_BLOCK + 1, 0, None, false, true)]
+            #[tokio::test]
+            async fn a_last_book_ends_with_a_next_word_that_is_not_taken(
+                #[case] stamp: u64,
+                #[case] epoch: u32,
+                #[case] desk_slot: Option<u64>,
+                #[case] carry: bool,
+                #[case] stands: bool,
+            ) {
+                let (mut listings, _) = reuse_fixture();
+                listings[0].carry = carry;
+                let mut map = reuse_map(ETHEREUM_BLOCK + 1, ETHEREUM_SLOT);
+                let quote = U256::from(QUOTE_BASE);
+                let word = quote_word(ETHEREUM_BLOCK + 1, 0, carry, false);
+                map = written(map, "desk-1", desk_cell(1), quote, word);
+                let polled = Polled::new(FakeNode::ethereum(listings), map).await;
+                assert_eq!(listed(&published(&polled.source).await), [1, 2, 4]);
+                head_moves_on(&polled, 1);
+                polled
+                    .now_ms
+                    .store(ETHEREUM_NEXT_TIME * 1000 + 300, Ordering::SeqCst);
+
+                let next = polled.map.lock().unwrap().clone();
+                let word = quote_word(stamp, epoch, carry, false);
+                let mut refused = written(next.clone(), "desk-1", desk_cell(1), quote, word);
+                if let Some(slot) = desk_slot {
+                    let stop = B256::repeat_byte(9);
+                    refused = written(refused, "desk-1", desk_cell(1), U256::from(slot), stop);
+                }
+                *polled.map.lock().unwrap() = refused;
+                let stand = if stands { vec![1, 2, 4] } else { vec![2, 4] };
+                assert_eq!(listed(&published(&polled.source).await), stand);
+
+                let mut without = next;
+                without
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("desk-1");
+                *polled.map.lock().unwrap() = without;
+                assert_eq!(listed(&published(&polled.source).await), stand);
+            }
         }
 
         /// BNB Chain: the builder build of the front, whose makers' updates land in the block
@@ -9706,6 +10251,10 @@ mod tests {
 
             /// The wall clock of the tests: 50 ms after the latest block was made.
             const NOW_MS: u64 = HEAD_MS + 50;
+
+            /// When a side stops quoting, by default: 2 s past the next block, which comes 450 ms
+            /// after the latest.
+            const BNB_UNTIL_MS: u64 = HEAD_MS + 450 + 1 + 2_000;
 
             fn bnb_config() -> BookFeedConfig {
                 BookFeedConfig { chain: Chain::Bsc, ..book_config() }
@@ -9744,19 +10293,16 @@ mod tests {
 
             /// On a front reading the block's second (clock mode 0), the next block lands 450 ms
             /// after the latest, in its second or the one after: each side is sampled at both
-            /// and quotes the least, valid for the next block, until that block's 450 ms less
-            /// the 100 ms landing allowance, or where the listing and the word carry, the block
-            /// after's too. It is sent direct. Its pool is asked its four views and its one lender
+            /// and quotes the least, valid for the next block, until 2.1 s past that block's 450 ms
+            /// less the 100 ms landing allowance, and where the listing and the word carry, no
+            /// longer. It is sent direct. Its pool is asked its four views and its one lender
             /// with the quotes at the first of the next block's two seconds alone, and once how
             /// many lenders it has: six calls.
             #[rstest]
-            #[case::the_next_block(false, HEAD_MS + 450 + 1 - 100)]
-            #[case::through_the_block_after(true, HEAD_MS + 900 + 1 - 100)]
+            #[case::the_next_block(false)]
+            #[case::through_the_block_after(true)]
             #[tokio::test]
-            async fn a_bnb_listing_quotes_its_next_block_at_either_second(
-                #[case] carries: bool,
-                #[case] until_ms: u64,
-            ) {
+            async fn a_bnb_listing_quotes_its_next_block_at_either_second(#[case] carries: bool) {
                 // The bid drifts 10 ppm a second: it quotes less in the later second.
                 let listing = FakeListing {
                     carry: carries,
@@ -9779,7 +10325,7 @@ mod tests {
                         .side_until(SwapDirection::BaseToQuote)
                         .unwrap()
                         .unix_ms,
-                    until_ms
+                    BNB_UNTIL_MS
                 );
                 assert_eq!(views.load(Ordering::SeqCst), 6);
                 assert!(!state.through_fallback);
@@ -9859,12 +10405,11 @@ mod tests {
                 assert_eq!(next_block.cadence, Cadence::BNB);
             }
 
-            /// A listing that does not carry is served where its sides quote for 50 ms more, which
-            /// end 100 ms before the next block. A poll ending later serves neither side, and
-            /// counts each of the two.
+            /// A listing is served where its sides quote for 50 ms more, which end 2 s past the
+            /// next block. A poll ending later serves neither side, and counts each of the two.
             #[rstest]
-            #[case::fifty_milliseconds_left(300, 1, 0)]
-            #[case::less_left(320, 0, 2)]
+            #[case::fifty_milliseconds_left(2_401, 1, 0)]
+            #[case::less_left(2_402, 0, 2)]
             fn a_bnb_poll_too_late_for_the_next_block_serves_nothing(
                 #[case] past_the_head_ms: u64,
                 #[case] served: usize,
@@ -10090,30 +10635,40 @@ mod tests {
 
             /// On a front reading the block's second, the block after the next lands 900 ms after
             /// the head, in the head's second or the one after, and a carrying side is asked there
-            /// at both. Were a carried word to fill only within the head's second (a rule the fake
-            /// front adds here; the deployed one counts a carry in blocks alone), the carry would
-            /// end at the next block.
+            /// at both, as at the next block: its quotes at four moments, where one that does not
+            /// carry is asked at two. Were a carried word to fill only within the head's second (a
+            /// rule the fake front adds here; the deployed one counts a carry in blocks alone), the
+            /// carry would end at the next block. The side quotes until 2 s past that all the same.
             #[rstest]
-            #[case::carried_through_both_seconds(None, HEAD_MS + 900 + 1 - 100)]
+            #[case::not_carried(false, None, 2)]
+            #[case::carried_through_both_seconds(true, None, 4)]
             #[case::carried_in_the_heads_second_alone(
+                true,
                 Some((ETHEREUM_NEXT_TIME + 1) * 1000 - 1),
-                HEAD_MS + 450 + 1 - 100
+                4
             )]
             #[tokio::test]
             async fn a_bnb_carry_is_asked_at_each_second_the_block_after_may_land_in(
+                #[case] carry: bool,
                 #[case] carried_until_ms: Option<u64>,
-                #[case] until_ms: u64,
+                #[case] moments: usize,
             ) {
-                let listing =
-                    FakeListing { carry: true, carried_until_ms, ..FakeListing::ethereum(1) };
+                let listing = FakeListing { carry, carried_until_ms, ..FakeListing::ethereum(1) };
+                let node = FakeNode::bnb_second(vec![listing.clone()]);
+                let asked = Arc::clone(&node.quote_requests);
 
-                let books = bnb_fetch(
-                    FakeNode::bnb_second(vec![listing.clone()]),
-                    vec![bnb_map(&[(1, true)])],
-                    NOW_MS,
-                )
-                .await
-                .unwrap();
+                let books = bnb_fetch(node, vec![bnb_map(&[(1, carry)])], NOW_MS)
+                    .await
+                    .unwrap();
+
+                // The poll's last request asks each side's sizes at every moment.
+                let last = asked
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .len();
+                assert_eq!(last, moments);
 
                 let state = state_for(&books, &listing);
                 assert_eq!(
@@ -10121,7 +10676,7 @@ mod tests {
                         .side_until(SwapDirection::BaseToQuote)
                         .unwrap()
                         .unix_ms,
-                    until_ms
+                    BNB_UNTIL_MS
                 );
             }
 
@@ -10205,13 +10760,12 @@ mod tests {
             /// the door's quotes there, where the bid's drift makes the later the lesser, each
             /// side living as long as on a front reading the block's second.
             #[rstest]
-            #[case::the_next_block(false, HEAD_MS + 450, HEAD_MS + 450 + 1 - 100)]
-            #[case::through_the_block_after(true, HEAD_MS + 900, HEAD_MS + 900 + 1 - 100)]
+            #[case::the_next_block(false, HEAD_MS + 450)]
+            #[case::through_the_block_after(true, HEAD_MS + 900)]
             #[tokio::test]
             async fn a_bnb_front_reading_the_precompile_quotes_each_block_at_its_milliseconds(
                 #[case] carries: bool,
                 #[case] least_ms: u64,
-                #[case] until_ms: u64,
             ) {
                 let listing = FakeListing {
                     carry: carries,
@@ -10251,7 +10805,7 @@ mod tests {
                         .side_until(SwapDirection::BaseToQuote)
                         .unwrap()
                         .unix_ms,
-                    until_ms
+                    BNB_UNTIL_MS
                 );
             }
 
@@ -10748,9 +11302,10 @@ mod tests {
                 cases.push(grows);
                 for case in cases.iter().skip(part).step_by(4) {
                     let (few, base, later_from_ms) = polled(chain, carry).await;
-                    // On Ethereum the next block has one time, and only a side that carries lives
-                    // past it.
-                    let lives_until_ms = if chain == Chain::Ethereum { later_from_ms } else { 0 };
+                    // On Ethereum the next block has one time, and a side read for it alone ends 6
+                    // s past it: only one that ends later was read at the block after.
+                    let lives_until_ms =
+                        if chain == Chain::Ethereum { later_from_ms + 6_000 } else { 0 };
                     let (mut all, ..) = polled(chain, carry).await;
                     all.source.reader.every_size = true;
                     let mut head = 0;
@@ -10946,6 +11501,9 @@ mod tests {
                 let refused = U256::from(4_300_000_000_000_000_000u64);
                 let (polled, base, later_from_ms) = polled(chain, carry).await;
                 let listing = case.listing(0, base, later_from_ms);
+                // On Ethereum a side read for the next block alone ends 6 s past it.
+                let lives_until_ms =
+                    later_from_ms + if chain == Chain::Ethereum { 6_000 } else { 0 };
                 let mut live_later = 0;
                 for head in 1..4 {
                     let got = read(&polled, &listing, head).await;
@@ -10958,7 +11516,7 @@ mod tests {
                     );
                     assert!(ladder.last().unwrap().0 > refused, "{head}: {:?}", got.bid);
                     // A poll that asks a size refused later ends its book before then.
-                    if got.bid_until_ms > later_from_ms {
+                    if got.bid_until_ms > lives_until_ms {
                         live_later += 1;
                         assert!(ladder.quote(refused).is_err(), "{head}: {:?}", got.bid);
                     }
@@ -11604,7 +12162,6 @@ mod tests {
                 block_lives: false,
                 head_ms: None,
                 outcome: PollOutcome::Sampled,
-                priced: None,
                 doors: vec![DoorRead {
                     listing: 1,
                     door: door_of(1),
@@ -11632,6 +12189,8 @@ mod tests {
                     bid_until_ms: now_ms + 10_000,
                     ask_until_ms: now_ms + 30_000,
                     credit: None,
+                    priced: None,
+                    stands_by: None,
                 }],
             };
 

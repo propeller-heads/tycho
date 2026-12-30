@@ -1346,7 +1346,8 @@ async fn process_update(
         // Book and price level updates carry no sync states.
         StreamUpdatePayload::Book { .. } | StreamUpdatePayload::PriceLevelStream(_) => {}
     }
-    let components_to_process = select_components_to_process(update, &tycho_state, &cli)?;
+    let mut components_to_process = select_components_to_process(update, &tycho_state, &cli)?;
+    components_to_process.retain(|(.., state)| !is_last_book(state.as_ref(), priced.as_ref()));
 
     // State validation is tied to the protocol update cycle: a cached state is only guaranteed
     // to match on-chain state at its protocol block, which the poll above aligned the RPC to.
@@ -2452,16 +2453,32 @@ fn record_swaps_without_simulation_overrides(
 /// The block an Efficient PropAMM book set was priced for, where its feed prices the block after
 /// the node's latest under the builder's state map (Ethereum, BNB Chain): its swaps are simulated
 /// in that block's context, on the state after the block before it, under the state override its
-/// poll took from that map. All the books of one poll share it. `None` for any other book set, and
-/// for one read at the node's latest block as it stands (Base, Arbitrum, Robinhood).
+/// poll took from that map. The books a poll read share it. A listing's last book, which stands
+/// beside them until its maker's next update is in, names an earlier one: the newest is the set's.
+/// `None` for any other book set, and for one read at the node's latest block as it stands (Base,
+/// Arbitrum, Robinhood).
 fn priced_block(books: &HashMap<String, Book>) -> Option<PricedBlock> {
-    books.values().find_map(|book| {
-        book.state
-            .as_any()
-            .downcast_ref::<EfficientPropState>()?
-            .priced_block()
-            .cloned()
-    })
+    books
+        .values()
+        .filter_map(|book| state_priced_block(book.state.as_ref()))
+        .max_by_key(|priced| priced.number)
+        .cloned()
+}
+
+/// The block an Efficient PropAMM state was priced for (see [`priced_block`]).
+fn state_priced_block(state: &dyn ProtocolSim) -> Option<&PricedBlock> {
+    state
+        .as_any()
+        .downcast_ref::<EfficientPropState>()?
+        .priced_block()
+}
+
+/// Whether a state was priced for an earlier block than its book set, `priced`: its swaps would
+/// meet no maker's update in the set's.
+fn is_last_book(state: &dyn ProtocolSim, priced: Option<&PricedBlock>) -> bool {
+    state_priced_block(state)
+        .zip(priced)
+        .is_some_and(|(own, set)| own.number != set.number)
 }
 
 /// The block whose state a book update's swaps are simulated on: the latest, or for a book set
@@ -2667,7 +2684,7 @@ fn format_error_chain(e: &miette::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, str::FromStr, sync::Arc};
+    use std::{str::FromStr, sync::Arc};
 
     use alloy::{
         primitives::{Address, B256},
@@ -2685,9 +2702,9 @@ mod tests {
 
     use super::{
         book_swap_directions, categorize_error, executes_in_next_block, fetched_block_id,
-        is_oracle_stale_revert, is_stale_quote, needs_prev_randao, pamm_venue, runs_in_next_block,
-        sample_swap_directions, should_fetch_block_by_number, simulation_overwrites, Cli,
-        ErrorCategory, PammVenue, TychoState,
+        is_last_book, is_oracle_stale_revert, is_stale_quote, needs_prev_randao, pamm_venue,
+        runs_in_next_block, sample_swap_directions, should_fetch_block_by_number,
+        simulation_overwrites, Cli, ErrorCategory, PammVenue, TychoState,
     };
 
     #[test]
@@ -2750,8 +2767,9 @@ mod tests {
         }
     }
 
-    /// The block an Efficient PropAMM state was priced for is its book set's, and the state
-    /// override its doors were asked under is what its swaps run under.
+    /// The newest block an Efficient PropAMM state was priced for is its book set's, and the state
+    /// override its doors were asked under is what its swaps run under. A listing's last book,
+    /// priced for the block before, stands beside them and isn't simulated.
     #[test]
     fn a_priced_state_names_its_book_sets_block_and_its_swaps_overwrites() {
         let account = AccountOverride { nonce: Some(2), ..Default::default() };
@@ -2777,15 +2795,29 @@ mod tests {
         }))
         .unwrap();
 
+        let last = PricedBlock { number: priced.number - 1, ..priced_block(None) };
+        let mut last_state = serde_json::to_value(&state).unwrap();
+        last_state["priced_block"] = serde_json::to_value(&last).unwrap();
+        let last_state: EfficientPropState = serde_json::from_value(last_state).unwrap();
+
         let overwrites = simulation_overwrites(&state, priced.number - 1);
-        let book = Book {
+        assert_eq!(overwrites.as_ref(), Some(&priced.state_override));
+        for (own, alone) in [(&state, &priced), (&last_state, &last)] {
+            assert!(!is_last_book(own, Some(alone)));
+            assert!(!is_last_book(own, None));
+        }
+        assert!(is_last_book(&last_state, Some(&priced)));
+
+        let book = |state: EfficientPropState| Book {
             component: ProtocolComponent::from_with_tokens(Default::default(), vec![]),
             state: Arc::new(state),
             updated_at: None,
         };
-
-        assert_eq!(overwrites.as_ref(), Some(&priced.state_override));
-        assert_eq!(super::priced_block(&HashMap::from([("door".into(), book)])), Some(priced));
+        let books = (0..8)
+            .map(|i| (format!("last-{i}"), book(last_state.clone())))
+            .chain([("door".to_string(), book(state))])
+            .collect();
+        assert_eq!(super::priced_block(&books), Some(priced));
     }
 
     /// A swap of a book priced under a `prevRandao` needs one, and no other swap does.

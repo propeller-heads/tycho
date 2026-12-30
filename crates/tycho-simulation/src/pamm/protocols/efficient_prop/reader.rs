@@ -48,7 +48,9 @@ use std::{
 use alloy::{
     eips::{BlockId, BlockNumberOrTag},
     primitives::{
-        address, aliases::U24, b256, keccak256, Address, Bytes as AlloyBytes, B256, U256, U64,
+        address,
+        aliases::{U24, U48},
+        b256, keccak256, Address, Bytes as AlloyBytes, B256, U256, U64,
     },
     providers::{
         bindings::{
@@ -89,7 +91,7 @@ use crate::{
                 endpoint_text, Cadence, NextBlock, NextBlockReader, Parts, TakenFrom, Wanted,
                 SLOT_SECS,
             },
-            slots::{HeadWords, ListingSlots, SLOT_RULE},
+            slots::{DeskHead, HeadWords, ListingSlots, SLOT_RULE},
             state::{
                 credit_direct_gas, hooks_gas, own_tokens_route_gas, PricedBlock, OWN_TOKENS_GAS,
             },
@@ -659,7 +661,7 @@ pub(super) struct CreditRead {
 }
 
 /// One door's answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct DoorRead {
     pub listing: u32,
     pub door: Address,
@@ -698,6 +700,13 @@ pub(super) struct DoorRead {
     pub bid_walk: Option<SideWalk>,
     /// The same of the ask.
     pub ask_walk: Option<SideWalk>,
+    /// On a chain whose builders land makers' updates, the block the door was sampled for, at the
+    /// first time it was sampled at, as its block override set it, and the state override of every
+    /// listing that read took from the state maps. Each pool's doors were asked under their own
+    /// listings' part of it.
+    pub priced: Option<Arc<PricedBlock>>,
+    /// On such a chain, what the door's book stands by once that block is made.
+    pub stands_by: Option<StandsBy>,
 }
 
 /// Everything one read returned, at one block.
@@ -712,9 +721,10 @@ pub(super) struct DoorsRead {
     /// wall clock to the book's life's start on the front's, zero where the front's lags.
     pub lead_ms: u64,
     pub doors: Vec<DoorRead>,
-    /// Whether each side's life is the blocks it was sampled at, a builder chain's next block and,
-    /// where its listing carries, the one after: every side quoting is then served only until its
-    /// own life's end less the landing allowance, and `until_ms` is the latest of those lives.
+    /// Whether each side's life counts from the blocks it was sampled at ([`NextMoments`]), a
+    /// builder chain's next block and, where its listing carries, the one after: every side
+    /// quoting is then served only until its own life's end less the landing allowance, and
+    /// `until_ms` is the latest of those lives.
     pub block_lives: bool,
     /// How the read ended, as its poll is counted where it publishes.
     pub outcome: PollOutcome,
@@ -722,11 +732,6 @@ pub(super) struct DoorsRead {
     /// makers' updates (its second's start on Ethereum): a wall clock reading earlier at the
     /// poll's end is behind the chain's.
     pub head_ms: Option<u64>,
-    /// On a chain whose builders land makers' updates, where doors were sampled, the block they
-    /// were sampled for, at the first time it was sampled at, as its block override set it, and
-    /// the state override of every listing the read took from the state maps. Each pool's doors
-    /// were asked under their own listings' part of it.
-    pub priced: Option<Arc<PricedBlock>>,
 }
 
 /// How long a read's books must hold: from the later of `from_ms` (Unix ms, the wall clock when
@@ -749,6 +754,9 @@ struct Listing {
     /// The hash of the front's whole `doorView` answer for it, every word of it: the listing's
     /// pool, flags, word, depths and ticket among them, read or not (see [`SampledOn`]).
     view: B256,
+    /// The same of what it is bound to and set to alone, its flags (live, refused by its controls,
+    /// frozen, paused) among them: that answer without its word, ticket, depths and last fills.
+    settings: B256,
     token0: Address,
     token1: Address,
     door: Address,
@@ -1661,12 +1669,30 @@ struct NextTaken {
     state: serde_json::Value,
     pool_states: BTreeMap<Address, serde_json::Value>,
     listings: Vec<TakenListing>,
+    /// The listings no state map holds a word of for the next block yet
+    /// ([`NotTaken::is_awaited`]).
+    awaited: Vec<Listing>,
     head: Option<B256>,
     /// The head's milliseconds, where its header names them (BNB Chain).
     head_ms: Option<u64>,
     /// The milliseconds between the head and its parent, where read (BNB Chain).
     head_spacing_ms: Option<u64>,
     implementation: Option<Address>,
+}
+
+/// What a door's book stands by from the time of the block it was sampled for until its maker's
+/// word for the block after comes (see [`DoorsReader::standing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StandsBy {
+    /// The listing's [`Listing::settings`], its desk's word and the front's implementation at the
+    /// head of the read that sampled it.
+    settings: B256,
+    desk: DeskHead,
+    implementation: Option<Address>,
+    /// That block, its time, ms, and [`NextMoments::next_until_ms`].
+    number: u64,
+    made_ms: u64,
+    until_ms: u64,
 }
 
 /// The blocks a next-block read samples each side at, and how long the sides it finds live.
@@ -1678,9 +1704,12 @@ struct NextMoments {
     next: Vec<At>,
     /// The block after it at each time it may carry, asked of the listings that carry.
     after: Vec<At>,
-    /// One millisecond past the end of a side's life through the next block alone, and through
-    /// the block after too: on Ethereum each block's own time, on BNB Chain the head's
-    /// milliseconds and one and two blocks' spacing.
+    /// The next block's time, ms: on Ethereum its slot's, on BNB Chain the head's milliseconds and
+    /// one block's spacing.
+    next_ms: u64,
+    /// One millisecond past the end of a side's life through the next block alone, which stands
+    /// [`Cadence::stands_ms`] past that block, and through the block after too, where that is
+    /// later.
     next_until_ms: u64,
     after_until_ms: u64,
 }
@@ -1691,7 +1720,7 @@ impl NextMoments {
     /// a front whose clock at the head is `head`.
     fn new(cadence: Cadence, head: &FrontClock, number: u64, time: u64, head_ms: u64) -> Self {
         let at = |number: u64, time: u64| head.at_block(number, time).read_at();
-        match cadence {
+        let (next, after, next_ms, after_ms) = match cadence {
             Cadence::Slots => {
                 let target = at(number, time);
                 let after_time = time.saturating_add(SLOT_SECS);
@@ -1702,47 +1731,42 @@ impl NextMoments {
                     exact: false,
                     sub: None,
                 };
-                Self {
-                    next_until_ms: target.ms.saturating_add(1),
-                    after_until_ms: after.ms.saturating_add(1),
-                    next: vec![target],
-                    after: vec![after],
-                }
+                (vec![target], vec![after], target.ms, after.ms)
             }
             // The front reads each block's own milliseconds: the next block lands at the head's
             // and one block time, the block after at two, each read there alone.
             Cadence::Blocks { block_ms } if head.reads_precompile() => {
                 let next_ms = head_ms.saturating_add(block_ms);
                 let after_ms = next_ms.saturating_add(block_ms);
-                Self {
-                    next: vec![head.at_ms(number, next_ms).read_at()],
-                    after: vec![head
-                        .at_ms(number.saturating_add(1), after_ms)
-                        .read_at()],
-                    next_until_ms: next_ms.saturating_add(1),
-                    after_until_ms: after_ms.saturating_add(1),
-                }
+                let after = head.at_ms(number.saturating_add(1), after_ms);
+                (
+                    vec![head.at_ms(number, next_ms).read_at()],
+                    vec![after.read_at()],
+                    next_ms,
+                    after_ms,
+                )
             }
             Cadence::Blocks { block_ms } => {
-                let seconds = [time, time.saturating_add(1)];
-                Self {
-                    next: seconds
-                        .iter()
-                        .map(|&second| at(number, second))
-                        .collect(),
-                    after: seconds
-                        .iter()
-                        .map(|&second| at(number.saturating_add(1), second))
-                        .collect(),
-                    next_until_ms: head_ms
-                        .saturating_add(block_ms)
-                        .saturating_add(1),
-                    after_until_ms: head_ms
-                        .saturating_add(2 * block_ms)
-                        .saturating_add(1),
-                }
+                let at_both = |number: u64| {
+                    [time, time.saturating_add(1)]
+                        .map(|second| at(number, second))
+                        .to_vec()
+                };
+                (
+                    at_both(number),
+                    at_both(number.saturating_add(1)),
+                    head_ms.saturating_add(block_ms),
+                    head_ms.saturating_add(2 * block_ms),
+                )
             }
-        }
+        };
+        let next_until_ms = next_ms
+            .saturating_add(cadence.stands_ms())
+            .saturating_add(1);
+        let after_until_ms = after_ms
+            .saturating_add(1)
+            .max(next_until_ms);
+        Self { next, after, next_ms, next_until_ms, after_until_ms }
     }
 }
 
@@ -1800,6 +1824,8 @@ pub(super) struct DoorsReader {
     /// The last next-block read whose doors were sampled, with what they were asked on: a read
     /// asked on the same is answered from it, and no door is asked (see [`SampledOn`]).
     sampled: Arc<Mutex<Option<Sampled>>>,
+    /// The doors the last poll published ([`Self::publishes`]).
+    last_doors: Arc<Mutex<Vec<DoorRead>>>,
     /// Whether the doors' block is named by the head's hash, or that form is set aside.
     hash_form: Arc<HashForm>,
     /// Whether every size of a side is asked everything on each read ([`SideAsk`]).
@@ -1869,6 +1895,7 @@ impl DoorsReader {
             next_block,
             warned: Arc::default(),
             sampled: Arc::default(),
+            last_doors: Arc::default(),
             hash_form: Arc::default(),
             #[cfg(test)]
             every_size: false,
@@ -1970,7 +1997,6 @@ impl DoorsReader {
                 block_lives: false,
                 outcome: PollOutcome::ClockMayStepBack,
                 head_ms: None,
-                priced: None,
             });
         }
         let block = BlockId::number(clock.number);
@@ -2003,7 +2029,6 @@ impl DoorsReader {
             block_lives: false,
             outcome: PollOutcome::Sampled,
             head_ms: None,
-            priced: None,
         })
     }
 
@@ -2020,11 +2045,12 @@ impl DoorsReader {
     /// the node's latest, at the slot that block lands at, is used
     /// ([`StateMaps::for_block_after_in`]): a map at or behind the latest is for a block already
     /// made, one further ahead was made on state the node has not seen, and one at another slot
-    /// would be sampled at a time the block does not land at. Where no map is used, the read serves
-    /// nothing, and its block is still the one after the node's latest: neither a map far ahead nor
-    /// a state URL ahead of the node fails or holds back a later poll. A listing is served only
-    /// where one answer writes its quote's stamp slot with a stamp the next block fills, and each
-    /// price contract it reads (see [`Self::take_next_block`]). Each side is sampled at the next
+    /// would be sampled at a time the block does not land at. Where no map is used, the read's
+    /// block is still the one after the node's latest: neither a map far ahead nor a state URL
+    /// ahead of the node fails or holds back a later poll. A listing is sampled only where one
+    /// answer writes its quote's stamp slot with a stamp the next block fills, and each price
+    /// contract it reads (see [`Self::take_next_block`]); any other's last door stands for a while
+    /// ([`Self::standing`]). Each side is sampled at the next
     /// block and, where its listing carries, at the one after under the same state, and lives
     /// through the last of those its samples hold at (see [`Self::sample_next_block`]). A read
     /// whose map's block is more than `hold.max_lag_secs` behind the poll's start fails, and so
@@ -2047,8 +2073,7 @@ impl DoorsReader {
     ///
     /// On BNB Chain ([`Cadence::Blocks`]) a map names its block alone, the next block falls in the
     /// head's second or the one after, and the block after it likewise: each is sampled at both,
-    /// a size served only where both fill it by one path, at the lesser output. A side lives
-    /// until the head's milliseconds and one block, 450 ms, or two where it carries. The head's
+    /// a size served only where both fill it by one path, at the lesser output. The head's
     /// header must name its milliseconds, and its parent's must be 450 ms before them: otherwise
     /// the read serves nothing ([`Self::on_cadence`]). The front's clock mode 3 reads the
     /// millisecond precompile there, as it does on mainnet: the next block is then sampled at the
@@ -2085,8 +2110,9 @@ impl DoorsReader {
             doors: Vec::new(),
             block_lives: true,
             outcome: PollOutcome::NoStateMap,
-            head_ms: None,
-            priced: None,
+            head_ms: pinned
+                .and_then(|latest| latest.ms)
+                .or(Some(head.ms)),
         };
         let maps_of = maps.blocks();
         let Some(next) =
@@ -2096,7 +2122,7 @@ impl DoorsReader {
                 front = %self.front,
                 latest = head.number,
                 ?maps_of,
-                "serving no listing: no state map is for the block after the node's latest at its next slot"
+                "asking no door: no state map is for the block after the node's latest at its next slot"
             );
             if self
                 .warned
@@ -2111,6 +2137,9 @@ impl DoorsReader {
                      chain, and that the node keeps up with it"
                 );
             }
+            read.doors = self
+                .standing(&listings, &head, pinned, Some(&maps_of), hold.from_ms)
+                .await?;
             return Ok(read);
         };
         self.warned.passed(Fault::NoStateMap);
@@ -2143,6 +2172,7 @@ impl DoorsReader {
             state,
             pool_states,
             listings,
+            awaited,
             head: taken_at,
             head_ms,
             head_spacing_ms,
@@ -2180,7 +2210,7 @@ impl DoorsReader {
                 }
             }
         };
-        read.head_ms = Some(head_ms.unwrap_or_else(|| head.timestamp.saturating_mul(1000)));
+        read.head_ms = head_ms.or(read.head_ms);
         // A front reading the millisecond precompile reads the next block's own milliseconds,
         // the head's and one block time, which its doors are opened and sampled at.
         let clock = if let (Cadence::Blocks { block_ms }, Some(head_ms), true) =
@@ -2199,6 +2229,10 @@ impl DoorsReader {
             next.time,
             head_ms.unwrap_or_default(),
         );
+        let taken: BTreeMap<u32, (B256, DeskHead)> = listings
+            .iter()
+            .map(|taken| (taken.listing.id, (taken.listing.settings, taken.slots.head)))
+            .collect();
         let asked_on = taken_at
             .zip(implementation)
             .map(|(hash, implementation)| SampledOn {
@@ -2295,7 +2329,7 @@ impl DoorsReader {
         // The context the doors' samples were read in, for a consumer that simulates a swap of
         // them: the next block at the first time it was sampled at, under the state map. A read
         // reused was sampled under this very map (see [`SampledOn`]).
-        read.priced = moments
+        let priced = moments
             .next
             .first()
             .map(|at| {
@@ -2314,11 +2348,19 @@ impl DoorsReader {
                 }))
             })
             .transpose()?;
-        read.until_ms = read
-            .doors
-            .iter()
-            .flat_map(|door| [door.bid_until_ms, door.ask_until_ms])
-            .fold(read.until_ms, u64::max);
+        for door in &mut read.doors {
+            door.priced.clone_from(&priced);
+            door.stands_by = taken
+                .get(&door.listing)
+                .map(|&(settings, desk)| StandsBy {
+                    settings,
+                    desk,
+                    implementation,
+                    number: next.number,
+                    made_ms: moments.next_ms,
+                    until_ms: moments.next_until_ms,
+                });
+        }
         // Counted once the read holds its doors: each listing the state covers either has its
         // door among them or was left out on the way.
         telemetry::record_listings_covered(read.doors.len());
@@ -2328,7 +2370,118 @@ impl DoorsReader {
                 .len()
                 .saturating_sub(read.doors.len()),
         );
+        read.doors.extend(
+            self.standing(&awaited, &head, pinned, None, hold.from_ms)
+                .await?,
+        );
+        read.until_ms = read
+            .doors
+            .iter()
+            .flat_map(|door| [door.bid_until_ms, door.ask_until_ms])
+            .fold(read.until_ms, u64::max);
         Ok(read)
+    }
+
+    /// Keeps the doors a poll publishes, which alone may stand in the next one.
+    pub(super) fn publishes(&self, doors: &[DoorRead]) {
+        *self
+            .last_doors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = doors
+            .iter()
+            .filter(|door| door.stands_by.is_some())
+            .cloned()
+            .collect();
+    }
+
+    /// The doors of `listings`, those at the head that no state map holds a word of for the next
+    /// block, that stand in a poll started at `from_ms`. `maps_of` names the blocks its maps are
+    /// for where none is for the next one.
+    ///
+    /// A door stands from the poll before, which published it ([`Self::publishes`]): one that any
+    /// poll left out, as for a word withdrawn, refused or not taken, or a clock not to be trusted,
+    /// comes back with its maker's next word alone. It stands once the block it was sampled for is
+    /// made, until [`NextMoments::next_until_ms`]. The head shows that block made, and where no map
+    /// is for the next one, so do its time and a map for the block after it. Where one is, a book
+    /// for that very block ends: the map holds its maker's word no more. It stands while the head
+    /// shows its listing bound and set as it was ([`Listing::settings`]), its desk neither stopped
+    /// nor at another epoch and the front on the same implementation. The desks' words were asked
+    /// with the head's first request ([`NextRequest`]), so on a node that names its head by hash
+    /// nothing is sent here. Where they cannot be read, nothing stands.
+    async fn standing(
+        &self,
+        listings: &[Listing],
+        head: &FrontClock,
+        pinned: Option<LatestHead>,
+        maps_of: Option<&[u64]>,
+        from_ms: u64,
+    ) -> Result<Vec<DoorRead>, FeedError> {
+        let doors: Vec<_> = self
+            .last_doors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|door| {
+                let by = door.stands_by?;
+                let listing = listings
+                    .iter()
+                    .find(|listing| listing.id == door.listing)?;
+                let made = head.number >= by.number ||
+                    maps_of.is_some_and(|maps_of| {
+                        from_ms >= by.made_ms || maps_of.contains(&by.number.saturating_add(1))
+                    });
+                (made && from_ms < by.until_ms && listing.settings == by.settings)
+                    .then(|| (listing.desk_contract, by, door.clone()))
+            })
+            .collect();
+        if doors.is_empty() {
+            return Ok(Vec::new());
+        }
+        let block = pinned.map_or_else(
+            || BlockId::number(head.number),
+            |latest| BlockId::hash_canonical(latest.hash),
+        );
+        let desks: Vec<_> = doors
+            .iter()
+            .map(|(desk, ..)| *desk)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|desk| (desk, SLOT_RULE.head_slot()))
+            .collect();
+        match self
+            .batch(block, Vec::new(), &desks, Also::Implementation, None, None)
+            .await
+        {
+            Ok(answers) => {
+                let heads: BTreeMap<_, _> = desks
+                    .iter()
+                    .zip(answers.words)
+                    .filter_map(|((desk, _), word)| Some((*desk, DeskHead::of(word.ok()?))))
+                    .collect();
+                Ok(doors
+                    .into_iter()
+                    .filter(|(desk, by, _)| {
+                        heads.get(desk) == Some(&by.desk) &&
+                            answers.implementation == by.implementation
+                    })
+                    .map(|(_, by, mut door)| {
+                        door.bid_until_ms = door.bid_until_ms.min(by.until_ms);
+                        door.ask_until_ms = door.ask_until_ms.min(by.until_ms);
+                        door
+                    })
+                    .collect())
+            }
+            Err(error @ FeedError::Fatal(_)) => Err(error),
+            Err(error) => {
+                debug!(
+                    front = %self.front,
+                    head = head.number,
+                    %error,
+                    "keeping no last quote: the desks' words at the head were not read"
+                );
+                Ok(Vec::new())
+            }
+        }
     }
 
     /// A next-block read's listings at the node's latest block, by its hash: the latest header,
@@ -2917,6 +3070,7 @@ impl DoorsReader {
         );
         let mut results = taken.listings.into_iter();
         let mut read = Vec::new();
+        let mut awaited = Vec::new();
         let mut pools: BTreeMap<Address, Vec<(Wanted, TakenFrom)>> = BTreeMap::new();
         let served = listings
             .into_iter()
@@ -2933,7 +3087,12 @@ impl DoorsReader {
                         return Some((listing, probes));
                     }
                     None | Some((_, None)) => NotCovered::Unread,
-                    Some((_, Some(Err(not_taken)))) => NotCovered::from(not_taken),
+                    Some((_, Some(Err(not_taken)))) => {
+                        if not_taken.is_awaited() {
+                            awaited.push(listing);
+                        }
+                        NotCovered::from(not_taken)
+                    }
                 };
                 telemetry::record_listing_not_covered(reason);
                 debug!(
@@ -2956,6 +3115,7 @@ impl DoorsReader {
             state: taken.state,
             pool_states,
             listings: read,
+            awaited,
             head: taken_at,
             head_ms,
             head_spacing_ms,
@@ -3211,6 +3371,17 @@ impl DoorsReader {
             found.push(Listing {
                 id,
                 view: keccak256(&answer.returnData),
+                settings: keccak256(
+                    DoorView {
+                        word: U256::ZERO,
+                        ticket: U256::ZERO,
+                        depth: [U256::ZERO; 4],
+                        bidFillMs: U48::ZERO,
+                        askFillMs: U48::ZERO,
+                        ..view
+                    }
+                    .abi_encode(),
+                ),
                 token0: view.token0,
                 token1: view.token1,
                 door: self
@@ -4177,6 +4348,8 @@ impl DoorsReader {
                 }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
+                priced: None,
+                stands_by: None,
             };
             reads.push(SampledDoor {
                 door: *door,
@@ -4621,6 +4794,8 @@ impl DoorsReader {
                 }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
+                priced: None,
+                stands_by: None,
             };
             reads.push(SampledDoor {
                 door: *door,
@@ -6058,7 +6233,7 @@ impl PoolQuotePlan {
         let lends = !door.credit ||
             (door.step_mode.uses_step_plans() &&
                 !self.lenders.least_loan() &&
-                (!self.lenders.two_lend || ask.later.len() == ask.sizes.len()));
+                (!self.lenders.two_lend || ask.stepped.len() == ask.sizes.len()));
         lends && !door.prints && !door.stock && self.hooks == Some(0)
     }
 
@@ -7653,11 +7828,11 @@ mod tests {
     ) {
         let step = |op, kind, venue_id| StepDesc { op, kind, venue_id };
         let sample = |op| {
-            let venus = step(StepOp::RepayPartial, VenueKind::VenusCore, 1);
+            let venus = step(StepOp::RepayFullAndFree, VenueKind::VenusCore, 1);
             ClassifiedSample {
                 output: U256::from(5u8),
                 path: FillPath::StepGas(1_365_000),
-                step_class: Some(StepGasClass::TwoStep(step(op, kind, 0), venus)),
+                step_class: Some(StepGasClass::TwoStep(venus, step(op, kind, 0))),
                 unstable_step: false,
             }
         };
@@ -7885,6 +8060,7 @@ mod tests {
         let listing = |id: u32| Listing {
             id,
             view: B256::ZERO,
+            settings: B256::ZERO,
             token0: Address::ZERO,
             token1: Address::ZERO,
             door: Address::ZERO,

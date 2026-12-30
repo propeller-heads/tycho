@@ -56,8 +56,8 @@ pub(super) const READS_NOT_KEPT: &str = "efficient_prop_reads_not_kept_total";
 /// nothing aside.
 pub(super) const HASH_FORM_SET_ASIDE: &str = "efficient_prop_hash_form_set_aside_total";
 /// Counter, no labels. Incremented once per poll and side left out of its book because its life
-/// ends too soon after the poll for a route to be sent and land. It rises on a healthy feed too: on
-/// BNB Chain, with each poll late in a block before the maker's next update is in.
+/// ends too soon after the poll for a route to be sent and land. It rises on a healthy feed too, at
+/// the end of a last book whose maker's next update is late.
 pub(super) const SIDES_ENDING_TOO_SOON: &str = "efficient_prop_sides_ending_too_soon_total";
 /// Histogram, no labels. The age of the node's answer at each poll, in seconds: the wall clock at
 /// the poll's start less the time of the node's latest block. Recorded as zero where that block's
@@ -75,7 +75,8 @@ pub(super) enum PollOutcome {
     /// No door was asked: nothing its answers are read from had changed since the last poll that
     /// sampled them, whose samples it published again.
     Reused,
-    /// No state URL answered a map for the block after the node's latest: nothing was served.
+    /// No state URL answered a map for the block after the node's latest: no door was asked, and
+    /// the last books that stand were served.
     NoStateMap,
     /// On BNB Chain, the head's header named no milliseconds, or its parent's were less than one
     /// block time, 450 ms, before them: a side's life is timed by that block time, and nothing was
@@ -213,7 +214,8 @@ impl NotCovered {
                  contract it reads, and no answer covered it"
             }
             Self::Malformed => {
-                "every answer with its maker's update has an entry that could not be read whole"
+                "an answer has an entry that could not be read whole and may write its maker's \
+                 update, and no answer covered it"
             }
             Self::MissingPriceContract => {
                 "no answer with its maker's update writes the price contracts it reads"
