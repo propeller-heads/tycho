@@ -9,7 +9,10 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
     str::FromStr,
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, RwLock,
+    },
     time::Duration,
 };
 
@@ -941,22 +944,87 @@ async fn await_target_block(
     }
 }
 
+/// The highest head block number each cached RPC block tag has served.
+///
+/// A block head only moves forward, so once a tag has served a block number, later polls of
+/// that tag answer from at least that block: an update below it is stale for that tag without
+/// asking the RPC again. Each tag keeps its own head because `pending` runs ahead of `latest`
+/// while a block is being built, and a full-block update at the `latest` head is not stale
+/// just because the builder has moved on.
+struct RpcHeadCache {
+    latest: AtomicU64,
+    pending: AtomicU64,
+}
+
+impl RpcHeadCache {
+    const fn new() -> Self {
+        Self { latest: AtomicU64::new(0), pending: AtomicU64::new(0) }
+    }
+
+    /// The counter of `block_tag`, or `None` for a tag this cache does not keep.
+    fn slot(&self, block_tag: BlockNumberOrTag) -> Option<&AtomicU64> {
+        match block_tag {
+            BlockNumberOrTag::Latest => Some(&self.latest),
+            BlockNumberOrTag::Pending => Some(&self.pending),
+            BlockNumberOrTag::Number(_) |
+            BlockNumberOrTag::Earliest |
+            BlockNumberOrTag::Safe |
+            BlockNumberOrTag::Finalized => None,
+        }
+    }
+
+    /// The highest head block number observed for `block_tag`, or `None` while no head has been
+    /// observed for it. Zero marks a tag with no observed head, since no head is block zero.
+    fn head(&self, block_tag: BlockNumberOrTag) -> Option<u64> {
+        let head = self
+            .slot(block_tag)?
+            .load(Ordering::Relaxed);
+        (head != 0).then_some(head)
+    }
+
+    /// Remembers `block` as a head `block_tag` served, keeping the highest number seen.
+    fn observe(&self, block_tag: BlockNumberOrTag, block: u64) {
+        if let Some(slot) = self.slot(block_tag) {
+            slot.fetch_max(block, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The heads observed by this run's RPC polls, shared across the updates processed in parallel.
+static RPC_HEAD_CACHE: RpcHeadCache = RpcHeadCache::new();
+
 /// Polls the RPC until the queried block (`Latest` or `Pending`) matches `target_block`.
 ///
 /// Returns [`BlockPollResult::Ready`] when the block number matches,
 /// [`BlockPollResult::Stale`] if the update is already behind the RPC (includes the target
-/// block's timestamp for latency recording), or [`BlockPollResult::Timeout`] if the RPC never
-/// caught up within `max_attempts`.
+/// block's timestamp for latency recording when the target was looked up), or
+/// [`BlockPollResult::Timeout`] if the RPC never caught up within `max_attempts`. An update
+/// below the highest head already observed for `block_tag` is [`BlockPollResult::Stale`]
+/// without a lookup, reporting the delay against that head and no target timestamp.
 ///
 /// Pass `BlockNumberOrTag::Latest` for confirmed-block mode and `BlockNumberOrTag::Pending`
 /// for flashblock mode (requires a flashblocks-capable RPC endpoint).
 async fn poll_rpc_for_block(
     rpc_tools: &tycho_test::RPCTools,
+    heads: &RpcHeadCache,
     target_block: u64,
     block_tag: BlockNumberOrTag,
     max_attempts: u32,
     poll_interval: Duration,
 ) -> miette::Result<BlockPollResult> {
+    if let Some(head) = heads.head(block_tag) {
+        if target_block < head {
+            debug!(
+                target_block,
+                head,
+                ?block_tag,
+                "Update block is behind the last observed head, skipping without polling."
+            );
+            metrics::record_protocol_update_block_delay(head - target_block);
+            return Ok(BlockPollResult::Stale { target_block_timestamp: None });
+        }
+    }
+
     for attempt in 0..max_attempts {
         let Some(block) = rpc_tools
             .provider
@@ -979,6 +1047,7 @@ async fn poll_rpc_for_block(
         };
 
         let rpc_block = block.header.number;
+        heads.observe(block_tag, rpc_block);
 
         if rpc_block > target_block {
             let delay = rpc_block - target_block;
@@ -1210,6 +1279,7 @@ async fn process_update(
 
                 let poll_result = poll_rpc_for_block(
                     &rpc_tools,
+                    &RPC_HEAD_CACHE,
                     update_block_number,
                     block_tag,
                     cli.rpc_poll_attempts,
@@ -2550,17 +2620,20 @@ fn format_error_chain(e: &miette::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
+    use std::{str::FromStr, time::Duration};
 
+    use alloy::eips::BlockNumberOrTag;
     use clap::Parser;
     use rstest::rstest;
+    use serde_json::{json, Value};
     use tycho_common::{models::token::Token, Bytes};
     use tycho_simulation::tycho_common::models::Chain;
 
     use super::{
         book_swap_directions, categorize_error, executes_in_next_block, is_oracle_stale_revert,
-        is_stale_quote, pamm_venue, sample_swap_directions, should_fetch_block_by_number, Cli,
-        ErrorCategory, PammVenue, TychoState,
+        is_stale_quote, pamm_venue, poll_rpc_for_block, sample_swap_directions,
+        should_fetch_block_by_number, BlockPollResult, Cli, ErrorCategory, PammVenue, RpcHeadCache,
+        TychoState,
     };
 
     #[test]
@@ -2841,5 +2914,206 @@ mod tests {
             .concat()
             .into();
         assert!(book_swap_directions(&unknown, &tokens).is_err());
+    }
+
+    /// A block as `eth_getBlockByNumber` returns it, timestamped at ten times its number so a
+    /// test tells which block answered.
+    fn block_json(number: u64, timestamp: u64) -> Value {
+        let zero_hash = format!("0x{:064x}", 0);
+        json!({
+            "number": format!("{number:#x}"),
+            "hash": format!("0x{number:064x}"),
+            "parentHash": format!("0x{:064x}", number.saturating_sub(1)),
+            "timestamp": format!("{timestamp:#x}"),
+            "sha3Uncles": zero_hash,
+            "miner": format!("0x{:040x}", 0),
+            "stateRoot": zero_hash,
+            "transactionsRoot": zero_hash,
+            "receiptsRoot": zero_hash,
+            "logsBloom": format!("0x{}", "0".repeat(512)),
+            "difficulty": "0x0",
+            "gasLimit": "0x0",
+            "gasUsed": "0x0",
+            "extraData": "0x",
+            "mixHash": zero_hash,
+            "nonce": "0x0000000000000000",
+            "size": "0x0",
+            "transactions": [],
+        })
+    }
+
+    /// Answers `eth_getBlockByNumber` as a node whose head is `head`: `pending` and `latest`
+    /// serve the head block, a numbered query serves that block. Expects exactly `expected_polls`
+    /// requests.
+    async fn rpc_at_head(
+        server: &mut mockito::Server,
+        head: u64,
+        expected_polls: usize,
+    ) -> mockito::Mock {
+        server
+            .mock("POST", "/")
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |request| {
+                let request: Value = serde_json::from_slice(request.body().expect("request body"))
+                    .expect("JSON-RPC request");
+                let tag = request["params"][0]
+                    .as_str()
+                    .expect("block tag");
+                let number = match tag {
+                    "pending" | "latest" => head,
+                    hex => {
+                        u64::from_str_radix(hex.trim_start_matches("0x"), 16).expect("block number")
+                    }
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": block_json(number, number * 10),
+                })
+                .to_string()
+                .into()
+            })
+            .expect(expected_polls)
+            .create_async()
+            .await
+    }
+
+    async fn rpc_tools(server: &mockito::Server) -> tycho_test::RPCTools {
+        tycho_test::RPCTools::new(&server.url(), &Chain::Ethereum)
+            .await
+            .expect("an RPC client for the mock server")
+    }
+
+    #[tokio::test]
+    async fn stale_update_polls_head_and_target_timestamp() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rpc_at_head(&mut server, 100, 2).await;
+        let tools = rpc_tools(&server).await;
+        let heads = RpcHeadCache::new();
+
+        let result =
+            poll_rpc_for_block(&tools, &heads, 99, BlockNumberOrTag::Pending, 1, Duration::ZERO)
+                .await
+                .expect("the mock answers");
+
+        let BlockPollResult::Stale { target_block_timestamp } = result else {
+            panic!("an update below the head must be stale");
+        };
+        assert_eq!(target_block_timestamp, Some(990));
+        assert_eq!(heads.head(BlockNumberOrTag::Pending), Some(100));
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn stale_update_below_observed_head_skips_without_rpc() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rpc_at_head(&mut server, 100, 0).await;
+        let tools = rpc_tools(&server).await;
+        let heads = RpcHeadCache::new();
+        heads.observe(BlockNumberOrTag::Pending, 100);
+
+        let result =
+            poll_rpc_for_block(&tools, &heads, 99, BlockNumberOrTag::Pending, 1, Duration::ZERO)
+                .await
+                .expect("a skipped update is not an error");
+
+        let BlockPollResult::Stale { target_block_timestamp } = result else {
+            panic!("an update below the observed head must be stale");
+        };
+        assert_eq!(target_block_timestamp, None);
+        assert_eq!(heads.head(BlockNumberOrTag::Pending), Some(100));
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn update_at_observed_head_still_polls() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rpc_at_head(&mut server, 100, 1).await;
+        let tools = rpc_tools(&server).await;
+        let heads = RpcHeadCache::new();
+        heads.observe(BlockNumberOrTag::Pending, 100);
+
+        let result =
+            poll_rpc_for_block(&tools, &heads, 100, BlockNumberOrTag::Pending, 1, Duration::ZERO)
+                .await
+                .expect("the mock answers");
+
+        let BlockPollResult::Ready(block) = result else {
+            panic!("the update at the observed head must be simulated");
+        };
+        assert_eq!(block.header.number, 100);
+        assert_eq!(block.header.timestamp, 1000);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn latest_head_does_not_skip_a_pending_update() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rpc_at_head(&mut server, 100, 1).await;
+        let tools = rpc_tools(&server).await;
+        let heads = RpcHeadCache::new();
+        heads.observe(BlockNumberOrTag::Latest, 105);
+
+        let result =
+            poll_rpc_for_block(&tools, &heads, 100, BlockNumberOrTag::Pending, 1, Duration::ZERO)
+                .await
+                .expect("the mock answers");
+
+        let BlockPollResult::Ready(block) = result else {
+            panic!("a pending update is not stale because the latest head moved on");
+        };
+        assert_eq!(block.header.number, 100);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn pending_head_does_not_skip_a_full_block_update() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rpc_at_head(&mut server, 100, 1).await;
+        let tools = rpc_tools(&server).await;
+        let heads = RpcHeadCache::new();
+        heads.observe(BlockNumberOrTag::Pending, 105);
+
+        let result =
+            poll_rpc_for_block(&tools, &heads, 100, BlockNumberOrTag::Latest, 1, Duration::ZERO)
+                .await
+                .expect("the mock answers");
+
+        let BlockPollResult::Ready(block) = result else {
+            panic!("a full-block update is not stale because the pending head moved on");
+        };
+        assert_eq!(block.header.number, 100);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn timeout_keeps_the_head_the_poll_saw() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rpc_at_head(&mut server, 100, 1).await;
+        let tools = rpc_tools(&server).await;
+        let heads = RpcHeadCache::new();
+
+        let result =
+            poll_rpc_for_block(&tools, &heads, 105, BlockNumberOrTag::Pending, 1, Duration::ZERO)
+                .await
+                .expect("the mock answers");
+
+        assert!(matches!(result, BlockPollResult::Timeout));
+        assert_eq!(heads.head(BlockNumberOrTag::Pending), Some(100));
+        mock.assert_async().await;
+    }
+
+    #[test]
+    fn observed_head_keeps_the_highest_number_per_tag() {
+        let heads = RpcHeadCache::new();
+        assert_eq!(heads.head(BlockNumberOrTag::Pending), None);
+
+        heads.observe(BlockNumberOrTag::Pending, 100);
+        heads.observe(BlockNumberOrTag::Pending, 95);
+        heads.observe(BlockNumberOrTag::Latest, 90);
+
+        assert_eq!(heads.head(BlockNumberOrTag::Pending), Some(100));
+        assert_eq!(heads.head(BlockNumberOrTag::Latest), Some(90));
+        assert_eq!(heads.head(BlockNumberOrTag::Number(100)), None);
     }
 }
