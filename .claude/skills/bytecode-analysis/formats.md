@@ -61,8 +61,7 @@ what the given entry keys can reach in one contract.
 }
 ```
 
-- `contract.block` is the block that code and storage were read at, null when nothing was read from
-  the chain (`--code` without `--follow` or `--block`).
+- `contract.block` is the block that storage was read at, and any code that no file gave.
 - `contract.partial` lists the reasons the lists may be incomplete; empty means none was found.
   Each is an item of the check.
   The reasons are:
@@ -84,8 +83,8 @@ what the given entry keys can reach in one contract.
     block the decompiler inserted;
   - `writers behind DELEGATECALL at <pc> not listed`, with ` of <address>` for a call in another
     contract that runs on the same storage: the call runs code that can write what this contract
-    reads, and not all of that code was analysed: the list was written without `--follow`, or the
-    target is not a constant or a storage slot, or is excluded, or has no code;
+    reads, and not all of that code was analysed: the target is not a constant or a storage slot, or
+    is excluded, or has no code;
   - `writers in <address> not listed`: the analysis failed for such code.
 - `contract.code_hash` is the SHA-256 of the runtime bytecode. Contracts with one hash are the same
   version and need one list between them. `contract.constants` holds the operand of every PUSH32 by
@@ -129,8 +128,7 @@ what the given entry keys can reach in one contract.
   reached, listed keys or not. `selector` is a selector, `empty`, or `other` for any other
   input: 1 to 3 bytes, or a selector the code compares against nothing. An unmodelled read has
   every key that reaches a storage write. `code` is given for a writer in another contract that
-  runs on the same storage by DELEGATECALL, and names it; `analyse.py --follow` finds those. Who
-  may call a writer is not listed.
+  runs on the same storage by DELEGATECALL, and names it. Who may call a writer is not listed.
 - `calls` holds one entry per CALL, STATICCALL, DELEGATECALL and CALLCODE reachable from an entry
   key, `id` `call:<pc>`. `targets` holds every constant address it can call, over all
   places a shared helper is called from, and `unknown` when it can call an address that is not a
@@ -155,36 +153,37 @@ what the given entry keys can reach in one contract.
 `<chain>-<address>.tac` the decompiled code, as text, that the list was derived from. In the `.tac`
 file a value is `v<name>(<constant>)` when the decompiler knows it, and the constant can be a guess
 of its memory model. `// <pc>` ends the line of a statement that is an opcode of the bytecode; a
-copied one has several lines. `--follow` writes them for every contract it analysed.
+copied one has several lines. They are written for every contract that was analysed.
 
 ## Call tree
 
-`<run>/bytecode/<chain>-call-tree.txt`, written by `analyse.py --follow`, for reading. One block per
+`<run>/bytecode/<chain>-call-tree.txt`, written by `analyse.py`, for reading. One block per
 contract with its entry keys, and one line per call: the pc, the opcode, the target, the entry key
 the target is entered with, and where the target is known from (`constant`, the storage read,
-`caller` for a call back to a contract that calls the function, `transaction`, `example`). `router`
-marks a call to the router, which enters the executor's callback when another contract makes it.
-`can write the storage of` names code that no listed function reaches and that was analysed for its
+`caller` for a call back to a contract that calls the function, `transaction`, `coverage`,
+`example`). `router` marks a call to the router, which enters the executor's callback when another
+contract makes it. `can write the storage of` names code that no listed function reaches and that was analysed for its
 writers.
 
 ## Coverage file
 
 Written by a range run of the protocol-testing harness with `--coverage <path>`. It holds what the
 execution checks of the run executed, those whose call reverted included. The types in
-`crates/tycho-test/src/execution/coverage/mod.rs` define every field. To choose what to analyse, you
-need two of them:
+`crates/tycho-test/src/execution/coverage/mod.rs` define every field. `analyse.py --coverage` reads
+two of them:
 
 ```json
 {
   "code": { "0x…": "0x6080…" },
-  "frames": [ { "code": "0x…", "key": "0x1a019e37", "count": 34 } ]
+  "calls": [ { "code": "0x…", "key": "0x1a019e37", "pc": "0x19d2", "op": "STATICCALL",
+               "target": "0x…", "selector": "0xf36089ec", "count": 20 } ]
 }
 ```
 
 - `code` maps every address whose code ran to its runtime bytecode. Under DELEGATECALL that is the
   address of the code, not of the storage.
-- `frames` lists the entry keys each of them was entered with. A call with one to three bytes of
-  input has those bytes as its key (`0x12ab`).
+- `calls` lists the calls each of them made. `selector` is the entry key the call enters the target
+  with; for an input of one to three bytes it is those bytes (`0x12ab`).
 
 `check.py` refuses the file of a run that failed (`passed` is false).
 

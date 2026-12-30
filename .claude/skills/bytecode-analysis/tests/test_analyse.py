@@ -10,7 +10,6 @@ not depend on the decompiler or on the analysis. `jump_to_fallback.hex` has no r
 Run from the skill directory: python3 -I -m unittest discover -s tests -t tests -p 'test_analyse*.py'
 """
 
-import functools
 import json
 import os
 import re
@@ -49,31 +48,15 @@ def executed(name: str) -> dict:
     return json.loads((FIXTURES / f"{name}.executed.json").read_text())
 
 
-# Where the fixtures without recorded executions are deployed.
-DEPLOYED = {"jump_to_fallback": ("base", "0x96386042b06da6886a0d815c56dc52f5500c3f5c"),
-            "erc1967_proxy": ("ethereum", "0xa3931d71877c0e7a3148cb7eb4463524fec27fbd")}
+def analysis_of(code: str, keys: tuple[str, ...]) -> analyse.Analysis:
+    """The analysis of bytecode under the given entry keys."""
+    return analyse.analyse("ethereum", "0x" + "11" * 20, 1, analyse.parse_hex(code), keys)
 
 
-@functools.cache
 def outputs(name: str, keys: tuple[str, ...]) -> tuple[dict, str]:
-    """The list file and the decompiled code analyse.py writes for a fixture under the given entry keys."""
-    if name in DEPLOYED:
-        chain, address = DEPLOYED[name]
-    else:
-        chain, address = executed(name)["chain"], executed(name)["address"]
-    return outputs_of_code(FIXTURES / f"{name}.hex", chain, address, keys)
-
-
-def outputs_of_code(code: Path, chain: str, address: str, keys: tuple[str, ...]) -> tuple[dict, str]:
-    with tempfile.TemporaryDirectory() as out:
-        run = subprocess.run(
-            [sys.executable, "-I", str(SKILL / "scripts" / "analyse.py"), "--chain", chain, "--address", address,
-             "--code", str(code), "--out", out, "--entry", *keys],
-            capture_output=True, text=True)
-        if run.returncode:
-            raise AssertionError(f"analyse.py failed on {code.name}:\n{run.stderr}")
-        return tuple(read((Path(out) / f"{chain}-{address}.{suffix}").read_text())
-                     for suffix, read in (("json", json.loads), ("tac", str)))
+    """The list and the decompiled code of a fixture under the given entry keys."""
+    analysis = analysis_of((FIXTURES / f"{name}.hex").read_text(), keys)
+    return analysis.result, analysis.tac
 
 
 def analysed(name: str, keys: tuple[str, ...]) -> dict:
@@ -93,10 +76,10 @@ def guards_with_reason(listed: dict, key: str) -> dict[str, list[int]]:
 class ExecutedEdgesAreFeasible(unittest.TestCase):
     """An edge a real execution took under an entry key has to be in that key's feasible set."""
 
-    def check(self, name: str, partial: tuple[str, ...] = ()):
+    def check(self, name: str):
         recorded = executed(name)
         listed = analysed(name, tuple(recorded["executed"]))
-        self.assertEqual(listed["contract"]["partial"], list(partial))
+        self.assertEqual(listed["contract"]["partial"], [])
         feasible = {int(branch["pc"], 16): branch["feasible"] for branch in listed["branches"]}
         missing = [(key, pc, edge) for key, edges in recorded["executed"].items() for pc, edge in edges
                    if edge not in feasible.get(pc, {}).get(key, [])]
@@ -109,8 +92,7 @@ class ExecutedEdgesAreFeasible(unittest.TestCase):
         self.check("univ2")
 
     def test_balv3vault(self):
-        # The vault's fallback runs the code of the VaultExtension.
-        self.check("balv3vault", ("writers behind DELEGATECALL at 0x1469 not listed",))
+        self.check("balv3vault")
 
     def test_ekubo_v3_core(self):
         self.check("ekubo_v3_core")
@@ -140,19 +122,14 @@ class UnknownSelector(unittest.TestCase):
     def test_write_behind_a_range_of_selectors(self):
         # if (selector > 0x80000000) slot 5 = 1. The SSTORE is the byte at 0x14.
         code = "5f3560e01c" "6380000000" "10" "600f57" "00" "5b" "60016005" "55" "00"
+        analysis = analysis_of(code, ("0x07a2d13a",))
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "code.hex"
-            path.write_text(code)
-            address = "0x" + "22" * 20
-            subprocess.run([sys.executable, "-I", str(SKILL / "scripts" / "analyse.py"), "--chain", "base", "--address",
-                            address, "--code", str(path), "--entry", "0x07a2d13a", "--out", directory],
-                           capture_output=True, check=True)
-            listed = json.loads((Path(directory) / f"base-{address}.json").read_text())
-            bytecode = (Path(directory) / f"base-{address}.hex").read_text()
-            decompiled = (Path(directory) / f"base-{address}.tac").read_text()
+            analyse.write_code(Path(directory), "base", "0x22", analysis)
+            bytecode = (Path(directory) / "base-0x22.hex").read_text()
+            decompiled = (Path(directory) / "base-0x22.tac").read_text()
         self.assertEqual(bytecode, "0x5f3560e01c638000000010600f57005b600160055500\n")
         self.assertRegex(decompiled, r"(?m)^ *0x14: SSTORE .*  // 0x14$")
-        self.assertEqual(listed["contract"]["partial"], ["no public functions"])
+        self.assertEqual(analysis.result["contract"]["partial"], ["no public functions"])
 
     def test_writer_behind_a_range_and_a_known_selector(self):
         # A hand-written contract. 0x11111111 and every selector above 0x80000000 write slot 5, the others read it.
@@ -162,10 +139,7 @@ class UnknownSelector(unittest.TestCase):
         # 0x18 SLOAD(5) POP STOP
         # 0x1d JUMPDEST SSTORE(5, 1) STOP
         code = "5f3560e01c" + "80631111111114601d57" + "638000000010601d57" + "6005545000" + "5b6001600555" + "00"
-        with tempfile.TemporaryDirectory() as directory:
-            file = Path(directory) / "contract.hex"
-            file.write_text(code)
-            listed, _ = outputs_of_code(file, "ethereum", "0x" + "11" * 20, ("0x07a2d13a",))
+        listed = analysis_of(code, ("0x07a2d13a",)).result
         self.assertEqual({read["id"]: read["writers"] for read in listed["reads"]}, {
             "read:slot(0x5)": [{"selector": "0x11111111"}, {"selector": "other"}]})
 
@@ -391,10 +365,7 @@ class InputLength(unittest.TestCase):
         # 0x14 JUMPDEST SSTORE(0, 1) STOP        1 to 3 bytes
         # 0x1a JUMPDEST SSTORE(1, 1) STOP        no input
         code = "3615601a57" + "60043610601457" + "5f5450" "60015450" "00" + "5b60015f5500" + "5b600160015500"
-        with tempfile.TemporaryDirectory() as directory:
-            file = Path(directory) / "contract.hex"
-            file.write_text(code)
-            listed, _ = outputs_of_code(file, "ethereum", "0x" + "11" * 20, ("0x11111111",))
+        listed = analysis_of(code, ("0x11111111",)).result
         self.assertEqual({read["id"]: read["writers"] for read in listed["reads"]}, {
             "read:slot(0x0)": [{"selector": "other"}], "read:slot(0x1)": [{"selector": "empty"}]})
 
@@ -413,10 +384,8 @@ class CopiedWrite(unittest.TestCase):
         # 0x16 JUMPDEST SLOAD(0) POP STOP
         # 0x1b JUMPDEST SSTORE(0, 1) JUMP              the function; the SSTORE is at 0x1f
         code = "36601057" + "3615600e57" + "600e601b56" + "5b00" + "5b6016601b56" + "5b5f545000" + "5b60015f5556"
-        with tempfile.TemporaryDirectory() as directory:
-            file = Path(directory) / "contract.hex"
-            file.write_text(code)
-            listed, decompiled = outputs_of_code(file, "ethereum", "0x" + "11" * 20, ("0x11111111",))
+        analysis = analysis_of(code, ("0x11111111",))
+        listed, decompiled = analysis.result, analysis.tac
         self.assertEqual(len(re.findall(r"(?m) SSTORE .*  // 0x1f$", decompiled)), 2)
         self.assertEqual([read["writers"] for read in listed["reads"]],
                          [[{"selector": "0x11111111"}, {"selector": "other"}]])
@@ -426,10 +395,7 @@ class CopiedWrite(unittest.TestCase):
         # 0x00 CALLDATASIZE PUSH1 0x09 JUMPI    with input: stops
         # 0x04 CALLDATASIZE PUSH1 0x0b JUMPI    without input: does not jump
         # 0x08 STOP   0x09 JUMPDEST STOP   0x0b JUMPDEST SSTORE(0, 1) STOP
-        with tempfile.TemporaryDirectory() as directory:
-            file = Path(directory) / "contract.hex"
-            file.write_text("36600957" + "36600b57" + "00" + "5b00" + "5b60015f5500")
-            listed, _ = outputs_of_code(file, "ethereum", "0x" + "11" * 20, ("empty",))
+        listed = analysis_of("36600957" + "36600b57" + "00" + "5b00" + "5b60015f5500", ("empty",)).result
         self.assertEqual(listed["contract"]["partial"],
                          ["no public functions", "SSTORE at 0xf reached under no entry key"])
 
@@ -439,10 +405,7 @@ class UnreachableBlock(unittest.TestCase):
     """Hand-written contracts that push the address of a block no jump leads to."""
 
     def contract(self, code: str) -> dict:
-        with tempfile.TemporaryDirectory() as directory:
-            file = Path(directory) / "contract.hex"
-            file.write_text(code)
-            return outputs_of_code(file, "ethereum", "0x" + "11" * 20, ("empty",))[0]["contract"]
+        return analysis_of(code, ("empty",)).result["contract"]
 
     def test_code_that_ends_the_call(self):
         # 0x00 PUSH1 5 PUSH0 PUSH0 REVERT   0x05 JUMPDEST SLOAD(0) POP STOP
@@ -478,10 +441,7 @@ class RepeatedTest(unittest.TestCase):
     CALL = "5f5f5f5f" "600435" "5a" "fa"
 
     def feasible(self, code: str) -> dict[str, list[str]]:
-        with tempfile.TemporaryDirectory() as directory:
-            file = Path(directory) / "contract.hex"
-            file.write_text(code)
-            listed, _ = outputs_of_code(file, "ethereum", "0x" + "11" * 20, ("empty",))
+        listed = analysis_of(code, ("empty",)).result
         return {branch["pc"]: branch["feasible"]["empty"] for branch in listed["branches"]}
 
     def test_second_test_has_the_outcome_of_the_first(self):
@@ -521,14 +481,7 @@ class ProxyCall(unittest.TestCase):
 
     def forwards(self, code: str) -> tuple[list[bool], bool]:
         """`forwards_input` of the calls, and whether the list says that it found no public functions."""
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "code.hex"
-            path.write_text(code)
-            address = "0x" + "22" * 20
-            subprocess.run([sys.executable, "-I", str(SKILL / "scripts" / "analyse.py"), "--chain", "base", "--address",
-                            address, "--code", str(path), "--entry", "0x07a2d13a", "--out", directory],
-                           capture_output=True, check=True)
-            listed = json.loads((Path(directory) / f"base-{address}.json").read_text())
+        listed = analysis_of(code, ("0x07a2d13a",)).result
         return [c["forwards_input"] for c in listed["calls"]], "no public functions" in listed["contract"]["partial"]
 
     def test_delegatecall_with_the_copied_call_data(self):
@@ -846,7 +799,7 @@ class FollowedCalls(unittest.TestCase):
             self.writes.get(address, []), self.delegates[address], b"\x01", "")
 
     def tree(self, *examples: analyse.Example) -> analyse.CallTree:
-        tree = analyse.CallTree("ethereum", 1, self.ROOT, b"\x01", self.ROUTER,
+        tree = analyse.CallTree("ethereum", 1, self.ROOT, {self.ROOT: b"\x01"}, self.ROUTER,
                                 {(self.ROOT, "0xa"): set(examples)} if examples else {}, self.excluded)
         tree.build()
         return tree
@@ -915,7 +868,7 @@ class FollowedCalls(unittest.TestCase):
 
     def test_callback_of_a_transaction_through_another_router(self):
         self.calls[self.POOL] = [self.call(40, "CALL", ["CALLER"], selector="0x44444444")]
-        tree = analyse.CallTree("ethereum", 1, self.ROOT, b"\x01", self.ROUTER, {
+        tree = analyse.CallTree("ethereum", 1, self.ROOT, {self.ROOT: b"\x01"}, self.ROUTER, {
             (self.ROOT, "0xa"): {self.pool()},
             (self.POOL, "0x28"): {analyse.Example(self.ADMIN, "0x44444444", "transaction")}}, set())
         tree.build()
@@ -972,6 +925,27 @@ class FollowedCalls(unittest.TestCase):
         self.assertIn("writers behind DELEGATECALL at 0x14 not listed",
                       self.tree(self.pool()).list_of(self.POOL)["contract"]["partial"])
 
+    def test_executed_call_adds_a_contract_to_the_ones_found_without_it(self):
+        # The storage slot holds the implementation. A test also ran the admin code from there.
+        tree = analyse.CallTree("ethereum", 1, self.ROOT, {self.ROOT: b"\x01"}, self.ROUTER, {
+            (self.ROOT, "0xa"): {analyse.Example(self.POOL, self.SWAP, "coverage")},
+            (self.POOL, "0x14"): {analyse.Example(self.ADMIN, self.SWAP, "coverage")}}, set())
+        tree.build()
+        self.assertEqual(set(tree.contracts), {self.ROOT, self.POOL, self.IMPLEMENTATION, self.ADMIN})
+        self.assertEqual(tree.missing, set())
+
+    def test_given_code_is_not_read_from_the_chain(self):
+        analysed_codes = {}
+        def analysis(chain, address, block, code, keys):
+            analysed_codes[address] = code
+            return self.fake_analysis(chain, address, block, code, keys)
+        with mock.patch.object(analyse, "analyse", analysis):
+            analyse.CallTree("ethereum", 1, self.ROOT, {self.ROOT: b"\x02", self.POOL: b"\x03"}, self.ROUTER,
+                             {(self.ROOT, "0xa"): {self.pool()}}, set()).build()
+        # fetch_code gives 0x01 for the rest.
+        self.assertEqual(analysed_codes, {self.ROOT: b"\x02", self.POOL: b"\x03", self.IMPLEMENTATION: b"\x01",
+                                          self.ADMIN: b"\x01"})
+
     def test_call_that_is_not_made(self):
         tree = self.tree(analyse.Example("none", None, "example"))
         self.assertEqual((list(tree.contracts), tree.missing), ([self.ROOT], set()))
@@ -1022,6 +996,28 @@ class Examples(unittest.TestCase):
                       f'{{ chain: base, code: "{self.A}", call: 1, target: none, selector: "0x022c0d9f" }}'):
             with self.subTest(entry), self.assertRaises(SystemExit):
                 self.load(f"examples:\n  - {entry}\n")
+
+    def coverage(self, chain: str):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "base.coverage.json"
+            path.write_text(json.dumps({
+                "chain": "base", "code": {self.A: "0x6001", self.B: "0x6002"},
+                "calls": [{"code": self.A, "key": "0x1a019e37", "pc": "0x19d2", "op": "STATICCALL", "target": self.B,
+                           "selector": "0xf36089ec", "count": 20},
+                          {"code": self.A, "key": "empty", "pc": "0x19d2", "op": "STATICCALL", "target": self.B,
+                           "selector": "empty", "count": 1}]}))
+            return analyse.read_coverage(path, chain)
+
+    def test_calls_and_code_of_a_range_run(self):
+        calls, codes = self.coverage("base")
+        self.assertEqual(calls, {(self.A, "0x19d2"): {analyse.Example(self.B, "0xf36089ec", "coverage"),
+                                                      analyse.Example(self.B, "empty", "coverage")}})
+        self.assertEqual(codes, {self.A: b"\x60\x01", self.B: b"\x60\x02"})
+
+    def test_range_run_on_another_chain_is_an_error(self):
+        with self.assertRaises(SystemExit) as raised:
+            self.coverage("ethereum")
+        self.assertIn("it is of base, not of ethereum", str(raised.exception))
 
     def test_calls_of_a_transaction(self):
         # A calls B, B delegates to C, and after both returned A calls B again without input and with 2 bytes.
@@ -1094,16 +1090,10 @@ class CommandLine(unittest.TestCase):
             code = Path(directory) / "empty.hex"
             code.write_text("0x\n")
             run = self.run_analyse("--chain", "base", "--address", "0x" + "11" * 20, "--code", str(code),
-                                   "--entry", "empty", "--out", directory)
+                                   "--block", "1", "--out", directory)
             self.assertEqual(run.returncode, 1)
             self.assertIn("0x1111111111111111111111111111111111111111 has no code on base", run.stderr)
             self.assertEqual([p.name for p in Path(directory).iterdir()], ["empty.hex"])
-
-    def test_entry_key_is_checked(self):
-        run = self.run_analyse("--chain", "base", "--address", "0x" + "11" * 20, "--code", "unused",
-                               "--entry", "swap", "--out", "unused")
-        self.assertEqual(run.returncode, 2)
-        self.assertIn("expected a selector (0x and 8 hex digits) or `empty`, found swap", run.stderr)
 
 
 if __name__ == "__main__":

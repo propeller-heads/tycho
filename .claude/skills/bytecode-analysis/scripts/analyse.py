@@ -3,45 +3,44 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyyaml>=6,<7"]
 # ///
-"""Write the list file of one contract: what the given entry keys can reach in its runtime bytecode.
+"""Write the lists of an executor and of every contract its calls reach: what a swap can do in their bytecode.
 
 The bytecode is decompiled by Gigahorse in a container (image built by `gigahorse/build_image.sh`)
-and queried by the Datalog client `gigahorse/rules/analysis.dl`. Every fact of the list file is derived
+and queried by the Datalog client `gigahorse/rules/analysis.dl`. Every fact of a list file is derived
 there; this script fetches the code, runs the toolchain, joins the client's output relations and
-writes `<out>/<chain>-<address>.json` in the list-file format of `formats.md`. Next to it are the
-bytecode (`.hex`) and the decompiled code (`.tac`).
+writes `<out>/<chain>-<address>.json` for each contract in the list-file format of `formats.md`. Next
+to it are the bytecode (`.hex`) and the decompiled code (`.tac`), and `<out>/<chain>-call-tree.txt`
+has the calls.
 
 usage:
   analyse.py --chain <chain> --address <0x…> [--block <n>] --out <dir> [--code <file with hex runtime bytecode>]
-             (--entry <key>... | --follow [--declaration <file>] [--transaction <hash>]...)
+             [--declaration <file>] [--transaction <hash>]... [--coverage <file>]
 
-An entry key is a 4-byte selector (`0x1a019e37`) or `empty`. A selector the dispatcher does not
-compare against is listed with what a call with an unknown selector reaches. The code is read with
-`eth_getCode` from the RPC in the environment variable `RPC_URL` for ethereum and `<CHAIN>_RPC_URL`
-for any other chain, at `--block` or at the latest finalized block. `--code` reads the code from a
-file, to be analysed under `--address`.
-
-`--entry` lists the one contract at `--address`; for a proxy, give the address of the
-implementation. The block is recorded in `contract.block` of the lists: pass it to further runs
-whose lists have to describe the same state.
-
-`--follow` starts at an executor and enters it as the router does: `swap` and `handleCallback` run on
+`--address` is the executor. It is entered as the router does: `swap` and `handleCallback` run on
 the router's storage, `handleCallback` whenever a contract calls the router back. The router's own
 code is not analysed; its address is the chain's in `router_addresses.json` of tycho-execution.
 
-`--follow` also analyses the contracts the code calls, and the ones those call, and writes a list
-file for each and the calls to `<out>/<chain>-call-tree.txt`. All code and storage is read at one
-block. A target that is a constant of the code is followed, and so is one read from a storage slot,
-with the value the slot holds. A call to the caller goes to the contracts found to call the function. Any
-other target needs an example: a call that a transaction given
-with `--transaction` made at that place (the RPC has to support `debug_traceTransaction`), or an
-entry of `examples` in the declaration file given with `--declaration`, whose `excluded`
-names the contracts that are not entered. `formats.md` defines the file. The
-calls that lack an example are printed at the end, and the exit code is 1.
+Code and storage are read at `--block`, or at the latest finalized block, from the RPC in the
+environment variable `RPC_URL` for ethereum and `<CHAIN>_RPC_URL` for any other chain. The block is
+recorded in `contract.block` of the lists: pass it to further runs whose lists have to describe the
+same state. `--code` gives the executor's code. Code that the coverage file holds is taken from there.
+
+A call's target that is a constant of the code is followed, and so is one read from a storage slot,
+with the value the slot holds. A call to the caller goes to the contracts found to call the function.
+Any other target needs an example, which can come from
+  - `--transaction`: the calls a transaction made (the RPC has to support `debug_traceTransaction`);
+  - `--coverage`: the calls a range run made, from the coverage file of the chain;
+  - `--declaration`: the entries of `examples` in the declaration file.
+An example adds to what is found without it. `excluded` in the declaration file names the contracts
+that are not entered. `formats.md` defines both files. The calls that lack an example are printed at
+the end, and the exit code is 1.
+
+An entry key is a 4-byte selector (`0x1a019e37`) or `empty`. A selector the dispatcher does not
+compare against is listed with what a call with an unknown selector reaches.
 
 Code that runs on the storage of another contract by DELEGATECALL can write what that contract
-reads. With `--follow`, such code is analysed for every function the call can enter, and its writers
-are added to the lists. What was not found of it is an entry of `contract.partial`.
+reads. Such code is analysed for every function the call can enter, and its writers are added to the
+lists. What was not found of it is an entry of `contract.partial`.
 
 Decompiler runs. The decompiler runs with its fallback configurations disabled, at its default
 context depth first, then at depth 7, then at depth 6; a run that hits the memory limit or the
@@ -546,7 +545,7 @@ class Analysis:
 
 
 @functools.cache
-def analyse(chain: str, address: str, block: int | None, code: bytes, keys: tuple[str, ...]) -> Analysis:
+def analyse(chain: str, address: str, block: int, code: bytes, keys: tuple[str, ...]) -> Analysis:
     """One contract under the given entry keys."""
     with tempfile.TemporaryDirectory(prefix="tycho-bytecode-analysis-") as directory:
         run_dir = Path(directory)
@@ -582,6 +581,7 @@ class Example:
 
 
 UNKNOWN_CALLER = "unknown"  # who calls the router
+RECORDED = {"transaction", "coverage"}  # the origins of an example that was executed
 
 
 @dataclass
@@ -650,6 +650,21 @@ def traced_calls(chain: str, transaction: str) -> dict[tuple[str, str], set[Exam
     return found
 
 
+def read_coverage(path: Path, chain: str) -> tuple[dict[tuple[str, str], set[Example]], dict[str, bytes]]:
+    """The calls of a range run by the address of the code that made them and the pc, and the code by address."""
+    found = collections.defaultdict(set)
+    try:
+        root = json.loads(path.read_text())
+        if root["chain"] != chain:
+            raise ValueError(f"it is of {root['chain']}, not of {chain}")
+        for call in root["calls"]:
+            found[call["code"], call["pc"]].add(Example(call["target"], call["selector"], "coverage"))
+        codes = {address: parse_hex(code) for address, code in root["code"].items()}
+    except (OSError, KeyError, ValueError, AttributeError, TypeError) as e:
+        fail(f"{path}: {type(e).__name__}: {e}")
+    return found, codes
+
+
 def slot_address(source: str, chain: str, storage: str, block: int) -> str | None:
     """The address in the storage slot `source` names, or None when it names no slot or the slot is empty."""
     slot = re.fullmatch(r"read:slot\((0x[0-9a-f]+)\)(?:\[(\d+):\d+\])?", source)
@@ -662,9 +677,10 @@ def slot_address(source: str, chain: str, storage: str, block: int) -> str | Non
 class CallTree:
     """The executor `root`, run by the router, and every contract its calls reach."""
 
-    def __init__(self, chain: str, block: int, root: str, root_code: bytes, router: str,
+    def __init__(self, chain: str, block: int, root: str, codes: dict[str, bytes], router: str,
                  examples: dict[tuple[str, str], set[Example]], excluded: set[str]):
-        self.chain, self.block, self.root, self.root_code, self.router = chain, block, root, root_code, router
+        self.chain, self.block, self.root, self.router = chain, block, root, router
+        self.codes = codes  # by address; the code of any other contract is read from the chain
         self.examples, self.excluded = examples, excluded
         self.contracts = collections.defaultdict(Contract)
         self.contracts[root].entered[router][SWAP] = {UNKNOWN_CALLER}
@@ -679,7 +695,7 @@ class CallTree:
         self.incomplete: dict[str, dict[str, dict]] = {}  # by code address and pc: the delegates not followed
 
     def code(self, address: str) -> bytes:
-        return self.root_code if address == self.root else fetch_code(self.chain, address, self.block)
+        return self.codes[address] if address in self.codes else fetch_code(self.chain, address, self.block)
 
     def analysis(self, address: str) -> Analysis | None:
         if address in self.failed:
@@ -730,8 +746,8 @@ class CallTree:
                 if "CALLER" in open_sources:
                     if UNKNOWN_CALLER not in callers:
                         open_sources.remove("CALLER")
-                    if not open_sources:  # the caller in a transaction can be another router
-                        targets = {e for e in targets if e.origin != "transaction"}
+                    if not open_sources:  # the caller in an execution can be another router
+                        targets = {e for e in targets if e.origin not in RECORDED}
                     targets |= {Example(caller, None, "caller") for caller in callers - {UNKNOWN_CALLER}}
                 keys = {site["selector"]} if site["selector"] else set(reached) if site["forwards_input"] \
                     else set()
@@ -867,9 +883,7 @@ def main() -> None:
     parser.add_argument("--code", type=Path)
     parser.add_argument("--declaration", type=Path)
     parser.add_argument("--transaction", action="append", default=[])
-    keys = parser.add_mutually_exclusive_group(required=True)
-    keys.add_argument("--entry", nargs="+", action="extend", metavar="KEY")
-    keys.add_argument("--follow", action="store_true")
+    parser.add_argument("--coverage", type=Path)
     args = parser.parse_args()
 
     address = args.address.lower()
@@ -877,39 +891,23 @@ def main() -> None:
         parser.error(f"--address: expected 0x and 40 hex digits, found {args.address}")
     if not re.fullmatch(r"[a-z0-9_]+", args.chain):
         parser.error(f"--chain: expected a lowercase chain name, found {args.chain}")
-    if not args.follow and (args.declaration or args.transaction):
-        parser.error("--declaration and --transaction are for --follow")
-    requested = sorted({key.lower() for key in args.entry or []}, key=key_order)
-    for key in requested:
-        if not KEY.fullmatch(key):
-            parser.error(f"--entry: expected a selector (0x and 8 hex digits) or `empty`, found {key}")
-
-    block = args.block
-    if block is None and (args.follow or not args.code):
-        block = int(rpc(rpc_url(args.chain), "eth_getBlockByNumber", ["finalized", False])["number"], 16)
-    code = parse_hex(args.code.read_text()) if args.code else fetch_code(args.chain, address, block)
-    if not code:
-        fail(f"{address} has no code on {args.chain}" + (f" at block {block}" if block is not None else ""))
-
-    if not args.follow:
-        try:
-            analysis = analyse(args.chain, address, block, code, tuple(requested))
-        except Unusable as e:
-            fail(str(e))
-        analysis.result["contract"]["partial"] += [not_followed(site) for site in analysis.delegates]
-        args.out.mkdir(parents=True, exist_ok=True)
-        write_list(args.out, analysis.result)
-        write_code(args.out, args.chain, address, analysis)
-        return
-
     router = json.loads(ROUTERS.read_text()).get(args.chain)
     if not router:
         fail(f"{ROUTERS} has no router on {args.chain}")
+
     examples, excluded = read_declaration(args.declaration, args.chain) if args.declaration else ({}, set())
-    for transaction in args.transaction:
-        for place, found in traced_calls(args.chain, transaction).items():
-            examples[place] = examples.get(place, set()) | found
-    tree = CallTree(args.chain, block, address, code, router.lower(), examples, excluded)
+    executed, codes = read_coverage(args.coverage, args.chain) if args.coverage else ({}, {})
+    for found in (executed, *(traced_calls(args.chain, transaction) for transaction in args.transaction)):
+        for place, calls_made in found.items():
+            examples[place] = examples.get(place, set()) | calls_made
+    if args.code:
+        codes[address] = parse_hex(args.code.read_text())
+    block = args.block
+    if block is None:
+        block = int(rpc(rpc_url(args.chain), "eth_getBlockByNumber", ["finalized", False])["number"], 16)
+    tree = CallTree(args.chain, block, address, codes, router.lower(), examples, excluded)
+    if not tree.code(address):
+        fail(f"{address} has no code on {args.chain} at block {block}")
     tree.build()
     args.out.mkdir(parents=True, exist_ok=True)
     for contract in sorted(tree.contracts):

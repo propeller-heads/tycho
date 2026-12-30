@@ -7,9 +7,9 @@ description: List what the contracts on the path of a swap can do, starting at o
 
 Two commands and one committed file:
 
-- `scripts/analyse.py` writes a **list file** per contract: every branch, storage read, call and
-  environment read that a call with the given entry keys can reach, and the functions that write
-  what it reads.
+- `scripts/analyse.py` starts at our executor and writes a **list file** for every contract its
+  calls reach: every branch, storage read, call and environment read that a swap can reach, and the
+  functions that write what it reads.
 - `scripts/check.py` compares the list files with the **coverage file** of a protocol-testing
   range run and with the **declaration file** `protocols/testing/bytecode/<protocol_system>.yaml`,
   and fails while anything is neither executed nor decided.
@@ -41,7 +41,7 @@ built with the constructor arguments of the chain you analyse:
 
 ```bash
 jq -r .runtimeBytecode protocols/testing/fixtures/<Name>.runtime.json > <run>/executor.hex
-uv run --script .claude/skills/bytecode-analysis/scripts/analyse.py --follow \
+uv run --script .claude/skills/bytecode-analysis/scripts/analyse.py \
   --chain <chain> --address <EXECUTOR_ADDRESS> --code <run>/executor.hex --out <run>/bytecode
 ```
 
@@ -86,7 +86,7 @@ To look behind an entry of a list, take the first of these that answers the ques
    `referenced unreachable block`) or a statement of the `.tac` file that looks wrong:
    `cast disassemble "$(cat <file>.hex)"`.
 
-`--follow` writes both also for code that has no list because only its writers matter.
+Both are written also for code that has no list because only its writers matter.
 
 ## Coverage and the check
 
@@ -97,10 +97,17 @@ To look behind an entry of a list, take the first of these that answers the ques
    cargo run --release -- range --package <package> --chain <chain> --coverage <run>/<chain>.coverage.json
    ```
 
-2. Write the lists again with the keys the run entered (`frames` in the coverage file), one for
-   every contract in its `code` map that is in scope; contracts with the same bytecode need one
-   between them, and the check names what is missing. `code` holds the bytecode for `--code`, the
-   executor's included: `jq -r '.code["<address>"]' <run>/<chain>.coverage.json > executor.hex`.
+2. Write the lists again into an empty directory, with the coverage file of the chain:
+
+   ```bash
+   uv run --script .claude/skills/bytecode-analysis/scripts/analyse.py \
+     --chain <chain> --address <EXECUTOR_ADDRESS> --coverage <run>/<chain>.coverage.json \
+     --declaration <file> --out <run>/bytecode
+   ```
+
+   The calls of the run are examples, so every pool it swapped on gets a list, and the code comes
+   from the file, the executor's included. A function that a swap can call and no test entered is
+   listed too: its branches are open in the check.
 3. Write `protocols/testing/bytecode/<protocol_system>.yaml`: one `code` entry per skeleton in
    scope and one `excluded` entry per contract left out.
 4. Run the check with the coverage file of every chain and close what it lists:
@@ -111,10 +118,10 @@ To look behind an entry of a list, take the first of these that answers the ques
      --lists <run>/bytecode --coverage <run>/<chain>.coverage.json [--coverage …]
    ```
 
-   - An **alarm** means the run executed something the lists do not have: an entry key that was
-     not analysed (write the list again with it), code that is neither declared nor excluded, or
-     an edge, read or call missing from a list. The last kind is a defect of the analysis: report
-     it, do not decide around it.
+   - An **alarm** means the run executed something the lists do not have: an entry key that was not
+     analysed (write the lists again with this coverage file), code that is neither declared nor
+     excluded, or an edge, read or call missing from a list. The last kind is a defect of the
+     analysis: report it, do not decide around it.
    - A **writer** names a function that can change what a swap reads. Look up in the source who may
      call it and which event it emits, before deciding how the integration follows the change.
      Without verified source, take both from the `.tac` file and past transactions.

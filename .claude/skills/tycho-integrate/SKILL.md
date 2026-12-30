@@ -227,8 +227,7 @@ Show the person each hit, with its reason. A hit that only carries out what they
 3. Every proxy in SPEC.md still points at the implementation the spec recorded.
 4. Branch coverage, when the integration has a range run
    (`.claude/skills/bytecode-analysis/SKILL.md` § Coverage and the check): repeat the range run with
-   `--coverage`, write the static lists again with the entry keys the run entered (with `--follow`
-   first, if the executor changed since), and write
+   `--coverage`, write the static lists again from its coverage file, and write
    `protocols/testing/bytecode/<protocol_system>.yaml`. Close what `check.py` leaves open in this
    order: a test case that executes the edge (a guard's reverting edge is executed by a case the
    harness expects to fail), a `tracked`, `constant` or `target` decision where its mechanical check

@@ -69,8 +69,8 @@ Pitfalls that burned earlier integrations:
    oracle changed, a role granted), set it up on an anvil fork, trace the same quote and swap
    again, and add the slots that path reads. A slot read only in such a configuration is still in
    the table. For each piece of state, where it lives and what changes it.
-7a. **Static lists**: what the code can do, next to what the traces of §7 saw it do. Run `analyse.py
-   --follow` (`.claude/skills/bytecode-analysis/SKILL.md` § Static lists) from our executor, once
+7a. **Static lists**: what the code can do, next to what the traces of §7 saw it do. Run
+   `analyse.py` (`.claude/skills/bytecode-analysis/SKILL.md` § Static lists) from our executor, once
    per chain, with the code of its runtime-bytecode fixture and the swap transactions of §7 as
    examples, and keep the lists under `RUN/bytecode/`. Every contract of §1 in which a swap executes
    code has a list, with the entry keys the traced swaps entered. The lists do not cover code that

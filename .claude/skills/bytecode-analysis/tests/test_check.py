@@ -936,8 +936,8 @@ class ChainsTest(CheckCase):
         code, out, _ = self.check(self.both)
         self.assertEqual(code, 1)
         self.assertEqual(out.splitlines()[6:], [
-            f"- `executor`: no list file for the version of the code executed on arbitrum at `{EXECUTOR}`; write one "
-            "with `analyse.py` from the code in `arbitrum.json`"])
+            f"- `executor`: no list file for the version of the code executed on arbitrum at `{EXECUTOR}`; write the "
+            "lists again with `analyse.py --coverage arbitrum.json`"])
 
     def test_chain_with_a_harness_test_and_no_run(self):
         test_file = self.repo / "protocols/substreams/base-example/integration_test_arbitrum.tycho.yaml"
@@ -1028,8 +1028,8 @@ class VersionsTest(CheckCase):
         self.assertEqual(code, 1)
         self.assertEqual(out.splitlines()[2:], [
             "- result: open (1 input problem, nothing else was checked)", "", "## Input problems", "",
-            f"- `pool`: no list file for the version of the code executed on base at `{POOL_B}`; write one with "
-            "`analyse.py` from the code in `coverage.json`"])
+            f"- `pool`: no list file for the version of the code executed on base at `{POOL_B}`; write the lists "
+            "again with `analyse.py --coverage coverage.json`"])
 
     def test_contracts_with_the_same_code_need_one_list(self):
         (self.dir / POOL_B_LIST).unlink()

@@ -657,8 +657,8 @@ def unlisted_versions(declaration: Declaration, lists: Lists, coverage: Coverage
         for same in grouped(executed, lambda a: code_hash(coverage.code[a])):
             if code_hash(coverage.code[same[0]]) not in listed:
                 problems.append(f"`{entry.name}`: no list file for the version of the code executed on "
-                                f"{coverage.chain} at {ticks(same)}; write one with `analyse.py` from the code in "
-                                f"`{coverage.path.name}`")
+                                f"{coverage.chain} at {ticks(same)}; write the lists again with `analyse.py "
+                                f"--coverage {coverage.path.name}`")
     return problems
 
 
