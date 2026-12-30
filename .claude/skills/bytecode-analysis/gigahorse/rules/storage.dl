@@ -59,6 +59,52 @@ FirstElementAccess(s, loc, $Variable(first)) :-
   StorageIndex_StorageConstruct(index, first),
   IsDataStructureConstruct(loc, $StaticArray(first, size)), size = size.
 
+// Code that changes several variables of one slot can load the slot once and cut each variable out of the word in
+// which it has already replaced the ones before. The model finds only the variables cut out of the loaded word.
+
+// `masked` is `word` without the bytes that a constant mask clears.
+.decl MaskedWord(word: Variable, masked: Variable)
+MaskedWord(word, masked) :- (AND(_, word, mask, masked) ; AND(_, mask, word, masked)), BasicVariable_Value(mask, _).
+
+// `word` is the word that `load` read, with some of its variables replaced.
+.decl PatchedWord(load: Statement, word: Variable)
+PatchedWord(load, word) :-
+  (SLOAD(load, _, loaded) ; TLOAD(load, _, loaded)), (kept = loaded ; MaskedWord(loaded, kept)),
+  (OR(_, kept, _, word) ; OR(_, _, kept, word)).
+PatchedWord(load, word) :-  // a variable set to zero
+  (SLOAD(load, _, loaded) ; TLOAD(load, _, loaded)), AntiMaskOp(loaded, word, low, high), low > 0, high < 31.
+PatchedWord(load, word) :-
+  PatchedWord(load, before), (kept = before ; MaskedWord(before, kept)), (OR(_, kept, _, word) ; OR(_, _, kept, word)).
+PatchedWord(load, word) :- PatchedWord(load, before), MaskedWord(before, word), !LowBytesMaskOp(before, word, _).
+
+// The bytes `low` to `high` of a patched word are used on their own.
+.decl PatchedWordBytes(load: Statement, low: number, high: number)
+PatchedWordBytes(load, 0, bytes - 1) :-
+  PatchedWord(load, word), LowBytesMaskOp(word, cut, bytes), Statement_Uses(user, cut, _), !Statement_Opcode(user, "OR").
+PatchedWordBytes(load, shift, min(shift + bytes - 1, 31)) :-
+  PatchedWord(load, word), RShiftBytes(word, shifted, shift), LowBytesMaskOp(shifted, _, bytes).
+PatchedWordBytes(load, shift, 31) :-
+  PatchedWord(load, word), RShiftBytes(word, shifted, shift), Statement_Uses(user, shifted, _),
+  Statement_Defines(user, used, _), !LowBytesMaskOp(shifted, used, _).
+PatchedWordBytes(load, 0, 31) :-
+  PatchedWord(load, word), Statement_Uses(user, word, _), Statement_Opcode(user, op),
+  op != "OR", op != "SSTORE", op != "TSTORE",
+  !PatchedWordStep(user).
+
+// `user` masks or shifts a patched word by a constant.
+.decl PatchedWordStep(user: Statement)
+PatchedWordStep(user) :-
+  PatchedWord(_, word), Statement_Defines(user, result, _),
+  (MaskedWord(word, result) ; LowBytesMaskOp(word, result, _) ; RShiftBytes(word, result, _)).
+
+.decl PatchedWordRead(load: Statement, loc: StorageLocation, cons: StorageConstruct)
+PatchedWordRead(load, loc, $TightlyPackedVariable(unit, low, high)) :-
+  PatchedWordBytes(load, low, high), (low > 0 ; high < 31),
+  InitialStorageStmtToIndexAndConstruct(load, _, loc, _, cons), cons = $Variable(unit).
+PatchedWordRead(load, loc, cons) :-
+  PatchedWordBytes(load, 0, 31), InitialStorageStmtToIndexAndConstruct(load, _, loc, _, cons), cons = $Variable(unit),
+  unit = unit.
+
 // ---------------------------------------------------------- construct names
 // slot(0x1)             the variable that fills slot 1
 // slot(0x1)[0:19]       bytes 0 to 19 of slot 1, byte 0 the least significant
@@ -73,7 +119,7 @@ FirstElementAccess(s, loc, $Variable(first)) :-
 .decl NamedConstruct(cons: StorageConstruct)
 NamedConstruct(cons) :-
   StorageStmtToIndexAndConstruct(_, _, _, _, cons) ; InitialStorageStmtToIndexAndConstruct(_, _, _, _, cons) ;
-  FirstElementAccess(_, _, cons).
+  FirstElementAccess(_, _, cons) ; PatchedWordRead(_, _, cons).
 NamedConstruct(parent) :-
   NamedConstruct(cons),
   (cons = $Variable(parent) ; cons = $TightlyPackedVariable(parent, _, _) ; cons = $Offset(parent, _) ;
@@ -146,7 +192,7 @@ ModelledAccess(s, loc, cons) :- StorageWrite(s), StorageStoreWithLoc(s, loc, con
 // Where the model names the slot but not the variables in it, the access is to the whole slot.
 .decl AccessConstruct(s: Statement, loc: StorageLocation, cons: StorageConstruct)
 AccessConstruct(s, loc, cons) :-
-  ModelledAccess(s, loc, cons) ; FirstElementAccess(s, loc, cons).
+  ModelledAccess(s, loc, cons) ; FirstElementAccess(s, loc, cons) ; PatchedWordRead(s, loc, cons).
 AccessConstruct(s, loc, cons) :-
   (StorageRead(s, _) ; StorageWrite(s)), !ModelledAccess(s, _, _),
   InitialStorageStmtToIndexAndConstruct(s, _, loc, _, cons).

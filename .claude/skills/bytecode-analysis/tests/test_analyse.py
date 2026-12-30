@@ -141,6 +141,13 @@ class WritesOfComputedSlots(unittest.TestCase):
         self.assertNotIn("0x4f1eb3d8", writers)
         self.assertEqual(listed["contract"]["diagnostics"], [])
 
+    def test_variables_read_from_a_partly_replaced_word(self):
+        # `Tick.cross` changes `tickCumulativeOutside` (int56), `secondsPerLiquidityOutsideX128` (uint160) and
+        # `secondsOutside` (uint32), which share the slot 5 behind the start of `Tick.Info`, in one write. The bool
+        # behind them is only kept.
+        self.assertEqual({name for name in self.reads() if name.startswith("read:mapping(0x11)+5")},
+                         {"read:mapping(0x11)+5[0:6]", "read:mapping(0x11)+5[7:26]", "read:mapping(0x11)+5[27:30]"})
+
 
 class Overlap(unittest.TestCase):
     """Constructs that can and cannot be the same storage."""
