@@ -375,6 +375,43 @@ impl Pool {
         }
     }
 
+    /// The scaled balances around a swap of `dx` of coin `i` for coin `j`, before its fee: what a
+    /// Twocrypto pool passes to its policy's `get_fee`. `None` for every variant but `TwoCryptoNG`,
+    /// and where the swap would fail.
+    pub fn scaled_swap(
+        &self,
+        i: usize,
+        j: usize,
+        dx: U256,
+    ) -> Option<swap::twocrypto_ng::ScaledSwap> {
+        match self {
+            Pool::TwoCryptoNG { balances, precisions, price_scale, d, ann, gamma, .. } => {
+                swap::twocrypto_ng::scaled_swap(
+                    balances,
+                    precisions,
+                    *price_scale,
+                    *d,
+                    *ann,
+                    *gamma,
+                    i,
+                    j,
+                    dx,
+                )
+            }
+            Pool::StableSwapV0 { .. } |
+            Pool::StableSwapV1 { .. } |
+            Pool::StableSwapV2 { .. } |
+            Pool::StableSwapSTETH { .. } |
+            Pool::StableSwapALend { .. } |
+            Pool::StableSwapNG { .. } |
+            Pool::StableSwapMeta { .. } |
+            Pool::TwoCryptoV1 { .. } |
+            Pool::TwoCryptoStable { .. } |
+            Pool::TriCryptoV1 { .. } |
+            Pool::TriCryptoNG { .. } => None,
+        }
+    }
+
     /// Compute minimum input of coin `i` to receive at least `desired_output` of coin `j`.
     ///
     /// Returns `None` if the swap is not feasible.
