@@ -246,6 +246,7 @@ Applies: substreams, rust · look first at lines matching `attribute|attr|requir
 ### no-per-block-rpc-in-substreams
 Substreams packages derive state from decoded events and storage diffs; RPC calls from inside modules are limited to one-time component-creation metadata and are batched (RpcBatch), never made per block to read live state.
 Why: Per-block eth_calls from Substreams slow indexing for the whole chain and make the output depend on an RPC endpoint.
+Exception: a hybrid whose chain's nodes cannot serve the storage snapshots DCI takes may read its state with eth_call, batched, only on blocks that write the tracked contracts plus a periodic refresh, and only from a start block near where live indexing begins. Decoding storage writes alone is no substitute: slots not written since the start block have no value without a snapshot. Fluid V1 on Arbitrum (`resolver_calls`) does this; its README states the start blocks and how stale a price can be.
 Spot: A map module calling a view function (getQuoteState, getReserves) via substreams_ethereum::rpc on every block or every swap; several sequential RPC calls at creation that could be one batch.
 Applies: substreams · look first at lines matching `rpc|eth_call|batch|call|view`
 Checked by: ast-grep `substreams-module-rpc-call`

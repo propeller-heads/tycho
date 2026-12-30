@@ -120,6 +120,9 @@ RUN resolve_base() { \
                     cp -r "/source/$dep" "/filtered/"; \
                 done; \
                 base_wasm=$(echo "$base_dir" | tr '-' '_'); \
+                # A lib name can extend the directory name (ethereum-fluid builds
+                # ethereum_fluid_v1.wasm). The glob also copies other wasm sharing the prefix,
+                # which is harmless.
                 for wasm in "/source/target/wasm32-unknown-unknown/release/${base_wasm}"*.wasm; do \
                     if [ -f "$wasm" ]; then \
                         cp "$wasm" "/filtered/target/wasm32-unknown-unknown/release/"; \

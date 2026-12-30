@@ -52,7 +52,9 @@ applies.
    (many contracts, nested mappings, layouts that change with upgrades): **hybrid**. Indexing is
    VM-shaped (full contract storage); the quote is native Rust reading that storage through
    `SimulationDB` (Fluid V1, Balancer V3, Curve). A new hybrid takes a `protocol_system` without
-   the `vm:` prefix.
+   the `vm:` prefix. Where the chain's nodes cannot serve the storage snapshots DCI needs, the
+   package can read the inputs itself instead (Fluid V1 on Arbitrum, under
+   `no-per-block-rpc-in-substreams`).
 4. **The core math can be ported, but pools call pluggable hooks or plugins:** quote natively,
    with a native handler per known hook registered per `(Chain, hook address)`, and send unknown
    hooks to a generic VM fallback. Uniswap V4 does this (`hook_handler_creator.rs`; the VM fallback
