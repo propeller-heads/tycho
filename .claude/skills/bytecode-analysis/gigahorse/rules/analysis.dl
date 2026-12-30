@@ -54,13 +54,23 @@ UnreachableAddress(address) :- DecompilerUnreachableBlock(address).
 UnreachableAddress(address) :- DecompilerDeadBlock(address), RawOpcode(address, _).
 UnreachableAddress(address) :- DecompilerDeadBlock(block), RawOpcode(address, "JUMPDEST"), IS_COPY_OF(block, address).
 
-// Referenced: a block reached under a listed key pushes the address, so a jump to the block may exist that the
-// decompiler lost. An unreachable block that only unreached code refers to is dead code.
+// After block `b`, the code may still jump to an address that is on the stack: a function returns, or the decompiler
+// lost a jump somewhere in the contract. Every other path ends the call.
+.decl MayJumpToPushed(b: Block)
+MayJumpToPushed(b) :- ReturnBlock(b, _).
+MayJumpToPushed(b) :- CallGraphEdge(b, fn), HasReturnBlock(fn), !LocalBlockEdge(b, _).
+MayJumpToPushed(b) :- InFunction(b, _), Partial_LostEdge(_).
+MayJumpToPushed(b) :- (LocalBlockEdge(b, n) ; ConstantTargetEdge(b, n)), MayJumpToPushed(n).
+
+// Referenced: a block reached under a listed key pushes the address and may still jump to it, so the decompiler may
+// have lost that jump. Any other unreachable block is dead code. A common one is the code after the call of a function
+// that never returns: the address pushed is the one the function would return to.
 .decl Partial_ReferencedUnreachableBlock(address: symbol)
 Partial_ReferencedUnreachableBlock(address) :-
-  UnreachableAddress(address), RawPushValue(push, address), OriginalStatement_Block(push, b), Listed(k), Reach(k, b).
+  UnreachableAddress(address), RawPushValue(push, address), OriginalStatement_Block(push, b), Listed(k), Reach(k, b),
+  MayJumpToPushed(b).
 
-// An unreachable block that no block reached under a listed key refers to.
+// The other unreachable blocks.
 .decl UnreferencedUnreachableBlock(pc: symbol)
 UnreferencedUnreachableBlock(address) :- UnreachableAddress(address), !Partial_ReferencedUnreachableBlock(address).
 

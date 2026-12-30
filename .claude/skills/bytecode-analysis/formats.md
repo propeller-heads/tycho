@@ -72,7 +72,8 @@ what the given entry keys can reach in one contract.
   - `no public functions`: the code compares the call data against no selector, and is not a proxy
     that passes the call data on by DELEGATECALL;
   - `referenced unreachable block <pc>`: the decompiler found no path to the block at `pc`, and a
-    block reached under a listed entry key pushes that address;
+    block reached under a listed entry key pushes that address and may still jump to it, because
+    its function returns or a jump was lost;
   - `<op> at <pc> reached under no entry key`: a storage write, or a call that runs other code on
     this storage, that neither the known selectors, `empty` nor `other` lead to, in any of the
     copies the decompiler made of it. `other` is analysed with one selector the code does not know,

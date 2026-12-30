@@ -407,6 +407,41 @@ class CopiedWrite(unittest.TestCase):
 
 
 @needs_image
+class UnreachableBlock(unittest.TestCase):
+    """Hand-written contracts that push the address of a block no jump leads to."""
+
+    def contract(self, code: str) -> dict:
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "contract.hex"
+            file.write_text(code)
+            return outputs_of_code(file, "ethereum", "0x" + "11" * 20, ("empty",))[0]["contract"]
+
+    def test_code_that_ends_the_call(self):
+        # 0x00 PUSH1 5 PUSH0 PUSH0 REVERT   0x05 JUMPDEST SLOAD(0) POP STOP
+        contract = self.contract("60055f5ffd" + "5b5f545000")
+        self.assertEqual(contract["partial"], ["no public functions"])
+        self.assertEqual(contract["unreferenced_unreachable_blocks"], ["0x5"])
+
+    def test_lost_jump(self):
+        # 0x00 PUSH1 6 CALLDATALOAD(0) JUMP STOP   0x06 JUMPDEST STOP
+        contract = self.contract("60065f3556" + "00" + "5b00")
+        self.assertEqual(contract["partial"],
+                         ["no public functions", "referenced unreachable block 0x6", "lost edge at 0x4"])
+
+    def test_function_that_returns(self):
+        # 0x00 PUSH1 0x05 PUSH1 0x0d JUMP            calls the function
+        # 0x05 JUMPDEST PUSH1 0x0b PUSH1 0x0d JUMP   calls it again
+        # 0x0b JUMPDEST STOP
+        # 0x0d JUMPDEST                              the function, too long for the decompiler to copy it:
+        #      6 times GAS GAS GT PUSH1 <skip> JUMPI SSTORE(0, GAS) <skip> JUMPDEST
+        #      PUSH1 0x4e POP JUMP                   returns
+        # 0x4e JUMPDEST STOP
+        steps = "".join(f"5a5a1160{skip:02x}57" + "5a5f55" + "5b" for skip in (0x17, 0x21, 0x2b, 0x35, 0x3f, 0x49))
+        contract = self.contract("6005600d56" + "5b600b600d56" + "5b00" + "5b" + steps + "604e5056" + "5b00")
+        self.assertEqual(contract["partial"], ["no public functions", "referenced unreachable block 0x4e"])
+
+
+@needs_image
 class RepeatedTest(unittest.TestCase):
     """Two hand-written contracts that call the address in the call data, test the success of the call and
     test it again."""
