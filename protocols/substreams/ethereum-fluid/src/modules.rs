@@ -6,7 +6,7 @@ use crate::{
         dex_t1_deployment_logic::events::DexT1Deployed,
         erc20,
     },
-    resolver_calls::{emit_pool_states, PoolRead, ResolverCalls},
+    resolver_calls::{emit_pool_states, is_tracked, PoolRead, ResolverCalls},
 };
 use anyhow::{anyhow, Ok, Result};
 use ethabi::ethereum_types::{Address, H256};
@@ -33,6 +33,7 @@ use tycho_substreams::{
 };
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeploymentParameters {
     liquidity_contract: Address,
     factory_address: Address,
@@ -90,6 +91,7 @@ impl DeploymentParameters {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreResolverDexes {
     dexes: Vec<Address>,
     /// Block the first resolver contract was deployed
@@ -465,21 +467,22 @@ fn map_protocol_changes(
         let initializes_pools = !initialised_components
             .tx_components
             .is_empty();
-        let is_tracked = |address: &[u8]| {
-            address == params.liquidity_contract.as_bytes() ||
-                component_initialized_store.has_last(hex::encode(address))
+        let liquidity = params
+            .liquidity_contract
+            .to_fixed_bytes();
+        let tracked = |address: &[u8]| {
+            is_tracked(address, &liquidity, |id| component_initialized_store.has_last(id))
         };
-        if calls.reads_on(&block, initializes_pools, is_tracked) {
-            let liquidity = params
-                .liquidity_contract
-                .to_fixed_bytes();
+        if calls.reads_on(&block, initializes_pools, tracked) {
             let reads = pool_list
                 .get_last(POOLS_KEY)
                 .unwrap_or_default()
                 .iter()
                 .map(|id| PoolRead::from_store(id, &component_store, liquidity))
                 .collect::<Result<Vec<_>>>()?;
-            emit_pool_states(&block, &reads, &mut transaction_changes)?;
+            // The resolver current at the block, as for TVL: older resolvers revert on some pools.
+            let resolver = params.get_reserves_resolver(block.number);
+            emit_pool_states(&block, resolver.as_bytes(), &reads, &mut transaction_changes)?;
         }
         // Nothing reads the block's storage without DCI.
         vec![]
@@ -706,7 +709,10 @@ mod test {
     fn pool_contracts_are_empty_when_the_module_reads_pools_itself() {
         let resolver = Address::from_str("0x05bd8269a20c472b148246de20e6852091bf16ff").unwrap();
         let dex = hex!("d0810e5cf08dcde266ecebef40cad806c7768d72");
-        let calls = ResolverCalls { start_block: 535300000, refresh_blocks: 240 };
+        let calls = ResolverCalls {
+            start_block: 535300000,
+            refresh_blocks: std::num::NonZeroU64::new(240).unwrap(),
+        };
 
         assert!(arbitrum_params(Some(calls))
             .pool_contracts(resolver, &dex)
@@ -782,6 +788,47 @@ mod test {
             error
                 .to_string()
                 .contains("deploy_block 10"),
+            "{error}"
+        );
+    }
+
+    /// The params a manifest passes to `module`.
+    fn manifest_params<'a>(manifest: &'a str, module: &str) -> &'a str {
+        let key = format!("{module}: ");
+        manifest
+            .lines()
+            .skip_while(|line| line.trim() != "params:")
+            .find_map(|line| line.trim().strip_prefix(key.as_str()))
+            .unwrap_or_else(|| panic!("no params for {module}"))
+    }
+
+    #[test]
+    fn manifests_params_parse() {
+        for manifest in [include_str!("../substreams.yaml"), include_str!("../arbitrum-fluid.yaml")]
+        {
+            let dex_deployed = manifest_params(manifest, "map_dex_deployed");
+            serde_qs::from_str::<DeploymentParameters>(dex_deployed).unwrap();
+            serde_qs::from_str::<PreResolverDexes>(manifest_params(
+                manifest,
+                "map_initialized_components",
+            ))
+            .unwrap();
+            // Both modules read the resolvers and `resolver_calls`: they must not drift apart.
+            assert_eq!(dex_deployed, manifest_params(manifest, "map_protocol_changes"));
+        }
+    }
+
+    #[test]
+    fn refuses_a_misspelled_resolver_calls() {
+        let params = manifest_params(include_str!("../arbitrum-fluid.yaml"), "map_dex_deployed")
+            .replace("resolver_calls[", "resolver_call[");
+
+        let error = serde_qs::from_str::<DeploymentParameters>(&params).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("resolver_call"),
             "{error}"
         );
     }

@@ -5,10 +5,11 @@
 //! - `pool_reserves_adjusted`: the resolver's raw `getPoolReservesAdjusted` answer;
 //! - `block_timestamp`: the block's timestamp, as an eight-byte big-endian `u64`;
 //! - `liquidity_storage`: the storage words Liquidity's swap checks read for the pool, as 84-byte
-//!   records of account (20 bytes), slot (32) and value (32).
-use std::collections::HashMap;
+//!   records of account (20 bytes), slot (32, big-endian) and value (32, big-endian).
+use std::{collections::HashMap, num::NonZeroU64};
 
 use anyhow::{anyhow, Result};
+use itertools::Itertools;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use substreams::{
@@ -16,6 +17,7 @@ use substreams::{
     store::{StoreGet, StoreGetRaw},
 };
 use substreams_ethereum::{pb::eth, rpc::RpcBatch};
+use substreams_helper::hex::Hexable;
 use tiny_keccak::{Hasher, Keccak};
 use tycho_substreams::prelude::*;
 
@@ -23,12 +25,13 @@ use crate::abi::{dex_implementation, multicall3, reserves_resolver};
 
 /// When `map_protocol_changes` reads each pool's state.
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolverCalls {
     /// First block to read on. Earlier blocks emit no pool state.
     pub start_block: u64,
     /// Reads every pool on blocks that are a multiple of this, besides blocks that change
     /// Liquidity or a pool: center price oracles change without either.
-    pub refresh_blocks: u64,
+    pub refresh_blocks: NonZeroU64,
 }
 
 impl ResolverCalls {
@@ -43,10 +46,16 @@ impl ResolverCalls {
         block.number >= self.start_block &&
             (block
                 .number
-                .is_multiple_of(self.refresh_blocks) ||
+                .is_multiple_of(self.refresh_blocks.get()) ||
                 initializes_pools ||
                 changes_storage_of(block, is_tracked))
     }
+}
+
+/// Whether `address` is Liquidity, at `liquidity`, or a pool `is_pool` holds: pool ids are their
+/// dex address as `0x`-prefixed lowercase hex.
+pub fn is_tracked(address: &[u8], liquidity: &[u8], is_pool: impl Fn(&str) -> bool) -> bool {
+    address == liquidity || is_pool(&address.to_vec().to_hex())
 }
 
 /// Multicall3, at the same address on every chain it is deployed on.
@@ -61,6 +70,9 @@ const TOKEN_MAPPING_SLOTS: [u8; 3] = [5, 7, 11];
 const USER_MAPPING_SLOTS: [u8; 2] = [8, 9];
 /// The dex's `dexVariables` and `dexVariables2` slots.
 const DEX_SLOTS: [u8; 2] = [0, 1];
+
+/// Length of a `liquidity_storage` record: account, slot and value.
+const STORAGE_RECORD_LEN: usize = 20 + 32 + 32;
 
 /// A storage word: account and slot.
 type StorageKey = ([u8; 20], [u8; 32]);
@@ -120,31 +132,16 @@ fn changes_storage_of(block: &eth::v2::Block, tracked: impl Fn(&[u8]) -> bool) -
         .any(|change| tracked(&change.address))
 }
 
-/// A pool to read: its id, resolver and storage words.
+/// A pool to read: its id, dex address and storage words.
 pub struct PoolRead {
     id: String,
-    resolver: Vec<u8>,
+    dex: [u8; 20],
     storage: Vec<StorageKey>,
 }
 
 impl PoolRead {
-    /// The pool `id` (its dex address), read through `resolver`, with `tokens` (Tycho's
-    /// addresses) and the Liquidity contract at `liquidity`.
-    pub fn new(
-        id: &str,
-        resolver: Vec<u8>,
-        tokens: &[Vec<u8>],
-        liquidity: [u8; 20],
-    ) -> Result<Self> {
-        let dex: [u8; 20] = hex::decode(id.trim_start_matches("0x"))?
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("pool id {id} is not an address"))?;
-        let storage = pool_storage_keys(liquidity, dex, tokens)?;
-        Ok(Self { id: id.to_string(), resolver, storage })
-    }
-
-    /// The initialized pool `id`, as `component_store` holds it.
+    /// The initialized pool `id` (its dex address), as `component_store` holds it, with the
+    /// Liquidity contract at `liquidity`.
     pub fn from_store(
         id: &str,
         component_store: &StoreGetRaw,
@@ -155,23 +152,22 @@ impl PoolRead {
             .map(|raw| ProtocolComponent::decode(raw.as_slice()))
             .transpose()?
             .ok_or_else(|| anyhow!("pool {id} is initialized but not stored"))?;
-        let resolver = component
-            .static_att
-            .iter()
-            .find(|attr| attr.name == "reserves_resolver_address")
-            .ok_or_else(|| anyhow!("pool {id} has no reserves_resolver_address"))?
-            .value
-            .clone();
-        Self::new(id, resolver, &component.tokens, liquidity)
+        let dex: [u8; 20] = hex::decode(id.trim_start_matches("0x"))?
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("pool id {id} is not an address"))?;
+        let storage = pool_storage_keys(liquidity, dex, &component.tokens)?;
+        Ok(Self { id: id.to_string(), dex, storage })
     }
 }
 
-/// Reads each of `reads` at the end of `block` and emits its state on the block's last
-/// transaction (see the module docs).
+/// Reads each of `reads` through `resolver` at the end of `block` and emits its state on the
+/// block's last transaction (see the module docs).
 ///
 /// A pool whose resolver call reverts is left out and keeps the state it last had.
 pub fn emit_pool_states(
     block: &eth::v2::Block,
+    resolver: &[u8],
     reads: &[PoolRead],
     transaction_changes: &mut HashMap<u64, TransactionChangesBuilder>,
 ) -> Result<()> {
@@ -183,16 +179,22 @@ pub fn emit_pool_states(
     let mut batch = RpcBatch::new();
     for read in reads {
         batch = batch.add(
-            reserves_resolver::functions::GetPoolReservesAdjusted {
-                pool: hex::decode(read.id.trim_start_matches("0x"))?,
-            },
-            read.resolver.clone(),
+            reserves_resolver::functions::GetPoolReservesAdjusted { pool: read.dex.to_vec() },
+            resolver.to_vec(),
         );
     }
     let responses = batch
         .execute()
         .map_err(|e| anyhow!("resolver calls at block {}: {e}", block.number))?
         .responses;
+    if responses.len() != reads.len() {
+        return Err(anyhow!(
+            "resolver calls at block {} answered {} of {} pools",
+            block.number,
+            responses.len(),
+            reads.len()
+        ));
+    }
 
     let timestamp = block
         .timestamp_seconds()
@@ -210,7 +212,7 @@ pub fn emit_pool_states(
             );
             continue;
         }
-        let mut storage = Vec::with_capacity(read.storage.len() * 84);
+        let mut storage = Vec::with_capacity(read.storage.len() * STORAGE_RECORD_LEN);
         for key in &read.storage {
             storage.extend_from_slice(&key.0);
             storage.extend_from_slice(&key.1);
@@ -238,14 +240,11 @@ fn read_storage(
     block: &eth::v2::Block,
     reads: &[PoolRead],
 ) -> Result<HashMap<StorageKey, [u8; 32]>> {
-    let mut keys: Vec<StorageKey> = Vec::new();
-    for read in reads {
-        for key in &read.storage {
-            if !keys.contains(key) {
-                keys.push(*key);
-            }
-        }
-    }
+    let keys: Vec<StorageKey> = reads
+        .iter()
+        .flat_map(|read| read.storage.iter().copied())
+        .unique()
+        .collect();
     if keys.is_empty() {
         return Ok(HashMap::new());
     }
@@ -281,7 +280,15 @@ fn read_storage(
         let word: [u8; 32] = data
             .as_slice()
             .try_into()
-            .map_err(|_| anyhow!("readFromStorage answered {} bytes", data.len()))?;
+            .map_err(|_| {
+                anyhow!(
+                    "readFromStorage of slot 0x{} on 0x{} answered {} bytes at block {}",
+                    hex::encode(key.1),
+                    hex::encode(key.0),
+                    data.len(),
+                    block.number
+                )
+            })?;
         words.insert(key, word);
     }
     Ok(words)
@@ -311,7 +318,29 @@ mod test {
     }
 
     fn calls(start_block: u64) -> ResolverCalls {
-        ResolverCalls { start_block, refresh_blocks: 240 }
+        ResolverCalls { start_block, refresh_blocks: NonZeroU64::new(240).unwrap() }
+    }
+
+    #[test]
+    fn tracks_liquidity_and_the_pools_the_store_holds() {
+        let liquidity = [1; 20];
+        let dex = [0xab; 20];
+        // Pool ids as `map_dex_deployed` builds them.
+        let pools = [dex.to_vec().to_hex()];
+        let is_pool = |id: &str| pools.iter().any(|pool| pool == id);
+
+        assert!(is_tracked(&dex, &liquidity, is_pool));
+        assert!(is_tracked(&liquidity, &liquidity, is_pool));
+        assert!(!is_tracked(&[2; 20], &liquidity, is_pool));
+    }
+
+    #[test]
+    fn refuses_unknown_and_zero_parameters() {
+        let parse = serde_qs::from_str::<ResolverCalls>;
+
+        assert!(parse("start_block=1&refresh_blocks=240").is_ok());
+        assert!(parse("start_block=1&refresh_blocks=240&refresh_block=1").is_err());
+        assert!(parse("start_block=1&refresh_blocks=0").is_err());
     }
 
     #[test]
