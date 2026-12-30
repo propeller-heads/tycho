@@ -166,6 +166,10 @@ pub fn default_denied_pamms() -> Vec<Bytes> {
         // Unnamed venue whose simulation overrides include Metric's streamed state; every swap
         // reverts `Dispatcher__SwapReverted` (7,920 of 7,920 integration test swaps, 2026-11-22).
         "0x38e6f145586043a030d02f1aa32eb55c65183a1d",
+        // Efficient's desk contract. It streams a maker's quotes but takes no swap: every swap
+        // sent to it reverts `Dispatcher__SwapReverted` (6,464 of 6,464 integration test swaps,
+        // 2026-12-26).
+        "0x7b5e145257ecb84aa35c748b9941df564750a1d0",
     ];
     pamms
         .into_iter()
