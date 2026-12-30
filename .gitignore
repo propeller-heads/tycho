@@ -100,3 +100,4 @@ __pycache__/
 
 # tycho-integrate run state (ledger, spec, decisions, prompts)
 .claude/integrations/
+.claude/worktrees/
