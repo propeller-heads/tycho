@@ -1,3 +1,15 @@
+## [0.583.0](https://github.com/propeller-heads/tycho/compare/0.582.1...0.583.0) (2026-12-30)
+
+
+### Features
+
+* **price-level-stream:** serve venue 0xb405eff4 as Blazar ([3f596dd](https://github.com/propeller-heads/tycho/commit/3f596dd574d4bbc6540bb3fd1b07330f2f9963b4))
+
+
+### Bug Fixes
+
+* **price-level-stream:** set Blazar gas to the swap alone ([1173ccf](https://github.com/propeller-heads/tycho/commit/1173ccfbf1a1c7725731f51a3918835b4fac7008))
+
 ## [0.582.1](https://github.com/propeller-heads/tycho/compare/0.582.0...0.582.1) (2026-12-29)
 
 
