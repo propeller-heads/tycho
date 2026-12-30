@@ -190,20 +190,28 @@ contract AdapterTest is Test, ISwapAdapterTypes {
             revert(
                 "Pool shouldn't be able to fetch prices above the sell limit"
             );
-        } catch Error(string memory s) {
-            console2.log(
-                "TEST: Expected error when fetching price above limit: %s", s
-            );
+        } catch (bytes memory reason) {
+            assertRefused(reason);
         }
         try adapter.swap(
             poolId, tokenIn, tokenOut, OrderSide.Sell, aboveLimitArray[0]
         ) {
             revert("Pool shouldn't be able to swap above the sell limit");
-        } catch Error(string memory s) {
-            console2.log(
-                "TEST: Expected error when swapping above limit: %s", s
-            );
+        } catch (bytes memory reason) {
+            assertRefused(reason);
         }
+    }
+
+    // Checks that a revert carries an error of the adapter or the pool. Running
+    // out of gas leaves an empty reason, and a panic is a bug, not a refusal.
+    function assertRefused(bytes memory reason) internal pure {
+        assertGe(reason.length, 4, "Reverted without an error");
+        assertTrue(
+            bytes4(reason) != bytes4(keccak256("Panic(uint256)")),
+            "Panicked instead of refusing"
+        );
+        console2.log("TEST: Refused above the limit with:");
+        console2.logBytes(reason);
     }
 
     function testOperationsAboveLimit(
