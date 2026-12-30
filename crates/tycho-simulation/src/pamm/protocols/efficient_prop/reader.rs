@@ -368,8 +368,229 @@ type CallsOutOfGas = BTreeSet<(Address, Option<u32>)>;
 /// Per-rung step resolution from `swapSteps` keyed by input size.
 pub(super) type RungGasMap = BTreeMap<U256, RungGas>;
 
-/// By door and side (the bid where `true`), the gaps of its last ladder ([`Ladder::gaps`]).
-type Gaps = BTreeMap<(Address, bool), Vec<(U256, U256)>>;
+/// By door and side (the bid where `true`), what its last read left for the next.
+type KeptSides = BTreeMap<(Address, bool), KeptSide>;
+
+/// What a side's last read left for the next ([`DoorsReader::keep`]).
+#[derive(Debug, Clone, Default)]
+pub(super) struct KeptSide {
+    /// The gaps of its ladder ([`Ladder::gaps`]) and its end, which the next read narrows.
+    gaps: Vec<(U256, U256)>,
+    /// The least and the largest size of each run of neighbouring sizes that filled by one path in
+    /// the same lender steps, and whether by the route.
+    runs: Vec<(U256, U256, bool)>,
+    /// How far its route went; `None` where it is to be searched again ([`DoorsReader::reaches`]).
+    reach: Option<Reach>,
+    /// Until when the sizes that decide stand for the others ([`SideAsk`]); `None` where every
+    /// size is to be asked.
+    pub(super) until: Option<Instant>,
+}
+
+/// One side's sizes and which calls ask them.
+///
+/// A size's price does not fall as time passes: the front's walk reads no clock, and what a maker
+/// or a pool has left only refills. A size can be refused later, where interest grows or a
+/// lender's price gets old, and of neighbouring sizes that fill in the same steps at the same
+/// lender the least or the largest is refused first. So at the later moments of a side's life only
+/// the ends of each such run are asked, and every size the last read left in no run. `swapSteps`
+/// is asked at those alone, at every moment: a size between takes the steps of both its
+/// neighbours. Where an answer differs from what that rests on
+/// ([`SideAsk::settled`]), every size is asked everything in one more request, and so is every
+/// size of a side read for the first time, or not for [`EVERY_SIZE`], or that this doesn't hold
+/// for ([`PoolQuotePlan::settles`]).
+#[derive(Debug, Clone)]
+struct SideAsk {
+    /// In increasing size. Each is asked at the read's first moment.
+    sizes: Vec<U256>,
+    /// The places of those asked at the later moments too.
+    ends: Vec<usize>,
+    /// The places among them of those asked for their lender steps.
+    stepped: Vec<usize>,
+    /// Whether every size is asked everything.
+    whole: bool,
+}
+
+/// A side's samples with what their calls cost, at one moment or over several.
+type ClassifiedSamples = Vec<(U256, Option<ClassifiedSample>)>;
+
+impl SideAsk {
+    /// Every one of `sizes` asked everything.
+    fn whole(sizes: Vec<U256>) -> Self {
+        let all: Vec<_> = (0..sizes.len()).collect();
+        Self { sizes, ends: all.clone(), stepped: all, whole: true }
+    }
+
+    /// `sizes` asked as the last read's `runs` let them.
+    fn by_runs(sizes: Vec<U256>, runs: &[(U256, U256, bool)]) -> Self {
+        let within: Vec<_> = sizes
+            .iter()
+            .map(|size| {
+                runs.iter()
+                    .position(|(low, high, _)| low <= size && size <= high)
+            })
+            .collect();
+        let ends: Vec<_> = (0..sizes.len())
+            .filter(|&k| {
+                within[k].is_none() ||
+                    k == 0 ||
+                    within[k - 1] != within[k] ||
+                    within.get(k + 1) != Some(&within[k])
+            })
+            .collect();
+        let stepped = ends
+            .iter()
+            .copied()
+            .filter(|&k| within[k].is_none_or(|run| runs[run].2))
+            .collect();
+        Self { sizes, ends, stepped, whole: false }
+    }
+
+    /// The calls of the first moment and of a later one, for side `bid` of `door`: the door's
+    /// `quote` at each size, then on a credit listing the front's plan at each
+    /// ([`DoorsReader::plan_quotes`]), then the pool's `swapSteps` where it answers one.
+    fn calls(&self, reader: &DoorsReader, door: &OpenDoor, bid: bool) -> [Vec<Call3>; 2] {
+        let at = |places: &[usize]| -> Vec<U256> {
+            places
+                .iter()
+                .map(|&k| self.sizes[k])
+                .collect()
+        };
+        let asked = |sizes: &[U256], stepped: &[U256]| {
+            let mut calls = quote_calls(door, bid, sizes);
+            if door.credit {
+                calls.extend(reader.plan_quotes(door, bid, sizes));
+                if door.step_mode.uses_step_plans() {
+                    calls.extend(step_calls(door, bid, stepped));
+                }
+            }
+            calls
+        };
+        let stepped = at(&self.stepped);
+        [asked(&self.sizes, &stepped), asked(&at(&self.ends), &stepped)]
+    }
+
+    /// The `answers` to the calls of the first moment, one sample a size, or where `later` to a
+    /// later one's, one an end.
+    fn classified(
+        &self,
+        answers: &[Call3Result],
+        later: bool,
+        door: &OpenDoor,
+        pool: Option<&PoolQuotePlan>,
+        bid: bool,
+    ) -> ClassifiedSamples {
+        let places: Vec<_> =
+            if later { self.ends.clone() } else { (0..self.sizes.len()).collect() };
+        let sizes: Vec<_> = places
+            .iter()
+            .map(|&k| self.sizes[k])
+            .collect();
+        let n = sizes.len().min(answers.len());
+        let (quotes, rest) = answers.split_at(n);
+        let (plans, step_answers) = rest.split_at(n.min(rest.len()));
+        let plans = door.credit.then_some(plans);
+        let steps = (door.credit && door.step_mode.uses_step_plans()).then(|| {
+            let mut steps = vec![Steps::NotAsked; sizes.len()];
+            for (i, k) in self.stepped.iter().enumerate() {
+                if let Ok(place) = places.binary_search(k) {
+                    steps[place] = Steps::Answered(step_answers.get(i));
+                }
+            }
+            steps
+        });
+        classify(&sizes, quotes, plans, steps.as_deref(), door.side_cap(bid), pool, bid)
+    }
+
+    /// Whether the samples of the `first` moment, with those of each `later` one at the ends, say
+    /// of every size what asking it everything would. Gives each size not asked for its steps
+    /// those of the sizes around it.
+    fn settled<'a>(
+        &self,
+        first: &mut [(U256, Option<ClassifiedSample>)],
+        mut later: impl Iterator<Item = &'a ClassifiedSamples>,
+        steps: bool,
+    ) -> bool {
+        // The steps of the size below, and the places since it that wait for the same above.
+        let (mut below, mut waiting) = (None, Vec::new());
+        for k in 0..first.len() {
+            let routed = first[k]
+                .1
+                .filter(|sample| steps && sample.path == FillPath::Route);
+            let class = routed.and_then(|sample| sample.step_class);
+            if routed.is_some() && class.is_none() {
+                waiting.push(k);
+                if below.is_none() {
+                    return false;
+                }
+                continue;
+            }
+            if !waiting.is_empty() && class != below {
+                return false;
+            }
+            for place in waiting.drain(..) {
+                if let Some(sample) = &mut first[place].1 {
+                    sample.step_class = class;
+                }
+            }
+            below = class;
+        }
+        if !waiting.is_empty() {
+            return false;
+        }
+        let paid = |k: usize| {
+            first
+                .get(k)
+                .and_then(|(_, sample)| *sample)
+                .map(|sample| (sample.path, sample.step_class))
+        };
+        let ends_asked = (0..first.len()).all(|k| {
+            let inside = k > 0 && paid(k - 1) == paid(k) && paid(k + 1) == paid(k);
+            paid(k).is_none() || inside || self.ends.binary_search(&k).is_ok()
+        });
+        ends_asked &&
+            later.all(|later| {
+                later.len() == self.ends.len() &&
+                    self.ends
+                        .iter()
+                        .zip(later)
+                        .all(|(&k, (_, there))| match (first[k].1, there) {
+                            (None, _) => true,
+                            (Some(_), None) => false,
+                            (Some(here), Some(there)) => {
+                                here.path == there.path &&
+                                    here.step_class == there.step_class &&
+                                    here.output <= there.output
+                            }
+                        })
+            })
+    }
+}
+
+/// One side's ask, and how far its route reaches.
+#[derive(Debug, Clone)]
+struct AskedSide {
+    ask: SideAsk,
+    reach: Reach,
+}
+
+/// One door as a read sampled it, and what it leaves for the next.
+struct SampledDoor {
+    door: OpenDoor,
+    asks: [AskedSide; 2],
+    read: DoorRead,
+    /// Whether each side's answers bear out what a [`SideAsk`] rests on ([`SideAsk::settled`]).
+    settled: [bool; 2],
+}
+
+/// What the pool's `swapSteps` said of a size, `None` where it was asked and nothing came.
+#[derive(Debug, Clone, Copy)]
+enum Steps<'a> {
+    NotAsked,
+    Answered(Option<&'a Call3Result>),
+}
+
+/// How long the sizes that decide may stand for a side's others ([`SideAsk`]).
+const EVERY_SIZE: Duration = Duration::from_secs(10);
 
 /// A credit listing's read: the least size of each side its credit route fills, its charge,
 /// optional per-rung gas resolved from `swapSteps`, and what its pool holds of the two tokens.
@@ -557,6 +778,9 @@ struct Reach {
     /// Exact Step-1/Step-2 input boundary (`step1BoundIn`) reported by `swapSteps`, or zero when
     /// `swapSteps` is inactive or no Step 2 boundary applies.
     step1_bound_in: U256,
+    /// Whether it is the last read's: the largest size that one quoted by the route and the next
+    /// that was refused.
+    kept: bool,
 }
 
 /// A door that answered as one of the front's, with the most each side fills.
@@ -1527,9 +1751,8 @@ pub(super) struct DoorsReader {
     /// Each guarded source's lane's `HOLD_MS` once it was asked, [`MAX_HOLD_MS`] where it refused:
     /// an immutable of the lane's code, so it is asked once per lane.
     holds_ms: Arc<Mutex<BTreeMap<Address, u64>>>,
-    /// The gaps the last poll left on each credit side, which the next narrows (see
-    /// [`gap_sizes`]).
-    pub(super) gaps: Arc<Mutex<Gaps>>,
+    /// What the last read left of each side for the next ([`KeptSide`]).
+    pub(super) kept_sides: Arc<Mutex<KeptSides>>,
     /// On a chain whose builders land makers' updates in the block that fills them (Ethereum), the
     /// reader of the next block's state map, which every call runs under (see
     /// [`Self::read_next_block`]); `None` on Base, whose makers store their words.
@@ -1541,6 +1764,9 @@ pub(super) struct DoorsReader {
     sampled: Arc<Mutex<Option<Sampled>>>,
     /// Whether the doors' block is named by the head's hash, or that form is set aside.
     hash_form: Arc<HashForm>,
+    /// Whether every size of a side is asked everything on each read ([`SideAsk`]).
+    #[cfg(test)]
+    pub(super) every_size: bool,
     /// How many reads were answered from it.
     #[cfg(test)]
     pub(super) reuses: Arc<std::sync::atomic::AtomicUsize>,
@@ -1601,11 +1827,13 @@ impl DoorsReader {
             desks,
             finder: ListingFinder::new(front),
             holds_ms: Arc::default(),
-            gaps: Arc::default(),
+            kept_sides: Arc::default(),
             next_block,
             warned: Arc::default(),
             sampled: Arc::default(),
             hash_form: Arc::default(),
+            #[cfg(test)]
+            every_size: false,
             #[cfg(test)]
             reuses: Arc::default(),
             head_answers: Arc::default(),
@@ -3394,6 +3622,41 @@ impl DoorsReader {
         if doors.is_empty() {
             return Ok(Vec::new());
         }
+        // A credit listing's route fills sizes its door's most-fillable read does not report:
+        // each side that may route is first asked how far it reaches, at the read's block, where
+        // the last read doesn't say.
+        let block = BlockId::number(clock.number);
+        // Neither is dropped where the other fails: a lane's answer is kept for the next poll.
+        let (asks, holds_ms) =
+            join(self.side_asks(doors, None, clock, block, None), self.lane_holds(doors, block))
+                .await;
+        let (asks, holds_ms) = (asks?, holds_ms?);
+        let sample = |doors, asks| {
+            self.sample_asked(doors, asks, &holds_ms, clock, start_ms, until_ms, min_side_ms)
+        };
+        let mut reads = sample(doors.to_vec(), asks).await?;
+        let (again, asks) = self.unsettled(&mut reads);
+        if !again.is_empty() {
+            reads.extend(sample(again, asks).await?);
+            reads.sort_by_key(|read| read.door.listing);
+        }
+        Ok(self.keep(reads))
+    }
+
+    /// [`Self::sample`] with the sides of `doors` asked by `to_ask`, the bid then the ask of each.
+    #[expect(clippy::too_many_arguments, reason = "a read's moments and what it asks at them")]
+    async fn sample_asked(
+        &self,
+        doors: Vec<OpenDoor>,
+        to_ask: Vec<AskedSide>,
+        holds_ms: &BTreeMap<Address, u64>,
+        clock: &FrontClock,
+        start_ms: u64,
+        until_ms: u64,
+        min_side_ms: u64,
+    ) -> Result<Vec<SampledDoor>, FeedError> {
+        let doors = &doors[..];
+        let block = BlockId::number(clock.number);
         // The life ends before `until_ms`: its last block is the last before it.
         let until = clock.at_or_before(until_ms.saturating_sub(1));
         // Each door's own life's end, and its last block.
@@ -3408,22 +3671,15 @@ impl DoorsReader {
                 }
             })
             .collect();
-        // A credit listing's route fills sizes its door's most-fillable read does not report:
-        // each side that may route is first asked how far it reaches, at the read's block.
-        let block = BlockId::number(clock.number);
-        // Neither is dropped where the other fails: a lane's answer is kept for the next poll.
-        let (reaches, holds_ms) =
-            join(self.reaches(doors, None, clock, block, None), self.lane_holds(doors, block))
-                .await;
-        let (reaches, holds_ms) = (reaches?, holds_ms?);
-        // Per door and side: the sizes, its calls, and on a guarded source every block of the
-        // lane's hold after the read's and the first past it: a print a post replaced at or before
-        // the read prices the side there, worse for its taker, and from the hold's end on it pays
-        // more, past an output bound the door then refuses.
+        // Per door and side: what it is asked, its calls at the read and at a later moment, and on
+        // a guarded source every block of the lane's hold after the read's and the first past it:
+        // a print a post replaced at or before the read prices the side there, worse for its
+        // taker, and from the hold's end on it pays more, past an output bound the door then
+        // refuses.
         let mut sides = Vec::with_capacity(doors.len() * 2);
-        for (door, reach) in doors.iter().zip(&reaches) {
-            for bid in [true, false] {
-                let (sizes, calls) = self.side_quotes(door, bid, reach[usize::from(!bid)]);
+        for (door, asks) in doors.iter().zip(to_ask.chunks(2)) {
+            for (asked, bid) in asks.iter().zip([true, false]) {
+                let [first, later] = asked.ask.calls(self, door, bid);
                 let edges: Vec<At> = door
                     .guarded_lane
                     .map(|lane| {
@@ -3438,14 +3694,14 @@ impl DoorsReader {
                             .collect()
                     })
                     .unwrap_or_default();
-                sides.push((sizes, calls, edges));
+                sides.push((asked, first, later, edges));
             }
         }
         // One group at the block, one at each life's end, asking only the sides that live to it,
         // and one per block of a guarded source's hold, asking only the sides it holds.
         let all: Vec<_> = sides
             .iter()
-            .flat_map(|(_, calls, _)| calls.iter().cloned())
+            .flat_map(|(_, first, ..)| first.iter().cloned())
             .collect();
         // At the block each door's pool is asked its views, after every quote.
         let quotes = all.len();
@@ -3459,7 +3715,7 @@ impl DoorsReader {
         // Per side, its place in the group of its life's end: the group and its first call there.
         let mut end_places = Vec::with_capacity(sides.len());
         let mut end_groups: BTreeMap<At, (usize, Vec<Call3>)> = BTreeMap::new();
-        for (s, (_, calls, _)) in sides.iter().enumerate() {
+        for (s, (_, _, calls, _)) in sides.iter().enumerate() {
             let next = end_groups.len();
             let (group, asked) = end_groups
                 .entry(ends[s / 2].1)
@@ -3482,7 +3738,7 @@ impl DoorsReader {
         );
         let edges_from = groups.len();
         let mut edges: BTreeMap<At, (usize, Vec<usize>)> = BTreeMap::new();
-        for (i, (_, _, side_edges)) in sides.iter().enumerate() {
+        for (i, (.., side_edges)) in sides.iter().enumerate() {
             for edge in side_edges {
                 edges
                     .entry(*edge)
@@ -3495,7 +3751,7 @@ impl DoorsReader {
             *group = groups.len();
             let calls = members
                 .iter()
-                .flat_map(|&i| sides[i].1.iter().cloned())
+                .flat_map(|&i| sides[i].2.iter().cloned())
                 .collect();
             groups.push(Group { calls, at: Some(*at), apart: Apart::OfAll, parts });
         }
@@ -3509,18 +3765,18 @@ impl DoorsReader {
         let largest: Vec<usize> = sides
             .iter()
             .enumerate()
-            .map(|(s, (sizes, ..))| {
+            .map(|(s, (asked, ..))| {
                 let (door, bid) = (&doors[s / 2], s % 2 == 0);
                 let side = if bid { &door.bid } else { &door.ask };
-                let most = side
-                    .fillable
-                    .max(reaches[s / 2][usize::from(!bid)].size);
-                sizes
+                let most = side.fillable.max(asked.reach.size);
+                asked
+                    .ask
+                    .sizes
                     .partition_point(|size| *size <= most)
                     .saturating_sub(1)
             })
             .collect();
-        for (s, (_, calls, _)) in sides.iter().enumerate() {
+        for (s, (_, _, calls, _)) in sides.iter().enumerate() {
             if let (true, Some(smallest), Some(large)) =
                 (doors[s / 2].prints, calls.first(), calls.get(largest[s]))
             {
@@ -3555,7 +3811,7 @@ impl DoorsReader {
             at_ends
                 .get(group)?
                 .as_deref()?
-                .get(first..first + sides[s].1.len())
+                .get(first..first + sides[s].2.len())
         };
         let at_edges: Vec<_> = answers
             .by_ref()
@@ -3590,7 +3846,7 @@ impl DoorsReader {
         // its plans.
         let mut offsets = Vec::with_capacity(sides.len());
         let mut offset = 0;
-        for (_, calls, _) in &sides {
+        for (_, calls, ..) in &sides {
             offsets.push(offset);
             offset += calls.len();
         }
@@ -3600,7 +3856,7 @@ impl DoorsReader {
             let mut offset = 0;
             for &i in members {
                 edge_offsets[i].push((*group - edges_from, offset, *at));
-                offset += sides[i].1.len();
+                offset += sides[i].2.len();
             }
         }
         // On a side that reads a print: at each second's ask and at the life's end, whether the
@@ -3674,7 +3930,7 @@ impl DoorsReader {
             *group = refine_groups.len();
             let calls = members
                 .iter()
-                .flat_map(|&i| sides[i].1.iter().cloned())
+                .flat_map(|&i| sides[i].2.iter().cloned())
                 .collect();
             refine_groups.push(Group { calls, at: Some(*at), apart: Apart::OfSome, parts });
         }
@@ -3699,7 +3955,7 @@ impl DoorsReader {
             let mut offset = 0;
             for &i in members {
                 refine_offsets[i].push((*group, offset, *at));
-                offset += sides[i].1.len();
+                offset += sides[i].2.len();
             }
         }
         let mut reads = Vec::with_capacity(doors.len());
@@ -3708,30 +3964,13 @@ impl DoorsReader {
             let Ok(pool_plan) = self.pool_to_quote(door, views) else {
                 continue;
             };
-            let take = |s: usize,
-                        bid: bool|
-             -> (Vec<(U256, Option<ClassifiedSample>)>, bool, u64) {
-                let (sizes, calls, _) = &sides[s];
-                let size_count = sizes.len();
+            let take = |s: usize, bid: bool| -> (ClassifiedSamples, bool, u64, bool) {
+                let (AskedSide { ask, .. }, first_calls, calls, _) = &sides[s];
                 let call_count = calls.len();
-                let side_cap = door.side_cap(bid);
                 // One group's answers for the side, each size with its path and optional step
                 // class.
-                let classified = |answers: &[Call3Result]| {
-                    let n = size_count.min(answers.len());
-                    let (quotes, rest) = answers.split_at(n);
-                    let (plans, steps) = if door.credit {
-                        let p = n.min(rest.len());
-                        let (plans, step_rest) = rest.split_at(p);
-                        let steps = door
-                            .step_mode
-                            .uses_step_plans()
-                            .then_some(step_rest);
-                        (Some(plans), steps)
-                    } else {
-                        (None, None)
-                    };
-                    classify(sizes, quotes, plans, steps, side_cap, Some(&pool_plan), bid)
+                let classified = |answers: &[Call3Result], later: bool| {
+                    ask.classified(answers, later, door, Some(&pool_plan), bid)
                 };
                 // Where its print lapses within the book's life, the side's own life ends at the
                 // last block the fourth request found its print living, run without a gap from
@@ -3746,8 +3985,9 @@ impl DoorsReader {
                                 break;
                             };
                             let side = &answers[offset..offset + call_count];
-                            if !side[..size_count]
+                            if !side
                                 .iter()
+                                .take(ask.ends.len())
                                 .any(|answer| quoted(answer).is_some())
                             {
                                 break;
@@ -3778,14 +4018,21 @@ impl DoorsReader {
                         .collect()
                 };
                 let known = later.iter().all(Option::is_some);
-                let first = classified(&at_block[offsets[s]..offsets[s] + call_count]);
+                let mut first =
+                    classified(&at_block[offsets[s]..offsets[s] + first_calls.len()], false);
                 // Each size's least output over the moments asked, where every one of them fills
                 // it (see [`over_both`]).
                 let later: Vec<_> = later
                     .iter()
                     .flatten()
-                    .map(|answers| classified(answers))
+                    .map(|answers| classified(answers, true))
                     .collect();
+                let settled = known &&
+                    pool_plan.settles(door) &&
+                    ask.settled(&mut first, later.iter(), door.step_mode.uses_step_plans());
+                if !ask.whole {
+                    return (first, true, ends[s / 2].0, settled);
+                }
                 let samples: Vec<_> = first
                     .iter()
                     .enumerate()
@@ -3821,7 +4068,7 @@ impl DoorsReader {
                         })
                 });
                 let print_holds = !door.prints || lives_to.is_some() || print_lives == Some(true);
-                if door.prints && !sizes.is_empty() && lives_to.is_some() {
+                if door.prints && !ask.sizes.is_empty() && lives_to.is_some() {
                     debug!(
                         listing = door.listing,
                         door = %door.door,
@@ -3844,16 +4091,16 @@ impl DoorsReader {
                 // hold. A stock's module may begin to refuse within it, and such a fill reverts
                 let holds = !door.prints || (known && print_holds);
                 let side_until_ms = lives_to.map_or(ends[s / 2].0, |at| at.ms.saturating_add(1));
-                (chosen, holds, side_until_ms)
+                (chosen, holds, side_until_ms, settled)
             };
             let [bid_held, ask_held] = held(views);
-            let (bid_raw, bid_holds, bid_until_ms) = take(2 * d, true);
-            let (ask_raw, ask_holds, ask_until_ms) = take(2 * d + 1, false);
+            let (bid_raw, bid_holds, bid_until_ms, bid_settled) = take(2 * d, true);
+            let (ask_raw, ask_holds, ask_until_ms, ask_settled) = take(2 * d + 1, false);
             let (bid, bid_route_from, bid_rung_gas) =
                 finalize_side_samples(bid_raw, &pool_plan, door.step_mode, self.chain);
             let (ask, ask_route_from, ask_rung_gas) =
                 finalize_side_samples(ask_raw, &pool_plan, door.step_mode, self.chain);
-            reads.push(DoorRead {
+            let read = DoorRead {
                 listing: door.listing,
                 door: door.door,
                 pool: door.pool,
@@ -3885,37 +4132,129 @@ impl DoorsReader {
                 }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
+            };
+            reads.push(SampledDoor {
+                door: *door,
+                asks: [to_ask[2 * d].clone(), to_ask[2 * d + 1].clone()],
+                read,
+                settled: [bid_settled, ask_settled],
             });
         }
-        self.keep_gaps(&reads);
         Ok(reads)
     }
 
-    /// Keeps each credit side's gaps for the next poll. A side that quoted nothing keeps its last.
-    /// A side that routes ends in one more, from its largest size quoted to the next one refused:
-    /// the door names no exact most for a route, so the polls narrow that too. It is the last, so
-    /// it takes no other gap's place.
-    fn keep_gaps(&self, reads: &[DoorRead]) {
-        let mut gaps = self
-            .gaps
+    /// Takes the doors with a side whose answers don't stand for the sizes not asked out of
+    /// `reads`, and answers them with what to ask now, and on the next read where this one fails:
+    /// every size everything.
+    fn unsettled(&self, reads: &mut Vec<SampledDoor>) -> (Vec<OpenDoor>, Vec<AskedSide>) {
+        let mut kept = self
+            .kept_sides
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for read in reads {
-            let Some(credit) = &read.credit else { continue };
+        let (mut again, mut asks) = (Vec::new(), Vec::new());
+        reads.retain(|read| {
+            let stands = read
+                .asks
+                .iter()
+                .zip(read.settled)
+                .all(|(asked, settled)| settled || asked.ask.whole);
+            if !stands {
+                again.push(read.door);
+                for (asked, bid) in read.asks.iter().zip([true, false]) {
+                    if let Some(kept) = kept.get_mut(&(read.door.door, bid)) {
+                        kept.until = None;
+                    }
+                    let ask = SideAsk::whole(asked.ask.sizes.clone());
+                    asks.push(AskedSide { ask, reach: asked.reach });
+                }
+            }
+            stands
+        });
+        (again, asks)
+    }
+
+    /// Keeps what each side's read leaves for the next ([`KeptSide`]), and answers the reads.
+    ///
+    /// The gaps are a credit side's. One that quoted nothing keeps its last, and is asked every
+    /// size next. One that routes ends in one more, from its largest size quoted to the next one
+    /// refused: the door names no exact most for a route, so the polls narrow that too. It is the
+    /// last, so it takes no other gap's place.
+    ///
+    /// How far a route went is kept where the next size above was refused and lies at most a
+    /// quarter over it.
+    fn keep(&self, sampled: Vec<SampledDoor>) -> Vec<DoorRead> {
+        let now = Instant::now();
+        let mut sides = self
+            .kept_sides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reads = Vec::with_capacity(sampled.len());
+        for SampledDoor { asks, read, settled, .. } in sampled {
+            let credit = read.credit.as_ref();
             for (bid, samples, from, rungs) in [
-                (true, &read.bid, credit.bid_route_from, &credit.bid_rung_gas),
-                (false, &read.ask, credit.ask_route_from, &credit.ask_rung_gas),
+                (
+                    true,
+                    &read.bid,
+                    credit.and_then(|credit| credit.bid_route_from),
+                    credit.and_then(|credit| credit.bid_rung_gas.as_ref()),
+                ),
+                (
+                    false,
+                    &read.ask,
+                    credit.and_then(|credit| credit.ask_route_from),
+                    credit.and_then(|credit| credit.ask_rung_gas.as_ref()),
+                ),
             ] {
-                let ladder = Ladder::of(samples, from, rungs.as_ref(), credit.holes);
-                let Some((top, _)) = ladder.last() else { continue };
+                let side = usize::from(!bid);
+                let kept = sides
+                    .entry((read.door, bid))
+                    .or_default();
+                let holes = credit.is_some_and(|credit| credit.holes);
+                let ladder = Ladder::of(samples, from, rungs, holes);
+                let Some((top, output)) = ladder.last() else {
+                    *kept = KeptSide { gaps: std::mem::take(&mut kept.gaps), ..Default::default() };
+                    continue;
+                };
+                if asks[side].ask.whole {
+                    kept.until = settled[side].then_some(now + EVERY_SIZE);
+                }
+                kept.runs.clear();
+                let mut last = None;
+                for (size, output) in samples {
+                    let routed = from.is_some_and(|from| *size >= from);
+                    let paid = output.map(|_| (routed, rungs.and_then(|rungs| rungs.get(size))));
+                    match (paid, kept.runs.last_mut()) {
+                        (Some(_), Some(run)) if paid == last => run.1 = *size,
+                        (Some(_), _) => kept.runs.push((*size, *size, routed)),
+                        (None, _) => {}
+                    }
+                    last = paid;
+                }
+                if credit.is_none() {
+                    continue;
+                }
                 let past = samples
                     .iter()
                     .find(|(size, output)| from.is_some() && *size > top && output.is_none())
                     .map(|&(size, _)| (top, size));
-                let sides_gaps = ladder.gaps().into_iter().chain(past);
-                gaps.insert((read.door, bid), sides_gaps.collect());
+                kept.gaps = ladder
+                    .gaps()
+                    .into_iter()
+                    .chain(past)
+                    .collect();
+                let refused = past.map(|(_, refused)| refused);
+                let near = refused.is_some_and(|refused| refused - top <= top >> 2usize);
+                kept.reach = (from.is_some() && near).then(|| Reach {
+                    size: top,
+                    output,
+                    refused: refused.unwrap_or_default(),
+                    step1_bound_in: U256::ZERO,
+                    kept: true,
+                });
             }
+            reads.push(read);
         }
+        reads
     }
 
     /// The fourth request on a chain whose builders land makers' updates: every open door's quotes
@@ -3959,30 +4298,62 @@ impl DoorsReader {
             .copied()
             .unwrap_or_else(|| clock.read_at());
         // A credit listing's route fills sizes its door's most-fillable read does not report:
-        // each side that may route is first asked how far it reaches.
-        let reaches = self
-            .reaches(doors, Some(target), clock, block, Some(state))
+        // each side that may route is first asked how far it reaches, where the last read doesn't
+        // say.
+        let asks = self
+            .side_asks(doors, Some(target), clock, block, Some(state))
             .await?;
-        // Per side: its sizes, and its door's quote at each, then on a credit listing the
-        // front's plan at each.
-        let sides: Vec<_> = doors
+        let sample =
+            |doors, asks| self.sample_next_block_asked(doors, asks, clock, moments, block, state);
+        let (mut reads, mut answered) = sample(doors.to_vec(), asks).await?;
+        let (again, asks) = self.unsettled(&mut reads);
+        if !again.is_empty() {
+            let (more, whole) = sample(again, asks).await?;
+            reads.extend(more);
+            reads.sort_by_key(|read| read.door.listing);
+            answered = answered.and(whole);
+        }
+        Ok((self.keep(reads), answered))
+    }
+
+    /// [`Self::sample_next_block`] with the sides of `doors` asked by `asks`, the bid then the ask
+    /// of each.
+    async fn sample_next_block_asked(
+        &self,
+        doors: Vec<OpenDoor>,
+        asks: Vec<AskedSide>,
+        clock: &FrontClock,
+        moments: &NextMoments,
+        block: BlockId,
+        state: &serde_json::Value,
+    ) -> Result<(Vec<SampledDoor>, Answered), FeedError> {
+        let doors = &doors[..];
+        // Per side: its calls at the next block's first time, and at every later moment.
+        let sides: Vec<_> = asks
             .iter()
-            .zip(&reaches)
-            .flat_map(|(door, reach)| {
-                [true, false].map(|bid| self.side_quotes(door, bid, reach[usize::from(!bid)]))
+            .enumerate()
+            .map(|(s, asked)| {
+                let [first, later] = asked
+                    .ask
+                    .calls(self, &doors[s / 2], s.is_multiple_of(2));
+                (asked, first, later)
             })
             .collect();
         // After every side's calls, each door's pool's views ([`pool_views`]).
         let all: Vec<_> = sides
             .iter()
-            .flat_map(|(_, calls)| calls.iter().cloned())
+            .flat_map(|(_, first, _)| first.iter().cloned())
             .chain(doors.iter().flat_map(pool_views))
+            .collect();
+        let later: Vec<_> = sides
+            .iter()
+            .flat_map(|(.., later)| later.iter().cloned())
             .collect();
         let carried: Vec<_> = sides
             .iter()
             .enumerate()
             .filter(|(s, _)| doors[s / 2].carries)
-            .flat_map(|(_, (_, calls))| calls.iter().cloned())
+            .flat_map(|(_, (.., later))| later.iter().cloned())
             .collect();
         // Every side at each time the next block may carry, then the carrying sides at each
         // time the block after may.
@@ -3990,7 +4361,13 @@ impl DoorsReader {
         let mut groups: Vec<_> = moments
             .next
             .iter()
-            .map(|&at| Group { calls: all.clone(), at: Some(at), apart: Apart::OfAll, parts })
+            .enumerate()
+            .map(|(i, &at)| Group {
+                calls: if i == 0 { all.clone() } else { later.clone() },
+                at: Some(at),
+                apart: Apart::OfAll,
+                parts,
+            })
             .collect();
         let carries = !carried.is_empty();
         if carries {
@@ -4022,7 +4399,7 @@ impl DoorsReader {
             if carries && at_after.is_none() { Answered::InPart } else { Answered::Whole };
         let pool_offset: usize = sides
             .iter()
-            .map(|(_, calls)| calls.len())
+            .map(|(_, first, _)| first.len())
             .sum();
         let pool_views: Vec<&[Call3Result]> = views_of(
             doors,
@@ -4036,67 +4413,80 @@ impl DoorsReader {
             .zip(&pool_views)
             .map(|(door, views)| self.pool_to_quote(door, views))
             .collect();
-        let (mut offset, mut after_offset) = (0, 0);
+        // Each side's first call in the group of the next block's first time, in those of its
+        // others, and in those of the block after.
+        let (mut offset, mut later_offset, mut after_offset) = (0, 0, 0);
         let mut taken = Vec::with_capacity(sides.len());
-        for (s, (sizes, calls)) in sides.iter().enumerate() {
+        for (s, (AskedSide { ask, .. }, first_calls, later_calls)) in sides.iter().enumerate() {
             let door = &doors[s / 2];
-            let reachable_kinds: &[VenueKind] = match &pool_plans[s / 2] {
-                Ok(plan) => &plan.lenders.reachable_kinds,
-                Err(_) => &[],
-            };
+            let plan = pool_plans[s / 2].as_ref().ok();
+            let reachable_kinds: &[VenueKind] =
+                plan.map_or(&[], |plan| &plan.lenders.reachable_kinds);
             let bid = s.is_multiple_of(2);
-            let count = calls.len();
-            let side_cap = door.side_cap(bid);
-            // The door's quotes, then on a credit listing the front's plans and optional
-            // `swapSteps` answers, at one block.
-            let classified = |answers: &[Call3Result]| {
-                let n = sizes.len().min(answers.len());
-                let (quotes, rest) = answers.split_at(n);
-                let (plans, steps) = if door.credit {
-                    let p = n.min(rest.len());
-                    let (plans, step_rest) = rest.split_at(p);
-                    let steps = door
-                        .step_mode
-                        .uses_step_plans()
-                        .then_some(step_rest);
-                    (Some(plans), steps)
-                } else {
-                    (None, None)
-                };
-                classify(
-                    sizes,
-                    quotes,
-                    plans,
-                    steps,
-                    side_cap,
-                    pool_plans[s / 2].as_ref().ok(),
-                    bid,
-                )
+            let count = later_calls.len();
+            let classified = |answers: &[Call3Result], later: bool| {
+                ask.classified(answers, later, door, plan, bid)
             };
+            let first_answers = &at_target[offset..offset + first_calls.len()];
+            offset += first_calls.len();
+            let mut samples = classified(first_answers, false);
+            let others: Vec<_> = at_next
+                .iter()
+                .skip(1)
+                .map(|answers| classified(&answers[later_offset..later_offset + count], true))
+                .collect();
+            later_offset += count;
+            let after: Option<Vec<_>> = at_after
+                .as_deref()
+                .filter(|_| door.carries)
+                .map(|answers| {
+                    answers
+                        .iter()
+                        .map(|answers| {
+                            classified(&answers[after_offset..after_offset + count], true)
+                        })
+                        .collect()
+                });
+            after_offset += if door.carries { count } else { 0 };
+            let mut until_ms = moments.next_until_ms;
+            // A size the block after refuses ends the carry, whatever it says of the others.
+            let carried = after.as_ref().filter(|after| {
+                samples
+                    .iter()
+                    .any(|(_, here)| here.is_some()) &&
+                    after.iter().all(|after| {
+                        ask.ends
+                            .iter()
+                            .zip(after)
+                            .all(|(&k, (_, there))| samples[k].1.is_none() || there.is_some())
+                    })
+            });
+            let settled = plan.is_some_and(|plan| plan.settles(door)) &&
+                ask.settled(
+                    &mut samples,
+                    others
+                        .iter()
+                        .chain(carried.into_iter().flatten()),
+                    door.step_mode.uses_step_plans(),
+                );
+            if !ask.whole {
+                if carried.is_some() {
+                    until_ms = moments.after_until_ms;
+                }
+                taken.push((samples, until_ms, settled));
+                continue;
+            }
             // The next block at each of its times: a size every one fills, at the least of their
             // outputs, since the block lands at one of them (see [`over_both`]).
-            let mut samples = classified(&at_target[offset..offset + count]);
-            for answers in at_next.iter().skip(1) {
-                for ((_, here), (_, there)) in samples
-                    .iter_mut()
-                    .zip(classified(&answers[offset..offset + count]))
-                {
+            for other in others {
+                for ((_, here), (_, there)) in samples.iter_mut().zip(other) {
                     *here = here
                         .zip(there)
                         .map(|(here, there)| over_both(here, there, self.chain, reachable_kinds));
                 }
             }
-            offset += count;
-            let mut until_ms = moments.next_until_ms;
             if door.carries {
-                let there: Option<Vec<_>> = at_after.as_deref().map(|answers| {
-                    answers
-                        .iter()
-                        .map(|answers| classified(&answers[after_offset..after_offset + count]))
-                        .collect()
-                });
-                after_offset += count;
-                let later: Option<Vec<_>> = there.and_then(|there| {
+                let later: Option<Vec<_>> = after.and_then(|there| {
                     samples
                         .iter()
                         .enumerate()
@@ -4124,17 +4514,20 @@ impl DoorsReader {
                     until_ms = moments.after_until_ms;
                 }
             }
-            taken.push((samples, until_ms));
+            taken.push((samples, until_ms, settled));
         }
         let mut taken = taken.into_iter();
         let mut reads = Vec::with_capacity(doors.len());
-        for ((door, views), pool_plan) in doors
+        for (((door, asks), views), pool_plan) in doors
             .iter()
+            .zip(asks.chunks(2))
             .zip(pool_views)
             .zip(pool_plans)
         {
-            let (Some((bid_raw, bid_until_ms)), Some((ask_raw, ask_until_ms))) =
-                (taken.next(), taken.next())
+            let (
+                Some((bid_raw, bid_until_ms, bid_settled)),
+                Some((ask_raw, ask_until_ms, ask_settled)),
+            ) = (taken.next(), taken.next())
             else {
                 break;
             };
@@ -4146,7 +4539,7 @@ impl DoorsReader {
                 finalize_side_samples(bid_raw, &pool_plan, door.step_mode, self.chain);
             let (ask, ask_route_from, ask_rung_gas) =
                 finalize_side_samples(ask_raw, &pool_plan, door.step_mode, self.chain);
-            reads.push(DoorRead {
+            let read = DoorRead {
                 listing: door.listing,
                 door: door.door,
                 pool: door.pool,
@@ -4178,10 +4571,82 @@ impl DoorsReader {
                 }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
+            };
+            reads.push(SampledDoor {
+                door: *door,
+                asks: [asks[0].clone(), asks[1].clone()],
+                read,
+                settled: [bid_settled, ask_settled],
             });
         }
-        self.keep_gaps(&reads);
         Ok((reads, answered))
+    }
+
+    /// What each side of `doors` is asked on this read, the bid then the ask of each door: every
+    /// size everything, or as the last read left it ([`SideAsk`]), and how far its route reaches
+    /// ([`Self::reaches`]).
+    async fn side_asks(
+        &self,
+        doors: &[OpenDoor],
+        target: Option<At>,
+        clock: &FrontClock,
+        block: BlockId,
+        state: Option<&serde_json::Value>,
+    ) -> Result<Vec<AskedSide>, FeedError> {
+        let now = Instant::now();
+        let kept: Vec<[KeptSide; 2]> = {
+            let mut sides = self
+                .kept_sides
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            doors
+                .iter()
+                .map(|door| {
+                    [true, false].map(|bid| {
+                        let kept = sides
+                            .entry((door.door, bid))
+                            .or_default();
+                        // Gaps and a reach are a route's: none is left where the credit mode is
+                        // off.
+                        if !door.credit {
+                            (kept.gaps, kept.reach) = (Vec::new(), None);
+                        }
+                        kept.clone()
+                    })
+                })
+                .collect()
+        };
+        let due = |kept: &KeptSide| {
+            kept.until
+                .is_none_or(|until| until <= now)
+        };
+        let searches: Vec<_> = doors
+            .iter()
+            .zip(&kept)
+            .map(|(door, kept)| {
+                [(&kept[0], &door.bid), (&kept[1], &door.ask)].map(|(kept, side)| {
+                    door.credit && (due(kept) || (kept.reach.is_none() && !side.fills_its_depth()))
+                })
+            })
+            .collect();
+        let reaches = self
+            .reaches(doors, &searches, target, clock, block, state)
+            .await?;
+        let mut asks = Vec::with_capacity(doors.len() * 2);
+        for (d, (door, kept)) in doors.iter().zip(&kept).enumerate() {
+            for (side, bid) in [true, false].into_iter().enumerate() {
+                let (kept, found) = (&kept[side], reaches[d][side]);
+                let reach = if searches[d][side] { found } else { kept.reach.unwrap_or_default() };
+                let sizes = self.side_sizes(door, bid, reach, &kept.gaps);
+                let whole = due(kept) || !found.size.is_zero() || door.prints || door.stock;
+                #[cfg(test)]
+                let whole = whole || self.every_size;
+                let ask =
+                    if whole { SideAsk::whole(sizes) } else { SideAsk::by_runs(sizes, &kept.runs) };
+                asks.push(AskedSide { ask, reach });
+            }
+        }
+        Ok(asks)
     }
 
     /// Pool checks apply to both directions. Each size checks its own step header and lenders.
@@ -4262,31 +4727,23 @@ impl DoorsReader {
             .collect()
     }
 
-    /// One side of `door`, the bid where `bid`, reaching `reach`: the sizes it is sampled at, in
-    /// increasing size, and the door's `quote` call at each, then on a credit listing the front's
-    /// plan at each ([`Self::plan_quotes`]), and when `swapSteps` is active, the pool's
-    /// `swapSteps` call at each.
-    fn side_quotes(&self, door: &OpenDoor, bid: bool, reach: Reach) -> (Vec<U256>, Vec<Call3>) {
-        let sizes = self.side_sizes(door, bid, reach);
-        let mut calls = quote_calls(door, bid, &sizes);
-        if door.credit {
-            calls.extend(self.plan_quotes(door, bid, &sizes));
-            if door.step_mode.uses_step_plans() {
-                calls.extend(step_calls(door, bid, &sizes));
-            }
-        }
-        (sizes, calls)
-    }
-
     /// The sizes one side of `door` is sampled at, the bid where `bid`, in increasing size: those
     /// of the most it reports fillable ([`sizes`]) and, on a credit listing's side, [`REACH_STEPS`]
     /// even steps to that and the sizes around the end of its pool's own tokens
     /// ([`own_end_sizes`]). Where the side's `reach` goes past it, the route's sizes too: where the
     /// side reports nothing fillable, the reach and its halvings as [`sizes`] gives them, else
     /// every first ask up to the reach; then [`REACH_STEPS`] even steps from the reach to the size
-    /// refused above it. The door's answer at each decides what is quoted: a size refused ends the
-    /// side's run.
-    fn side_sizes(&self, door: &OpenDoor, bid: bool, reach: Reach) -> Vec<U256> {
+    /// refused above it, or where the reach is the last read's, whose end its `gaps` narrow, those
+    /// from half of it up, so that little is lost where the reach is refused now. Last the sizes
+    /// that narrow the `gaps` ([`gap_sizes`]). The door's answer at each decides what is quoted: a
+    /// size refused ends the side's run.
+    fn side_sizes(
+        &self,
+        door: &OpenDoor,
+        bid: bool,
+        reach: Reach,
+        gaps: &[(U256, U256)],
+    ) -> Vec<U256> {
         let side = if bid { &door.bid } else { &door.ask };
         // The fill the least size is priced off: the most the side reports, or with none, its
         // reach.
@@ -4358,7 +4815,14 @@ impl DoorsReader {
                         .filter(|size| *size <= reach.size),
                 );
             }
-            if let Some(gap) = reach
+            if reach.kept {
+                all.push(reach.size);
+                all.extend(
+                    (REACH_STEPS / 2..REACH_STEPS)
+                        .map(|step| reach_step(reach.size, step))
+                        .filter(|size| *size > side.fillable),
+                );
+            } else if let Some(gap) = reach
                 .refused
                 .checked_sub(reach.size)
                 .filter(|_| !reach.refused.is_zero())
@@ -4375,17 +4839,13 @@ impl DoorsReader {
         {
             near.extend(step1_bound_sizes(reach.step1_bound_in));
         }
-        if let Some(gaps) = self
-            .gaps
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&(door.door, bid))
-        {
-            near.extend(gap_sizes(gaps));
-        }
+        near.extend(gap_sizes(gaps));
         if !near.is_empty() {
             let upper_cap = if reach.size > side.fillable {
-                if !reach.refused.is_zero() {
+                if reach.kept {
+                    // The gaps are the same read's, its end's among them, asked a little past it.
+                    U256::MAX
+                } else if !reach.refused.is_zero() {
                     reach.refused
                 } else {
                     reach.size
@@ -4463,11 +4923,14 @@ impl DoorsReader {
     /// unless the pool's own preview fills the whole of the maker's depth (`quoteFillable` in
     /// `PropAMMFront`), so it reports none of a route that fills less than that depth, and the
     /// route fills an input whole or not at all. Each such side is therefore asked its door's
-    /// `quote` at [`reach_probes`], one more batch in a poll that serves such a listing, and its
-    /// reach is the largest answered: none where its asks run out of the node's gas.
+    /// `quote` at [`reach_probes`], one more batch in a poll that asks one, and its reach is the
+    /// largest answered: none where its asks run out of the node's gas. It is asked as `searches`
+    /// say: with every read that asks each of its sizes everything, and while the last read left
+    /// no route or none that the door's report still covers.
     async fn reaches(
         &self,
         doors: &[OpenDoor],
+        searches: &[[bool; 2]],
         target: Option<At>,
         clock: &FrontClock,
         block: BlockId,
@@ -4477,26 +4940,25 @@ impl DoorsReader {
         let asked: Vec<_> = doors
             .iter()
             .enumerate()
-            .filter(|(_, door)| door.credit)
-            .flat_map(|(d, door)| {
-                [true, false].map(|bid| {
-                    let side = if bid { &door.bid } else { &door.ask };
-                    let probes = reach_probes(side);
-                    let step_probes = if door
-                        .side_cap(bid)
-                        .is_some_and(|cap| cap.max_pool_steps > 1)
-                    {
-                        let mut sizes = Vec::with_capacity(probes.len() + 1);
-                        if !side.fillable.is_zero() {
-                            sizes.push(side.fillable);
-                        }
-                        sizes.extend_from_slice(&probes);
-                        sizes
-                    } else {
-                        Vec::new()
-                    };
-                    (d, bid, probes, step_probes)
-                })
+            .flat_map(|(d, door)| [true, false].map(|bid| (d, door, bid)))
+            .filter(|&(d, _, bid)| searches[d][usize::from(!bid)])
+            .map(|(d, door, bid)| {
+                let side = if bid { &door.bid } else { &door.ask };
+                let probes = reach_probes(side);
+                let step_probes = if door
+                    .side_cap(bid)
+                    .is_some_and(|cap| cap.max_pool_steps > 1)
+                {
+                    let mut sizes = Vec::with_capacity(probes.len() + 1);
+                    if !side.fillable.is_zero() {
+                        sizes.push(side.fillable);
+                    }
+                    sizes.extend_from_slice(&probes);
+                    sizes
+                } else {
+                    Vec::new()
+                };
+                (d, bid, probes, step_probes)
             })
             .collect();
         if asked.is_empty() {
@@ -4546,7 +5008,7 @@ impl DoorsReader {
                         .get(k + 1)
                         .copied()
                         .unwrap_or_default();
-                    Some(Reach { size, output, refused, step1_bound_in: U256::ZERO })
+                    Some(Reach { size, output, refused, ..Default::default() })
                 })
                 .unwrap_or_default();
             if !step_probes.is_empty() {
@@ -5531,6 +5993,20 @@ struct PoolQuotePlan {
     direct_gas: u64,
 }
 
+impl PoolQuotePlan {
+    /// Whether the sizes that decide may stand for the others at `door` ([`SideAsk`]). Not where
+    /// a print, a stock's checks or a safety hook can refuse any size at any time, where the pool
+    /// may refuse one between two that it fills ([`StepsLenderScan::holes`]), nor where it names
+    /// no steps or a lender didn't answer.
+    fn settles(&self, door: &OpenDoor) -> bool {
+        let lends = !door.credit ||
+            (door.step_mode.uses_step_plans() &&
+                !self.lenders.holes() &&
+                !self.lenders.incomplete);
+        lends && !door.prints && !door.stock && self.hooks == 0
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct StepsLenderScan {
     route_gas: Option<u64>,
@@ -5676,16 +6152,17 @@ struct ClassifiedSample {
 }
 
 /// One side's samples at one block: the door's `quotes` at each of `sizes`, on a credit listing
-/// the front's `plans` at each, and when `swapSteps` is active the pool's `steps` at each.
+/// the front's `plans` at each, and when `swapSteps` is active the pool's `steps` at each it was
+/// asked at. A routed size not asked for its steps has no class.
 fn classify(
     sizes: &[U256],
     quotes: &[Call3Result],
     plans: Option<&[Call3Result]>,
-    steps: Option<&[Call3Result]>,
+    steps: Option<&[Steps<'_>]>,
     side_cap: Option<StepCapability>,
     pool: Option<&PoolQuotePlan>,
     bid: bool,
-) -> Vec<(U256, Option<ClassifiedSample>)> {
+) -> ClassifiedSamples {
     sizes
         .iter()
         .zip(quotes)
@@ -5722,7 +6199,19 @@ fn classify(
                     })
                 }
                 (Some((output, path @ FillPath::Route)), Some(steps)) => {
-                    let plan = steps.get(k).and_then(decode_plan);
+                    let plan = match steps.get(k) {
+                        Some(Steps::NotAsked) => {
+                            let sample = ClassifiedSample {
+                                output,
+                                path,
+                                step_class: None,
+                                unstable_step: false,
+                            };
+                            return (size, Some(sample));
+                        }
+                        Some(Steps::Answered(answer)) => answer.and_then(decode_plan),
+                        None => None,
+                    };
                     plan.and_then(|plan| {
                         let cap = side_cap?;
                         if plan.status != StepStatus::Fillable || plan.capability != cap {
@@ -6023,6 +6512,20 @@ fn probe(decimals: u32) -> U256 {
     U256::from(10u64).pow(U256::from(decimals + PROBE_WHOLE_TOKENS_EXP))
 }
 
+impl OpenSide {
+    /// Whether every first ask ([`reach_probes`]) is past the maker's depth, as where the door
+    /// reports all of it as fillable: a search finds nothing there.
+    fn fills_its_depth(&self) -> bool {
+        self.walk
+            .and_then(|walk| walk.level_ends().last().copied())
+            .is_some_and(|depth| {
+                reach_probes(self)
+                    .first()
+                    .is_none_or(|&size| size > depth)
+            })
+    }
+}
+
 /// The first asks of a credit listing's side that may route, in increasing size, none of them a
 /// size its most-fillable read already covers.
 ///
@@ -6111,10 +6614,10 @@ pub(super) fn step1_bound_sizes(bound: U256) -> [U256; 2] {
 }
 
 /// The most sizes one poll adds to a side to narrow its gaps.
-const MAX_GAP_SIZES: usize = 12;
+const MAX_GAP_SIZES: usize = 16;
 
 /// The sizes that narrow a side's `gaps`, the neighbouring sizes nothing is quoted between,
-/// whatever left them, and its end ([`DoorsReader::keep_gaps`]). A gap is asked about at its two
+/// whatever left them, and its end ([`DoorsReader::keep`]). A gap is asked about at its two
 /// ends and at two sizes a third apart between them, so the next is a third as wide, or at most
 /// three times what the door refuses in it. At 1/128 of its middle it is narrow, and asked about
 /// 1/256 to either side of that, which holds both ends. A poll adds [`MAX_GAP_SIZES`] at most,

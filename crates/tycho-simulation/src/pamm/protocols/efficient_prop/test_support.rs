@@ -1025,6 +1025,35 @@ pub(super) struct FakeListing {
     pub quoted: FakeQuote,
     /// Optional mock `swapSteps` answers for `(bid, ask)`. `None` reverts (a pool without it).
     pub swap_steps: Option<(FakeSideSteps, FakeSideSteps)>,
+    /// How the bid and the ask pay an input past their credit route's prefix, where set.
+    pub paid: Option<[FakePaid; 2]>,
+}
+
+/// How a side pays its inputs by size: from the read on, and from a later moment on.
+#[derive(Clone, Debug)]
+pub(super) struct FakePaid {
+    pub now: Vec<PaidRun>,
+    pub later: Vec<PaidRun>,
+    pub later_from_ms: u64,
+}
+
+/// How the inputs up to `up_to` that no smaller run holds are paid.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PaidRun {
+    pub up_to: U256,
+    /// Whether the door fills them.
+    pub fills: bool,
+    /// What the pool's `swapSteps` answers of them; `None` where it reverts.
+    pub plan: Option<SwapStepPlan>,
+}
+
+impl FakePaid {
+    /// The run holding `amount_in` as the front's clock reads `now_ms`; `None` past the last.
+    pub(super) fn run(&self, amount_in: U256, now_ms: u64) -> Option<&PaidRun> {
+        let runs = if now_ms >= self.later_from_ms { &self.later } else { &self.now };
+        runs.iter()
+            .find(|run| amount_in <= run.up_to)
+    }
 }
 
 /// Listing `id`'s own pool in the fixtures.
@@ -1096,6 +1125,7 @@ impl FakeListing {
             view_gas: 60_000,
             quoted: FakeQuote::default(),
             swap_steps: None,
+            paid: None,
         }
     }
 
@@ -1242,6 +1272,12 @@ impl FakeListing {
                 }))
         {
             return None;
+        }
+        if let (Some(paid), Some((own, _))) = (&self.paid, side.credit_route) {
+            let run = paid[usize::from(!bid)].run(amount_in, now_ms);
+            if amount_in > own && !run.is_some_and(|run| run.fills) {
+                return None;
+            }
         }
         if let (false, Some((at_ms, rate))) = (bid, self.ask_refill) {
             let refilled = U256::from(rate * now_ms.abs_diff(at_ms) / 1000);
@@ -2854,12 +2890,20 @@ impl FakeNode {
                 .filter(|listing| listing.pool == target)
                 .find_map(|listing| {
                     let (bid_steps, ask_steps) = listing.swap_steps.as_ref()?;
-                    if (call.tokenIn, call.tokenOut) == (listing.base, listing.quote) {
-                        bid_steps.answer(call.amountIn, ms)
-                    } else if (call.tokenIn, call.tokenOut) == (listing.quote, listing.base) {
-                        ask_steps.answer(call.amountIn, ms)
+                    let tokens = (call.tokenIn, call.tokenOut);
+                    let (side, steps) = if tokens == (listing.base, listing.quote) {
+                        (0, bid_steps)
+                    } else if tokens == (listing.quote, listing.base) {
+                        (1, ask_steps)
                     } else {
-                        None
+                        return None;
+                    };
+                    match &listing.paid {
+                        Some(paid) if call.amountIn > steps.custody_max => paid[side]
+                            .run(call.amountIn, ms)?
+                            .plan
+                            .map(|plan| swapStepsCall::abi_encode_returns(&encode_plan(plan))),
+                        _ => steps.answer(call.amountIn, ms),
                     }
                 });
         }

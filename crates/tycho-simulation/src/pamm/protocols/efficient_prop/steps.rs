@@ -428,8 +428,8 @@ pub(super) fn gas_limit_addition(max_steps: u8, kinds: &[VenueKind]) -> u64 {
 /// hooks were measured at had two tokens.
 const HOOK_TOKEN_GAS_LIMIT: u64 = 35_000;
 
-/// What a tokenized stock's checks add, reckoned: 100,000, the most the front gives its asset
-/// module, and eight transfers of it at 50,000 over a plain token's.
+/// What a tokenized stock adds, reckoned: its checks, which a routed fill runs twice, its price
+/// reads, and transfers of it dearer than a plain token's.
 const STOCK_GAS_LIMIT: u64 = 500_000;
 
 /// What a pool's `hooks` safety hooks and a tokenized stock's checks add to that limit, on a pool

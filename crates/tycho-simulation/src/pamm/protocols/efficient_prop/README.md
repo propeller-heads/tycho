@@ -136,7 +136,7 @@ that doesn't say counts two.
 | Safety hooks | 330,000 for the first and 110,000 for each further one |
 | Each token past the second of a pool with safety hooks, for one that reads what the pool holds | 35,000 |
 | Each lender of a pool with safety hooks, for one that reads what the pool holds there | 70,000 at Morpho Blue, 165,000 at Aave V3, 850,000 at Lista and Aave V4, 1,370,000 at Venus and any other |
-| A tokenized stock: 100,000 for its checks, the most the front gives them, and 400,000 for dearer transfers | 500,000 |
+| A tokenized stock: its checks, which a routed fill runs twice, and dearer transfers | 500,000 |
 
 The needs behind the rows are reckoned from the dearest fills measured, with room for a loan whose
 size the pool looks for twice and for what reading a lender's account can take. At the door's call
@@ -201,7 +201,23 @@ limit: with less gas the swap can fail.
 - Each of its quotes runs the pool's lenders, so its calls go out in several HTTP requests at once.
   Where the node refuses one of them, that listing alone is left out of the poll, on Ethereum and
   BNB Chain after its calls were asked once more.
-- What a poll that asks the doors makes, by how many moments it asks each size at:
+- Every poll that asks the doors asks each size's quote anew, at its own block. What can't differ
+  between two sizes it asks at a few of them: a size's lender steps, and its quote at the later
+  moments of the book's life. Those few are the ends of each run of sizes that the last poll saw
+  paid in the same steps, and every size it saw in no run. Where one of them answers otherwise than
+  that rests on, the poll asks every size everything.
+- Every size is asked everything on a listing's first poll, and at the latest 10 s after the last
+  poll that did. Such a poll first searches how far each side reaches. On the others, and on one
+  that asks everything because an end changed, the last poll's end stands for the search, and the
+  sizes around it are asked. A side with no route is searched on every poll, unless its door reports
+  the maker's whole depth.
+- On every poll every size is asked everything for a listing that reads a price print or trades a
+  tokenized stock, for a pool with a safety hook, a Lista lender, two lenders of one pair that lend,
+  a lender of an unknown kind or one that didn't answer, or no `swapSteps`, and where a side's route
+  ends more than a quarter under the next size refused.
+- A listing that doesn't borrow is asked its quotes the same way: each size at the poll's block, and
+  at the later moments the ends alone.
+- What a poll that asks every size everything makes, by how many moments it asks each size at:
 
 | Chain and price source | Moments | Requests, one listing | Requests, each further listing of the pool | Gas, one listing |
 |---|---:|---:|---:|---:|
@@ -222,6 +238,10 @@ limit: with less gas the swap can fail.
   that carry to the block after are asked at two moments too, about 230M. A side whose maker's depth
   goes past about 950,000 whole tokens is asked up to ten sizes more. The requests were counted on
   this module's test node.
+- The polls between ask less. On the test node a listing with one lender each way made 195 calls in
+  4 requests in place of 577 in 9 with two moments (Base, Arbitrum One and Robinhood Chain), and on
+  BNB Chain about half the requests, or fewer where its quotes carry to the block after. By the same
+  reckoning that is about 70M gas at one moment and 80M at two.
 - Each further listing of a pool takes the same gas again. A poll that takes longer than
   `poll_interval` is followed by the next one at once.
 - Beside others a listing is given half of `request_timeout`, a second by default, and all are asked
@@ -233,8 +253,9 @@ limit: with less gas the swap can fail.
   A slower poll also quotes fewer sides, since a maker's quote has to outlive it by
   `landing_allowance` and 200 ms, 2.2 s by default. The builder refuses `request_timeout`,
   `max_snapshot_age` and `landing_allowance` that come to 30 s or more together.
-- On BNB Chain a listing beside others is given 225 ms, in which three round trips have to fit, and
-  a longer `request_timeout` doesn't lengthen that. Run the feed near its node there.
+- On BNB Chain a listing beside others is given 225 ms, in which three round trips have to fit. A
+  poll that doesn't search takes two. One that asks every size after all takes one more, so four at
+  the most. A longer `request_timeout` doesn't lengthen the 225 ms. Run the feed near its node.
 
 ## Contact
 

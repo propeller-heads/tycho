@@ -452,6 +452,9 @@ impl EfficientPropFeedBuilder {
     ///
     /// # The load on the node
     ///
+    /// These are the figures of a poll that asks every size everything. Most polls of a listing
+    /// that reads no print ask less: see the `README.md` of `efficient_prop`.
+    ///
     /// A poll is three HTTP requests (four where a print lapses within the book's life), more where
     /// one would carry over 50 JSON-RPC calls (they then go out at once) and where a listing
     /// borrows, but a node meters each JSON-RPC call inside them. For `n` listings, each side
@@ -499,7 +502,7 @@ impl EfficientPropFeedBuilder {
     /// 953,674 whole tokens, how far the route reaches, and the pool's `swapSteps` beside them
     /// where a swap can take two lender steps. A side whose route reaches past its pool's own
     /// tokens is then sampled at those of them it fills and at eight sizes up to the next, up to
-    /// about 31 more, at two about the end of the first of two steps, and at up to twelve that
+    /// about 31 more, at two about the end of the first of two steps, and at up to sixteen that
     /// narrow the gaps the last poll left. Each is asked at a routed fill's gas, several times a
     /// plain quote's. On Base one such listing makes 23 calls a poll, which hold
     /// about 580 of the front's, its door's and its pool's, and ten make 212. They go out in
@@ -8749,12 +8752,12 @@ mod tests {
         /// deadlines, whose monotonic moments are each poll's own.
         type Published = (ProtocolComponent, EfficientPropState, [Option<u64>; 2]);
 
-        /// What one poll of `source` publishes, by component id. The gaps its last ladders left are
-        /// forgotten first, so that every poll asks the sizes a first one does.
+        /// What one poll of `source` publishes, by component id. What its last read left of the
+        /// sides is forgotten first, so that every poll asks what a first one does.
         async fn published(source: &EfficientPropBookSource) -> BTreeMap<String, Published> {
             source
                 .reader
-                .gaps
+                .kept_sides
                 .lock()
                 .unwrap()
                 .clear();
@@ -9743,8 +9746,8 @@ mod tests {
             /// and quotes the least, valid for the next block, until that block's 450 ms less
             /// the 100 ms landing allowance, or where the listing and the word carry, the block
             /// after's too. It is sent direct. Its pool is asked its four views and its one lender
-            /// with the quotes at each of the next block's two seconds, and once how many lenders
-            /// it has: eleven calls.
+            /// with the quotes at the first of the next block's two seconds alone, and once how
+            /// many lenders it has: six calls.
             #[rstest]
             #[case::the_next_block(false, HEAD_MS + 450 + 1 - 100)]
             #[case::through_the_block_after(true, HEAD_MS + 900 + 1 - 100)]
@@ -9777,7 +9780,7 @@ mod tests {
                         .unix_ms,
                     until_ms
                 );
-                assert_eq!(views.load(Ordering::SeqCst), 11);
+                assert_eq!(views.load(Ordering::SeqCst), 6);
                 assert!(!state.through_fallback);
                 let book = books.values().next().unwrap();
                 assert_eq!(book.component.protocol_system, PROTOCOL_SYSTEM);
@@ -10302,6 +10305,547 @@ mod tests {
                 let builder = next_block_builder(bnb_config(), "http://node", None);
 
                 assert_refused(builder, "needs a state URL");
+            }
+        }
+
+        /// What the sizes that decide give ([`super::reader`]'s `SideAsk`) against what every size
+        /// gives, over the cases of `testdata/deciding.json`, whose `about` says how to read them.
+        mod few_sizes {
+            use std::iter::once;
+
+            use serde::Deserialize;
+
+            use super::*;
+            use crate::pamm::protocols::efficient_prop::{
+                reader::{DoorRead, Hold},
+                steps::{
+                    PoolPath, RungGas, StepCapability, StepGasClass, StepStatus, SwapStepPlan,
+                },
+                test_support::{FakePaid, PaidRun},
+            };
+
+            #[derive(Deserialize)]
+            struct Cases {
+                cases: Vec<Case>,
+            }
+
+            #[derive(Clone, Deserialize)]
+            struct Case {
+                name: String,
+                lenders: Vec<Lender>,
+                states: Vec<State>,
+            }
+
+            #[derive(Clone, Deserialize)]
+            struct Lender {
+                pair: u8,
+                #[serde(rename = "in")]
+                takes: u8,
+                out: u8,
+                kind: u8,
+                flags: u8,
+            }
+
+            type Runs = [Vec<(String, String)>; 2];
+
+            #[derive(Clone, Deserialize)]
+            struct State {
+                own: [String; 2],
+                now: Runs,
+                later: Option<Runs>,
+                flags: Option<Vec<u8>>,
+            }
+
+            fn amount(text: &str) -> U256 {
+                if text.is_empty() {
+                    U256::MAX
+                } else {
+                    text.parse().unwrap()
+                }
+            }
+
+            impl Case {
+                fn two_lend(&self) -> bool {
+                    self.lenders.len() > 2
+                }
+
+                /// `runs` as the pool answers them, each two steps with where the first ends.
+                fn paid(&self, runs: &[(String, String)]) -> Vec<PaidRun> {
+                    let mut from = U256::from(1u8);
+                    runs.iter()
+                        .map(|(up_to, paid)| {
+                            let mut steps = paid
+                                .split_whitespace()
+                                .filter(|word| word.contains(':'))
+                                .map(|word| {
+                                    let parts: Vec<u8> = word
+                                        .split(':')
+                                        .map(|part| part.parse().unwrap())
+                                        .collect();
+                                    StepDesc {
+                                        op: StepOp::from_repr(parts[0]).unwrap(),
+                                        kind: VenueKind::from_u8(parts[1]).unwrap(),
+                                        venue_id: parts[2],
+                                    }
+                                });
+                            let (step1, step2) = (steps.next(), steps.next());
+                            let read = paid == "read";
+                            let plan = (read || step1.is_some()).then(|| SwapStepPlan {
+                                capability: self.capability(),
+                                status: StepStatus::Fillable,
+                                pool_path: if read {
+                                    PoolPath::OwnCoinsAfterLenderRead
+                                } else {
+                                    PoolPath::LenderSteps
+                                },
+                                step1,
+                                step2,
+                                step1_bound_in: if step2.is_some() { from.to() } else { 0 },
+                            });
+                            from = amount(up_to);
+                            PaidRun { up_to: from, fills: !paid.starts_with("none"), plan }
+                        })
+                        .collect()
+                }
+
+                fn capability(&self) -> StepCapability {
+                    StepCapability {
+                        multi_lender_pair: self.two_lend(),
+                        two_way_cross: true,
+                        max_pool_steps: 2,
+                    }
+                }
+
+                /// `listing` in the case's state `k`, whose later moments begin at `later_from_ms`
+                /// on the front's clock.
+                fn listing(
+                    &self,
+                    k: usize,
+                    listing: FakeListing,
+                    later_from_ms: u64,
+                ) -> FakeListing {
+                    let state = &self.states[k];
+                    let later = state
+                        .later
+                        .as_ref()
+                        .unwrap_or(&state.now);
+                    let flags = self.states[..=k]
+                        .iter()
+                        .rev()
+                        .find_map(|state| state.flags.clone());
+                    let own = [0, 1].map(|side| amount(&state.own[side]));
+                    let side = |side: FakeSide, own: U256, max_in: u64, route: u64| FakeSide {
+                        max_in: U256::from(max_in),
+                        credit_route: Some((own, U256::from(route))),
+                        custody_most: Some(own),
+                        ..side
+                    };
+                    let steps = |own| FakeSideSteps {
+                        capability: self.capability(),
+                        custody_max: own,
+                        ..FakeSideSteps::second_step_off(2)
+                    };
+                    FakeListing {
+                        credit_mode: 2,
+                        bid: side(
+                            FakeSide::weth_bid(),
+                            own[0],
+                            12_000_000_000_000_000_000,
+                            2_980_000_000,
+                        ),
+                        ask: side(
+                            FakeSide::weth_ask(),
+                            own[1],
+                            30_000_000_000,
+                            900_000_000_000_000_000,
+                        ),
+                        lenders: self
+                            .lenders
+                            .iter()
+                            .enumerate()
+                            .map(|(id, lender)| FakeLender {
+                                tokens: (lender.takes, lender.out),
+                                pair: lender.pair,
+                                kind: lender.kind,
+                                flags: flags
+                                    .as_ref()
+                                    .map_or(lender.flags, |flags| flags[id]),
+                            })
+                            .collect(),
+                        swap_steps: Some((steps(own[0]), steps(own[1]))),
+                        paid: Some([0, 1].map(|side| FakePaid {
+                            now: self.paid(&state.now[side]),
+                            later: self.paid(&later[side]),
+                            later_from_ms,
+                        })),
+                        ..listing
+                    }
+                }
+
+                /// Every size `read` quotes past the pool's own tokens is paid by the case, at the
+                /// read and at each later moment, in the steps `read` charges for.
+                fn bears_out(
+                    listing: &FakeListing,
+                    read: &DoorRead,
+                    lives_until_ms: u64,
+                    what: &str,
+                ) {
+                    let credit = read.credit.as_ref().unwrap();
+                    for (side, samples, from, rungs, until_ms) in [
+                        (
+                            0,
+                            &read.bid,
+                            credit.bid_route_from,
+                            &credit.bid_rung_gas,
+                            read.bid_until_ms,
+                        ),
+                        (
+                            1,
+                            &read.ask,
+                            credit.ask_route_from,
+                            &credit.ask_rung_gas,
+                            read.ask_until_ms,
+                        ),
+                    ] {
+                        let paid = &listing.paid.as_ref().unwrap()[side];
+                        for (size, _) in samples.iter().filter(|(size, output)| {
+                            output.is_some() && from.is_some_and(|from| *size >= from)
+                        }) {
+                            let Some(RungGas::Stable { class, .. }) = rungs
+                                .as_ref()
+                                .and_then(|rungs| rungs.get(size))
+                            else {
+                                continue;
+                            };
+                            let later = (until_ms > lives_until_ms).then_some(u64::MAX);
+                            for ms in once(0).chain(later) {
+                                let run = paid
+                                    .run(*size, ms)
+                                    .unwrap_or_else(|| panic!("{what}: {size} is refused"));
+                                assert!(run.fills, "{what}: {size} is refused");
+                                let plan = run.plan.unwrap();
+                                let steps = match class {
+                                    StepGasClass::OwnCoinsCheapFill |
+                                    StepGasClass::OwnCoinsNoLenderRead |
+                                    StepGasClass::OwnCoinsAfterLenderRead => (None, None),
+                                    StepGasClass::OneStep(step) => (Some(*step), None),
+                                    StepGasClass::TwoStep(first, second) => {
+                                        (Some(*first), Some(*second))
+                                    }
+                                };
+                                if ms == 0 {
+                                    assert_eq!((plan.step1, plan.step2), steps, "{what}: {size}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            /// The next poll's doors at `polled`'s front, its latest block a new one, `head`.
+            async fn read(polled: &Polled, listing: &FakeListing, head: u64) -> DoorRead {
+                {
+                    let mut node = polled.node.lock().unwrap();
+                    node.listings = vec![listing.clone()];
+                    node.head_hash = Some(B256::from(U256::from(0xbeef_0000 + head)));
+                }
+                let hold = Hold {
+                    from_ms: (polled.source.clock)(),
+                    for_ms: polled.source.hold_ms,
+                    max_lag_secs: MAX_READ_LAG_SECS,
+                    min_side_ms: 0,
+                };
+                let decimals =
+                    |token: &Address| Some(if *token == weth_address() { 18 } else { 6 });
+                let doors = polled
+                    .source
+                    .reader
+                    .read(decimals, hold)
+                    .await
+                    .unwrap()
+                    .doors;
+                assert_eq!(doors.len(), 1);
+                doors.into_iter().next().unwrap()
+            }
+
+            /// The quotes and the sized plans the node was asked.
+            fn asked(polled: &Polled) -> [usize; 2] {
+                let node = polled.node.lock().unwrap();
+                [&node.door_quotes, &node.swap_steps_sized_calls]
+                    .map(|calls| calls.load(Ordering::SeqCst))
+            }
+
+            /// A source of `chain` polling its own node, whose listing carries where `carry`, and
+            /// that listing with its first later moment on the front's clock.
+            async fn polled(chain: Chain, carry: bool) -> (Polled, FakeListing, u64) {
+                let config = BookFeedConfig { chain, ..book_config() };
+                let stands = chain == Chain::Base;
+                let mut listing =
+                    if stands { FakeListing::weth_usdc(1) } else { FakeListing::ethereum(1) };
+                listing.carry = carry;
+                let mut map = next_map(&[(1, carry)]);
+                if stands {
+                    let mut polled = Polled::new(FakeNode::new(vec![listing.clone()]), map).await;
+                    polled.source = source(&polled.urls.0, config, NODE_TIMESTAMP * 1000);
+                    return (polled, listing, NODE_TIMESTAMP * 1000 + 1);
+                }
+                let (node, now_ms) = if chain == Chain::Bsc {
+                    map.as_object_mut()
+                        .unwrap()
+                        .remove("slot");
+                    (
+                        FakeNode::bnb_second(vec![listing.clone()]),
+                        ETHEREUM_NEXT_TIME * 1000 + BNB_HEAD_SUB_MS + 50,
+                    )
+                } else {
+                    (FakeNode::ethereum(vec![listing.clone()]), NOW_MS)
+                };
+                let mut polled = Polled::new(node, map).await;
+                polled.source = source_at(
+                    next_block_builder(config, &polled.urls.0, [polled.urls.1.clone()]),
+                    now_ms,
+                );
+                (polled, listing, ETHEREUM_NEXT_TIME * 1000 + 1)
+            }
+
+            /// Every case on a chain whose makers store their updates, on Ethereum and on BNB
+            /// Chain, where the listing carries and where it doesn't: poll after poll, and after
+            /// each change of the pool from the first poll on, the door read is the same whether
+            /// every size is asked everything or not, and what it quotes past the pool's own
+            /// tokens the case pays. Where one lender of each pair lends and nothing changes, the
+            /// first way asks fewer than half the sized plans, and fewer quotes.
+            #[rstest]
+            #[case::a_word_stands(Chain::Base, false)]
+            #[case::ethereum(Chain::Ethereum, true)]
+            #[case::bnb_chain(Chain::Bsc, true)]
+            #[tokio::test]
+            async fn the_sizes_that_decide_give_what_every_size_gives(
+                #[case] chain: Chain,
+                #[case] carry: bool,
+            ) {
+                let Cases { mut cases } =
+                    serde_json::from_str(include_str!("testdata/deciding.json")).unwrap();
+                assert_eq!(cases.len(), 28);
+                // Where the loan grows as time passes, a size that pays it back whole at the read
+                // pays back a part of it later: each state's later moments are the next's.
+                let mut grows = cases
+                    .iter()
+                    .find(|case| {
+                        case.name
+                            .starts_with("the loan to pay back grows")
+                    })
+                    .unwrap()
+                    .clone();
+                for k in 1..grows.states.len() {
+                    grows.states[k - 1].later = Some(grows.states[k].now.clone());
+                }
+                grows
+                    .name
+                    .push_str(", within a read's life");
+                cases.push(grows);
+                for case in &cases {
+                    let (few, base, later_from_ms) = polled(chain, carry).await;
+                    // On Ethereum the next block has one time, and only a side that carries lives
+                    // past it.
+                    let lives_until_ms = if chain == Chain::Ethereum { later_from_ms } else { 0 };
+                    let (mut all, ..) = polled(chain, carry).await;
+                    all.source.reader.every_size = true;
+                    let mut head = 0;
+                    // Two lenders of a pair that lend, and Lista's, are always asked every size.
+                    let settles = !case.two_lend() && case.lenders[0].kind != 3;
+                    let polls = if settles { 3 } else { 1 };
+                    for k in 0..case.states.len() {
+                        let listing = case.listing(k, base.clone(), later_from_ms);
+                        for poll in 0..polls {
+                            let what = format!("{}, state {k}, poll {poll}", case.name);
+                            head += 1;
+                            let before = [asked(&few), asked(&all)];
+                            let got = read(&few, &listing, head).await;
+                            let want = read(&all, &listing, head).await;
+                            assert_eq!(got, want, "{what}");
+                            Case::bears_out(&listing, &got, lives_until_ms, &what);
+                            if poll == 2 && case.states[k].later.is_none() {
+                                let [few, all] =
+                                    [(&few, before[0]), (&all, before[1])].map(|(polled, was)| {
+                                        let now = asked(polled);
+                                        [now[0] - was[0], now[1] - was[1]]
+                                    });
+                                let quoted = !got.bid.is_empty() && !got.ask.is_empty();
+                                assert!(
+                                    !quoted || (few[0] <= all[0] && 2 * few[1] < all[1]),
+                                    "{what}: {few:?} of {all:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            /// A listing that fills from its pool's own tokens alone reads the same either way, as
+            /// its depth falls, as its price begins to fall with time, and as both are back.
+            #[rstest]
+            #[case::a_word_stands(Chain::Base)]
+            #[case::ethereum(Chain::Ethereum)]
+            #[case::bnb_chain(Chain::Bsc)]
+            #[tokio::test]
+            async fn a_listing_without_a_lender_reads_the_same_either_way(#[case] chain: Chain) {
+                let (few, base, _) = polled(chain, true).await;
+                let (mut all, ..) = polled(chain, true).await;
+                all.source.reader.every_size = true;
+                let mut lower = base.clone();
+                lower.bid.max_in >>= 2usize;
+                let falls = FakeListing {
+                    aging: FakeAging { bid_drift: 10, ..FakeAging::default() },
+                    ..base.clone()
+                };
+                let mut head = 0;
+                for listing in [&base, &lower, &falls, &base] {
+                    for poll in 0..3 {
+                        head += 1;
+                        let got = read(&few, listing, head).await;
+                        assert_eq!(got, read(&all, listing, head).await, "{head}, poll {poll}");
+                        assert!(got.credit.is_none() && !got.bid.is_empty());
+                    }
+                }
+                assert!(asked(&few)[0] < asked(&all)[0]);
+            }
+
+            /// How far a side reaches is searched again on each poll until something past what its
+            /// door reports is refused, but not where that report is the maker's whole depth.
+            #[rstest]
+            #[case::the_whole_depth(false)]
+            #[case::its_own_tokens_alone(true)]
+            #[tokio::test]
+            async fn a_side_that_fills_its_depth_is_not_searched_again(#[case] own_alone: bool) {
+                let (polled, ..) = polled(Chain::Base, false).await;
+                let steps = || FakeSideSteps {
+                    custody_max: U256::MAX,
+                    ..FakeSideSteps::second_step_off(1)
+                };
+                let mut listing = FakeListing {
+                    credit_mode: 2,
+                    swap_steps: Some((steps(), steps())),
+                    ..FakeListing::walked(1, 0)
+                };
+                if own_alone {
+                    for side in [&mut listing.bid, &mut listing.ask] {
+                        side.custody_most = Some(side.max_in >> 1usize);
+                    }
+                }
+                let mut requests = Vec::new();
+                for head in 1..5 {
+                    let before = polled._servers.0.request_count();
+                    read(&polled, &listing, head).await;
+                    requests.push(polled._servers.0.request_count() - before);
+                }
+
+                assert_eq!(requests[3] == requests[0], own_alone, "{requests:?}");
+            }
+
+            /// A listing can come to read a price print between two polls: the next asks it every
+            /// size everything, whatever else of it changed and whether its print outlives the
+            /// book.
+            #[rstest]
+            #[case::lapsing_within_the_life(3_100, 2, |_: &mut FakeListing| ())]
+            #[case::outliving_it(60_000, 2, |_: &mut FakeListing| ())]
+            #[case::as_its_credit_ends(3_100, 2, |listing: &mut FakeListing| listing.credit_mode = 0)]
+            #[case::as_its_steps_go(3_100, 2, |listing: &mut FakeListing| listing.swap_steps = None)]
+            #[case::without_credit(3_100, 0, |_: &mut FakeListing| ())]
+            #[tokio::test]
+            async fn a_listing_that_comes_to_read_a_print_is_asked_in_full(
+                #[case] print_left: u64,
+                #[case] credit_mode: u8,
+                #[case] change: fn(&mut FakeListing),
+            ) {
+                let Cases { cases } =
+                    serde_json::from_str(include_str!("testdata/deciding.json")).unwrap();
+                let (few, base, later_from_ms) = polled(Chain::Base, false).await;
+                let (mut all, ..) = polled(Chain::Base, false).await;
+                all.source.reader.every_size = true;
+                let mut listing = cases[0].listing(0, base, later_from_ms);
+                listing.credit_mode = credit_mode;
+                for head in 1..4 {
+                    read(&few, &listing, head).await;
+                    read(&all, &listing, head).await;
+                }
+                listing.fence = FENCE_PRINT;
+                listing.print_ends_ms = Some(NODE_TIMESTAMP * 1000 + print_left);
+                change(&mut listing);
+                let before = [asked(&few), asked(&all)];
+
+                let got = read(&few, &listing, 4).await;
+
+                assert_eq!(got, read(&all, &listing, 4).await);
+                assert!(!got.bid.is_empty() && !got.ask.is_empty());
+                let after = [asked(&few), asked(&all)];
+                assert_eq!(after[0][0] - before[0][0], after[1][0] - before[1][0]);
+            }
+
+            /// Once a listing's credit mode is switched off, the next poll asks it no size that its
+            /// route alone reached: it reads as a listing that never had a mode.
+            #[tokio::test]
+            async fn a_listing_whose_credit_ends_keeps_no_reach() {
+                let Cases { cases } =
+                    serde_json::from_str(include_str!("testdata/deciding.json")).unwrap();
+                let (once, base, later_from_ms) = polled(Chain::Base, false).await;
+                let (never, ..) = polled(Chain::Base, false).await;
+                let mut listing = cases[0].listing(0, base, later_from_ms);
+                for head in 1..4 {
+                    read(&once, &listing, head).await;
+                }
+                listing.credit_mode = 0;
+
+                let got = read(&once, &listing, 4).await;
+
+                assert_eq!(got, read(&never, &listing, 4).await);
+                assert!(!got.bid.is_empty() && !got.ask.is_empty());
+            }
+
+            /// Every size is asked everything again after [`EVERY_SIZE`], and on each poll where
+            /// the pool has a safety hook or names no steps.
+            #[rstest]
+            #[case::a_moment_later(|_: &mut FakeListing| (), false, false)]
+            #[case::ten_seconds_later(|_: &mut FakeListing| (), true, true)]
+            #[case::a_safety_hook(|listing: &mut FakeListing| listing.safety_hooks = 1, false, true)]
+            #[case::no_steps(|listing: &mut FakeListing| listing.swap_steps = None, false, true)]
+            #[tokio::test]
+            async fn every_size_is_asked_again(
+                #[case] change: fn(&mut FakeListing),
+                #[case] later: bool,
+                #[case] whole: bool,
+            ) {
+                let Cases { cases } =
+                    serde_json::from_str(include_str!("testdata/deciding.json")).unwrap();
+                let (few, base, later_from_ms) = polled(Chain::Base, false).await;
+                let (mut all, ..) = polled(Chain::Base, false).await;
+                all.source.reader.every_size = true;
+                let mut listing = cases[0].listing(0, base, later_from_ms);
+                change(&mut listing);
+                for head in 1..4 {
+                    read(&few, &listing, head).await;
+                    read(&all, &listing, head).await;
+                }
+                if later {
+                    for kept in few
+                        .source
+                        .reader
+                        .kept_sides
+                        .lock()
+                        .unwrap()
+                        .values_mut()
+                    {
+                        kept.until = Some(tokio::time::Instant::now());
+                    }
+                }
+                let before = [asked(&few), asked(&all)];
+
+                read(&few, &listing, 4).await;
+                read(&all, &listing, 4).await;
+
+                let [few, all] = [(asked(&few), before[0]), (asked(&all), before[1])]
+                    .map(|(now, was)| [now[0] - was[0], now[1] - was[1]]);
+                // One that searches anew how far each side reaches asks more.
+                assert_eq!(few[0] >= all[0] && few[1] >= all[1], whole, "{few:?} of {all:?}");
             }
         }
     }
@@ -12306,11 +12850,12 @@ mod tests {
         /// What a poll asks of a pool whose listings borrow, each at two lenders of its own pair
         /// among all the pool's, once the gaps between its sizes are narrowed: `aggregate3`'s
         /// calls, the `eth_call`s that hold them, storage words and requests. Each listing is asked
-        /// in eight requests of its own: one that opens it, then how far it reaches and its sizes,
-        /// two `eth_call`s in each.
+        /// in requests of its own: one that opens it, then its sizes at the read's block in two
+        /// `eth_call`s and the few that decide at its life's end in one more. A poll that asks
+        /// every size everything makes 577 calls in 9 requests for the first.
         #[rstest]
-        #[case::one(1, [577, 15, 8, 9])]
-        #[case::ten(10, [5_426, 141, 71, 81])]
+        #[case::one(1, [195, 6, 8, 4])]
+        #[case::ten(10, [2_038, 61, 71, 41])]
         #[tokio::test]
         async fn what_a_poll_costs_by_the_listings_that_borrow(
             #[case] listings: u8,
@@ -12332,7 +12877,7 @@ mod tests {
                         listing.id = u32::from(quote);
                         listing.desk = u32::from(quote);
                         listing.door_listing = u32::from(quote);
-                        listing.pool = own_pool(1);
+                        listing.pool = own_pool(u32::from(quote));
                         listing.quote_index = Some(quote);
                         listing.lenders = lenders.clone();
                         for ask in [false, true] {
