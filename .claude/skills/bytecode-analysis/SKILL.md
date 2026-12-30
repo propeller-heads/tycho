@@ -66,6 +66,10 @@ the command until it exits with 0:
 
 - For the calls inside the venue, pass real swaps with `--transaction <hash>`.
 
+The examples decide what is analysed, and nothing reports a contract that none of them reaches.
+Make sure that together they cover every contract the integration can swap through: each factory,
+implementation, module or pool type that it supports, not only those the range test uses.
+
 Every contract in which a swap executes code needs a list, except a traded token when neither the
 quote nor the swap depends on more than the token moving the requested amounts. Show this once per
 venue, from what the venue and our executor do with the results of their calls into the token.
