@@ -306,6 +306,15 @@ impl EthereumRpcClient {
             })
     }
 
+    /// Reads one page of `address`'s storage as it is before the first transaction of the block
+    /// `block_hash`.
+    ///
+    /// `debug_storageRangeAt` returns the state before the transaction at `txIndex`, so with
+    /// `txIndex` 0 it reads the state the parent block ended in. Only index 0 is portable: geth
+    /// rejects an index at or past the block's transaction count on a non-empty block
+    /// (<https://github.com/ethereum/go-ethereum/blob/master/eth/state_accessor.go>,
+    /// `stateAtTransaction`), and Erigon maps a larger index into its global transaction
+    /// numbering instead of rejecting it (#1358).
     #[instrument(level = "debug", skip(self))]
     pub(crate) async fn debug_storage_range_at(
         &self,
@@ -336,7 +345,7 @@ impl EthereumRpcClient {
         }
 
         let params = (
-            block_hash, 0, // transaction index, 0 for the state at the end of the block
+            block_hash, 0, // state before the first transaction of the block
             address, start_key, // The offset (hash of storage key)
             100000,    // The number of storage entries to return
         );
@@ -360,19 +369,49 @@ impl EthereumRpcClient {
         Ok(wrapper.into())
     }
 
-    #[instrument(level = "debug", skip(self), fields(slot_count = tracing::field::Empty))]
+    /// Returns the hash of the block after `block_number`. Its state before the first transaction
+    /// is the state at the end of `block_number`, which is how `debug_storageRangeAt` reads the
+    /// end of a block.
+    #[instrument(level = "debug", skip(self))]
+    async fn next_block_hash(&self, block_number: u64) -> Result<B256, RPCError> {
+        let next_block_number = block_number
+            .checked_add(1)
+            .ok_or_else(|| {
+                RPCError::RequestError(RequestError::Other(format!(
+                    "Cannot read the state at the end of block {block_number}: no block follows it"
+                )))
+            })?;
+        let next_block = self
+            .eth_get_block_by_number(BlockId::from(next_block_number))
+            .await?;
+        Ok(next_block.header.hash)
+    }
+
+    /// Reads the full storage of `address` as it is at the end of block `block_number`.
+    ///
+    /// Each page is read with [`Self::debug_storage_range_at`] anchored on the hash of the block
+    /// after `block_number` with transaction index 0, which returns the state that block's parent
+    /// ended in.
+    #[instrument(
+        level = "debug",
+        skip(self),
+        fields(address = ?address, block_number = block_number, slot_count = tracing::field::Empty)
+    )]
     pub(crate) async fn get_storage_range(
         &self,
         address: Address,
-        block_hash: B256,
+        block_number: u64,
     ) -> Result<HashMap<B256, B256>, RPCError> {
         let span = Span::current();
+        let anchor_block_hash = self
+            .next_block_hash(block_number)
+            .await?;
         let mut all_slots = HashMap::new();
         let mut start_key = B256::ZERO;
         loop {
-            trace!("Requesting storage range for {:?}, block: {:?}", address, block_hash);
+            trace!(start_key = ?start_key, "Requesting storage range");
             let result = self
-                .debug_storage_range_at(block_hash, address, start_key)
+                .debug_storage_range_at(anchor_block_hash, address, start_key)
                 .await?;
 
             for (_, entry) in result.storage.0 {
@@ -1191,10 +1230,9 @@ mod tests {
         },
         test_fixtures::{
             TestFixture, BALANCER_VAULT_EXPECTED_SLOTS, BALANCER_VAULT_STR, STETH_EXPECTED_SLOTS,
-            STETH_STR, TEST_BLOCK_HASH, TEST_BLOCK_NUMBER, TEST_SLOTS, USDC_HOLDER_ADDR,
-            USDC_HOLDER_BALANCE, USDC_STR, USDT_STR, WETH_STR,
+            STETH_STR, TEST_BLOCK_NUMBER, TEST_SLOTS, USDC_HOLDER_ADDR, USDC_HOLDER_BALANCE,
+            USDC_STR, USDT_STR, WETH_STR,
         },
-        BytesCodec,
     };
 
     // Local extension methods specific to account extractor tests
@@ -1382,10 +1420,9 @@ mod tests {
         }
 
         let address = parse_address(address_str);
-        let block_id = B256::from_str(TEST_BLOCK_HASH).expect("failed to parse block hash");
 
         let storage = client
-            .get_storage_range(address, block_id)
+            .get_storage_range(address, TEST_BLOCK_NUMBER)
             .await?;
 
         assert_eq!(
@@ -1454,10 +1491,7 @@ mod tests {
         let client = fixture.create_rpc_client(false);
 
         let storage = client
-            .get_storage_range(
-                parse_address(BALANCER_VAULT_STR),
-                B256::from_bytes(&fixture.block.hash),
-            )
+            .get_storage_range(parse_address(BALANCER_VAULT_STR), fixture.block.number)
             .await
             .expect("Failed to fetch account storage");
 
@@ -1646,6 +1680,152 @@ mod tests {
             "Empty storage (null or {{}}) should result in empty storage map"
         );
         assert!(storage_result.next_key.is_none(), "nextKey should be None");
+    }
+
+    /// JSON header of the block at `number` with hash `hash`, as `eth_getBlockByNumber`
+    /// without full transactions returns it.
+    fn block_json(number: u64, hash: &str) -> String {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {
+                "number": format!("0x{number:x}"),
+                "hash": hash,
+                "parentHash": format!("0x{:064x}", 0),
+                "sha3Uncles": format!("0x{:064x}", 0),
+                "miner": format!("0x{:040x}", 0),
+                "stateRoot": format!("0x{:064x}", 0),
+                "transactionsRoot": format!("0x{:064x}", 0),
+                "receiptsRoot": format!("0x{:064x}", 0),
+                "logsBloom": format!("0x{}", "0".repeat(512)),
+                "difficulty": "0x0",
+                "totalDifficulty": "0x0",
+                "timestamp": "0x0",
+                "gasLimit": "0x0",
+                "gasUsed": "0x0",
+                "extraData": "0x",
+                "mixHash": format!("0x{:064x}", 0),
+                "nonce": "0x0000000000000000",
+                "size": "0x0",
+                "transactions": [],
+            },
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_get_storage_range_anchors_on_next_block_hash_with_tx_index_zero() {
+        let mut server = Server::new_async().await;
+        let next_block_hash = "0x533e7087cdfa1f0369eb8c9197ddd8ed42c04a9deae695119afe356b53487792";
+        let address = parse_address(BALANCER_VAULT_STR);
+        let slot =
+            B256::from_str("0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc")
+                .expect("valid slot");
+        let value =
+            B256::from_str("0x000000000000000000000000d8c92b2165d76076f0b26ea84b3b1745262a8037")
+                .expect("valid value");
+
+        let next_block_mock = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "method": "eth_getBlockByNumber",
+            })))
+            .with_status(200)
+            .with_body(block_json(TEST_BLOCK_NUMBER + 1, next_block_hash))
+            .expect(1)
+            .create_async()
+            .await;
+        let storage_range_mock = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "method": "debug_storageRangeAt",
+                "params": [next_block_hash, 0, address.to_string().to_ascii_lowercase(), B256::ZERO.to_string(), 100000],
+            })))
+            .with_status(200)
+            .with_body(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "storage": {
+                            "0x0000000000000000000000000000000000000000000000000000000000000001": {
+                                "key": slot.to_string(),
+                                "value": value.to_string(),
+                            }
+                        },
+                        "nextKey": null,
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = EthereumRpcClient::new(&server.url()).expect("Failed to create client");
+        let storage = client
+            .get_storage_range(address, TEST_BLOCK_NUMBER)
+            .await
+            .expect("storage range is read");
+
+        assert_eq!(storage, HashMap::from([(slot, value)]));
+        next_block_mock.assert();
+        storage_range_mock.assert();
+    }
+
+    #[tokio::test]
+    async fn test_get_storage_range_fails_when_next_block_is_missing() {
+        let mut server = Server::new_async().await;
+        let next_block_mock = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "method": "eth_getBlockByNumber",
+            })))
+            .with_status(200)
+            .with_body(r#"{"jsonrpc":"2.0","id":1,"result":null}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = EthereumRpcClient::new(&server.url()).expect("Failed to create client");
+        let err = client
+            .get_storage_range(parse_address(BALANCER_VAULT_STR), TEST_BLOCK_NUMBER)
+            .await
+            .expect_err("a block without a following block has no end-of-block state to read");
+
+        assert!(
+            matches!(
+                &err,
+                RPCError::RequestError(RequestError::Other(msg)) if msg.contains("Block not found")
+            ),
+            "unexpected error: {err}"
+        );
+        next_block_mock.assert();
+    }
+
+    #[tokio::test]
+    async fn test_get_storage_range_rejects_last_block_number() {
+        let mut server = Server::new_async().await;
+        let no_request_mock = server
+            .mock("POST", "/")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let client = EthereumRpcClient::new(&server.url()).expect("Failed to create client");
+        let err = client
+            .get_storage_range(parse_address(BALANCER_VAULT_STR), u64::MAX)
+            .await
+            .expect_err("no block follows u64::MAX");
+
+        assert!(
+            matches!(
+                &err,
+                RPCError::RequestError(RequestError::Other(msg)) if msg.contains("no block follows it")
+            ),
+            "unexpected error: {err}"
+        );
+        no_request_mock.assert();
     }
 
     #[tokio::test]
