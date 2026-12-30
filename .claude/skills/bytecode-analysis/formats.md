@@ -61,9 +61,8 @@ what the given entry keys can reach in one contract.
 }
 ```
 
-- `contract.block` is the block the code was read at, null when it was read from a file.
-- `contract.gigahorse.mode` is `default`, `scalable` or `last resort`, the decompiler
-  configuration of the run the list comes from, and `context_depth` its context depth.
+- `contract.block` is the block that code and storage were read at, null when nothing was read from
+  the chain (`--code` without `--follow` or `--block`).
 - `contract.partial` lists the reasons the lists may be incomplete; empty means none was found.
   Each is an item of the check.
   The reasons are:
@@ -114,8 +113,8 @@ what the given entry keys can reach in one contract.
   edges the analysis could not rule out. `kind` is `guard` when exactly one edge always reverts
   (`reverts_on`), with the decoded revert string in `reason` when there is one; otherwise `fork`.
   `panic` is given when the edge only reverts with a compiler-inserted `Panic(uint256)`, and holds
-  the panic codes, `unknown` for one that is not a constant of the code. `reason` is given when the reverting
-  edge ends in a single revert whose `Error(string)` is a constant of the code.
+  the panic codes, `unknown` for one that is not a constant of the code. `reason` is given when the
+  reverting edge ends in a single revert whose `Error(string)` is a constant of the code.
 - `reads` holds one entry per storage construct read (SLOAD or TLOAD) from an entry key. A
   construct is a variable of the storage layout, and `id` names it, stable across runs of the
   same skeleton: `slot(0x1)` is the variable that fills slot 1, `slot(0x1)[0:19]` bytes 0 to 19
@@ -146,9 +145,9 @@ what the given entry keys can reach in one contract.
   which place passes what, is in the source or a trace.
 - `env` holds one entry per reachable read of the caller, the origin, the block, the gas left, the
   contract's own address or balance, or another account's code or balance: `op` is CALLER, ORIGIN,
-  ADDRESS, BALANCE, SELFBALANCE, EXTCODESIZE, EXTCODEHASH, EXTCODECOPY, TIMESTAMP, NUMBER,
-  COINBASE, PREVRANDAO, GASLIMIT, CHAINID, BASEFEE, GASPRICE, BLOCKHASH, BLOBHASH, BLOBBASEFEE or
-  GAS, and `id` is `env:<op>@<pc>`. A GAS read whose only use is the gas operand of calls is left out.
+  ADDRESS, BALANCE, SELFBALANCE, EXTCODESIZE, EXTCODEHASH, EXTCODECOPY, TIMESTAMP, NUMBER, COINBASE,
+  PREVRANDAO, GASLIMIT, CHAINID, BASEFEE, GASPRICE, BLOCKHASH, BLOBHASH, BLOBBASEFEE or GAS, and
+  `id` is `env:<op>@<pc>`. A GAS read whose only use is the gas operand of calls is left out.
 
 ## Code files
 
@@ -170,60 +169,24 @@ writers.
 
 ## Coverage file
 
-Written by the protocol-testing harness when a range run is started with `--coverage <path>`.
-It records what the traced execution checks of that run executed.
+Written by a range run of the protocol-testing harness with `--coverage <path>`. It holds what the
+execution checks of the run executed, those whose call reverted included. The types in
+`crates/tycho-test/src/execution/coverage/mod.rs` define every field. To choose what to analyse, you
+need two of them:
 
 ```json
 {
-  "chain": "base",
-  "protocol_system": "…",
-  "passed": true,
-  "traces": 34,
-  "harness_contracts": { "0x…": "router", "0x…": "executor" },
   "code": { "0x…": "0x6080…" },
-  "frames": [ { "code": "0x…", "key": "0x1a019e37", "count": 34 } ],
-  "edges": [ { "code": "0x…", "key": "0x1a019e37", "pc": "0x164d", "edge": "taken", "count": 34 } ],
-  "reads": [ { "code": "0x…", "storage": "0x…", "key": "0x1a019e37", "pc": "0x1651",
-               "op": "SLOAD", "slot": "0x…", "count": 34 } ],
-  "calls": [ { "code": "0x…", "key": "0x1a019e37", "pc": "0x1d7b", "op": "CALL",
-               "target": "0x…", "selector": "0xa9059cbb", "count": 34 } ],
-  "hashes": [ { "hash": "0x…", "input": "0x…" } ],
-  "attributes": ["…"],
-  "indexed_contracts": ["0x…"]
+  "frames": [ { "code": "0x…", "key": "0x1a019e37", "count": 34 } ]
 }
 ```
 
-- `passed` is the result of the whole run. `check.py` refuses a coverage file of a failed run.
-- `traces` is the number of execution checks traced for the file. A check whose call reverted is
-  traced and counted; one the node returned an error for is not.
-- `code` maps every address whose code executed to its runtime bytecode: the planted bytecode for
-  a harness contract, otherwise the account's code at the traced block. The tests of a run are
-  traced at different blocks, and a run in which an address holds different code at two of them
-  fails, so its file has `passed` false. `code` in the other records is the address whose
-  bytecode ran, which under DELEGATECALL differs from `storage`, the account whose storage the
-  frame used.
-- `key` is the entry key of the frame the record was executed in. A frame entered with one to
-  three bytes of input has those bytes as its key (`0x12ab`).
-- `frames` holds one record per code address and entry key that executed at least one opcode. A
-  call to a precompile or to an account without code, and the initcode of a contract creation,
-  leave no record in any list and no entry in `code`.
-- `count` is how often the record occurred, summed over all traced calls: frames entered for
-  `frames`, executions of the opcode at `pc` with the record's other fields for `edges`, `reads`
-  and `calls`.
-- A record of `calls` is made when the call opcode executes, whatever the call then does, unless
-  the opcode itself runs out of gas.
-  `target` is the address operand, and `selector` the entry key of the call's input, so `empty`
-  for a call without input.
-- `harness_contracts` names the contracts the harness plants by state override, each as `router`,
-  `executor` or `fee_calculator`.
-- `hashes` holds the KECCAK256 results over 64 bytes that the hashing frame wrote as two words
-  with MSTORE, which is how the slot of a mapping entry is computed, so that a `slot` of `reads`
-  can be shown as the mapping key it was derived from. Other hashes are left out.
-- `attributes` is the set of attribute names (static and state) of the protocol's components in
-  the run, and `indexed_contracts` the accounts whose storage the indexer returned with the
-  snapshots the run read.
-- The lists and maps are written in a fixed order, so two runs that executed the same write the
-  same file.
+- `code` maps every address whose code ran to its runtime bytecode. Under DELEGATECALL that is the
+  address of the code, not of the storage.
+- `frames` lists the entry keys each of them was entered with. A call with one to three bytes of
+  input has those bytes as its key (`0x12ab`).
+
+`check.py` refuses the file of a run that failed (`passed` is false).
 
 ## Declaration file
 
@@ -266,20 +229,17 @@ excluded:
   - { chain: base, address: "0x…", reason: "traded token, the swap only needs its transfers" }
 ```
 
-`examples` is optional and gives `analyse.py --declaration` the targets of calls that the code and the
-storage do not determine. `code` and `call` are the contract and the pc of the call, as the command
-prints them. `key` is the entry key of the call's input, needed when the list's `selector` is null.
-`target: none` says that the call is not made in what is analysed. An example is one address the call
-can have, not all of them:
+`examples` and `excluded` are the parts that `analyse.py --declaration` reads, so a file with these
+two is enough for an analysis without a protocol system. In an example, `code` and `call` are the
+contract and the pc of the call, as the command prints them. `key` is the entry key of the call's
+input, needed when the list's `selector` is null. `target: none` says that the call is not made in
+what is analysed. An example is one address the call can have, not all of them:
 
 ```yaml
 examples:
   - { chain: base, code: "0x…", call: 0x4d2, target: "0x…", key: "0x022c0d9f" }
   - { chain: base, code: "0x…", call: 0x162e, target: none }
 ```
-
-`analyse.py --declaration` reads `examples` and `excluded` only, so a file with these two serves an
-analysis that has no protocol system.
 
 Items and the decisions that close them:
 
@@ -298,5 +258,6 @@ A panic is exempt when it says nothing about the swap: memory allocation (0x41),
 (0x12), an array index (0x32) or an assertion (0x1) can be a limit of the venue that a quote has to
 respect, and needs a test or a decision like any other revert.
 
-A decision for an item that does not exist, or for a branch edge that a traced call executed,
-fails the check when that is so on every chain of the entry: the file holds what is left over and nothing else.
+A decision for an item that does not exist, or for a branch edge that a traced call executed, fails
+the check when that is so on every chain of the entry: the file holds what is left over and nothing
+else.

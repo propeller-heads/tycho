@@ -463,8 +463,8 @@ bps, kept with its sign (negative when the simulation overquotes), and the large
 block, state overrides and block overrides, and writes what those calls executed to the file as
 JSON when the run ends: per contract and entry selector, the JUMPI edges taken, the storage slots
 read and the calls made, with the inputs of the hashes behind mapping slots and the runtime
-bytecode of every contract that ran. `.claude/skills/bytecode-analysis/formats.md` describes the
-file.
+bytecode of every contract that ran. The types in
+`crates/tycho-test/src/execution/coverage/mod.rs` define its fields.
 
 The traces are two `debug_traceCall`s per check on the run's RPC, one with `callTracer` and one
 with the node's opcode logger (no `tracer`). The logger returns every step of the call, tens of
