@@ -31,6 +31,7 @@ RUN resolve_base() { \
             base-alienbase-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             robinhood-sushiswap-v3|robinhood-robinswap-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             robinhood-ramses-v3|arbitrum-ramses-v3) echo "polygon-ramses-v3" ;; \
+            arbitrum-fluid) echo "ethereum-fluid" ;; \
             robinhood-gigadex-v3|robinhood-swaphood-v3) echo "ethereum-pancakeswap-v3" ;; \
             elysium-kleos-v3|elysium-elyspump-v3|elysium-stockiumswap-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             bsc-lista-v3|ethereum-lista-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
@@ -88,6 +89,7 @@ RUN resolve_base() { \
             base-alienbase-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             robinhood-sushiswap-v3|robinhood-robinswap-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             robinhood-ramses-v3|arbitrum-ramses-v3) echo "polygon-ramses-v3" ;; \
+            arbitrum-fluid) echo "ethereum-fluid" ;; \
             robinhood-gigadex-v3|robinhood-swaphood-v3) echo "ethereum-pancakeswap-v3" ;; \
             elysium-kleos-v3|elysium-elyspump-v3|elysium-stockiumswap-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             bsc-lista-v3|ethereum-lista-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
@@ -122,10 +124,14 @@ RUN resolve_base() { \
                     cp -r "/source/$dep" "/filtered/"; \
                 done; \
                 base_wasm=$(echo "$base_dir" | tr '-' '_'); \
-                if [ -f "/source/target/wasm32-unknown-unknown/release/${base_wasm}.wasm" ]; then \
-                    cp "/source/target/wasm32-unknown-unknown/release/${base_wasm}.wasm" \
-                       "/filtered/target/wasm32-unknown-unknown/release/"; \
-                fi; \
+                # A lib name can extend the directory name (ethereum-fluid builds
+                # ethereum_fluid_v1.wasm). The glob also copies other wasm sharing the prefix,
+                # which is harmless.
+                for wasm in "/source/target/wasm32-unknown-unknown/release/${base_wasm}"*.wasm; do \
+                    if [ -f "$wasm" ]; then \
+                        cp "$wasm" "/filtered/target/wasm32-unknown-unknown/release/"; \
+                    fi; \
+                done; \
             fi; \
         done; \
     else \

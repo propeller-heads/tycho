@@ -1,0 +1,36 @@
+substreams_yaml_path: ./arbitrum-fluid.yaml
+skip_balance_check: "Fluid pools hold no balances: the tokens sit in the Liquidity contract"
+protocol_type_names:
+  - "fluid_dex_pool"
+protocol_system: "fluid_v1"
+module_name: "map_protocol_changes"
+tests:
+  # Discovery only. The range runner starts every store at start_block, and a pool is emitted at
+  # its initialization from what its deployment stored, so the range spans both. These two pools
+  # have the shortest such gap on Arbitrum: deployed at 303322750 and 303322868, initialized in
+  # one transaction at 303522982. The range ends before resolver_calls[start_block], so the module
+  # reads no pool state and the simulation has nothing to quote.
+  - name: test_usdc_usdt_usdc_eth
+    start_block: 303322750
+    stop_block: 303523000
+    expected_components:
+      - id: "0x3c0441b42195f4ad6aa9a0978e06096ea616cda7"
+        tokens:
+          - "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
+          - "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9"
+        static_attributes:
+          reserves_resolver_address: "0xce6f4e40152a1df97ae95a7e4f60d944871a4060"
+          deploy_tx: "0xc32be8bfc36340889638be34ef6bd94e0662f8f3626c160dc65a9b4e29de4aa3"
+        creation_tx: "0x10ae76581308e7e34331d66a2e34f234c2b410053a6a95de285b236aa24472aa"
+        skip_simulation: "the range ends before resolver_calls[start_block]: no pool state is read"
+        skip_execution: "no fluid_v1 executor is deployed on Arbitrum"
+      - id: "0xde632c3a214d5f14c1d8ddf0b92f8bcd188fee45"
+        tokens:
+          - "0x0000000000000000000000000000000000000000"
+          - "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
+        static_attributes:
+          reserves_resolver_address: "0xce6f4e40152a1df97ae95a7e4f60d944871a4060"
+          deploy_tx: "0x7ae72f66eaef57efd3e27512a28a847530d29a6bbd8c0f4576336bc1cf0d5299"
+        creation_tx: "0x10ae76581308e7e34331d66a2e34f234c2b410053a6a95de285b236aa24472aa"
+        skip_simulation: "the range ends before resolver_calls[start_block]: no pool state is read"
+        skip_execution: "no fluid_v1 executor is deployed on Arbitrum"

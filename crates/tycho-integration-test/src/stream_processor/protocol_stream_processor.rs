@@ -241,7 +241,8 @@ impl ProtocolStreamProcessor {
                 .unwrap_or(self.tvl_threshold);
             let tvl_filter =
                 ComponentFilter::with_tvl_range(threshold / self.tvl_buffer_ratio, threshold);
-            protocol_stream = Self::add_protocol_to_stream(protocol_stream, protocol, &tvl_filter)?;
+            protocol_stream =
+                Self::add_protocol_to_stream(protocol_stream, self.chain, protocol, &tvl_filter)?;
         }
         if self.partial_blocks {
             protocol_stream = protocol_stream.enable_partial_blocks();
@@ -383,6 +384,7 @@ impl ProtocolStreamProcessor {
     /// Add a specific protocol to the stream builder
     fn add_protocol_to_stream(
         mut stream: ProtocolStreamBuilder,
+        chain: Chain,
         protocol: &str,
         tvl_filter: &ComponentFilter,
     ) -> miette::Result<ProtocolStreamBuilder> {
@@ -457,11 +459,10 @@ impl ProtocolStreamProcessor {
                 );
             }
             "fluid_v1" => {
-                stream = stream.exchange::<FluidV1>(
-                    "fluid_v1",
-                    tvl_filter.clone(),
-                    Some(fluid_v1_paused_pools_filter),
-                );
+                // The filter lists Ethereum pools; the same addresses are live pools on Arbitrum.
+                let paused_filter: Option<fn(&_) -> bool> =
+                    (chain == Chain::Ethereum).then_some(fluid_v1_paused_pools_filter);
+                stream = stream.exchange::<FluidV1>("fluid_v1", tvl_filter.clone(), paused_filter);
             }
             "aerodrome_slipstreams" => {
                 stream = stream.exchange::<AerodromeSlipstreamsState>(

@@ -71,6 +71,10 @@ pub fn uniswap_v4_non_angstrom_hook_pool_filter(component: &ComponentWithState) 
     !uniswap_v4_angstrom_hook_pool_filter(component)
 }
 
+/// Drops Fluid V1 pools on Ethereum that must not be quoted.
+///
+/// Ethereum only: Fluid deploys its dexes at the same addresses on every chain, and on Arbitrum
+/// most of these addresses are live pools.
 pub fn fluid_v1_paused_pools_filter(component: &ComponentWithState) -> bool {
     const PAUSED_POOLS: [&str; 6] = [
         // The components below are properly paused by substreams but the way indexer
