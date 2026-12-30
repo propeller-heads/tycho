@@ -21,7 +21,7 @@ fn read_fixture(path: &std::path::Path) -> Vec<u8> {
 }
 
 /// The calldata the Rust encoding test `name` wrote.
-fn fixture(name: &str) -> Vec<u8> {
+pub(crate) fn fixture(name: &str) -> Vec<u8> {
     read_fixture(&std::path::Path::new(FIXTURES_DIR).join(name))
 }
 
