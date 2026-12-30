@@ -72,15 +72,13 @@ Pitfalls that burned earlier integrations:
 7a. **Static lists**: what the code can do, next to what the traces of §7 saw it do. Run `analyse.py
    --follow` (`.claude/skills/bytecode-analysis/SKILL.md` § Static lists) from our executor, once
    per chain, with the code of its runtime-bytecode fixture and the swap transactions of §7 as
-   examples, and keep the lists under `RUN/bytecode/`. A quote function that the swap does not use
-   is not reached from the executor: when the simulation runs one (a VM adapter, a quoter), list its
-   contract, and each one it calls that has no list, with `--entry <selector>`. Every contract of §1
-   in which a quote or a swap executes code has a list, with the entry keys the traced calls
-   entered; analyse one that the command did not reach separately, and say why it was not reached. A
-   contract is left out only when it is a traded token and neither the quote nor the swap depends on
-   more than the token moving the requested amounts (`.claude/skills/bytecode-analysis/SKILL.md` §
-   Static lists). Show this once for the venue. Propose any other exclusion with its evidence. Then
-   reconcile the lists with the rest of the spec:
+   examples, and keep the lists under `RUN/bytecode/`. Every contract of §1 in which a swap executes
+   code has a list, with the entry keys the traced swaps entered. The lists do not cover code that
+   only the simulation runs, for an amount, a price or a limit. A contract is left out only when it
+   is a traded token and neither the quote nor the swap depends on more than the token moving the
+   requested amounts (`.claude/skills/bytecode-analysis/SKILL.md` § Static lists). Show this once
+   for the venue. Propose any other exclusion with its evidence. Then reconcile the lists with the
+   rest of the spec:
    - every slot of the read set belongs to a listed read, and a listed read that no trace touched
      is a row of the read set too, marked as not exercised, with the configuration that reaches it
      when you can find one;

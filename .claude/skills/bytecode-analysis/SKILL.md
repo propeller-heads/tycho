@@ -50,18 +50,18 @@ command cannot find the target of a call, it does not analyse the called contrac
 contract calls. It then exits with 1 and says what to add. Repeat it with the additions until it
 exits with 0.
 
-Every contract in which a swap or a quote executes code needs a list, except a traded token when
-neither the quote nor the swap depends on more than the token moving the requested amounts. Show
-this once per venue, from what the venue and our executor do with the results of their calls into
-the token. Assume tokens that transfer the exact amount and don't rebase: supporting others is not
+Every contract in which a swap executes code needs a list, except a traded token when neither the
+quote nor the swap depends on more than the token moving the requested amounts. Show this once per
+venue, from what the venue and our executor do with the results of their calls into the token.
+Assume tokens that transfer the exact amount and don't rebase: supporting others is not
 part of an integration, unless the venue is built around such a token.
 
 Any other exclusion needs evidence and is a decision for the person. Name each contract left out,
 tokens included, with its reason under `excluded` in the declaration file (`formats.md`), and pass
 that with `--declaration`.
 
-List a contract that the command did not reach, such as a quoter, with `--entry <selector>` in place
-of `--follow`. The docstring of `analyse.py` describes this and every other argument.
+The lists cover the swap only. Code of the venue that only the simulation runs, for an amount, a
+price or a limit, is not in them. The docstring of `analyse.py` describes every argument.
 
 Read the result in this order:
 
