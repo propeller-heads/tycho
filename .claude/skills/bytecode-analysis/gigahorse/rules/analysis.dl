@@ -1,0 +1,133 @@
+// The Gigahorse client behind scripts/analyse.py. It runs on the decompiler's output for one contract and writes the
+// relations analyse.py joins into a list file. Relations named Partial_* hold the reasons the list may be incomplete,
+// and Fatal one row per finding that makes the result unusable: analyse.py refuses to write a list when Fatal has rows.
+
+#include "../clientlib/decompiler_imports.dl"
+#include "branches.dl"
+#include "calls.dl"
+#include "code.dl"
+#include "env.dl"
+#include "reach.dl"
+#include "storage.dl"
+
+// ---------------------------------------------------------------- the output
+// What analyse.py reads, one file per relation. They are in one directory with the decompiler's own files, so a name
+// must not be one of those.
+
+.output Listed, KeySignature, StmtPc
+.output BranchEdge, Guard, PanicGuardCode, RevertTarget, GuardReasonWord
+.output ReadSite, Write
+.output CallSite, DelegateSite, CallTarget, TargetSource
+.output CallSelector, SelectorSignature, ForwardsInput
+.output EnvKey
+.output Partial_NoPublicFunctions, Partial_ReferencedUnreachableBlock
+.output Partial_LostEdge, Partial_UnreachedWrite
+.output UnreferencedUnreachableBlock, Diagnostic, Fatal
+
+// Names from the decompiler's signature database, for the keys it knows.
+.decl KeySignature(key: symbol, signature: symbol)
+KeySignature(key, signature) :- Listed(key), ConstantPossibleSigHash(_, key, signature).
+
+// ------------------------------------------------- reasons for a partial list
+
+// A copy of a block is named after its original: `0x3766B0x1a2` is a copy of `0x3766`.
+#define IS_COPY_OF(copy, original) \
+  strlen(copy) > strlen(original), substr(copy, 0, strlen(original) + 1) = cat(original, "B")
+
+// The code compares no selector with a constant, and the contract is not a proxy.
+.decl Partial_NoPublicFunctions()
+// A proxy passes every call on by DELEGATECALL and compares no selector.
+Partial_NoPublicFunctions() :- GlobalEntryBlock(_), !ContractSelector(_), !ForwardsToDelegate().
+
+// The blocks of the bytecode the decompiler found no path to.
+.decl DecompilerUnreachableBlock(address: symbol)
+.input DecompilerUnreachableBlock(filename="Analytics_UnreachableBlock.csv")
+
+// The blocks the decompiler removed from its output as dead, by their block ids. An id starts with the address of the
+// block.
+.decl DecompilerDeadBlock(block: symbol)
+.input DecompilerDeadBlock(filename="Analytics_DeadBlocks.csv")
+
+// The block at `address` is missing from the decompiled code for one of these two reasons.
+.decl UnreachableAddress(address: symbol)
+UnreachableAddress(address) :- DecompilerUnreachableBlock(address).
+UnreachableAddress(address) :- DecompilerDeadBlock(address), RawOpcode(address, _).
+UnreachableAddress(address) :- DecompilerDeadBlock(block), RawOpcode(address, "JUMPDEST"), IS_COPY_OF(block, address).
+
+// After block `b`, the code may still jump to an address that is on the stack: a function returns, or the decompiler
+// lost a jump somewhere in the contract. Every other path ends the call.
+.decl MayJumpToPushed(b: Block)
+MayJumpToPushed(b) :- ReturnBlock(b, _).
+MayJumpToPushed(b) :- CallGraphEdge(b, fn), HasReturnBlock(fn), !LocalBlockEdge(b, _).
+MayJumpToPushed(b) :- InFunction(b, _), Partial_LostEdge(_).
+MayJumpToPushed(b) :- (LocalBlockEdge(b, n) ; ConstantTargetEdge(b, n)), MayJumpToPushed(n).
+
+// Referenced: a block reached under a listed key pushes the address and may still jump to it, so the decompiler may
+// have lost that jump. Any other unreachable block is dead code. A common one is the code after the call of a function
+// that never returns: the address pushed is the one the function would return to.
+.decl Partial_ReferencedUnreachableBlock(address: symbol)
+Partial_ReferencedUnreachableBlock(address) :-
+  UnreachableAddress(address), RawPushValue(push, address), OriginalStatement_Block(push, b), Listed(k), Reach(k, b),
+  MayJumpToPushed(b).
+
+// The other unreachable blocks.
+.decl UnreferencedUnreachableBlock(pc: symbol)
+UnreferencedUnreachableBlock(address) :- UnreachableAddress(address), !Partial_ReferencedUnreachableBlock(address).
+
+// The blocks the decompiler reports as lacking a successor, by the block ids it had before inlining.
+.decl DecompilerMissingEdge(block: symbol)
+.input DecompilerMissingEdge(filename="Analytics_MissingEdgeInTAC.csv")
+
+// The block `b` of the decompiler's output comes from the reported `block`: it has that id, or that id followed by the
+// marker of a copy.
+.decl OutputBlockOf(block: symbol, b: Block)
+OutputBlockOf(block, b) :- DecompilerMissingEdge(block), InFunction(b, _), b = as(block, Block).
+OutputBlockOf(block, b) :- DecompilerMissingEdge(block), InFunction(b, _), IS_COPY_OF(b, block).
+
+// A block that lacks a successor after the constant-target edges of code.dl: the decompiler lists it, or its output has
+// it. The pc is that of the jump; a block the decompiler inserted has no pc and is named by its id.
+.decl Partial_LostEdge(where: symbol)
+Partial_LostEdge(pc) :- LostEdge(_, s), StmtPc(s, pc).
+Partial_LostEdge(cat("block ", b)) :- LostEdge(b, s), !StmtPc(s, _).
+Partial_LostEdge(cat("block ", block)) :- DecompilerMissingEdge(block), !OutputBlockOf(block, _).
+
+// An instruction that writes storage, or a call whose code can. The decompiler may make several copies of it.
+.decl WritePc(s: Statement, op: symbol, pc: symbol)
+WritePc(s, op, pc) :-
+  (StorageWrite(s) ; ExternalCall(s, call, _, _, _), SharesStorage(call)), Statement_Opcode(s, op), StmtPc(s, pc).
+
+// An entry key reaches a copy of the instruction.
+.decl ReachedWritePc(pc: symbol)
+ReachedWritePc(pc) :- WritePc(s, _, pc), Statement_Block(s, b), Reach(_, b).
+
+// No entry key reaches any copy of the instruction: the function it belongs to is missing from the writers. A single
+// unreached copy is usually dead code, such as a shared function whose caller passes a constant that skips the write.
+.decl Partial_UnreachedWrite(op: symbol, pc: symbol)
+Partial_UnreachedWrite(op, pc) :- WritePc(_, op, pc), !ReachedWritePc(pc).
+
+// -------------------------------------------------------------- diagnostics
+// Over-approximations the reader should know about. Each row becomes one entry of `contract.diagnostics`.
+
+// One entry of `contract.diagnostics`: what was found, and where.
+.decl Diagnostic(name: symbol, detail: symbol)
+Diagnostic("no selector variable", "") :- DiagNoSelVar(_).
+Diagnostic("selector comparison unresolved", pc) :- DiagSelUnresolved(_, s), Statement_OriginalStatement(s, pc).
+Diagnostic("dynamic internal call", pc) :- DiagDynCall(_, s), Statement_OriginalStatement(s, pc).
+Diagnostic("value lost by the decompiler", pc) :- DiagUndominatedUse(_, s), Statement_OriginalStatement(s, pc).
+Diagnostic("unmodelled storage write", pc) :- UnmodelledWrite(s), ReachedWrite(s, _), StmtPc(s, pc).
+Diagnostic("edge missing in the decompiler's graph", cat(pc, cat(" -> ", address))) :-
+  DiagConstantTargetEdge(_, s, address), StmtPc(s, pc).
+Diagnostic("arguments unknown at jump into a function", pc) :- DiagJumpIntoFunctionWithArguments(_, s), StmtPc(s, pc).
+Diagnostic("public function not entered from the dispatcher", key) :- DiagPublicNotEntered(key), !Listed(key).
+
+// ------------------------------------------------------------------- fatal
+
+// A finding that makes the result unusable.
+.decl Fatal(what: symbol, detail: symbol)
+Fatal("variable used without a value", cat(cat(k, " "), cat(s, cat(" ", v)))) :- DiagUseNoValue(k, s, v).
+Fatal("reached JUMPI with no feasible edge", cat(cat(k, " "), s)) :- DiagDeadJumpi(k, s).
+Fatal("non-canonical value", val) :- DiagNonCanonicalValue(val).
+Fatal("reached JUMPI without a pc", s) :- DiagUnmappedJumpi(s).
+Fatal("reached call without a pc", s) :- CallKey(s, _), !StmtPc(s, _).
+Fatal("reached environment read without a pc", s) :- EnvStatement(s, _), !ForwardedGas(s), !StmtPc(s, _).
+Fatal("listed public function not entered from the dispatcher", key) :- DiagPublicNotEntered(key), Listed(key).

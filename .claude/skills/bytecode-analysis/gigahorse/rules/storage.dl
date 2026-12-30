@@ -1,0 +1,242 @@
+// Storage reads and their writers: which storage constructs the listed entry keys read (SLOAD and TLOAD), and under
+// which entry keys the contract writes them.
+//
+// The constructs come from Gigahorse's storage model. A construct is a variable of the contract's storage layout: a
+// slot or a byte range of one, or the elements of a mapping or array, whatever their key or index.
+
+#pragma once
+#include "../clientlib/guards.dl"
+#include "code.dl"
+#include "reach.dl"
+
+// ------------------------------------------------------ slots of the model
+// More ways to compute a slot than Gigahorse's model has, as facts of its own relation.
+
+// An element of a fixed array of 256 elements or more: a constant slot plus an index that the code compares with the
+// array's size and reverts on. For smaller sizes Gigahorse has this rule in clientlib/storage_modeling/data_structures.dl,
+// with the limit in `VarLessThanSmallNumber` of clientlib/casts_shifts.dl. A constant index is left out: the
+// decompiler shares one variable per constant, so the bound would reach every other use of it.
+Variable_StorageIndex(slot, $StaticArrayAccessIndex($ConstantIndex(base), @hex_to_number(size), index)) :-
+  Variable_StorageIndex(baseVar, $ConstantIndex(base)),
+  ADDFix(_, baseVar, index, slot),
+  !BasicVariable_Value(index, _),
+  LT(_, index, sizeVar, inBounds),
+  BasicVariable_Value(sizeVar, size),
+  "0x1" = @lt_256("0xff", size),
+  "0x1" = @lt_256(size, "0x7fffffff"),  // what `number` holds
+  JUMPI(jumpi, _, inBounds),
+  Statement_Block(jumpi, check),
+  FallthroughEdge(check, outOfBounds),
+  ThrowBlock(outOfBounds).
+
+// The variable that a private function returns at position `n` when it has only one there. With several, the model may
+// know the slot of one of them and not that the others exist.
+.decl OnlyReturned(function: Function, var: Variable, n: number)
+OnlyReturned(function, var, n) :- FormalReturnArgs(function, var, n), 1 = count : FormalReturnArgs(function, _, n).
+
+// The only private function a block calls.
+.decl OnlyCallee(caller: Block, function: Function)
+OnlyCallee(caller, function) :- CallGraphEdge(caller, function), 1 = count : CallGraphEdge(caller, _).
+
+// The slot of a mapping's value, or of a member of a struct in it, that a private function returns.
+Variable_StorageIndex(received, index) :-
+  Variable_StorageIndex(returned, index),
+  (index = $MappingAccessIndex(parent, key), key = key ; index = $OffsetIndex(parent, offset), offset = offset),
+  parent = parent,
+  OnlyReturned(function, returned, n),
+  OnlyCallee(caller, function),
+  ActualReturnArgs(caller, received, n).
+
+// ------------------------------------------------ accesses the model lacks
+
+// Element 0 of a fixed array under a constant index, `cons` the variable at the array's first slot. The model takes that
+// slot for the array and has no variable in it.
+.decl FirstElementAccess(s: Statement, loc: StorageLocation, cons: StorageConstruct)
+FirstElementAccess(s, loc, $Variable(first)) :-
+  StorageAccessOp(loc, s, slot),
+  !InitialStorageStmtToIndexAndConstruct(s, _, _, _, _),
+  Variable_StorageIndex(slot, index),
+  StorageIndex_StorageConstruct(index, first),
+  IsDataStructureConstruct(loc, $StaticArray(first, size)), size = size.
+
+// Code that changes several variables of one slot can load the slot once and cut each variable out of the word in
+// which it has already replaced the ones before. The model finds only the variables cut out of the loaded word.
+
+// `masked` is `word` without the bytes that a constant mask clears.
+.decl MaskedWord(word: Variable, masked: Variable)
+MaskedWord(word, masked) :- (AND(_, word, mask, masked) ; AND(_, mask, word, masked)), BasicVariable_Value(mask, _).
+
+// `word` is the word that `load` read, with some of its variables replaced.
+.decl PatchedWord(load: Statement, word: Variable)
+PatchedWord(load, word) :-
+  (SLOAD(load, _, loaded) ; TLOAD(load, _, loaded)), (kept = loaded ; MaskedWord(loaded, kept)),
+  (OR(_, kept, _, word) ; OR(_, _, kept, word)).
+PatchedWord(load, word) :-  // a variable set to zero
+  (SLOAD(load, _, loaded) ; TLOAD(load, _, loaded)), AntiMaskOp(loaded, word, low, high), low > 0, high < 31.
+PatchedWord(load, word) :-
+  PatchedWord(load, before), (kept = before ; MaskedWord(before, kept)), (OR(_, kept, _, word) ; OR(_, _, kept, word)).
+PatchedWord(load, word) :- PatchedWord(load, before), MaskedWord(before, word), !LowBytesMaskOp(before, word, _).
+
+// The bytes `low` to `high` of a patched word are used on their own.
+.decl PatchedWordBytes(load: Statement, low: number, high: number)
+PatchedWordBytes(load, 0, bytes - 1) :-
+  PatchedWord(load, word), LowBytesMaskOp(word, cut, bytes), Statement_Uses(user, cut, _), !Statement_Opcode(user, "OR").
+PatchedWordBytes(load, shift, min(shift + bytes - 1, 31)) :-
+  PatchedWord(load, word), RShiftBytes(word, shifted, shift), LowBytesMaskOp(shifted, _, bytes).
+PatchedWordBytes(load, shift, 31) :-
+  PatchedWord(load, word), RShiftBytes(word, shifted, shift), Statement_Uses(user, shifted, _),
+  Statement_Defines(user, used, _), !LowBytesMaskOp(shifted, used, _).
+PatchedWordBytes(load, 0, 31) :-
+  PatchedWord(load, word), Statement_Uses(user, word, _), Statement_Opcode(user, op),
+  op != "OR", op != "SSTORE", op != "TSTORE",
+  !PatchedWordStep(user).
+
+// `user` masks or shifts a patched word by a constant.
+.decl PatchedWordStep(user: Statement)
+PatchedWordStep(user) :-
+  PatchedWord(_, word), Statement_Defines(user, result, _),
+  (MaskedWord(word, result) ; LowBytesMaskOp(word, result, _) ; RShiftBytes(word, result, _)).
+
+.decl PatchedWordRead(load: Statement, loc: StorageLocation, cons: StorageConstruct)
+PatchedWordRead(load, loc, $TightlyPackedVariable(unit, low, high)) :-
+  PatchedWordBytes(load, low, high), (low > 0 ; high < 31),
+  InitialStorageStmtToIndexAndConstruct(load, _, loc, _, cons), cons = $Variable(unit).
+PatchedWordRead(load, loc, cons) :-
+  PatchedWordBytes(load, 0, 31), InitialStorageStmtToIndexAndConstruct(load, _, loc, _, cons), cons = $Variable(unit),
+  unit = unit.
+
+// ---------------------------------------------------------- construct names
+// slot(0x1)             the variable that fills slot 1
+// slot(0x1)[0:19]       bytes 0 to 19 of slot 1, byte 0 the least significant
+// mapping(0x3)          the values of the mapping at slot 3
+// mapping(mapping(0x3)) the values of the inner mappings of the mapping at slot 3
+// array(0x5)            the elements of the dynamic array at slot 5
+// array(0x5, 4)         the elements of the array of 4 elements at slot 5
+// mapping(0x3)+1        the member one slot into the struct that is the mapping's value
+// A byte range follows any of them; `transient.` precedes a construct of transient storage.
+
+// The constructs of the storage model, and the constructs they lie in.
+.decl NamedConstruct(cons: StorageConstruct)
+NamedConstruct(cons) :-
+  StorageStmtToIndexAndConstruct(_, _, _, _, cons) ; InitialStorageStmtToIndexAndConstruct(_, _, _, _, cons) ;
+  FirstElementAccess(_, _, cons) ; PatchedWordRead(_, _, cons).
+NamedConstruct(parent) :-
+  NamedConstruct(cons),
+  (cons = $Variable(parent) ; cons = $TightlyPackedVariable(parent, _, _) ; cons = $Offset(parent, _) ;
+   cons = $Mapping(parent) ; cons = $Array(parent) ; cons = $StaticArray(parent, _)).
+
+// `cons` is the constant slot number `slot`.
+.decl SlotNumber(cons: StorageConstruct, slot: symbol)
+SlotNumber(cons, slot) :- NamedConstruct(cons), cons = $Constant(slot).
+
+// `cons` is an array as a whole, not one of its elements.
+.decl ArrayStructure(cons: StorageConstruct)
+ArrayStructure(cons) :- NamedConstruct(cons), NamedConstruct(parent), cons = $Array(parent).
+ArrayStructure(cons) :- NamedConstruct(cons), NamedConstruct(parent), cons = $StaticArray(parent, size), size = size.
+
+// The data structure a construct is in: `inner` is its text inside a parent's brackets, `kind` is the list file's kind
+// of a variable in it.
+.decl StructureName(cons: StorageConstruct, inner: symbol, kind: symbol)
+StructureName(cons, slot, "slot") :- SlotNumber(cons, slot).
+StructureName(cons, cat("mapping(", cat(inner, ")")), "mapping") :-
+  NamedConstruct(cons), cons = $Mapping(parent), StructureName(parent, inner, _).
+StructureName(cons, cat("array(", cat(inner, ")")), "array") :-
+  NamedConstruct(cons), cons = $Array(parent), StructureName(parent, inner, _).
+StructureName(cons, cat("array(", cat(inner, cat(", ", cat(to_string(size), ")")))), "array") :-
+  NamedConstruct(cons), cons = $StaticArray(parent, size), StructureName(parent, inner, _).
+StructureName(cons, cat(name, cat("+", to_string(offset))), kind) :-
+  NamedConstruct(cons), cons = $Offset(parent, offset), VariableName(parent, name, kind).
+
+// A structure as a variable: a bare slot number is the variable `slot(<number>)`.
+.decl VariableName(cons: StorageConstruct, name: symbol, kind: symbol)
+VariableName(cons, cat("slot(", cat(slot, ")")), "slot") :- SlotNumber(cons, slot).
+VariableName(cons, name, kind) :- StructureName(cons, name, kind), !SlotNumber(cons, _).
+
+// The slot-sized unit a construct lies in and its bytes there.
+.decl ConstructBytes(cons: StorageConstruct, unit: StorageConstruct, low: number, high: number)
+ConstructBytes(cons, unit, 0, 31) :- NamedConstruct(cons), cons = $Variable(unit).
+ConstructBytes(cons, unit, low, high) :- NamedConstruct(cons), cons = $TightlyPackedVariable(unit, low, high).
+// The length slot of an array, which a statement on the array itself touches.
+ConstructBytes(cons, cons, 0, 31) :- ArrayStructure(cons).
+
+// The list file's name and kind of the variable `cons` in the storage `loc`.
+.decl ConstructName(loc: StorageLocation, cons: StorageConstruct, name: symbol, kind: symbol)
+ConstructName($Storage(), cons, cat(name, bytes), kind) :-
+  ConstructBytes(cons, unit, low, high), VariableName(unit, name, kind), !ArrayStructure(cons),
+  bytes = cat("[", cat(to_string(low), cat(":", cat(to_string(high), "]")))).
+ConstructName($Storage(), cons, cat(name, ".length"), "array") :-
+  ConstructBytes(cons, cons, 0, 31), StructureName(cons, name, _).
+ConstructName($TransientStorage(), cons, cat("transient.", name), kind) :- ConstructName($Storage(), cons, name, kind).
+
+// ------------------------------------------------- constructs of statements
+
+// `s` reads storage or transient storage by the opcode `op`.
+.decl StorageRead(s: Statement, op: symbol)
+StorageRead(s, "SLOAD") :- SLOAD(s, _, _).
+StorageRead(s, "TLOAD") :- TLOAD(s, _, _).
+
+// `s` writes storage or transient storage.
+.decl StorageWrite(s: Statement)
+StorageWrite(s) :- SSTORE(s, _, _) ; TSTORE(s, _, _).
+
+// What the model says about a read or a write. A read of a slot that packs several variables is modelled at the
+// statements that cut the variables out of the loaded word.
+.decl ModelledAccess(s: Statement, loc: StorageLocation, cons: StorageConstruct)
+ModelledAccess(load, loc, $TightlyPackedVariable(unit, low, high)) :-
+  StorageLoadWithLoc(cut, loc, $TightlyPackedVariable(unit, low, high), var), Statement_Defines(cut, var, _),
+  VarHoldsBytesOfStorVar(var, load, loc, $Variable(unit), low, high).
+ModelledAccess(s, loc, cons) :-
+  (StorageRead(s, _) ; StorageWrite(s)), StorageStmtToIndexAndConstruct(s, _, loc, _, cons).
+ModelledAccess(s, loc, cons) :- StorageWrite(s), StorageStoreWithLoc(s, loc, cons, _).
+
+// Where the model names the slot but not the variables in it, the access is to the whole slot.
+.decl AccessConstruct(s: Statement, loc: StorageLocation, cons: StorageConstruct)
+AccessConstruct(s, loc, cons) :-
+  ModelledAccess(s, loc, cons) ; FirstElementAccess(s, loc, cons) ; PatchedWordRead(s, loc, cons).
+AccessConstruct(s, loc, cons) :-
+  (StorageRead(s, _) ; StorageWrite(s)), !ModelledAccess(s, _, _),
+  InitialStorageStmtToIndexAndConstruct(s, _, loc, _, cons).
+
+// The model has no construct for what `s` reads or writes.
+.decl UnmodelledAccess(s: Statement)
+UnmodelledAccess(s) :- (StorageRead(s, _) ; StorageWrite(s)), !AccessConstruct(s, _, _).
+
+// -------------------------------------------------------------------- reads
+
+// The name of an access without a construct. Its opcode still tells the storage.
+.decl UnmodelledName(s: Statement, name: symbol)
+UnmodelledName(s, "unmodelled") :- SLOAD(s, _, _) ; SSTORE(s, _, _).
+UnmodelledName(s, "transient.unmodelled") :- TLOAD(s, _, _) ; TSTORE(s, _, _).
+
+// The read item a reading statement belongs to: the construct it reads, or the statement's own item when the model has
+// no name for what it reads.
+.decl StatementRead(s: Statement, id: symbol, kind: symbol)
+StatementRead(s, cat("read:", name), kind) :-
+  StorageRead(s, _), AccessConstruct(s, loc, cons), ConstructName(loc, cons, name, kind).
+StatementRead(s, cat("read:", cat(name, cat("@", pc))), "unmodelled") :-
+  StorageRead(s, _), StmtPc(s, pc), (UnmodelledAccess(s) ; UnnamedAccess(s)), UnmodelledName(s, name).
+
+// A read item: a construct read under a listed key, or one unmodelled read.
+.decl ReadSite(id: symbol, kind: symbol, pc: symbol, op: symbol, key: symbol)
+ReadSite(id, kind, pc, op, k) :- StatementRead(s, id, kind), StorageRead(s, op), ListedStatement(s, k), StmtPc(s, pc).
+
+// A storage access the model has a construct for that this file cannot name.
+.decl UnnamedAccess(s: Statement)
+UnnamedAccess(s) :- AccessConstruct(s, loc, cons), !ConstructName(loc, cons, _, _).
+
+// ------------------------------------------------------------------ writers
+// Looked for under every entry key of the contract, not only the listed ones.
+
+// The storage write `s` is reached under `key`.
+.decl ReachedWrite(s: Statement, key: symbol)
+ReachedWrite(s, k) :- StorageWrite(s), Reach(k, b), Statement_Block(s, b).
+
+// A write the model has no name for can be a write of any construct.
+.decl UnmodelledWrite(s: Statement)
+UnmodelledWrite(s) :- StorageWrite(s), (UnmodelledAccess(s) ; UnnamedAccess(s)).
+
+// The construct a statement writes, by name. analyse.py joins the writes with the reads, because other
+// contracts can write the same storage.
+.decl Write(name: symbol, key: symbol)
+Write(name, k) :- ReachedWrite(s, k), AccessConstruct(s, loc, cons), ConstructName(loc, cons, name, _).
+Write(name, k) :- ReachedWrite(s, k), UnmodelledWrite(s), UnmodelledName(s, name).

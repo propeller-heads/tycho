@@ -23,7 +23,8 @@ num-bigint = { workspace = true }
 num-rational = "0.4.2"
 num-traits = { workspace = true }
 regex = "1.12.2"
-reqwest = { version = "0.13.2", features = ["json", "query"] }
+# gzip: the opcode traces the coverage reads are about twenty times smaller compressed.
+reqwest = { version = "0.13.2", features = ["gzip", "json", "query"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = "0.9.34"

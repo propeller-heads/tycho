@@ -1,0 +1,40 @@
+code:
+  - name: executor
+    skeleton: "0xa53324f05bb72c36c43c6c3af7951c703ce0a576df8a073b7ad431edabd659da"
+    transient:
+      array(0x5, 4): scratch values that the executor writes before it reads them
+      unmodelled@0x14: flag that the router sets and clears within one call
+    calls:
+      "0x32": the encoder only ever passes a pool of the component
+      "0x3c": callback path that the encoder never selects
+  - name: pool
+    skeleton: "0x1bcacc8e11afbf0ce76e1326b4fa40b7ad941917b652defe7bda194f95518e8f"
+    branches:
+      - accepted: the simulation rejects a zero amount before a swap is encoded
+        items: [0x64/fallthrough]
+      - accepted: the executor passes a minimum of zero
+        items: [0x12c/fallthrough]
+    state:
+      slot(0x1):
+        accepted: indexed as the attribute pocket
+        writers:
+          setPocket(address): indexed from the event the setter emits
+      mapping(0x2):
+        accepted: the balances are indexed as storage
+        writers:
+          "0x1a019e37": the swap writes the balances, which the indexer tracks as storage
+      mapping(mapping(0x3))+1:
+        accepted: an allowance that only a withdrawal spends
+        writers:
+          empty: only the router sends a call without input
+          other: reached by no selector that the indexer has to follow
+      slot(0x7):
+        constant: true
+    calls:
+      "0x1f4": the oracle returns a fixed rate
+      "0x258": transfers of the traded tokens
+    env:
+      CALLER@0x8c: the caller is the router, which holds the input tokens
+excluded:
+  base:
+    "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1": traded token

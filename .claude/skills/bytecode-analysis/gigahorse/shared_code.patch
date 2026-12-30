@@ -1,0 +1,256 @@
+diff --git a/logic/functions.dl b/logic/functions.dl
+index 8aa3b0f..09999a1 100644
+--- a/logic/functions.dl
++++ b/logic/functions.dl
+@@ -202,13 +202,129 @@ MaybeFunctionCallReturn(ctx, caller, func, retCtx, retBlock, retTarget) :-
+   // PossibleCallReturn(ctx, caller, _, retTarget).
+  .plan 1:(6,1,2,3,4,5,7)
+ 
++/**
++  Calls whose return address was pushed by an earlier block than the one that jumps to the function, e.g.
++
++    label_a:
++      push continuation
++      ...
++      push label_b
++      jumpi
++    fallthrough:
++      ...
++      push func_start
++      jump
++
++  `retVar` is the topmost jump target on the stack when `caller` jumps, so it is where `func` returns to.
++  The global analysis tells which return jump consumes it under which context.
++*/
++.decl ContinuationOfDetectedCall(retVar: Variable)
++ContinuationOfDetectedCall(retVar) :-
++  MaybeFunctionCallReturn(_, _, _, retCtx, retBlock, retTarget),
++  global.BlockJumpValidTarget(retCtx, retBlock, retVar, retTarget).
++
++.decl TopJumpTargetIndex(ctx: global.sens.Context, caller: Block, index: number)
++TopJumpTargetIndex(ctx, caller, index) :-
++  OptBlockImmediateJump(ctx, caller),
++  index = min i : global.BlockOutputContentsJumpTarget(ctx, caller, i, _).
++
++.decl AmbiguousTopJumpTarget(ctx: global.sens.Context, caller: Block)
++AmbiguousTopJumpTarget(ctx, caller) :-
++  TopJumpTargetIndex(ctx, caller, index),
++  global.BlockOutputContentsJumpTarget(ctx, caller, index, var),
++  global.BlockOutputContentsJumpTarget(ctx, caller, index, otherVar),
++  var != otherVar.
++
++.decl DeferredCallCandidate(ctx: global.sens.Context, caller: Block, func: Block, retVar: Variable, retTarget: Block)
++DeferredCallCandidate(ctx, caller, func, retVar, as(retTarget, Block)) :-
++  TopJumpTargetIndex(ctx, caller, index),
++  !AmbiguousTopJumpTarget(ctx, caller),
++  global.BlockOutputContentsJumpTarget(ctx, caller, index, retVar),
++  !ContinuationOfDetectedCall(retVar),
++  postTrans.Statement_Defines(push, retVar),
++  !postTrans.Statement_Block(push, caller),
++  postTrans.Variable_Value(retVar, retTarget),
++  postTrans.BasicBlock_Tail(caller, jump),
++  postTrans.JUMP(jump),
++  postTrans.ImmediateBlockJumpTarget(caller, targetVar),
++  global.BlockJumpValidTarget(ctx, caller, targetVar, func).
++
++// Blocks executed between the jump to `func` and the return jump that consumes `retVar`
++.decl DeferredCallRegion(callCtx: global.sens.Context, caller: Block, retVar: Variable, ctx: global.sens.Context, block: Block)
++DeferredCallRegion(callCtx, caller, retVar, ctx, func) :-
++  DeferredCallCandidate(callCtx, caller, func, retVar, _),
++  global.BlockEdge(callCtx, caller, ctx, func).
++
++DeferredCallRegion(callCtx, caller, retVar, nextCtx, next) :-
++  DeferredCallRegion(callCtx, caller, retVar, ctx, block),
++  !global.BlockJumpTarget(ctx, block, retVar),
++  global.BlockEdge(ctx, block, nextCtx, next).
++
++.decl JumpTargetOnStack(ctx: global.sens.Context, block: Block, var: Variable)
++JumpTargetOnStack(ctx, block, var) :-
++  global.BlockOutputContentsJumpTarget(ctx, block, _, var).
++
++// A path drops the return address and leaves through another one: the region is not a function
++.decl DeferredCallEscapes(callCtx: global.sens.Context, caller: Block, retVar: Variable)
++DeferredCallEscapes(callCtx, caller, retVar) :-
++  DeferredCallRegion(callCtx, caller, retVar, ctx, block),
++  global.BlockJumpTarget(ctx, block, otherVar),
++  otherVar != retVar,
++  !postTrans.ImmediateBlockJumpTarget(block, otherVar),
++  !JumpTargetOnStack(ctx, block, retVar).
++
++.decl DeferredCallReturn(ctx: global.sens.Context, caller: Block, func: Block, retVar: Variable, retCtx: global.sens.Context, retBlock: Block, retTarget: Block)
++DeferredCallReturn(ctx, caller, func, retVar, retCtx, retBlock, retTarget) :-
++  DeferredCallCandidate(ctx, caller, func, retVar, retTarget),
++  !DeferredCallEscapes(ctx, caller, retVar),
++  DeferredCallRegion(ctx, caller, retVar, retCtx, retBlock),
++  global.BlockJumpValidTarget(retCtx, retBlock, retVar, retTarget).
++
++// Only code that is shared between continuations needs to become a function
++.decl DeferredFunction(func: Block)
++DeferredFunction(func) :-
++  DeferredCallReturn(_, _, func, _, _, _, retTarget),
++  DeferredCallReturn(_, _, func, _, _, _, otherRetTarget),
++  retTarget != otherRetTarget.
++DeferredFunction(func) :-
++  DeferredCallReturn(_, _, func, _, _, _, _),
++  MaybeFunctionCallReturn(_, _, func, _, _, _).
++
++// A call has one continuation. A caller with several is itself code that they share, or it makes a tail call.
++.decl HasSeveralContinuations(caller: Block)
++HasSeveralContinuations(caller) :-
++  DeferredCallReturn(_, caller, _, _, _, _, retTarget),
++  DeferredCallReturn(_, caller, _, _, _, _, otherRetTarget),
++  retTarget != otherRetTarget.
++HasSeveralContinuations(caller) :-
++  AmbiguousTopJumpTarget(_, caller).
++
++.decl DeferredCall(ctx: global.sens.Context, caller: Block, func: Block, retVar: Variable, retCtx: global.sens.Context, retBlock: Block, retTarget: Block)
++DeferredCall(ctx, caller, func, retVar, retCtx, retBlock, retTarget) :-
++  DeferredCallReturn(ctx, caller, func, retVar, retCtx, retBlock, retTarget),
++  DeferredFunction(func),
++  !HasSeveralContinuations(caller).
++
++// Jump inside a function that was called with the same return address: a tail call, stays part of the callee
++.decl DeferredTailCall(ctx: global.sens.Context, caller: Block, retVar: Variable)
++DeferredTailCall(ctx, caller, retVar) :-
++  DeferredCall(outerCtx, outerCaller, _, retVar, _, _, _),
++  DeferredCallRegion(outerCtx, outerCaller, retVar, ctx, caller).
++
++.decl PossibleFunctionCallReturn(ctx:global.sens.Context, caller:Block, func:Block, retCtx:global.sens.Context, retBlock:Block, retTarget:Block)
++PossibleFunctionCallReturn(ctx, caller, func, retCtx, retBlock, retTarget) :-
++  MaybeFunctionCallReturn(ctx, caller, func, retCtx, retBlock, retTarget).
++PossibleFunctionCallReturn(ctx, caller, func, retCtx, retBlock, retTarget) :-
++  DeferredCall(ctx, caller, func, retVar, retCtx, retBlock, retTarget),
++  !DeferredTailCall(ctx, caller, retVar).
++
+ /**
+   Introduced to use in many rules that don't use the context of the context-sensitive version
+   Should be used when possible because the latter can get very heavy
+ */
+ .decl MaybeFunctionCallReturn_Ins(caller:Block, func:Block, retBlock:Block, retTarget:Block)
+ MaybeFunctionCallReturn_Ins(caller, func, retBlock, retTarget):-
+-  MaybeFunctionCallReturn(_, caller, func, _, retBlock, retTarget).
++  PossibleFunctionCallReturn(_, caller, func, _, retBlock, retTarget).
+ 
+ 
+ // Auxiliary, for optimization
+@@ -387,7 +503,7 @@ NotValidReturnEdge(retBlock, retTarget) :-
+ // high confidence.
+ .decl IsFunctionCallReturn(ctx:global.sens.Context, caller:Block, func:Block, retCtx:global.sens.Context, retBlock:Block, retTarget:Block)
+ IsFunctionCallReturn(ctx, caller, func, retCtx, retBlock, retTarget) :-
+-  MaybeFunctionCallReturn(ctx, caller, func, retCtx, retBlock, retTarget),
++  PossibleFunctionCallReturn(ctx, caller, func, retCtx, retBlock, retTarget),
+   //FunctionCalledMultipleTimes(func),
+   (FunctionCalledMultipleTimes(func) ; FunctionSharesReturnBlock(func) ; FunctionReturnIsStackBalanceBlock(func)),
+   !NotValidReturnEdge(retBlock, retTarget).
+@@ -460,7 +576,7 @@ MaybeInFunctionUnderContext(ctx, next, func) :-
+ .decl OptMaybeInFunctionUnderContext(callerCtx: global.sens.Context, caller:Block, func:Block)
+ OptMaybeInFunctionUnderContext(callerCtx, caller, func) :-
+   MaybeInFunctionUnderContext(callerCtx, caller, func),
+-  MaybeFunctionCallReturn(callerCtx, caller, _, _, _, _). // TODO: Make this consistent.
++  PossibleFunctionCallReturn(callerCtx, caller, _, _, _, _). // TODO: Make this consistent.
+ 
+ 
+ .decl MaybeInFunction(block:Block, func:Block)
+@@ -623,6 +739,16 @@ PubFun(entry, sigHash):- global.sens.Context_PublicFunction(_, sigHash), PublicF
+ 
+ // Intra-function edges (i.e., real CFG edges)
+ 
++/**
++  Return edges of calls whose caller pushes the return address itself. `ret` is then only reached inside the callee.
++  The caller of a deferred call does not get a context of its own, so the function that makes the call can also run
++  into `ret` under the same context, and for that function the edge is an ordinary one.
++*/
++.decl IsReturnToCallBlock(retCtx: global.sens.Context, ret: Block, target: Block)
++IsReturnToCallBlock(retCtx, ret, target) :-
++  IsFunctionCallReturn(ctx, caller, func, retCtx, ret, target),
++  MaybeFunctionCallReturn(ctx, caller, func, retCtx, ret, target).
++
+ /**
+   WARNING: Be careful when using! This is an unintuitive
+   concept. It's only mapping the intra-procedural subset of
+@@ -644,7 +770,7 @@ IRBlockEdge(irfrom, irto) :-
+   // Removing it results in inconsistent IR (return blocks with local edges from them)
+   // and less precise, but also more complete output.
+   !IsFunctionCallReturn(_, _, func, _, from, _), // REVIEW: Keeping this for now. We need to fix it.
+-  !IsFunctionCallReturn(_, _, _, ctxFrom, from, to),
++  !IsReturnToCallBlock(ctxFrom, from, to),
+   !IsFunctionCallReturn(ctxFrom, from, to, _, _, _),
+   Block_IRBlock(to, func, irto).
+ 
+@@ -659,7 +785,7 @@ IRBlockEdge(irfrom, irto) :-
+   // Removing it results in inconsistent IR (return blocks with local edges from them)
+   // and less precise, but also more complete output.
+   !IsFunctionCallReturn(_, _, func, _, from, _), // REVIEW: Keeping this for now. We need to fix it.
+-  !IsFunctionCallReturn(_, _, _, ctxFrom, from, to),
++  !IsReturnToCallBlock(ctxFrom, from, to),
+   !IsFunctionCallReturn(ctxFrom, from, to, _, _, _),
+   Block_IRBlock(to, func, irto).
+ 
+@@ -1077,6 +1203,26 @@ PossibleNumberOfFunctionArguments(func, n) :-
+   (!LocalBlockEdge(block, _) ; IRFunction_Return(func, block)),
+   n = min numArg: PossibleCombinedNumberOfFunctionReturnsAndArguments(func, block, numArg, _).
+ 
++/**
++  Net number of stack elements a function removes, when all paths to its returns agree on it.
++  Such paths can still reach to different depths, e.g. if only one branch reads below the return address.
++  The deepest one then determines the arguments, and what the other paths leave in place is returned as it came.
++*/
++.decl PossibleFunctionStackDecrease(func: IRFunction, decrease: number)
++PossibleFunctionStackDecrease(func, as(numArg, number) - as(numRet, number)) :-
++  IRFunction_Return(func, ret),
++  PossibleCombinedNumberOfFunctionReturnsAndArguments(func, ret, numArg, numRet).
++
++.decl FunctionStackDecrease(func: IRFunction, decrease: number)
++FunctionStackDecrease(func, decrease) :-
++  PossibleFunctionStackDecrease(func, decrease),
++  1 = count : PossibleFunctionStackDecrease(func, _).
++
++PossibleNumberOfFunctionArguments(func, n) :-
++  FunctionStackDecrease(func, _),
++  IRFunction_Return(func, ret),
++  n = max numArg: PossibleCombinedNumberOfFunctionReturnsAndArguments(func, ret, numArg, _).
++
+ PossibleNumberOfFunctionReturnArguments(func, n) :-
+   IRFunction_Return(func, ret),
+   n = min numRet: PossibleCombinedNumberOfFunctionReturnsAndArguments(func, ret, _, numRet).
+@@ -1095,8 +1241,13 @@ NumberOfFunctionArguments(func, n) :-
+   func != "0x0",
+   n = max m : PossibleNumberOfFunctionArguments(func, m).
+ 
++NumberOfFunctionReturnArguments(func, as(as(numArg, number) - decrease, StackIndex)) :-
++  FunctionStackDecrease(func, decrease),
++  NumberOfFunctionArguments(func, numArg).
++
+ NumberOfFunctionReturnArguments(func, n) :-
+   IRFunctionEntry(func),
++  !FunctionStackDecrease(func, _),
+   n = max m : PossibleNumberOfFunctionReturnArguments(func, m).
+ 
+ 
+diff --git a/logic/statement_insertor.dl b/logic/statement_insertor.dl
+index ef465a4..8fd4338 100644
+--- a/logic/statement_insertor.dl
++++ b/logic/statement_insertor.dl
+@@ -581,6 +581,22 @@ INITIALIZE_STATEMENT_INSERTOR(_insertor, to)
+     analysis.JUMPDEST(as(target, symbol)),
+     analysis.StackBalanceBlock(as(target, Block)).
+ 
++  // Blocks that several conditional jumps enter with different continuations on the stack,
++  // e.g. the slow path of returndata decoding in via-IR code. They only jump on to shared code.
++  .decl ConditionalJumpWithContinuation(target: Block, continuation: Block)
++  ConditionalJumpWithContinuation(target, continuation):-
++    analysis.PrivateFunctionCall(caller, target, continuation, _),
++    analysis.BasicBlock_Tail(caller, jumpi),
++    analysis.JUMPI(jumpi),
++    analysis.BasicBlock_Tail(target, jump),
++    analysis.JUMP(jump),
++    analysis.StaticBlockJumpTarget(target, _).
++
++  BlockCloningCandidate(candidate):-
++    ConditionalJumpWithContinuation(candidate, continuation),
++    ConditionalJumpWithContinuation(candidate, otherContinuation),
++    continuation != otherContinuation.
++
+   // Add more facts to BlockCloningCandidate to enable more general cloning
+   // A continuation pushed by a cloning candidate is also a cloning candidate
+   BlockCloningCandidate(candidate):-

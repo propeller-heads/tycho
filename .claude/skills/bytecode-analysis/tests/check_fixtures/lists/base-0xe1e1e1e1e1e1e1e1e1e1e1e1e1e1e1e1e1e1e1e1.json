@@ -1,0 +1,34 @@
+{
+  "contract": {
+    "chain": "base",
+    "address": "0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+    "block": 1000,
+    "code_hash": "0xa53324f05bb72c36c43c6c3af7951c703ce0a576df8a073b7ad431edabd659da",
+    "skeleton": "0xa53324f05bb72c36c43c6c3af7951c703ce0a576df8a073b7ad431edabd659da",
+    "constants": {},
+    "gigahorse": { "commit": "e5a3a26a13bb6684bf66dad68a78546bbd623473", "mode": "default", "context_depth": 20 },
+    "partial": [],
+    "unreferenced_unreachable_blocks": [],
+    "diagnostics": []
+  },
+  "entrypoints": { "0x01020304": "swap(uint256,bytes)" },
+  "branches": [
+    { "pc": "0xa", "kind": "fork",
+      "feasible": { "0x01020304": ["taken", "fallthrough"] } }
+  ],
+  "reads": [
+    { "id": "read:transient.array(0x5, 4)", "kind": "array",
+      "sites": [ { "pc": "0x1e", "op": "TLOAD", "entrypoints": ["0x01020304"] } ],
+      "writers": [ { "selector": "0x01020304" } ] },
+    { "id": "read:unmodelled@0x14", "kind": "unmodelled",
+      "sites": [ { "pc": "0x14", "op": "TLOAD", "entrypoints": ["0x01020304"] } ],
+      "writers": [] }
+  ],
+  "calls": [
+    { "id": "call:0x32", "pc": "0x32", "op": "CALL", "entrypoints": ["0x01020304"],
+      "targets": ["unknown"], "selector": "0x1a019e37", "signature": "swap(uint256)" },
+    { "id": "call:0x3c", "pc": "0x3c", "op": "CALL", "entrypoints": ["0x01020304"],
+      "targets": ["unknown"], "selector": null, "signature": null }
+  ],
+  "env": []
+}

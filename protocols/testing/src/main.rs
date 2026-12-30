@@ -18,7 +18,9 @@ use miette::{miette, IntoDiagnostic, WrapErr};
 use tracing_subscriber::EnvFilter;
 use tycho_simulation::tycho_common::models::Chain;
 
-use crate::test_runner::{RunnerConfig, TestRunner, TestType, TestTypeFull, TestTypeRange};
+use crate::test_runner::{
+    Coverage, RunnerConfig, TestRunner, TestType, TestTypeFull, TestTypeRange,
+};
 
 #[derive(Parser)]
 #[command(version, long_version = Version::clap_long(), subcommand_required = false, arg_required_else_help = true)]
@@ -76,12 +78,22 @@ pub struct RangeTestCommand {
     /// Write every check's outcome, per test, to this file as JSON
     #[arg(long)]
     report: Option<PathBuf>,
+
+    /// Trace every execution check once more and write what they executed (branches, storage
+    /// reads, calls) to this file as JSON
+    #[arg(long)]
+    coverage: Option<PathBuf>,
 }
 
 impl RangeTestCommand {
     fn run(self) -> miette::Result<()> {
-        let test_type =
-            TestType::Range(TestTypeRange { match_test: self.match_test, report: self.report });
+        let test_type = TestType::Range(TestTypeRange {
+            match_test: self.match_test,
+            report: self.report,
+            coverage: self
+                .coverage
+                .map(|path| Box::new(Coverage::new(path))),
+        });
         TestRunner::new(
             self.common_args
                 .into_config(test_type)?,

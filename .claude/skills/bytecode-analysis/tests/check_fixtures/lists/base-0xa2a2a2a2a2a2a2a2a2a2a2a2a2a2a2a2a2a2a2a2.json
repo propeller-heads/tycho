@@ -1,0 +1,53 @@
+{
+  "contract": {
+    "chain": "base",
+    "address": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+    "block": 1000,
+    "code_hash": "0x32ecd731c7ee821192db79b6d74d1abaece3ca7d6d22254cd206efc890d0b7b0",
+    "skeleton": "0x1bcacc8e11afbf0ce76e1326b4fa40b7ad941917b652defe7bda194f95518e8f",
+    "constants": { "0x0": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" },
+    "gigahorse": { "commit": "e5a3a26a13bb6684bf66dad68a78546bbd623473", "mode": "default", "context_depth": 20 },
+    "partial": [],
+    "unreferenced_unreachable_blocks": [],
+    "diagnostics": []
+  },
+  "entrypoints": { "0x1a019e37": "swap(uint256)", "0x2e1a7d4d": "withdraw(uint256)" },
+  "branches": [
+    { "pc": "0x64", "kind": "guard", "reverts_on": "fallthrough",
+      "reason": "Pool/zero-amount",
+      "feasible": { "0x1a019e37": ["taken", "fallthrough"] } },
+    { "pc": "0xc8", "kind": "guard", "reverts_on": "taken", "panic": ["0x41"],
+      "feasible": { "0x1a019e37": ["taken", "fallthrough"] } },
+    { "pc": "0x12c", "kind": "guard", "reverts_on": "fallthrough",
+      "reason": "Pool/amount-too-low",
+      "feasible": { "0x1a019e37": ["taken", "fallthrough"] } },
+    { "pc": "0x190", "kind": "fork",
+      "feasible": { "0x1a019e37": ["taken"], "0x2e1a7d4d": ["fallthrough"] } }
+  ],
+  "reads": [
+    { "id": "read:slot(0x1)[0:19]", "kind": "slot",
+      "sites": [ { "pc": "0x96", "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
+      "writers": [ { "selector": "0x03fa0d0b" } ] },
+    { "id": "read:mapping(0x2)[0:31]", "kind": "mapping",
+      "sites": [ { "pc": "0xa0", "op": "SLOAD", "entrypoints": ["0x1a019e37", "0x2e1a7d4d"] } ],
+      "writers": [ { "selector": "0x1a019e37" } ] },
+    { "id": "read:mapping(mapping(0x3))+1[0:31]", "kind": "mapping",
+      "sites": [ { "pc": "0xb4", "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
+      "writers": [ { "selector": "other" },
+                   { "selector": "empty" } ] },
+    { "id": "read:slot(0x7)[0:31]", "kind": "slot",
+      "sites": [ { "pc": "0xaa", "op": "SLOAD", "entrypoints": ["0x1a019e37"] } ],
+      "writers": [] }
+  ],
+  "calls": [
+    { "id": "call:0x1f4", "pc": "0x1f4", "op": "STATICCALL", "entrypoints": ["0x1a019e37"],
+      "targets": ["0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"], "selector": "0xf36089ec",
+      "signature": "getConversionRate()" },
+    { "id": "call:0x258", "pc": "0x258", "op": "CALL", "entrypoints": ["0x1a019e37", "0x2e1a7d4d"],
+      "targets": ["0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2", "unknown"],
+      "selector": "0xa9059cbb", "signature": "transfer(address,uint256)" }
+  ],
+  "env": [
+    { "id": "env:CALLER@0x8c", "pc": "0x8c", "op": "CALLER", "entrypoints": ["0x1a019e37"] }
+  ]
+}
