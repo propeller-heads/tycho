@@ -47,8 +47,24 @@ uv run --script .claude/skills/bytecode-analysis/scripts/analyse.py \
 
 This writes one list per contract a call can reach, and `<chain>-call-tree.txt`. When the
 command cannot find the target of a call, it does not analyse the called contract or anything that
-contract calls. It then exits with 1 and says what to add. Repeat it with the additions until it
-exits with 0.
+contract calls. It then exits with 1 and prints the call. The first run normally ends this way,
+because the executor takes the venue's address from the swap data. Add what is missing and repeat
+the command until it exits with 0:
+
+- For a call of our executor, and any other that no past transaction makes, write an entry with a
+  real pool under `examples` in the declaration file, with the code address and pc the command
+  printed, and pass the file with `--declaration`:
+
+  ```yaml
+  examples:
+    base:
+      - { code: "<EXECUTOR_ADDRESS>", call: 0x1d9, target: "0x<pool>" }
+  excluded:
+    base:
+      "0x<token>": traded token, the swap only needs its transfers
+  ```
+
+- For the calls inside the venue, pass real swaps with `--transaction <hash>`.
 
 Every contract in which a swap executes code needs a list, except a traded token when neither the
 quote nor the swap depends on more than the token moving the requested amounts. Show this once per
@@ -90,11 +106,12 @@ Both are written also for code that has no list because only its writers matter.
 
 ## Coverage and the check
 
-1. Run the protocol's range test with coverage, once per chain it has a test file for
-   (`protocols/testing/README.md` § Coverage file):
+1. Run the protocol's range test with coverage, once per chain it has a test file for.
+   `protocols/testing/README.md` § How to Run Locally says what the run needs (database, RPC,
+   Substreams key), § Coverage file what it records. `tycho-indexer` has to be on the `PATH`:
 
    ```bash
-   cargo run --release -- range --package <package> --chain <chain> --coverage <run>/<chain>.coverage.json
+   cargo run --release --bin protocol-testing -- range --package <package> --chain <chain> --coverage <run>/<chain>.coverage.json
    ```
 
 2. Write the lists again into an empty directory, with the coverage file of the chain:
@@ -107,7 +124,8 @@ Both are written also for code that has no list because only its writers matter.
 
    The calls of the run are examples, so every pool it swapped on gets a list, and the code comes
    from the file, the executor's included. A function that a swap can call and no test entered is
-   listed too: its branches are open in the check.
+   listed too: its branches are open in the check. A path that no test took can hold a call without
+   a known target: the command then exits with 1, and needs an entry in `examples` as above.
 3. Write `protocols/testing/bytecode/<protocol_system>.yaml` (`formats.md` § Declaration file): one
    `code` entry per skeleton in scope and, by chain, one `excluded` entry per contract left out.
 4. Run the check with the coverage file of every chain and close what it lists:
