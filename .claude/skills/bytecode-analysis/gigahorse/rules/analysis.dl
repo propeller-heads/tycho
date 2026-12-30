@@ -81,12 +81,19 @@ Partial_LostEdge(pc) :- LostEdge(_, s), StmtPc(s, pc).
 Partial_LostEdge(cat("block ", b)) :- LostEdge(b, s), !StmtPc(s, _).
 Partial_LostEdge(cat("block ", block)) :- DecompilerMissingEdge(block), !OutputBlockOf(block, _).
 
-// A statement that writes storage, or a call whose code can, that no entry key reaches: the function it belongs to is
-// missing from the writers.
+// An instruction that writes storage, or a call whose code can. The decompiler may make several copies of it.
+.decl WritePc(s: Statement, op: symbol, pc: symbol)
+WritePc(s, op, pc) :-
+  (StorageWrite(s) ; ExternalCall(s, call, _, _, _), SharesStorage(call)), Statement_Opcode(s, op), StmtPc(s, pc).
+
+// An entry key reaches a copy of the instruction.
+.decl ReachedWritePc(pc: symbol)
+ReachedWritePc(pc) :- WritePc(s, _, pc), Statement_Block(s, b), Reach(_, b).
+
+// No entry key reaches any copy of the instruction: the function it belongs to is missing from the writers. A single
+// unreached copy is usually dead code, such as a shared function whose caller passes a constant that skips the write.
 .decl Partial_UnreachedWrite(op: symbol, pc: symbol)
-Partial_UnreachedWrite(op, pc) :-
-  (StorageWrite(s) ; ExternalCall(s, call, _, _, _), SharesStorage(call)), Statement_Opcode(s, op), StmtPc(s, pc),
-  Statement_Block(s, b), !Reach(_, b).
+Partial_UnreachedWrite(op, pc) :- WritePc(_, op, pc), !ReachedWritePc(pc).
 
 // -------------------------------------------------------------- diagnostics
 // Over-approximations the reader should know about. Each row becomes one entry of `contract.diagnostics`.

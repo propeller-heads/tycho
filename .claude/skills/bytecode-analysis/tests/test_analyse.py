@@ -13,6 +13,7 @@ Run from the skill directory: python3 -I -m unittest discover -s tests -t tests 
 import functools
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -379,6 +380,30 @@ class InputLength(unittest.TestCase):
             listed, _ = outputs_of_code(file, "ethereum", "0x" + "11" * 20, ("0x11111111",))
         self.assertEqual({read["id"]: read["writers"] for read in listed["reads"]}, {
             "read:slot(0x0)": [{"selector": "other"}], "read:slot(0x1)": [{"selector": "empty"}]})
+
+
+@needs_image
+class CopiedWrite(unittest.TestCase):
+    def test_one_reached_copy_is_enough(self):
+        # A hand-written contract with an internal function that writes slot 0 and has two callers. The decompiler
+        # makes a copy of the function for each. The second test of the input's length keeps the caller at 0x09
+        # from being reached.
+        # 0x00 CALLDATASIZE PUSH1 0x10 JUMPI
+        # 0x04 CALLDATASIZE ISZERO PUSH1 0x0e JUMPI
+        # 0x09 PUSH1 0x0e PUSH1 0x1b JUMP              calls the function, which returns to 0x0e
+        # 0x0e JUMPDEST STOP
+        # 0x10 JUMPDEST PUSH1 0x16 PUSH1 0x1b JUMP     calls the function, which returns to 0x16
+        # 0x16 JUMPDEST SLOAD(0) POP STOP
+        # 0x1b JUMPDEST SSTORE(0, 1) JUMP              the function; the SSTORE is at 0x1f
+        code = "36601057" + "3615600e57" + "600e601b56" + "5b00" + "5b6016601b56" + "5b5f545000" + "5b60015f5556"
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "contract.hex"
+            file.write_text(code)
+            listed, decompiled = outputs_of_code(file, "ethereum", "0x" + "11" * 20, ("0x11111111",))
+        self.assertEqual(len(re.findall(r"(?m) SSTORE .*  // 0x1f$", decompiled)), 2)
+        self.assertEqual([read["writers"] for read in listed["reads"]],
+                         [[{"selector": "0x11111111"}, {"selector": "other"}]])
+        self.assertEqual(listed["contract"]["partial"], ["no public functions"])
 
 
 @needs_image
