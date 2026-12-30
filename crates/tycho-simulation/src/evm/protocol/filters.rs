@@ -89,6 +89,10 @@ pub fn balancer_v3_pool_filter(component: &ComponentWithState) -> bool {
     true
 }
 
+/// Drops Fluid V1 pools on Ethereum that must not be quoted.
+///
+/// Ethereum only: Fluid deploys its dexes at the same addresses on every chain, and on Arbitrum
+/// most of these addresses are live pools.
 pub fn fluid_v1_paused_pools_filter(component: &ComponentWithState) -> bool {
     const PAUSED_POOLS: [&str; 7] = [
         // The components below are properly paused by substreams but the way indexer
@@ -104,8 +108,8 @@ pub fn fluid_v1_paused_pools_filter(component: &ComponentWithState) -> bool {
         // Fluid governance unpaused swaps on this pool, but the pool storage is empty on chain.
         // Keep it blocked until a swap through it is confirmed.
         "0xba9ed8ae94c70ef9aa2cd1045ed473aaa405c6c7",
-        // Swaps paused by Fluid governance on the ETH/USDC pool. The simulation does not read the
-        // `paused` attribute, so a swap through it reverts with DexT1__SwapAndArbitragePaused.
+        // Swaps paused by Fluid governance on the ETH/USDC pool: a swap through it reverts with
+        // DexT1__SwapAndArbitragePaused.
         "0x836951eb21f3df98273517b7249dceff270d34bf",
     ];
 
