@@ -47,6 +47,18 @@ Variable_StorageIndex(received, index) :-
   OnlyCallee(caller, function),
   ActualReturnArgs(caller, received, n).
 
+// ------------------------------------------------ accesses the model lacks
+
+// Element 0 of a fixed array under a constant index, `cons` the variable at the array's first slot. The model takes that
+// slot for the array and has no variable in it.
+.decl FirstElementAccess(s: Statement, loc: StorageLocation, cons: StorageConstruct)
+FirstElementAccess(s, loc, $Variable(first)) :-
+  StorageAccessOp(loc, s, slot),
+  !InitialStorageStmtToIndexAndConstruct(s, _, _, _, _),
+  Variable_StorageIndex(slot, index),
+  StorageIndex_StorageConstruct(index, first),
+  IsDataStructureConstruct(loc, $StaticArray(first, size)), size = size.
+
 // ---------------------------------------------------------- construct names
 // slot(0x1)             the variable that fills slot 1
 // slot(0x1)[0:19]       bytes 0 to 19 of slot 1, byte 0 the least significant
@@ -60,7 +72,8 @@ Variable_StorageIndex(received, index) :-
 // The constructs of the storage model, and the constructs they lie in.
 .decl NamedConstruct(cons: StorageConstruct)
 NamedConstruct(cons) :-
-  StorageStmtToIndexAndConstruct(_, _, _, _, cons) ; InitialStorageStmtToIndexAndConstruct(_, _, _, _, cons).
+  StorageStmtToIndexAndConstruct(_, _, _, _, cons) ; InitialStorageStmtToIndexAndConstruct(_, _, _, _, cons) ;
+  FirstElementAccess(_, _, cons).
 NamedConstruct(parent) :-
   NamedConstruct(cons),
   (cons = $Variable(parent) ; cons = $TightlyPackedVariable(parent, _, _) ; cons = $Offset(parent, _) ;
@@ -132,7 +145,8 @@ ModelledAccess(s, loc, cons) :- StorageWrite(s), StorageStoreWithLoc(s, loc, con
 
 // Where the model names the slot but not the variables in it, the access is to the whole slot.
 .decl AccessConstruct(s: Statement, loc: StorageLocation, cons: StorageConstruct)
-AccessConstruct(s, loc, cons) :- ModelledAccess(s, loc, cons).
+AccessConstruct(s, loc, cons) :-
+  ModelledAccess(s, loc, cons) ; FirstElementAccess(s, loc, cons).
 AccessConstruct(s, loc, cons) :-
   (StorageRead(s, _) ; StorageWrite(s)), !ModelledAccess(s, _, _),
   InitialStorageStmtToIndexAndConstruct(s, _, loc, _, cons).

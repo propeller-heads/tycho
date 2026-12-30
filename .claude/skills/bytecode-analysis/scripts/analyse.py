@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["pyyaml>=6,<7"]
+# dependencies = ["pyyaml>=6,<7", "pycryptodome>=3,<4"]
 # ///
 """Write the lists of an executor and of every contract its calls reach: what a swap can do in their bytecode.
 
@@ -75,6 +75,7 @@ import collections
 import contextlib
 import copy
 import csv
+import dataclasses
 import fcntl
 import functools
 import hashlib
@@ -92,6 +93,7 @@ from pathlib import Path
 from typing import NoReturn
 
 import yaml
+from Crypto.Hash import keccak
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from skeleton import code_hash, constants, metadata_start, parse_hex, skeleton  # noqa: E402
@@ -122,6 +124,8 @@ COMPILE_TIMEOUT = 1800
 KEY = re.compile(r"0x[0-9a-f]{8}|empty")
 TRANSACTION = re.compile(r"0x[0-9a-f]{64}")
 ADDRESS = re.compile(r"0x[0-9a-f]{40}")
+TRANSIENT = "transient."  # in front of the name of a construct of transient storage
+MAX_ARRAY_SLOTS = 2**64  # solc limits the length of a dynamic array to this
 ROUTERS = Path(__file__).resolve().parents[4] / "crates" / "tycho-execution" / "config" / "router_addresses.json"
 # The functions of an executor by how the router (`Dispatcher.sol`) uses them. With DELEGATECALL:
 SWAP, HANDLE_CALLBACK = "0x6df0e4a8", "0x7003fdf4"
@@ -432,9 +436,55 @@ def slot_bytes(construct: str) -> tuple[str, int, int]:
     return name, int(low or 0), int(high or 31)
 
 
+@dataclass(frozen=True)
+class Slots:
+    """The slots a construct can be in, `first` to `last`. They count from slot 0 of the storage, or from
+    where the values of a mapping or the elements of a dynamic array (`kind`) at the slots `parent` start."""
+    first: int
+    last: int
+    kind: str = ""
+    parent: "Slots | None" = None
+
+    def moved(self, by: int, more: int = 0) -> "Slots":
+        return dataclasses.replace(self, first=self.first + by, last=self.last + by + more)
+
+    def meet(self, other: "Slots") -> bool:
+        if self.kind == other.kind:
+            return self.first <= other.last and other.first <= self.last \
+                and (self.parent is None or self.parent.meet(other.parent))
+        return self.holds_constant(other) or other.holds_constant(self)
+
+    def holds_constant(self, other: "Slots") -> bool:
+        """Whether `other` is a slot the compiler calculated for an element of this dynamic array."""
+        if self.kind != "array" or self.parent.kind or other.kind:
+            return False
+        starts = (int.from_bytes(keccak.new(digest_bits=256, data=slot.to_bytes(32)).digest())
+                  for slot in range(self.parent.first, self.parent.last + 1))
+        return any(start <= other.last and other.first < start + MAX_ARRAY_SLOTS for start in starts)
+
+
+def slots(name: str) -> Slots:
+    """The slots of a construct by its name without the byte range (gigahorse/rules/storage.dl)."""
+    if found := re.fullmatch(r"(?:slot\()?(0x[0-9a-f]+)\)?", name):
+        return Slots(int(found[1], 16), int(found[1], 16))
+    if found := re.fullmatch(r"(.*)\+(\d+)", name):
+        return slots(found[1]).moved(int(found[2]))
+    if found := re.fullmatch(r"array\((.*), (\d+)\)", name):
+        return slots(found[1]).moved(0, int(found[2]) - 1)
+    if found := re.fullmatch(r"array\((.*)\)\.length", name):
+        return slots(found[1])
+    if found := re.fullmatch(r"(mapping|array)\((.*)\)", name):
+        return Slots(0, 0, found[1], slots(found[2]))
+    raise ValueError(f"no construct is named {name}")
+
+
 def overlap(one: str, other: str) -> bool:
-    (slot, low, high), (other_slot, other_low, other_high) = slot_bytes(one), slot_bytes(other)
-    return slot == other_slot and low <= other_high and other_low <= high
+    """Whether two constructs can share bytes. One storage location can have several names: the element 3 of the
+    array of 9 at slot 5 is `array(0x5, 9)` where the index is a variable and `slot(0x8)` where it is a constant."""
+    (name, low, high), (other_name, other_low, other_high) = slot_bytes(one), slot_bytes(other)
+    transient, other_transient = name.startswith(TRANSIENT), other_name.startswith(TRANSIENT)
+    return transient == other_transient and low <= other_high and other_low <= high \
+        and slots(name.removeprefix(TRANSIENT)).meet(slots(other_name.removeprefix(TRANSIENT)))
 
 
 def writers(read: dict, candidates: list[Write]) -> list[dict]:

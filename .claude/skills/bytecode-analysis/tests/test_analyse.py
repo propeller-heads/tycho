@@ -114,6 +114,7 @@ class WritesOfComputedSlots(unittest.TestCase):
     `positions.get` returns."""
 
     SWAP = "0x128acb08"
+    OBSERVE = "0x883bdbfd"
     INITIALIZE = "0x2071d884"
     INCREASE_CARDINALITY_NEXT = "0x32148f67"
 
@@ -129,6 +130,51 @@ class WritesOfComputedSlots(unittest.TestCase):
         # `factory`, `token0` and `token1` are set by `initialize` only; `token0` and `token1` are in slots 1 and 2.
         for slot in ("read:slot(0x0)[0:19]", "read:slot(0x1)[0:19]", "read:slot(0x2)[0:19]"):
             self.assertEqual(self.reads()[slot]["writers"], [{"selector": self.INITIALIZE}])
+
+    def test_the_first_element_under_a_constant_index(self):
+        # `observe` reads `self[0]` (Oracle.getSurroundingObservations) and `initialize` writes it. `swap` writes
+        # `self[indexUpdated]`, which can be element 0 too. `collect` writes no observation.
+        listed = analysed("slipstreams_pool", (self.OBSERVE,))
+        [read] = [read for read in listed["reads"] if read["id"] == "read:slot(0x14)[0:31]"]
+        writers = {w["selector"] for w in read["writers"]}
+        self.assertLessEqual({self.SWAP, self.INITIALIZE}, writers)
+        self.assertNotIn("0x4f1eb3d8", writers)
+        self.assertEqual(listed["contract"]["diagnostics"], [])
+
+
+class Overlap(unittest.TestCase):
+    """Constructs that can and cannot be the same storage."""
+
+    def check(self, expected: bool, *pairs: tuple[str, str]):
+        for one, other in pairs:
+            with self.subTest(one=one, other=other):
+                self.assertEqual(analyse.overlap(one, other), expected)
+                self.assertEqual(analyse.overlap(other, one), expected)
+
+    def test_a_fixed_array_and_its_elements(self):
+        self.check(True, ("array(0x5, 9)[0:31]", "slot(0x5)[0:3]"), ("array(0x5, 9)[0:31]", "slot(0xd)[0:31]"),
+                   ("array(mapping(0x18)+1, 5)[0:31]", "mapping(0x18)+5[0:31]"),
+                   ("mapping(array(0x5, 9))[0:31]", "mapping(0x6)[0:31]"),
+                   ("transient.array(0x5, 9)[0:31]", "transient.slot(0x6)[0:31]"))
+        self.check(False, ("array(0x5, 9)[0:31]", "slot(0x4)[0:31]"), ("array(0x5, 9)[0:31]", "slot(0xe)[0:31]"),
+                   ("array(0x5, 9)[4:31]", "slot(0x6)[0:3]"), ("array(mapping(0x18), 5)[0:31]", "mapping(0x18)+5[0:31]"),
+                   ("mapping(array(0x5, 9))[0:31]", "mapping(0xe)[0:31]"),
+                   ("transient.array(0x5, 9)[0:31]", "slot(0x6)[0:31]"))
+
+    def test_a_dynamic_array_and_an_element_whose_slot_the_compiler_calculated(self):
+        # `cast keccak $(cast to-uint256 2)` ends in 5ace: element 3 of the array at slot 2 is 3 behind it.
+        element = "slot(0x405787fa12a823e0f2b7631cc41b3ba8828b3321ca811111fa75cd3aa3bb5ad1)[0:31]"
+        self.check(True, ("array(0x2)[0:31]", element))
+        self.check(False, ("array(0x3)[0:31]", element), ("mapping(0x2)[0:31]", element))
+
+    def test_the_length_of_a_dynamic_array(self):
+        self.check(True, ("array(0x2).length", "slot(0x2)[0:31]"))
+        self.check(False, ("array(0x2).length", "array(0x2)[0:31]"))
+
+    def test_members_of_a_struct(self):
+        self.check(True, ("mapping(0x3)+1[0:31]", "mapping(0x3)+1[0:3]"))
+        self.check(False, ("mapping(0x3)+1[0:31]", "mapping(0x3)[0:31]"), ("mapping(0x3)[0:31]", "mapping(0x4)[0:31]"),
+                   ("array(0x3)+1[0:31]", "array(0x3)[0:31]"), ("mapping(0x3)[0:31]", "mapping(mapping(0x3))[0:31]"))
 
 
 @needs_image

@@ -127,6 +127,8 @@ what the given entry keys can reach in one contract.
   `transient.` in front marks transient storage. `kind` is `slot`, `mapping`, `array` or
   `unmodelled` (the decompiler could not name the construct; one entry per site, `id`
   `read:unmodelled@<pc>`).
+  One location can have two names: element 3 of `array(0x5, 9)` is `slot(0x8)` where the code gives
+  the index as a constant. Such reads are separate entries, and `writers` goes by the location.
   `writers` lists every entry key under which a statement that writes bytes of the construct is
   reached, listed keys or not. `selector` is a selector, `empty`, or `other` for any other
   input: 1 to 3 bytes, or a selector the code compares against nothing. An unmodelled read has
