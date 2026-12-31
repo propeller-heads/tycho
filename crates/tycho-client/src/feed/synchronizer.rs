@@ -35,8 +35,8 @@ use crate::{
         BlockHeader, HeaderLike,
     },
     rpc::{
-        RPCClient, RPCError, SnapshotParameters, TracedEntryPointsPaginatedParams,
-        RPC_CLIENT_CONCURRENCY,
+        ProtocolComponentsPaginatedParams, RPCClient, RPCError, SnapshotParameters,
+        TracedEntryPointsPaginatedParams, RPC_CLIENT_CONCURRENCY,
     },
     DeltasError,
 };
@@ -422,7 +422,8 @@ async fn fetch_snapshot<R: RPCClient>(
     Ok((snapshot, dci_update, contract_ids))
 }
 
-/// Fetches a snapshot for new components not yet in the tracker. Calls `get_protocol_components`
+/// Fetches a snapshot for new components not yet in the tracker. Calls
+/// `get_protocol_components_paginated`
 /// to resolve the components, then delegates to `fetch_snapshot`.
 ///
 /// Leaves out the components the server reports as paused, except those in `unpaused_by_event`:
@@ -444,12 +445,15 @@ async fn fetch_snapshot_background<R: RPCClient>(
         });
     }
 
-    let request = crate::rpc::ProtocolComponentsParams::new(params.chain, &params.protocol_system)
-        .with_component_ids(component_ids);
+    let request = ProtocolComponentsPaginatedParams::new(
+        params.chain,
+        &params.protocol_system,
+        RPC_CLIENT_CONCURRENCY,
+    )
+    .with_component_ids(component_ids);
     let response = rpc_client
-        .get_protocol_components(request)
-        .await?
-        .into_data();
+        .get_protocol_components_paginated(request)
+        .await?;
     let paused_component_ids: HashSet<String> = response
         .paused_component_ids()
         .iter()
@@ -5966,16 +5970,11 @@ mod test {
             .expect_get_snapshots()
             .returning(|_, _, _| Ok(Snapshot::default()));
         rpc_client
-            .expect_get_protocol_components()
+            .expect_get_protocol_components_paginated()
             .returning(|_| {
-                Ok(Page::new(
-                    ComponentsWithPauses::new(
-                        vec![ProtocolComponent { id: "Paused".to_string(), ..Default::default() }],
-                        HashSet::from(["Paused".to_string()]),
-                    ),
-                    1,
-                    0,
-                    100,
+                Ok(ComponentsWithPauses::new(
+                    vec![ProtocolComponent { id: "Paused".to_string(), ..Default::default() }],
+                    HashSet::from(["Paused".to_string()]),
                 ))
             });
         let params = FetchSnapshotParams {
@@ -5999,6 +5998,51 @@ mod test {
         assert_eq!(result.paused_component_ids.is_empty(), unpaused_by_event);
     }
 
+    /// The server refuses a request without compression for more than 500 components.
+    #[tokio::test]
+    async fn test_fetch_snapshot_background_resolves_every_page() {
+        let mut rpc_client = make_mock_client();
+        rpc_client
+            .expect_get_snapshots()
+            .returning(|_, _, _| Ok(Snapshot::default()));
+        rpc_client
+            .expect_get_protocol_components()
+            .returning(|request| {
+                assert!(request.page_size() <= 500);
+                let components: Vec<_> = request
+                    .component_ids()
+                    .expect("asks by id")
+                    .iter()
+                    .take(500)
+                    .map(|id| ProtocolComponent { id: id.clone(), ..Default::default() })
+                    .collect();
+                let total = i64::try_from(components.len()).expect("few components");
+                Ok(Page::new(ComponentsWithPauses::new(components, HashSet::new()), total, 0, 500))
+            });
+        let params = FetchSnapshotParams {
+            chain: Chain::Ethereum,
+            protocol_system: "uniswap-v2".to_string(),
+            block_number: 1,
+            uses_dci: false,
+            retrieve_balances: true,
+            include_tvl: false,
+        };
+        let ids: Vec<String> = (0..501)
+            .map(|id| format!("pool{id}"))
+            .collect();
+
+        let result = fetch_snapshot_background(
+            ArcRPCClient(Arc::new(rpc_client)),
+            ids,
+            HashSet::new(),
+            params,
+        )
+        .await
+        .expect("fetch snapshot");
+
+        assert_eq!(result.components.len(), 501);
+    }
+
     /// Block 1 may unpause "pool", whose snapshot the synchronizer then fetches at block 1 from a
     /// server that still reports it as paused.
     #[rstest::rstest]
@@ -6006,7 +6050,7 @@ mod test {
     #[case::unpaused_at_snapshot_block(true)]
     #[tokio::test]
     async fn test_snapshot_unpaused_by_event(#[case] unpaused_by_event: bool) {
-        let mut rpc_client = MockRPCClient::new();
+        let mut rpc_client = make_mock_client();
         rpc_client
             .expect_get_protocol_components()
             .returning(|_| {

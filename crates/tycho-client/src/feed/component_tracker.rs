@@ -302,10 +302,11 @@ where
 
         let response = self
             .rpc_client
-            .get_protocol_components(
-                crate::rpc::ProtocolComponentsParams::new(
+            .get_protocol_components_paginated(
+                ProtocolComponentsPaginatedParams::new(
                     self.chain,
                     self.protocol_system.as_str(),
+                    RPC_CLIENT_CONCURRENCY,
                 )
                 .with_component_ids(
                     new_components
@@ -314,8 +315,7 @@ where
                         .collect(),
                 ),
             )
-            .await?
-            .into_data();
+            .await?;
         let components = self
             .not_paused_components(response)
             .into_iter()
@@ -736,10 +736,8 @@ mod test {
         let model_for_mock = model_component.clone();
         tracker
             .rpc_client
-            .expect_get_protocol_components()
-            .returning(move |_| {
-                Ok(crate::rpc::Page::new(none_paused(vec![model_for_mock.clone()]), 1, 0, 100))
-            });
+            .expect_get_protocol_components_paginated()
+            .returning(move |_| Ok(none_paused(vec![model_for_mock.clone()])));
 
         tracker
             .start_tracking(&components_arg)
@@ -1018,16 +1016,11 @@ mod test {
         let paused = ProtocolComponent { id: "pool".to_string(), ..Default::default() };
         tracker
             .rpc_client
-            .expect_get_protocol_components()
+            .expect_get_protocol_components_paginated()
             .returning(move |_| {
-                Ok(crate::rpc::Page::new(
-                    ComponentsWithPauses::new(
-                        vec![paused.clone()],
-                        HashSet::from(["pool".to_string()]),
-                    ),
-                    1,
-                    0,
-                    100,
+                Ok(ComponentsWithPauses::new(
+                    vec![paused.clone()],
+                    HashSet::from(["pool".to_string()]),
                 ))
             });
         let pool = "pool".to_string();
