@@ -430,6 +430,8 @@ where
         let mut removed_pairs = HashMap::new();
         let mut contracts_map = HashMap::new();
         let mut msg_failed_components = HashSet::new();
+        // Pools whose snapshot in this message gave no state
+        let mut pools_without_new_state = Vec::new();
 
         // The block the client advanced the chain to. A round that advanced none carries only
         // the messages of extractors behind the others: it takes the header the same rule picks
@@ -505,7 +507,12 @@ where
                                 ),
                             )))
                         } else {
-                            Ok(None)
+                            // The removal can name a token the decoder skipped. The pool goes all
+                            // the same, as the consumer knows it.
+                            Ok(state_guard
+                                .components
+                                .get(id)
+                                .map(|held| (id.clone(), held.clone())))
                         }
                     })
                     .collect::<Result<Vec<Option<(String, ProtocolComponent)>>, StreamDecodeError>>(
@@ -514,10 +521,12 @@ where
                     .flatten()
                     .collect();
 
-                // Remove components from state and add to removed_pairs
+                // Remove components from state and add to removed_pairs. Another protocol of this
+                // message may have staged an update of the pool already.
                 for (id, component) in removed_components {
                     state_guard.components.remove(&id);
                     state_guard.states.remove(&id);
+                    updated_states.remove(&id);
                     removed_pairs.insert(id, component);
                 }
 
@@ -665,7 +674,6 @@ where
 
             let mut new_components = HashMap::new();
             let mut count_token_skips = 0;
-            let mut components_to_store = HashMap::new();
             {
                 let state_guard = self.state.read().await;
 
@@ -783,10 +791,7 @@ where
                     }
 
                     // Collect new pairs (components)
-                    new_pairs.insert(id.clone(), component.clone());
-
-                    // Store component for later batch insertion
-                    components_to_store.insert(id.clone(), component);
+                    new_pairs.insert(id.clone(), component);
 
                     // Construct state from snapshot
                     if let Some(state_decode_f) = self.registry.get(protocol.as_str()) {
@@ -828,15 +833,14 @@ where
                 }
             }
 
-            // Batch insert components into state
-            if !components_to_store.is_empty() {
-                let mut state_guard = self.state.write().await;
-                for (id, component) in components_to_store {
-                    state_guard
-                        .components
-                        .insert(id, component);
-                }
-            }
+            pools_without_new_state.extend(
+                protocol_msg
+                    .snapshots
+                    .states
+                    .keys()
+                    .filter(|id| !new_components.contains_key(*id))
+                    .cloned(),
+            );
 
             if !protocol_msg.snapshots.states.is_empty() {
                 info!("Decoded {} snapshots for protocol {protocol}", new_components.len());
@@ -1102,6 +1106,18 @@ where
 
         // Persist the newly added/updated states
         let mut state_guard = self.state.write().await;
+
+        // Drop the former state of a pool whose new snapshot gave none. Only here, because an error
+        // above ends the call without telling the consumer.
+        for id in pools_without_new_state {
+            if state_guard.states.remove(&id).is_none() {
+                continue;
+            }
+            updated_states.remove(&id);
+            if let Some(component) = state_guard.components.remove(&id) {
+                removed_pairs.insert(id, component);
+            }
+        }
 
         // Update failed components with any new ones
         state_guard
@@ -2152,6 +2168,116 @@ mod tests {
             .expect("decode failure");
 
         assert_eq!(res1.states.len(), 0);
+        assert!(res1.removed_pairs.is_empty());
+    }
+
+    /// The decoder holds a pool, and a new snapshot of it gives no state.
+    #[rstest]
+    #[case::undecodable(|snapshot: &mut ComponentWithState| {
+        snapshot.state.attributes.remove("reserve0");
+        snapshot.component.static_attributes.insert("fee".to_string(), Bytes::from([9u8]));
+    })]
+    #[case::unknown_token(|snapshot: &mut ComponentWithState| {
+        snapshot.component.tokens[0] = Bytes::from([1u8; 20].to_vec());
+    })]
+    #[case::rejected_by_filter(|snapshot: &mut ComponentWithState| {
+        snapshot.component.static_attributes.insert("unsupported".to_string(), Bytes::new());
+    })]
+    #[tokio::test]
+    async fn test_decode_removes_pool_without_new_state(
+        #[case] change: fn(&mut ComponentWithState),
+    ) {
+        let mut decoder = setup_decoder(true).await;
+        decoder.skip_state_decode_failures = true;
+        decoder.register_filter("uniswap_v2", |snapshot| {
+            !snapshot
+                .component
+                .static_attributes
+                .contains_key("unsupported")
+        });
+        let mut msg = load_test_msg("uniswap_v2_snapshot");
+        // The test message also lists the pool as removed.
+        msg.state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap()
+            .removed_components
+            .clear();
+        let held = decoder.decode(&msg).await.unwrap();
+        assert_eq!(held.states.len(), 1);
+        for snapshot in msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap()
+            .snapshots
+            .states
+            .values_mut()
+        {
+            change(snapshot);
+        }
+
+        let update = decoder.decode(&msg).await.unwrap();
+        let after = decoder
+            .decode(&load_test_msg("uniswap_v2_delta"))
+            .await
+            .unwrap();
+
+        assert!(update.states.is_empty());
+        assert!(update.new_pairs.is_empty());
+        assert_eq!(update.removed_pairs, held.new_pairs);
+        assert!(after.states.is_empty());
+        assert!(after.removed_pairs.is_empty());
+        let state = decoder.state.read().await;
+        assert!(state.states.is_empty());
+        assert!(state.components.is_empty());
+    }
+
+    /// The removal names a token that the decoder does not know. The consumer gets the pool as it
+    /// knows it. A pool it never got is not reported.
+    #[rstest]
+    #[case::held(true)]
+    #[case::never_held(false)]
+    #[tokio::test]
+    async fn test_decode_removal_names_an_unknown_token(#[case] is_held: bool) {
+        let decoder = setup_decoder(true).await;
+        let mut msg = load_test_msg("uniswap_v2_snapshot");
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.removed_components.clear();
+        let mut removed: HashMap<_, _> = v2_msg
+            .snapshots
+            .states
+            .iter()
+            .map(|(id, snapshot)| (id.clone(), snapshot.component.clone()))
+            .collect();
+        for component in removed.values_mut() {
+            component
+                .tokens
+                .push(Bytes::from([1u8; 20].to_vec()));
+        }
+        let mut held = HashMap::new();
+        if is_held {
+            held = decoder
+                .decode(&msg)
+                .await
+                .unwrap()
+                .new_pairs;
+            assert_eq!(held.len(), 1);
+        }
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.snapshots.states.clear();
+        v2_msg.removed_components = removed;
+
+        let update = decoder.decode(&msg).await.unwrap();
+
+        assert_eq!(update.removed_pairs, held);
+        let state = decoder.state.read().await;
+        assert!(state.states.is_empty());
+        assert!(state.components.is_empty());
     }
 
     #[rstest]
@@ -2296,6 +2422,227 @@ mod tests {
             .expect("decode failure");
 
         // The mock framework will assert that `delta_transition` was called exactly once
+    }
+
+    /// A failed delta reports the pool as removed. An undecodable snapshot that follows must not
+    /// report it a second time.
+    #[tokio::test]
+    async fn test_decode_removes_a_failed_pool_once() {
+        use tycho_common::models::blockchain::BlockAggregatedChanges;
+
+        let mut decoder = setup_decoder(true).await;
+        decoder.skip_state_decode_failures = true;
+        let mut msg = load_test_msg("uniswap_v2_snapshot");
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.removed_components.clear();
+        v2_msg.deltas = None;
+        let snapshots = v2_msg.snapshots.clone();
+        let pool_id = snapshots
+            .states
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        decoder.decode(&msg).await.unwrap();
+
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.snapshots.states.clear();
+        v2_msg.deltas = Some(BlockAggregatedChanges {
+            state_deltas: reserves_delta(&pool_id),
+            ..Default::default()
+        });
+        let failed = decoder.decode(&msg).await.unwrap();
+
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.deltas = None;
+        v2_msg.snapshots = snapshots;
+        for snapshot in v2_msg.snapshots.states.values_mut() {
+            snapshot
+                .state
+                .attributes
+                .remove("reserve0");
+        }
+        let after = decoder.decode(&msg).await.unwrap();
+
+        assert!(failed
+            .removed_pairs
+            .contains_key(&pool_id));
+        assert!(after.removed_pairs.is_empty());
+    }
+
+    /// A message that rejects a held pool and then fails reports nothing, so the decoder keeps the
+    /// pool and its next delta reaches the consumer.
+    #[tokio::test]
+    async fn test_decode_keeps_a_rejected_pool_when_the_message_fails() {
+        use tycho_common::models::{
+            blockchain::BlockAggregatedChanges, protocol::ProtocolComponentStateDelta,
+        };
+
+        let mut decoder = setup_decoder(true).await;
+        decoder.register_filter("uniswap_v2", |snapshot| {
+            !snapshot
+                .component
+                .static_attributes
+                .contains_key("unsupported")
+        });
+        let mut msg = load_test_msg("uniswap_v2_snapshot");
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.removed_components.clear();
+        v2_msg.deltas = None;
+        let states = &mut v2_msg.snapshots.states;
+        let (rejected, snapshot) = states.iter().next().unwrap();
+        let (rejected, mut other) = (rejected.clone(), snapshot.clone());
+        other.component.id = "0x02".to_string();
+        states.insert("0x02".to_string(), other);
+        decoder.decode(&msg).await.unwrap();
+
+        let reserves = |pool: &str, names: &[&str]| BlockAggregatedChanges {
+            state_deltas: HashMap::from([(
+                pool.to_string(),
+                ProtocolComponentStateDelta {
+                    component_id: pool.to_string(),
+                    updated_attributes: names
+                        .iter()
+                        .map(|name| (name.to_string(), Bytes::from(vec![7u8])))
+                        .collect(),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.snapshots.states.remove("0x02");
+        v2_msg
+            .snapshots
+            .states
+            .get_mut(&rejected)
+            .unwrap()
+            .component
+            .static_attributes
+            .insert("unsupported".to_string(), Bytes::new());
+        v2_msg.deltas = Some(reserves("0x02", &["reserve0"]));
+        decoder
+            .decode(&msg)
+            .await
+            .expect_err("the delta lacks a reserve");
+
+        let v2_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .unwrap();
+        v2_msg.snapshots.states.clear();
+        v2_msg.deltas = Some(reserves(&rejected, &["reserve0", "reserve1"]));
+        let update = decoder.decode(&msg).await.unwrap();
+
+        assert!(update.states.contains_key(&rejected));
+    }
+
+    /// One protocol writes a contract that a pool of another protocol uses, and the same message
+    /// removes that pool. The pool stays gone in whichever order the two protocols are decoded, and
+    /// another pool that uses the contract is updated.
+    #[rstest]
+    #[case::removed_component(false)]
+    #[case::rejected_snapshot(true)]
+    #[tokio::test]
+    async fn test_decode_removal_drops_the_update_of_another_protocol(#[case] by_snapshot: bool) {
+        use tycho_client::feed::synchronizer::ComponentWithState;
+        use tycho_common::models::{
+            blockchain::BlockAggregatedChanges, protocol::ProtocolComponentState,
+        };
+
+        use crate::evm::protocol::uniswap_v4::state::{UniswapV4Fees, UniswapV4State};
+
+        let (pool_id, kept_id, contract) = ("0x01", "0x02", Bytes::from(vec![9u8; 20]));
+        let pool = UniswapV4State::new(
+            1,
+            U256::from(1u8) << 96,
+            UniswapV4Fees::new(0, 0, 0),
+            0,
+            1,
+            vec![],
+        )
+        .unwrap();
+        let removed = tycho_common::models::protocol::ProtocolComponent {
+            id: pool_id.to_string(),
+            ..Default::default()
+        };
+        let header = BlockHeader { number: 1, ..Default::default() };
+        let ready = SynchronizerState::Ready(header.clone());
+
+        // Each message has its own `HashMap` seed, so the order of its protocols varies.
+        for _ in 0..20 {
+            let mut decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Ethereum);
+            decoder.register_filter("uniswap_v4", |_| false);
+            {
+                let mut state = decoder.state.write().await;
+                for id in [pool_id, kept_id] {
+                    state
+                        .states
+                        .insert(id.to_string(), Box::new(pool.clone()));
+                    state
+                        .components
+                        .insert(id.to_string(), component_with_protocol_system(id, "uniswap_v4"));
+                }
+                state.contracts_map.insert(
+                    contract.clone(),
+                    HashSet::from([pool_id, kept_id].map(str::to_string)),
+                );
+            }
+            let mut msg = round_msg(&[
+                ("uniswap_v4", header.clone(), ready.clone()),
+                ("vm:curve", header.clone(), ready.clone()),
+            ]);
+            msg.state_msgs
+                .get_mut("vm:curve")
+                .unwrap()
+                .deltas = Some(BlockAggregatedChanges {
+                account_deltas: account_write(&contract, 1),
+                ..Default::default()
+            });
+            let v4_msg = msg
+                .state_msgs
+                .get_mut("uniswap_v4")
+                .unwrap();
+            if by_snapshot {
+                v4_msg.snapshots.states.insert(
+                    pool_id.to_string(),
+                    ComponentWithState {
+                        state: ProtocolComponentState::new(pool_id, HashMap::new(), HashMap::new()),
+                        component: removed.clone(),
+                        component_tvl: None,
+                        entrypoints: vec![],
+                    },
+                );
+            } else {
+                v4_msg
+                    .removed_components
+                    .insert(pool_id.to_string(), removed.clone());
+            }
+
+            let update = decoder.decode(&msg).await.unwrap();
+
+            assert!(update
+                .removed_pairs
+                .contains_key(pool_id));
+            assert_eq!(update.states.keys().collect::<Vec<_>>(), vec![kept_id]);
+            let state = decoder.state.read().await;
+            assert_eq!(state.states.keys().collect::<Vec<_>>(), vec![kept_id]);
+        }
     }
 
     /// The pending block's account deltas must reach the clone of every pool linked to a written
