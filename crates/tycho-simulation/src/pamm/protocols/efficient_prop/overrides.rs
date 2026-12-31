@@ -84,10 +84,12 @@ impl Cadence {
     /// How long past the time of the block it was read for a listing's last book stands, in ms: the
     /// makers' updates for the block after come some time behind the node's new head, and until
     /// then the listing would quote nothing. Its sides are served for that less the landing
-    /// allowance: by default 5 s past the block on Ethereum and 2 s on BNB Chain.
+    /// allowance: by default 11 s past the block on Ethereum and 2 s on BNB Chain. On Ethereum it
+    /// is a slot, as long as a swap can land in the block after, less a millisecond: a side that
+    /// fills in the block after too outlives one read for its own block alone.
     pub(super) fn stands_ms(self) -> u64 {
         match self {
-            Self::Slots => 6_000,
+            Self::Slots => SLOT_SECS * 1000 - 1,
             Self::Blocks { .. } => 2_100,
         }
     }

@@ -395,7 +395,7 @@ impl EfficientPropFeedBuilder {
     /// side quotes only until that long before its word, or the print it reads, runs out. Two
     /// seconds by default on Base, Arbitrum and Robinhood.
     ///
-    /// On Ethereum a side quotes until 6 s past the time of the block it was read for, or until
+    /// On Ethereum a side quotes until 12 s past the time of the block it was read for, or until
     /// the block after's where its listing carries, less this, one second by default. Past that
     /// block it is the maker's last price and size, which stand until the next is in: a route sent
     /// then lands in a later block, where the maker's next update prices it (or none does and it
@@ -5579,9 +5579,9 @@ mod tests {
         /// The wall clock of the tests: six seconds before the next block.
         const NOW_MS: u64 = (ETHEREUM_NEXT_TIME - 6) * 1000;
 
-        /// When a side read for the next block alone stops quoting, by default: 5 s past that
-        /// block.
-        const NEXT_UNTIL_MS: u64 = ETHEREUM_NEXT_TIME * 1000 + 1 + 5_000;
+        /// When a side read for the next block alone stops quoting, by default: 11 s past that
+        /// block, a second before the one after is due.
+        const NEXT_UNTIL_MS: u64 = ETHEREUM_NEXT_TIME * 1000 + 11_000;
 
         /// The next block's map: for the block after the fake node's latest, its quote contracts'
         /// entries.
@@ -5698,7 +5698,7 @@ mod tests {
         }
 
         /// A maker's update for the next block makes its listing quotable: the book quotes the
-        /// door's own answers in that block, both ways, and each side quotes until 6 s past that
+        /// door's own answers in that block, both ways, and each side quotes until a slot past that
         /// block's time less the landing allowance, a second on Ethereum by default. The node never
         /// reads BaseTime, and asks no door without the next block's number, time and state map
         /// (the fake node asserts both).
@@ -6244,7 +6244,7 @@ mod tests {
         /// too: each side is sampled there under the same map, quotes the least of the two
         /// blocks, and quotes until the later block's time less the allowance. Where the word does
         /// not carry, or the listing's fence is NONE, the side is read for the next block only, and
-        /// quotes until 5 s past it.
+        /// quotes until 11 s past it.
         #[rstest]
         #[case::both_carry(true, true, FENCE_WORD, true)]
         #[case::the_word_does_not(true, false, FENCE_WORD, false)]
@@ -8668,7 +8668,7 @@ mod tests {
 
         /// The carry falls back: where the listing and its word carry but the door refuses every
         /// size in the block after (the word's life ends before it), the side keeps the next
-        /// block's samples and quotes until 5 s past that block.
+        /// block's samples and quotes until 11 s past that block.
         #[tokio::test]
         async fn a_carried_block_refusing_every_size_keeps_the_next_blocks_book() {
             let listing = FakeListing { carry: true, life_s: 11, ..FakeListing::ethereum(1) };
@@ -9887,12 +9887,12 @@ mod tests {
 
             /// Once a block is made, and until the makers' words for the one after are in, each
             /// listing's last book stands: the same quotes, priced for the block just made, under
-            /// the same deadlines, 5 s past that block on Ethereum and 2 s on BNB Chain. No door is
-            /// asked for it. Its component names the next block a route can land in. The first poll
-            /// at the new head sends the two requests of any, and the next sends one. Before, no
-            /// listing was quoted in that gap.
+            /// the same deadlines, 11 s past that block on Ethereum and 2 s on BNB Chain. No door
+            /// is asked for it. Its component names the next block a route can land in. The first
+            /// poll at the new head sends the two requests of any, and the next sends one. Before,
+            /// no listing was quoted in that gap.
             #[rstest]
-            #[case::ethereum(Chain::Ethereum, 5_001, MIN_SIDE_SERVED_MS)]
+            #[case::ethereum(Chain::Ethereum, 11_000, MIN_SIDE_SERVED_MS)]
             #[case::bnb_chain(Chain::Bsc, 2_001, BNB_MIN_SIDE_SERVED_MS)]
             #[tokio::test]
             async fn a_last_book_stands_until_the_makers_next_word(
@@ -9933,8 +9933,8 @@ mod tests {
             }
 
             /// A listing whose word fills in the block after too is served until a second before
-            /// that block while its word is in the maps. Its last book stands no longer than any
-            /// other.
+            /// that block while its word is in the maps, that block's own millisecond included. Its
+            /// last book stands no longer than any other.
             #[tokio::test]
             async fn a_last_book_whose_word_carries_stands_no_longer() {
                 let listings = vec![
@@ -9944,7 +9944,8 @@ mod tests {
                 let map = next_map(&[(1, true), (2, false)]);
                 let polled = Polled::new(FakeNode::ethereum(listings), map).await;
                 let made_ms = ETHEREUM_NEXT_TIME * 1000;
-                for (blocks, ends_ms) in [(0, [11_001, 5_001]), (1, [5_001; 2]), (0, [5_001; 2])] {
+                for (blocks, ends_ms) in [(0, [11_001, 11_000]), (1, [11_000; 2]), (0, [11_000; 2])]
+                {
                     if blocks > 0 {
                         made(&polled, blocks, made_ms + 300);
                     }
@@ -11406,10 +11407,10 @@ mod tests {
                 cases.push(grows);
                 for case in cases.iter().skip(part).step_by(4) {
                     let (few, base, later_from_ms) = polled(chain, carry).await;
-                    // On Ethereum the next block has one time, and a side read for it alone ends 6
-                    // s past it: only one that ends later was read at the block after.
+                    // On Ethereum the next block has one time, and a side read for it alone ends
+                    // before the block after: only one that ends later was read there.
                     let lives_until_ms =
-                        if chain == Chain::Ethereum { later_from_ms + 6_000 } else { 0 };
+                        if chain == Chain::Ethereum { later_from_ms + 11_999 } else { 0 };
                     let (mut all, ..) = polled(chain, carry).await;
                     all.source.reader.every_size = true;
                     let mut head = 0;
@@ -11605,9 +11606,9 @@ mod tests {
                 let refused = U256::from(4_300_000_000_000_000_000u64);
                 let (polled, base, later_from_ms) = polled(chain, carry).await;
                 let listing = case.listing(0, base, later_from_ms);
-                // On Ethereum a side read for the next block alone ends 6 s past it.
+                // On Ethereum a side read for the next block alone ends before the block after.
                 let lives_until_ms =
-                    later_from_ms + if chain == Chain::Ethereum { 6_000 } else { 0 };
+                    later_from_ms + if chain == Chain::Ethereum { 11_999 } else { 0 };
                 let mut live_later = 0;
                 for head in 1..4 {
                     let got = read(&polled, &listing, head).await;

@@ -529,7 +529,7 @@
 //!
 //! The makers' updates for the next block come some time after the node's new head. Until a
 //! listing's own is in, its last book stands, so that a listing doesn't drop out at every block: a
-//! side is served until 6 s past the time of the block it was read for, less the landing allowance
+//! side is served until 12 s past the time of the block it was read for, less the landing allowance
 //! ([`EfficientPropFeedBuilder::landing_allowance`], one second by default on Ethereum), on this
 //! process's clock. In those seconds it is the maker's last price and size, whatever a fill has
 //! taken since, not those of the block a route lands in: there the maker's next update prices the
@@ -856,7 +856,7 @@ pub const TIP_CAP_WEI_ATTRIBUTE: &str = "tip_cap_wei";
 pub const VALID_FROM_BLOCK_ATTRIBUTE: &str = "valid_from_block";
 
 /// Static attribute holding the Unix time in milliseconds, big-endian, from which the state
-/// refuses the bid (a sale of the base): 6 s past the block the side was read for on Ethereum and
+/// refuses the bid (a sale of the base): 12 s past the block the side was read for on Ethereum and
 /// 2.1 s on BNB Chain, or the end of the last block it was sampled for where that is later, less
 /// the landing allowance. Absent where the side quotes for as long as the book is served.
 pub const BID_VALID_UNTIL_MS_ATTRIBUTE: &str = "bid_valid_until_ms";
