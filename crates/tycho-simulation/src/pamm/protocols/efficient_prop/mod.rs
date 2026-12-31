@@ -667,6 +667,15 @@
 //! where that takes it past the largest size, or under the least fill, the door refuses it and the
 //! whole route reverts. A side quoted at one size alone is left out.
 //!
+//! A quote is the maker's price when it was read, and a fill pays the price that stands in the
+//! block it lands in. On a pair that moves, such as WETH/USDC, the two differ by the pair's own
+//! move over that time, and by the maker's margin, which may widen when the pair moves fast. That
+//! time is about what a swap takes to land, and on Ethereum and BNB Chain up to the seconds a last
+//! book is served for on top. It goes both ways, but a quote that looks better than the market is
+//! more often one that the market has moved away from. So set a route's minimum output by how far
+//! the pair moves in the time the route takes to land, with room for a wider margin, not by the
+//! quote alone: the feed takes nothing off a quote for its age.
+//!
 //! Two cases the samples do not cover, both bounded by the route's minimum output:
 //! - the map's time is its slot's start. Where that slot is missed after the poll and the update
 //!   lands at a later one, the door reads that slot's time: it refuses a word or a print that has
