@@ -776,11 +776,20 @@ where
         max_amount: U256,
         live: Option<&OverrideSnapshot>,
     ) -> Result<HashMap<Address, Overwrites>, SimulationError> {
-        let token_overwrites = self.get_token_overwrites(tokens, max_amount)?;
-
-        // Merge `block_lasting_overwrites` with `token_overwrites`
+        // The indexed balances are from before the swaps simulated on this state, which changed
+        // them, so what those swaps wrote goes on top. The next block update clears it.
+        let balance_overwrites = if self
+            .capabilities
+            .contains(&Capability::TokenBalanceIndependent)
+        {
+            HashMap::new()
+        } else {
+            self.get_balance_overwrites()?
+        };
+        let pool_overwrites =
+            Self::merge(balance_overwrites, self.block_lasting_overwrites.clone());
         let mut merged_overwrites =
-            Self::merge(self.block_lasting_overwrites.clone(), token_overwrites);
+            Self::merge(pool_overwrites, self.get_token_overwrites(tokens, max_amount));
 
         // Live overrides (e.g. Titan pAMM oracle state) take precedence on conflict.
         if let Some(live) = live {
@@ -792,19 +801,14 @@ where
         Ok(merged_overwrites)
     }
 
+    /// The balances and allowance of the account that swaps.
     fn get_token_overwrites(
         &self,
         tokens: &[Address],
         max_amount: U256,
-    ) -> Result<HashMap<Address, Overwrites>, SimulationError> {
+    ) -> HashMap<Address, Overwrites> {
         let sell_token = &tokens[0].clone(); //TODO: need to make it clearer from the interface
         let mut res: Vec<HashMap<Address, Overwrites>> = Vec::new();
-        if !self
-            .capabilities
-            .contains(&Capability::TokenBalanceIndependent)
-        {
-            res.push(self.get_balance_overwrites()?);
-        }
 
         let mut overwrites = TokenProxyOverwriteFactory::new(*sell_token, None);
 
@@ -833,9 +837,8 @@ where
         }
 
         // Merge all overwrites into a single HashMap
-        Ok(res
-            .into_iter()
-            .fold(HashMap::new(), |acc, overwrite| Self::merge(acc, overwrite)))
+        res.into_iter()
+            .fold(HashMap::new(), |acc, overwrite| Self::merge(acc, overwrite))
     }
 
     /// Gets all balance overwrites for the pool's tokens.
@@ -1565,6 +1568,39 @@ mod tests {
             .spot_price(&dai(), &bal())
             .unwrap();
         assert_ne!(price_after_first_swap, price_after_second_swap);
+    }
+
+    /// A pool that compares its token balance with its own reserves, as Maverick V2 does, reverts
+    /// on the second of two swaps when that one runs on the balances from before the first.
+    #[tokio::test]
+    async fn test_returned_state_keeps_the_balances_its_swap_wrote() {
+        let pool_state = setup_pool_state().await;
+        let holder = pool_state.balance_owner.unwrap();
+        let sold = U256::from(1_000_000_000_000_000_000u64);
+
+        let result = pool_state
+            .get_amount_out(u256_to_biguint(sold), &dai(), &bal())
+            .unwrap();
+        let new_state = result
+            .new_state
+            .as_any()
+            .downcast_ref::<EVMPoolState<PreCachedDB>>()
+            .unwrap();
+        let bought = biguint_to_uint(&result.amount).unwrap();
+
+        let overwrites = new_state
+            .get_overwrites(&[dai_addr(), bal_addr()], U256::from(1), None)
+            .unwrap();
+        for (token, balance) in [
+            (dai_addr(), pool_state.balances[&dai_addr()] + sold),
+            (bal_addr(), pool_state.balances[&bal_addr()] - bought),
+        ] {
+            let mut expected = TokenProxyOverwriteFactory::new(token, None);
+            expected.set_balance(balance, holder);
+            for (slot, value) in &expected.get_overwrites()[&token] {
+                assert_eq!(overwrites[&token].get(slot), Some(value), "slot {slot} of {token}");
+            }
+        }
     }
 
     #[tokio::test]
