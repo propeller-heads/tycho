@@ -1,4 +1,5 @@
 ---
+name: migrate-pr
 allowed-tools: Bash(./scripts/migrate-pr.sh:*), Bash(git am:*), Bash(git checkout:*), Bash(git branch:*), Bash(git log:*), Bash(git status:*), Bash(git add:*), Bash(git commit:*), Bash(git push:*), Bash(gh pr view:*), Bash(find:*), Bash(wiggle:*), Bash(brew install wiggle:*), Bash(cp:*), Bash(cargo check --workspace:*), Read, Edit
 description: "Migrate an open PR from a related repository (tycho-protocol-sdk, tycho-simulation, tycho-execution) into this monorepo. Rewrites paths, strips unmapped diffs, and handles conflicts. Use when the user says 'migrate PR', 'port PR', or 'bring over PR from <repo>'."
 user-invocable: true
