@@ -455,6 +455,10 @@
         "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1"
       ]
     },
+    "pamm:efficient_prop": {
+      "contract": "PropAMMExecutor",
+      "args": []
+    },
     "rfq:metric": {
       "contract": "MetricExecutor",
       "args": []
@@ -566,6 +570,10 @@
       "args": [
         "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c"
       ]
+    },
+    "pamm:efficient_prop": {
+      "contract": "PropAMMExecutor",
+      "args": []
     },
     "pamm:elfomofi": {
       "contract": "ElfomofiExecutor",
@@ -699,6 +707,10 @@
       "args": [
         "0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73"
       ]
+    },
+    "pamm:efficient_prop": {
+      "contract": "PropAMMExecutor",
+      "args": []
     },
     "pamm:elfomofi": {
       "contract": "ElfomofiExecutor",

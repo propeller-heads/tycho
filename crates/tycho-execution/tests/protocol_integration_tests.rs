@@ -13,9 +13,9 @@ use tycho_execution::encoding::{
         swap_encoder::swap_encoder_registry::SwapEncoderRegistry,
         testing_utils::MockRFQState,
         utils::{biguint_to_u256, write_calldata_to_file},
-        ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM,
-        HANJI_FALLBACK_PROTOCOL_SYSTEM, HANJI_ORDERBOOK_ATTRIBUTE, HANJI_PROTOCOL_SYSTEM,
-        LIQUIDFI_PROTOCOL_SYSTEM,
+        EFFICIENT_PROP_PROTOCOL_SYSTEM, ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM,
+        ELFOMOFI_PROTOCOL_SYSTEM, HANJI_FALLBACK_PROTOCOL_SYSTEM, HANJI_ORDERBOOK_ATTRIBUTE,
+        HANJI_PROTOCOL_SYSTEM, LIQUIDFI_PROTOCOL_SYSTEM, PAMM_ADDRESS_ATTRIBUTE,
     },
     models::{default_token, Solution, Swap, UserTransferType},
 };
@@ -2241,6 +2241,28 @@ fn test_single_encoding_strategy_biconomy_weth_usdc() {
     write_calldata_to_file(
         "test_single_encoding_strategy_biconomy_weth_usdc",
         hex_calldata.as_str(),
+    );
+}
+
+#[test]
+fn test_single_encoding_strategy_efficient_prop_weth_usdc() {
+    // The mock listing door of the EfficientPropRouterTest Foundry test.
+    let door = "0x7d8d9cc0c07ed2a8edde773147d1b417300bc133";
+    let component = ProtocolComponent {
+        protocol_system: EFFICIENT_PROP_PROTOCOL_SYSTEM.into(),
+        static_attributes: HashMap::from([(PAMM_ADDRESS_ATTRIBUTE.into(), Bytes::from(door))]),
+        ..Default::default()
+    };
+    write_route(
+        "test_single_encoding_strategy_efficient_prop_weth_usdc",
+        Chain::Base,
+        1_000_000_000_000_000_000,
+        vec![Swap::new(
+            component,
+            default_token(weth_on_base()),
+            default_token(usdc_on_base()),
+            BigUint::ZERO,
+        )],
     );
 }
 

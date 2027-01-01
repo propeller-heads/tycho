@@ -82,7 +82,8 @@ impl ReadGuard {
         Ok(())
     }
 
-    fn check_block_order(&self, block_number: u64) -> Result<(), FeedError> {
+    /// [`Self::check`]'s order alone, for a feed that checks its reads' lag itself.
+    pub(crate) fn check_block_order(&self, block_number: u64) -> Result<(), FeedError> {
         let highest = self
             .highest_block
             .fetch_max(block_number, Ordering::SeqCst);
@@ -112,6 +113,15 @@ impl ReadGuard {
         self.order_refusals
             .store(0, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl ReadGuard {
+    /// The highest block a read has passed with.
+    pub(crate) fn highest_block(&self) -> u64 {
+        self.highest_block
+            .load(Ordering::SeqCst)
     }
 }
 

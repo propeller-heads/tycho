@@ -3,10 +3,10 @@ use tycho_common::models::Chain;
 
 use super::{
     constants::{
-        BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM, ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM,
-        ELFOMOFI_PROTOCOL_SYSTEM, FALLBACK_PREFIX, HANJI_FALLBACK_PROTOCOL_SYSTEM,
-        HANJI_PROTOCOL_SYSTEM, LIQUIDFI_PROTOCOL_SYSTEM, METRIC_FALLBACK_PROTOCOL_SYSTEM,
-        NATIVE_WRAPPER_PROTOCOL_SYSTEM, PRICE_LEVEL_STREAM_PREFIX,
+        BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM, EFFICIENT_PROP_PROTOCOL_SYSTEM,
+        ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM, FALLBACK_PREFIX,
+        HANJI_FALLBACK_PROTOCOL_SYSTEM, HANJI_PROTOCOL_SYSTEM, LIQUIDFI_PROTOCOL_SYSTEM,
+        METRIC_FALLBACK_PROTOCOL_SYSTEM, NATIVE_WRAPPER_PROTOCOL_SYSTEM, PRICE_LEVEL_STREAM_PREFIX,
         SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS, UNISWAP_V3_FORKS,
     },
     group_swaps::group_swaps,
@@ -77,6 +77,7 @@ pub fn is_callback_protocol(protocol_system: &str) -> bool {
 pub const PROTOCOLS_OPTIMIZABLE_TRANSFER_IN: &[&str] = &[
     "biconomy",
     "dodo_amm_v2",
+    EFFICIENT_PROP_PROTOCOL_SYSTEM,
     ELFOMOFI_PROTOCOL_SYSTEM,
     "erc4626",
     LIQUIDFI_PROTOCOL_SYSTEM,
@@ -748,6 +749,20 @@ mod tests {
         // uniswap_v2 the router-to-pool input transfer is skipped — for every venue under the
         // prefix.
         let solution = make_solution(vec![make_swap("pricelevelstream:fermiswap")]);
+        let gas = estimate_gas_usage(&solution, Strategy::Single);
+
+        // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
+        // input transfer                            0  ← push-payment, funds sent directly
+        // pool gas                            100_000
+        // settlement (router → receiver)       60_000
+        assert_eq!(gas, BigUint::from(200_000u64));
+    }
+
+    #[test]
+    fn test_single_efficient_prop_listing_door() {
+        // A listing door is push-payment like any IPropAMM venue: the router funds the door
+        // directly, so the router-to-pool input transfer is skipped.
+        let solution = make_solution(vec![make_swap(EFFICIENT_PROP_PROTOCOL_SYSTEM)]);
         let gas = estimate_gas_usage(&solution, Strategy::Single);
 
         // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
