@@ -146,15 +146,17 @@ where
         // to keep track of the transaction related to any possible updates.
 
         // Get the new tracing params from the block changes
-        let mut new_entrypoint_params: HashMap<EntryPointId, Vec<(Transaction, TracingParams)>> =
-            HashMap::new();
+        let mut new_entrypoint_params: HashMap<
+            EntryPointId,
+            Vec<(Transaction, TracingParams, ComponentId)>,
+        > = HashMap::new();
         for tx in block_changes.txs_with_update.iter() {
             for (entrypoint_id, params) in tx.entrypoint_params.iter() {
-                for (p, _) in params.iter() {
+                for (p, component_id) in params.iter() {
                     new_entrypoint_params
                         .entry(entrypoint_id.clone())
                         .or_default()
-                        .push((tx.tx.clone(), p.clone()));
+                        .push((tx.tx.clone(), p.clone(), component_id.clone()));
                 }
             }
         }
@@ -165,7 +167,7 @@ where
 
         if !new_entrypoint_params.is_empty() {
             debug!(entrypoints_params = ?new_entrypoint_params.iter().map(|(id, txs_and_params)| {
-                let (tx, params) = &txs_and_params[0];
+                let (tx, params, _) = &txs_and_params[0];
                 match params {TracingParams::RPCTracer(p) => {
                     format!("{id} [({0} {1}),..]({2})", tx.hash, p.calldata, txs_and_params.len())
                 }}
@@ -187,7 +189,7 @@ where
 
         // Process new params: update component_id_to_entrypoint_params cache + build trace list
         for (entrypoint_id, tracing_params) in new_entrypoint_params.iter() {
-            for (tx, param) in tracing_params.iter() {
+            for (tx, param, component_id) in tracing_params.iter() {
                 let entrypoint = new_entrypoints
                     .get(entrypoint_id)
                     .or_else(|| {
@@ -214,20 +216,13 @@ where
                     continue;
                 }
 
-                // Update the component_id_to_entrypoint_params cache (new params only)
-                if let Some(component_ids) = self
-                    .cache
-                    .ep_id_to_component_id
-                    .get(entrypoint_id)
-                {
-                    for component_id in component_ids {
-                        self.cache
-                            .component_id_to_entrypoint_params
-                            .pending_entry(&block_changes.block, component_id)?
-                            .or_default()
-                            .insert(entrypoint_with_params.clone());
-                    }
-                }
+                // Only the emitting component: a failed param is retried when that component
+                // changes, as after a restart, which loads each component's own params.
+                self.cache
+                    .component_id_to_entrypoint_params
+                    .pending_entry(&block_changes.block, component_id)?
+                    .or_default()
+                    .insert(entrypoint_with_params.clone());
 
                 entrypoints_to_analyze
                     .entry(entrypoint_with_params)
@@ -4224,5 +4219,110 @@ mod tests {
 
         let params_set = cached_params.unwrap();
         assert!(params_set.contains(&EntryPointWithTracingParams::new(entrypoint, tracing_params,)));
+    }
+
+    #[tokio::test]
+    async fn test_new_params_cached_only_for_emitting_component() {
+        let gateway = get_mock_gateway();
+        let mut account_extractor = MockAccountExtractor::new();
+        let mut entrypoint_tracer = MockEntryPointTracer::new();
+
+        let finalized_component = "component_1".to_string();
+        let new_component = "component_2".to_string();
+        let entrypoint_id = "entrypoint_1".to_string();
+        let entrypoint = EntryPoint::new(
+            entrypoint_id.clone(),
+            Bytes::from(1_u8),
+            "test_entrypoint".to_string(),
+        );
+        let finalized_params = get_tracing_params(1);
+        let new_params = get_tracing_params(2);
+
+        entrypoint_tracer
+            .expect_trace()
+            .times(1)
+            .returning(|_, entrypoints| {
+                entrypoints
+                    .into_iter()
+                    .map(|ep| Ok(TracedEntryPoint::new(ep, Bytes::zero(32), get_tracing_result(1))))
+                    .collect()
+            });
+        account_extractor
+            .expect_get_accounts_at_block()
+            .returning(|_, requests| {
+                let mut result = HashMap::new();
+                for request in requests {
+                    let slots = request
+                        .slots
+                        .clone()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|slot| (slot, None))
+                        .collect();
+                    result.insert(
+                        request.address.clone(),
+                        AccountDelta::new(
+                            Chain::Ethereum,
+                            request.address.clone(),
+                            slots,
+                            None,
+                            None,
+                            ChangeType::Update,
+                        ),
+                    );
+                }
+                Ok(result)
+            });
+
+        let mut dci = DynamicContractIndexer::new(
+            Chain::Ethereum,
+            "test".to_string(),
+            gateway,
+            account_extractor,
+            entrypoint_tracer,
+        );
+        dci.cache
+            .ep_id_to_component_id
+            .insert_permanent(entrypoint_id.clone(), HashSet::from([finalized_component.clone()]));
+        dci.cache
+            .ep_id_to_entrypoint
+            .insert_permanent(entrypoint_id.clone(), entrypoint.clone());
+
+        // The new component links the shared entrypoint in this block; each component emits
+        // its own params.
+        let mut block_changes = get_block_changes(1);
+        block_changes.txs_with_update = vec![TxWithChanges {
+            tx: get_transaction(1),
+            entrypoints: HashMap::from([(
+                new_component.clone(),
+                HashSet::from([entrypoint.clone()]),
+            )]),
+            entrypoint_params: HashMap::from([(
+                entrypoint_id.clone(),
+                HashSet::from([
+                    (finalized_params.clone(), finalized_component.clone()),
+                    (new_params.clone(), new_component.clone()),
+                ]),
+            )]),
+            ..Default::default()
+        }];
+
+        dci.process_block_update(&mut block_changes)
+            .await
+            .unwrap();
+
+        for (component, params) in
+            [(&finalized_component, finalized_params), (&new_component, new_params)]
+        {
+            let expected =
+                HashSet::from([EntryPointWithTracingParams::new(entrypoint.clone(), params)]);
+            assert_eq!(
+                dci.cache
+                    .component_id_to_entrypoint_params
+                    .get(component),
+                Some(&expected),
+                "{component} must hold only the params it emitted"
+            );
+        }
     }
 }
